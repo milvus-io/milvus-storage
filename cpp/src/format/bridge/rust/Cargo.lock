@@ -7637,6 +7637,7 @@ dependencies = [
  "bytes",
  "chrono",
  "crc32fast",
+ "custom-labels",
  "cxx",
  "cxx-build",
  "delta_kernel",
