@@ -158,7 +158,19 @@ Fiber A：恢复 RequestContext A → Storage 读取 A
 - Vortex 的 footer I/O 绑定 opener。共享文件和 coalescing view 的 segment driver 以空 Storage 上下文启动，scan/read 保留各自逻辑请求。锁定版 Vortex 的 segment 消息没有请求 token，共享数据读取可以合并多个订阅者的范围，因此该物理 I/O 不挂到任一请求。Talon 共享初始化的每个 read continuation 绑定自己的快照，origin fallback 继承该订阅者。
 - C++ 反向 FFI 不能抛异常穿过边界；使用现有 `LoonFFIResult` 约定。内部桥接和公共符号导出范围要区分；需要公开的新符号按 binding 构建更新 exports map。
 
-Rust `tracing-opentelemetry` 不是第一版依赖。后续若需要现有引擎内部 tracing spans，可独立评估；引入时仍须设置 parent 并使用按 poll 激活的 instrument wrapper。
+Talon SDK 随 Storage 一起构建，使用 `tracing-opentelemetry` 连接 Talon SDK 的 spans；其他 Rust 引擎仍只传播 Storage 上下文。
+
+### Talon SDK：与 Storage 共用 provider
+
+宿主只需调用既有的 `SetTracerProvider(provider)` 和 `AttachParent`。非空 provider 自动初始化 Talon SDK 的 recording 支持；不增加 Talon 初始化接口，不读取 `TALON_TELEMETRY_MODE` 来决定开关，也不创建 Rust exporter 或安装全局 subscriber。SDK 的 `talon.stat`、`talon.read`、`talon.rpc` 等 spans 通过内部桥接交给同一个 C++ provider，使用 `milvus-storage` instrumentation scope。
+
+每次 stat/read 在提交到 Tokio 前捕获当前 Storage parent、provider 和 span 预算。SDK 通过显式 `RequestOptions` 获取 parent；局部 subscriber 按 future poll 激活和恢复。span 创建时由 C++ provider 决定采样并产生实际 span ID，该 ID 用于后续 RPC 的父上下文。完成时转交 Talon 的标量属性、状态与起止时间，沿用宿主的 exporter 和 flush/shutdown 生命周期。SDK 不会单独重采样未采样 parent。
+
+共享 Talon client/reader 不保存请求 parent。无有效 parent、未配置 provider、或新请求遇到 `SetTracerProvider(nullptr)` 时，SDK 在请求级 disabled scope 中执行，不创建根 trace，也不注入 v2 trace metadata。已提交请求持有旧 provider 快照直到完成；更换或关闭 provider 不改变它们的归属。SDK spans 与 Storage spans 共用 `max_spans_per_operation` 预算，超额 spans 被抑制，RPC 继续传播可用的上层 parent。
+
+远端传播仍受协议兼容性约束：部署确认 Coordinator/Worker 支持 Talon v2 后，设置 `TALON_TELEMETRY_V2_ENDPOINTS` 为允许的端点列表，或在全部端点已升级时设为 `*`。默认未声明能力的端点继续使用 v1，本地 SDK spans 仍可记录；不会通过失败重试探测 v2，也不会因开启 Storage telemetry 自动改变远端服务的 tracing 策略。
+
+适配依赖 Talon [#594](https://github.com/milvus-io/talon/pull/594) 的 `Operation::disabled()` 请求级开关。其余初始化由 Storage 内部完成。配置初始化失败时 `SetTracerProvider` 返回错误并保留此前的 Storage 配置；宿主应检查已有 API 的返回值。
 
 ## 埋点、完成与错误
 
@@ -182,7 +194,7 @@ tracing 的 `Run`、`RunAsync`、`RunNativeAsync` 与文件装饰器只观测业
 
 Metadata cache 在持锁期间选定 loader 或订阅者。加载期间 Storage 用栈作用域传播上下文，进入和退出均避免触发 Folly set-context watcher。singleflight 先发布结果并通知同步和异步订阅者，然后执行延迟的 SDK Start/End。时长使用工作边界的时间戳，follower link 只指向已创建的 load span。被 loader 调用的公共 eager span 在发布前只传播 loader 上下文，避免在 SDK 回调期间等待同一个 flight。同步 caller 遇到 async leader 时可独立加载，以避免等待自己的 executor。
 
-CXX 将捕获快照时的异常转换为 Result。Rust 仍使用现有的 C++ provider 和宿主完成队列。
+CXX 将捕获快照时的异常转换为 Result。Talon 的可选 recording 依赖包含 Rust OTel 类型，provider、exporter 和完成队列仍由 C++ 宿主持有。没有新增公开 C 业务 ABI，FFI 导出表保持现有范围。
 
 格式层使用 `storage.format.read` 表示包含 I/O 等待的操作 wall time。只有能隔离真实解码/物化边界时才适合命名 `decode_materialize`；当前未提供精确 codec CPU 时间。并行 spans 会重叠，不能将 duration 相加作为端到端延迟，也不能用总耗时减 I/O 时长推导解码 CPU。
 

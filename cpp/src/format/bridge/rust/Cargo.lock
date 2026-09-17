@@ -6277,6 +6277,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "opentelemetry"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "236e667b670a5cdf90c258f5a55794ec5ac5027e960c224bff8367a59e1e6426"
+dependencies = [
+ "futures-core",
+ "futures-sink",
+ "js-sys",
+ "pin-project-lite",
+ "thiserror 2.0.17",
+ "tracing",
+]
+
+[[package]]
+name = "opentelemetry_sdk"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84dfad6042089c7fc1f6118b7040dc2eb4ab520abbf410b79dc481032af39570"
+dependencies = [
+ "futures-channel",
+ "futures-executor",
+ "futures-util",
+ "opentelemetry",
+ "percent-encoding",
+ "rand 0.8.5",
+ "thiserror 2.0.17",
+]
+
+[[package]]
 name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7656,6 +7685,7 @@ dependencies = [
  "object_store",
  "opendal 0.56.0",
  "opendal-core 0.58.0",
+ "opentelemetry",
  "paimon",
  "parquet 58.3.0",
  "paste",
@@ -7666,8 +7696,12 @@ dependencies = [
  "sqlparser 0.55.0",
  "take_mut",
  "talon-rust-client",
+ "talon-telemetry",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
  "typetag",
  "url",
  "uuid",
@@ -8649,9 +8683,12 @@ name = "talon-telemetry"
 version = "0.3.1"
 source = "git+https://github.com/milvus-io/talon.git?rev=c275f27f7b791da63144994da59d9754346fe107#c275f27f7b791da63144994da59d9754346fe107"
 dependencies = [
+ "opentelemetry",
+ "opentelemetry_sdk",
  "pin-project-lite",
  "scoped-tls",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
 ]
 
@@ -9080,6 +9117,22 @@ dependencies = [
  "log",
  "once_cell",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-opentelemetry"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "721f2d2569dce9f3dfbbddee5906941e953bfcdf736a62da3377f5751650cc36"
+dependencies = [
+ "js-sys",
+ "once_cell",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "tracing",
+ "tracing-core",
+ "tracing-subscriber",
+ "web-time",
 ]
 
 [[package]]
