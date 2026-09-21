@@ -111,12 +111,6 @@ list(APPEND LINK_LIBS
   opentelemetry-cpp::opentelemetry_proto
 )
 
-# folly depends on libaio for Linux AIO; Conan 2.x CMakeDeps doesn't
-# propagate this system library automatically.
-if(NOT APPLE)
-  list(APPEND LINK_LIBS aio)
-endif()
-
 list(APPEND INCLUDE_PATHS ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(CURL_INCLUDE_DIRS)
   list(APPEND INCLUDE_PATHS ${CURL_INCLUDE_DIRS})
@@ -155,6 +149,11 @@ endif()
 
 
 target_link_libraries(milvus-storage PUBLIC ${LINK_LIBS})
+if(NOT APPLE)
+  # The Conan Folly shared library leaves its AIO symbols unresolved. Keep
+  # libaio as a runtime dependency even for callers that only use the C API.
+  target_link_libraries(milvus-storage PRIVATE "-Wl,--push-state,--no-as-needed" aio "-Wl,--pop-state")
+endif()
 target_include_directories(milvus-storage PUBLIC ${INCLUDE_PATHS})
 target_compile_options(milvus-storage PRIVATE -fPIC)
 target_compile_definitions(milvus-storage PRIVATE MILVUS_STORAGE_VERSION="${PROJECT_VERSION}")
