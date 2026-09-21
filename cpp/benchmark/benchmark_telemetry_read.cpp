@@ -59,7 +59,7 @@ Properties Props() {
 }
 void Prepare() {
   auto p = Props();
-  auto fs = Value(FilesystemCache::getInstance().get(p));
+  auto fs = Value(FilesystemCache::getInstance().get(std::make_shared<const Properties>(p)));
   arrow::Int64Builder ids;
   arrow::DoubleBuilder values;
   auto floats = std::make_shared<arrow::FloatBuilder>();
@@ -85,8 +85,9 @@ void Prepare() {
       throw std::runtime_error(*error);
     if (auto error = SetValue(options, PROPERTY_WRITER_FORMAT, format.c_str()))
       throw std::runtime_error(*error);
-    auto policy = Value(ColumnGroupPolicy::create_column_group_policy(options, Schema()));
-    auto writer = Writer::create(format, Schema(), std::move(policy), options);
+    auto properties = std::make_shared<const Properties>(std::move(options));
+    auto policy = Value(ColumnGroupPolicy::create_column_group_policy(properties, Schema()));
+    auto writer = Writer::create(format, Schema(), std::move(policy), properties);
     Check(writer->write(batch));
     auto groups = Value(writer->close());
     auto& list = manifest[format] = Json::array();
@@ -136,7 +137,7 @@ auto WithParent(F&& fn) {
 void Read(benchmark::State& state, const std::string& format, bool async, bool cold, int count) {
   try {
     auto groups = Groups(format);
-    auto props = Props();
+    auto props = std::make_shared<const Properties>(Props());
     auto reader = Reader::create(groups, Schema(), nullptr, props);
     folly::CPUThreadPoolExecutor executor(2);
     std::vector<int64_t> rows(count);
@@ -175,7 +176,7 @@ void Read(benchmark::State& state, const std::string& format, bool async, bool c
 }
 void ScanOrChunk(benchmark::State& state, const std::string& format, bool chunks, bool async) {
   try {
-    auto reader = Reader::create(Groups(format), Schema(), nullptr, Props());
+    auto reader = Reader::create(Groups(format), Schema(), nullptr, std::make_shared<const Properties>(Props()));
     auto chunk_reader = Value(reader->get_chunk_reader(0));
     folly::CPUThreadPoolExecutor executor(2);
     auto run = [&] {
@@ -224,7 +225,7 @@ void ScanOrChunk(benchmark::State& state, const std::string& format, bool chunks
 void FileRead(benchmark::State& state, int bytes) {
   try {
     auto groups = Groups("parquet");
-    auto fs = Value(FilesystemCache::getInstance().get(Props()));
+    auto fs = Value(FilesystemCache::getInstance().get(std::make_shared<const Properties>(Props())));
     auto file = Value(fs->OpenInputFile(groups->at(0)->files.at(0).path));
     std::vector<uint8_t> buffer(bytes);
     for (auto _ : state) {

@@ -13,8 +13,24 @@ use vortex::io::runtime::{AbortHandleRef, BlockingRuntime, Executor, Handle};
 unsafe impl Send for TraceContext {}
 unsafe impl Sync for TraceContext {}
 
+fn capture() -> cxx::SharedPtr<TraceContext> {
+    ffi::capture_trace_context().unwrap_or_else(|_| {
+        ffi::record_trace_bridge_failure(false);
+        cxx::SharedPtr::null()
+    })
+}
+fn attach(context: &cxx::SharedPtr<TraceContext>) -> Option<cxx::UniquePtr<ffi::TraceAttachment>> {
+    match ffi::attach_trace_context(context) {
+        Ok(scope) => Some(scope),
+        Err(_) => {
+            ffi::record_trace_bridge_failure(true);
+            None
+        }
+    }
+}
+
 pub(crate) fn instrument<F: Future>(future: F) -> impl Future<Output = F::Output> {
-    let context = ffi::capture_trace_context().unwrap_or_else(|_| cxx::SharedPtr::null());
+    let context = capture();
     async move {
         // Pin inside the wrapper's state rather than adding a heap allocation
         // for every future, including futures with tracing disabled.
@@ -22,7 +38,7 @@ pub(crate) fn instrument<F: Future>(future: F) -> impl Future<Output = F::Output
         futures::future::poll_fn(move |cx| {
             // The guard is local to each poll, including Pending/unwinding.
             // Empty snapshots still mask an unrelated worker-thread parent.
-            let _scope = ffi::attach_trace_context(&context).ok();
+            let _scope = attach(&context);
             future.as_mut().poll(cx)
         })
         .await
@@ -32,9 +48,9 @@ pub(crate) fn bind<F, R>(task: F) -> impl FnOnce() -> R + Send
 where
     F: FnOnce() -> R + Send,
 {
-    let context = ffi::capture_trace_context().unwrap_or_else(|_| cxx::SharedPtr::null());
+    let context = capture();
     move || {
-        let _scope = ffi::attach_trace_context(&context).ok();
+        let _scope = attach(&context);
         task()
     }
 }

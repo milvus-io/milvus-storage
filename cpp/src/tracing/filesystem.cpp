@@ -5,13 +5,15 @@
 #include <limits>
 #include "tracing/runtime.h"
 #include "milvus-storage/filesystem/async_random_access_file.h"
+#include "milvus-storage/filesystem/talon/talon_file_system.h"
 
 namespace milvus_storage::tracing {
 namespace {
 int64_t Bytes(int64_t value) { return value; }
 int64_t Bytes(const std::shared_ptr<arrow::Buffer>& buffer) { return buffer ? buffer->size() : 0; }
 
-class TracedFile : public arrow::io::RandomAccessFile {
+template <typename Interface>
+class TracedFile : public Interface {
   public:
   TracedFile(std::shared_ptr<arrow::io::RandomAccessFile> file, std::string backend)
       : file_(std::move(file)), backend_(std::move(backend)) {}
@@ -30,7 +32,7 @@ class TracedFile : public arrow::io::RandomAccessFile {
   }
   arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>> ReadMetadataAsync(
       const arrow::io::IOContext& context) override {
-    OperationTrace trace("storage.fs.metadata", false, true);
+    auto trace = OperationTrace::Native("storage.fs.metadata", true);
     ContextScope scope(trace.context());
     ExceptionObserver observer(trace);
     return Observe(file_->ReadMetadataAsync(context), trace);
@@ -59,7 +61,7 @@ class TracedFile : public arrow::io::RandomAccessFile {
       const arrow::io::IOContext& context, const std::vector<arrow::io::ReadRange>& ranges) override {
     if (!HasContext())
       return file_->ReadManyAsync(context, ranges);
-    OperationTrace trace("storage.fs.read", false, true);
+    auto trace = OperationTrace::Native("storage.fs.read", true);
     ContextScope scope(trace.context());
     ExceptionObserver observer(trace);
     if (!trace.IsEnabled())
@@ -77,7 +79,8 @@ class TracedFile : public arrow::io::RandomAccessFile {
       std::mutex mutex;
       size_t remaining;
       int64_t bytes = 0;
-      arrow::Status status;
+      arrow::StatusCode code = arrow::StatusCode::OK;
+      std::shared_ptr<arrow::StatusDetail> detail;
       OperationTrace trace;
     };
     auto futures = file_->ReadManyAsync(context, ranges);
@@ -87,14 +90,15 @@ class TracedFile : public arrow::io::RandomAccessFile {
     for (auto& future : futures) {
       future.AddCallback([completion, requested](const arrow::Result<std::shared_ptr<arrow::Buffer>>& result) {
         std::lock_guard<std::mutex> lock(completion->mutex);
-        if (!result.ok())
-          completion->status = result.status();
-        else
+        if (!result.ok()) {
+          completion->code = result.status().code();
+          completion->detail = result.status().detail();
+        } else
           completion->bytes += std::min(Bytes(*result), std::numeric_limits<int64_t>::max() - completion->bytes);
         if (--completion->remaining == 0) {
           completion->trace.AccountRead(requested, completion->bytes);
           completion->trace.Attribute("storage.returned_bytes", completion->bytes);
-          completion->trace.Finish(completion->status);
+          completion->trace.FinishCode(completion->code, completion->detail);
         }
       });
     }
@@ -130,7 +134,7 @@ class TracedFile : public arrow::io::RandomAccessFile {
   }
   template <typename F>
   FOLLY_NOINLINE auto ReadFutureTraced(int64_t position, int64_t nbytes, F&& fn) -> decltype(fn()) {
-    OperationTrace trace("storage.fs.read", false, true);
+    auto trace = OperationTrace::Native("storage.fs.read", true);
     ContextScope scope(trace.context());
     Attributes(trace, position, nbytes);
     ExceptionObserver observer(trace);
@@ -158,31 +162,56 @@ class TracedFile : public arrow::io::RandomAccessFile {
 
 // Only expose this capability when the underlying file implements it. Never
 // fall back to blocking I/O from a NonBlockingRandomAccessFile method.
-class TracedAsyncFile final : public TracedFile, public NonBlockingRandomAccessFile {
+template <typename Interface>
+class TracedAsyncFile : public TracedFile<Interface> {
   public:
-  TracedAsyncFile(std::shared_ptr<arrow::io::RandomAccessFile> file, std::string backend)
-      : TracedFile(std::move(file), std::move(backend)),
-        async_(dynamic_cast<NonBlockingRandomAccessFile*>(file_.get())) {}
+  TracedAsyncFile(std::shared_ptr<arrow::io::RandomAccessFile> file,
+                  std::string backend,
+                  NonBlockingRandomAccessFile* async)
+      : TracedFile<Interface>(std::move(file), std::move(backend)), async_(async) {}
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
-    return ReadFuture(position, nbytes, [&] { return async_->ReadAtAsyncInto(position, nbytes, out); });
+    return this->ReadFuture(position, nbytes, [&] { return async_->ReadAtAsyncInto(position, nbytes, out); });
   }
   arrow::Future<int64_t> GetSizeAsync() override {
-    OperationTrace trace("storage.fs.head", false, true);
+    auto trace = OperationTrace::Native("storage.fs.head", true);
     ContextScope scope(trace.context());
     ExceptionObserver observer(trace);
     return Observe(async_->GetSizeAsync(), trace);
   }
 
-  private:
+  protected:
   NonBlockingRandomAccessFile* async_;
+};
+
+class AsyncFile : public arrow::io::RandomAccessFile, public NonBlockingRandomAccessFile {};
+using TracedNativeFile = TracedAsyncFile<AsyncFile>;
+using TracedOrdinaryFile = TracedFile<arrow::io::RandomAccessFile>;
+
+class TracedTalonFile final : public TracedAsyncFile<talon::internal::TalonInputFile> {
+  public:
+  using TracedAsyncFile::TracedAsyncFile;
+
+  bool ControlTalon(bool enable) override { return TalonFile().ControlTalon(enable); }
+  arrow::Result<std::shared_ptr<arrow::Buffer>> ReadExact(int64_t position, int64_t nbytes) override {
+    return ReadSync(position, nbytes, [&] { return TalonFile().ReadExact(position, nbytes); });
+  }
+  arrow::Future<int64_t> ReadExactAtAsync(int64_t position, int64_t nbytes, uint8_t* out) override {
+    return ReadFuture(position, nbytes, [&] { return TalonFile().ReadExactAtAsync(position, nbytes, out); });
+  }
+
+  private:
+  talon::internal::TalonInputFile& TalonFile() { return *static_cast<talon::internal::TalonInputFile*>(async_); }
 };
 }  // namespace
 std::shared_ptr<arrow::io::RandomAccessFile> WrapFile(std::shared_ptr<arrow::io::RandomAccessFile> file,
                                                       std::string backend) {
-  if (dynamic_cast<TracedFile*>(file.get()))
+  if (dynamic_cast<TracedOrdinaryFile*>(file.get()) || dynamic_cast<TracedNativeFile*>(file.get()) ||
+      dynamic_cast<TracedTalonFile*>(file.get()))
     return file;
-  if (dynamic_cast<NonBlockingRandomAccessFile*>(file.get()))
-    return std::make_shared<TracedAsyncFile>(std::move(file), std::move(backend));
-  return std::make_shared<TracedFile>(std::move(file), std::move(backend));
+  if (auto* talon_file = dynamic_cast<talon::internal::TalonInputFile*>(file.get()))
+    return std::make_shared<TracedTalonFile>(std::move(file), std::move(backend), talon_file);
+  if (auto* async_file = dynamic_cast<NonBlockingRandomAccessFile*>(file.get()))
+    return std::make_shared<TracedNativeFile>(std::move(file), std::move(backend), async_file);
+  return std::make_shared<TracedOrdinaryFile>(std::move(file), std::move(backend));
 }
 }  // namespace milvus_storage::tracing

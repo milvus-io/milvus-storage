@@ -64,6 +64,7 @@ use parquet_writer_impl::{RustParquetWriter, open_parquet_writer};
 mod predicate_parser;
 #[path = "runtime/rust_runtime.rs"]
 mod rust_runtime;
+#[path = "runtime/storage_tracing.rs"]
 mod storage_tracing;
 #[cfg(feature = "talon")]
 #[path = "talon/talon_bridge.rs"]
@@ -123,6 +124,7 @@ pub mod rust_runtime_ffi {
         include!("tracing_bridge.h");
         type TraceContext;
         type TraceAttachment;
+        fn record_trace_bridge_failure(attachment: bool);
         fn capture_trace_context() -> Result<SharedPtr<TraceContext>>;
         fn attach_trace_context(
             context: &SharedPtr<TraceContext>,
