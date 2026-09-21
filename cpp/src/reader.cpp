@@ -664,10 +664,11 @@ folly::SemiFuture<arrow::Status> ChunkReaderImpl::open_async(folly::Cancellation
   // file metadata initialization.
   return ColumnGroupReader::create_async(schema_, column_group_, needed_columns_, properties_, key_retriever_callback_,
                                          "", metadata_cache_, std::move(cancellation))
-      .deferValue([storage_context = tracing::Capture(), this](arrow::Result<std::unique_ptr<ColumnGroupReader>>&& reader_result) -> arrow::Status {
-        ARROW_ASSIGN_OR_RAISE(chunk_reader_, std::move(reader_result));
-        return arrow::Status::OK();
-      });
+      .deferValue(
+          tracing::Bind([this](arrow::Result<std::unique_ptr<ColumnGroupReader>>&& reader_result) -> arrow::Status {
+            ARROW_ASSIGN_OR_RAISE(chunk_reader_, std::move(reader_result));
+            return arrow::Status::OK();
+          }));
 }
 
 size_t ChunkReaderImpl::total_number_of_chunks() const { return chunk_reader_->total_number_of_chunks(); }
@@ -777,12 +778,14 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>
         // The indices are sorted, so validating the smallest and largest values is
         // sufficient to prove that every index lies in [0, total_chunks).
         if (UNLIKELY(unique_chunk_indices.front() < 0)) {
-          return folly::makeSemiFuture(arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>(arrow::Status::Invalid(
-              fmt::format("Chunk index out of range: {} out of {}", unique_chunk_indices.front(), total_chunks))));
+          return folly::makeSemiFuture(
+              arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>(arrow::Status::Invalid(
+                  fmt::format("Chunk index out of range: {} out of {}", unique_chunk_indices.front(), total_chunks))));
         }
         if (UNLIKELY(static_cast<size_t>(unique_chunk_indices.back()) >= total_chunks)) {
-          return folly::makeSemiFuture(arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>(arrow::Status::Invalid(
-              fmt::format("Chunk index out of range: {} out of {}", unique_chunk_indices.back(), total_chunks))));
+          return folly::makeSemiFuture(
+              arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>(arrow::Status::Invalid(
+                  fmt::format("Chunk index out of range: {} out of {}", unique_chunk_indices.back(), total_chunks))));
         }
 
         auto get_chunk_info = [this](int64_t chunk_index) -> const ChunkInfo& {
@@ -812,11 +815,9 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>
         // asynchronous completion order is intentionally irrelevant. Wait for every
         // child future before reporting cancellation.
         return folly::collectAll(std::move(futures))
-            .deferValue(
-                [storage_context = tracing::Capture(), chunk_indices, task_chunk_lists = std::move(task_chunk_lists), cancellation = std::move(cancellation)](
+            .deferValue(tracing::Bind(
+                [chunk_indices, task_chunk_lists = std::move(task_chunk_lists), cancellation = std::move(cancellation)](
                     auto&& all_results) -> arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> {
-                  tracing::ContextScope storage_scope(storage_context);
-                  tracing::StartCurrent();
                   auto cancelled = arrow::Status::OK();
                   const folly::exception_wrapper* cancellation_exception = nullptr;
                   // A cancelled child must not hide another child's real error.
@@ -852,8 +853,8 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>
 
                     auto& chunk_list = task_chunk_lists[i];
                     if (rbs.size() != chunk_list.size()) {
-                      return arrow::Status::Invalid(
-                          fmt::format("Async chunk task returned {} batches for {} chunks", rbs.size(), chunk_list.size()));
+                      return arrow::Status::Invalid(fmt::format("Async chunk task returned {} batches for {} chunks",
+                                                                rbs.size(), chunk_list.size()));
                     }
                     for (size_t j = 0; j < rbs.size(); ++j) {
                       all_rbs[chunk_list[j]] = std::move(rbs[j]);
@@ -871,7 +872,7 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>
                   }
                   ARROW_RETURN_IF_CANCELLED(cancellation);
                   return result;
-                });
+                }));
       },
       "get_chunks_async", nullptr);
 }
@@ -1065,14 +1066,13 @@ class ReaderImpl : public Reader {
           // The continuation owns the ChunkReaderImpl while open_async() initializes
           // it through the temporary raw pointer.
           return chunk_reader_ptr->open_async(cancellation)
-              .deferValue([storage_context = tracing::Capture(), chunk_reader = std::move(chunk_reader),
-                           cancellation](arrow::Status status) mutable -> arrow::Result<std::unique_ptr<ChunkReader>> {
-                tracing::ContextScope storage_scope(storage_context);
-                tracing::StartCurrent();
-                ARROW_RETURN_NOT_OK(status);
-                ARROW_RETURN_IF_CANCELLED(cancellation);
-                return std::move(chunk_reader);
-              });
+              .deferValue(
+                  tracing::Bind([chunk_reader = std::move(chunk_reader), cancellation](
+                                    arrow::Status status) mutable -> arrow::Result<std::unique_ptr<ChunkReader>> {
+                    ARROW_RETURN_NOT_OK(status);
+                    ARROW_RETURN_IF_CANCELLED(cancellation);
+                    return std::move(chunk_reader);
+                  }));
         },
         "get_chunk_reader_async", nullptr);
   }
@@ -1132,7 +1132,8 @@ class ReaderImpl : public Reader {
             }
             FOLLY_ARROW_ASSIGN_OR_RAISE(auto resolved_columns,
                                         resolve_needed_columns(schema_, effective_needed_columns(needed_columns)));
-            return folly::makeSemiFuture(arrow::Table::MakeEmpty(build_empty_projected_schema(schema_, resolved_columns)));
+            return folly::makeSemiFuture(
+                arrow::Table::MakeEmpty(build_empty_projected_schema(schema_, resolved_columns)));
           }
 
           if (cgs_->empty()) {
@@ -1144,23 +1145,22 @@ class ReaderImpl : public Reader {
                                       resolve_needed_columns(schema_, effective_needed_columns(needed_columns)));
 
           auto needed_column_group_indices = collect_required_column_group_indices(resolved_columns);
-          FOLLY_ARROW_ASSIGN_OR_RAISE(auto needed_column_groups, column_groups_from_indices(needed_column_group_indices));
+          FOLLY_ARROW_ASSIGN_OR_RAISE(auto needed_column_groups,
+                                      column_groups_from_indices(needed_column_group_indices));
           FOLLY_ARROW_ASSIGN_OR_RAISE(auto lazy_readers, create_lazy_readers(needed_column_groups, resolved_columns));
 
           // Fan out file-aware tasks across all required column groups, then combine
           // the reordered per-group tables into the requested logical column order.
           return take_tables_async(row_indices, needed_column_groups, lazy_readers, parallelism, cancellation)
-              .deferValue([storage_context = tracing::Capture(), row_indices, resolved_columns = std::move(resolved_columns), schema = schema_, lazy_readers,
-                           cancellation = std::move(cancellation)](
-                              auto&& tables_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
-                tracing::ContextScope storage_scope(storage_context);
-                tracing::StartCurrent();
+              .deferValue(tracing::Bind([row_indices, resolved_columns = std::move(resolved_columns), schema = schema_,
+                                         lazy_readers, cancellation = std::move(cancellation)](
+                                            auto&& tables_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
                 ARROW_ASSIGN_OR_RAISE(auto tables, std::move(tables_result));
                 auto result = build_take_table(tables, row_indices, resolved_columns, schema);
                 ARROW_RETURN_NOT_OK(result.status());
                 ARROW_RETURN_IF_CANCELLED(cancellation);
                 return result;
-              });
+              }));
         },
         "take_async", nullptr);
   }
@@ -1496,11 +1496,9 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::Table>>>> Rea
   // collectAll waits for every submitted format future, including after cancellation,
   // and returns results in submission order even when reads finish out of order.
   return folly::collectAll(std::move(futures))
-      .deferValue([storage_context = tracing::Capture(), num_rows = row_indices.size(), lazy_readers, ranges = std::move(ranges),
-                   cancellation = std::move(cancellation)](
-                      auto&& all_results) -> arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> {
-        tracing::ContextScope storage_scope(storage_context);
-        tracing::StartCurrent();
+      .deferValue(tracing::Bind([num_rows = row_indices.size(), lazy_readers, ranges = std::move(ranges),
+                                 cancellation = std::move(cancellation)](
+                                    auto&& all_results) -> arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> {
         auto cancelled = arrow::Status::OK();
         const folly::exception_wrapper* cancellation_exception = nullptr;
         // A cancelled child must not hide another child's real error.
@@ -1563,7 +1561,7 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::Table>>>> Rea
         }
         ARROW_RETURN_IF_CANCELLED(cancellation);
         return tables;
-      });
+      }));
 }
 
 // ==================== Factory Function Implementation ====================

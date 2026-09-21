@@ -78,7 +78,7 @@ class TalonInputFileImpl final : public internal::TalonInputFile {
             std::move(filesystem), std::move(origin_file), std::move(key), std::move(reader))),
         pool_(state_->filesystem->io_context.pool()) {}
 
-  bool ControlTalon(bool enable) {
+  bool ControlTalon(bool enable) override {
     if (!state_->filesystem->config.talon_open_only) {
       return true;
     }
@@ -728,7 +728,7 @@ class TalonFileSystem final : public arrow::fs::FileSystem,
 namespace internal {
 
 bool ControlTalonForFile(arrow::io::RandomAccessFile* file, bool enable) {
-  if (auto* talon_file = dynamic_cast<TalonInputFileImpl*>(file)) {
+  if (auto* talon_file = dynamic_cast<TalonInputFile*>(file)) {
     return talon_file->ControlTalon(enable);
   }
   return dynamic_cast<NonBlockingRandomAccessFile*>(file) != nullptr;

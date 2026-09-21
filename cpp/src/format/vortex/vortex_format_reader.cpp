@@ -504,25 +504,20 @@ VortexFormatReader::MetaTrait::load_metadata_async(const api::ColumnGroupFile& f
 
   // Defer reader construction so cache followers can join the same-key
   // singleflight before the Tokio open is submitted.
-  return folly::makeSemiFuture().deferValue(
-      [storage_context = tracing::Capture(), file,
-       properties](folly::Unit) -> folly::SemiFuture<arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr>> {
-        tracing::ContextScope storage_scope(storage_context);
-        tracing::StartCurrent();
+  return folly::makeSemiFuture().deferValue(tracing::Bind(
+      [file, properties](folly::Unit) -> folly::SemiFuture<arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr>> {
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, file.path));
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(file.path));
         auto reader = std::make_shared<VortexFormatReader>(
             std::move(fs), nullptr, uri.key, properties, std::vector<std::string>{},
             file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize));
         // Snapshot immutable schema/split metadata only after async open succeeds.
-        return reader->open_async().deferValue([storage_context = tracing::Capture(), reader = std::move(reader),
-                                                file](arrow::Status status) -> arrow::Result<MetadataPtr> {
-          tracing::ContextScope storage_scope(storage_context);
-          tracing::StartCurrent();
-          ARROW_RETURN_NOT_OK(status);
-          return create_metadata_from_reader(reader, file);
-        });
-      });
+        return reader->open_async().deferValue(
+            tracing::Bind([reader = std::move(reader), file](arrow::Status status) -> arrow::Result<MetadataPtr> {
+              ARROW_RETURN_NOT_OK(status);
+              return create_metadata_from_reader(reader, file);
+            }));
+      }));
 }
 
 arrow::Result<std::shared_ptr<VortexFormatReader>> VortexFormatReader::MetaTrait::create_from_metadata(
@@ -554,12 +549,10 @@ VortexFormatReader::MetaTrait::create_from_metadata_async(MetadataPtr metadata,
                                                           const std::vector<std::string>& needed_columns,
                                                           const std::string& predicate) {
   return folly::makeSemiFuture().deferValue(
-      [storage_context = tracing::Capture(), metadata = std::move(metadata), file, read_schema, needed_columns,
-       predicate](folly::Unit) -> arrow::Result<std::shared_ptr<VortexFormatReader>> {
-        tracing::ContextScope storage_scope(storage_context);
-        tracing::StartCurrent();
+      tracing::Bind([metadata = std::move(metadata), file, read_schema, needed_columns,
+                     predicate](folly::Unit) -> arrow::Result<std::shared_ptr<VortexFormatReader>> {
         return create_from_metadata(std::move(metadata), file, read_schema, needed_columns, predicate);
-      });
+      }));
 }
 
 VortexFormatReader::VortexFormatReader(const std::shared_ptr<arrow::fs::FileSystem>& fs,
@@ -621,7 +614,8 @@ arrow::Status VortexFormatReader::open() {
       [&]() -> arrow::Status {
         assert(!vxfile_);
 
-        ARROW_ASSIGN_OR_RAISE(logical_chunk_rows_, api::GetValue<uint64_t>(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS));
+        ARROW_ASSIGN_OR_RAISE(logical_chunk_rows_,
+                              api::GetValue<uint64_t>(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS));
         ARROW_ASSIGN_OR_RAISE(auto split_row_indices_mode,
                               api::GetValue<std::string>(properties_, PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES));
         ARROW_ASSIGN_OR_RAISE(split_row_indices_, parse_split_row_indices_override(split_row_indices_mode));
@@ -630,8 +624,8 @@ arrow::Status VortexFormatReader::open() {
         }
         ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
                               api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
-        auto vxfile = VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_, file_size_, footer_size_,
-                                             cache_initial_read);
+        auto vxfile = VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_, file_size_,
+                                             footer_size_, cache_initial_read);
         if (!vxfile.ok()) {
           return MakeBridgeErrorStatus("Failed to open vortex file", vxfile.status());
         }
@@ -692,14 +686,12 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
         }
 
         FOLLY_ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
-                                  api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
+                                    api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
         auto ctx = std::make_unique<VortexOpenAsyncContext>(trace, enable_statistics);
         auto semi_future = ctx->promise.getSemiFuture();
         // The callback imports the owned Rust handle and publishes reader state only
         // after schema and logical chunk metadata have both been derived successfully.
-        ctx->initialize = [storage_context = tracing::Capture(), self](uintptr_t handle) -> arrow::Status {
-          tracing::ContextScope storage_scope(storage_context);
-          tracing::StartCurrent();
+        ctx->initialize = tracing::Bind([self](uintptr_t handle) -> arrow::Status {
           ARROW_ASSIGN_OR_RAISE(auto vxfile_unique, VortexFile::FromRawHandle(handle));
           auto vxfile = std::shared_ptr<VortexFile>(std::move(vxfile_unique));
           ARROW_ASSIGN_OR_RAISE(auto file_schema, import_vortex_file_schema(*vxfile));
@@ -719,7 +711,7 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
           self->column_memory_weights_ = std::move(column_memory_weights);
           self->row_group_infos_ = std::move(row_group_infos);
           return arrow::Status::OK();
-        };
+        });
         // Validation failures may call back synchronously, so transfer ownership
         // before crossing the FFI boundary.
         auto* raw_ctx = ctx.release();
@@ -733,14 +725,12 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
         return std::move(semi_future)
             .deferValue(tracing::Bind([self](arrow::Status status) -> folly::SemiFuture<arrow::Status> {
               FOLLY_ARROW_RETURN_NOT_OK(status);
-              return self->load_statistics_async().deferValue([self](arrow::Status status) {
-                if (!status.ok()) {
-                  self->vxfile_.reset();
-                }
-                return status;
-              });
+              return self->load_statistics_async();
             }))
-            .defer([trace](folly::Try<arrow::Status>&& result) {
+            .defer([self = std::move(self), trace](folly::Try<arrow::Status>&& result) {
+              if (result.hasException() || !result.value().ok()) {
+                self->vxfile_.reset();
+              }
               trace.Finish(result.hasException() ? arrow::Status::UnknownError("exception") : result.value());
               return std::move(result);
             });
