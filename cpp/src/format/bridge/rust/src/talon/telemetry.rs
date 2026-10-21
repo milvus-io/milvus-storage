@@ -10,7 +10,7 @@ use opentelemetry::trace::{
 use opentelemetry::{Context, KeyValue, Value};
 use std::{
     future::Future,
-    sync::{LazyLock, OnceLock},
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 use talon::{RequestOptions, TraceContext, TraceParent};
@@ -39,8 +39,7 @@ pub(super) fn initialize_storage_talon_tracing() -> anyhow::Result<()> {
                 .map(str::to_owned)
                 .collect();
             talon_telemetry::configure(talon_telemetry::Config {
-                mode: talon_telemetry::Mode::Standard,
-                root_sample_ratio: 0.0,
+                mode: talon_telemetry::Mode::RequestScoped,
                 max_spans_per_request: 4096,
                 v2_endpoints,
                 ..Default::default()
@@ -51,7 +50,7 @@ pub(super) fn initialize_storage_talon_tracing() -> anyhow::Result<()> {
 }
 
 pub(super) struct RequestTrace {
-    pub parent: Option<TraceContext>,
+    operation: talon_telemetry::Operation,
     dispatch: Option<tracing::Dispatch>,
 }
 impl RequestTrace {
@@ -63,7 +62,9 @@ impl RequestTrace {
             .and_then(|carrier| {
                 TraceContext::from_otel(&Context::new().with_remote_span_context(context(&carrier)))
             });
-        let dispatch = parent.as_ref().map(|_| {
+        let record = parent.as_ref().is_some_and(TraceContext::sampled)
+            && trace.as_ref().is_some_and(ffi::talon_trace_can_record);
+        let dispatch = record.then(|| {
             tracing::Dispatch::new(
                 tracing_subscriber::registry().with(
                     tracing_opentelemetry::layer()
@@ -77,22 +78,25 @@ impl RequestTrace {
                 ),
             )
         });
-        Self { parent, dispatch }
-    }
-    pub async fn run<F: Future>(self, future: F) -> F::Output {
-        static DISABLED: LazyLock<talon_telemetry::Operation> =
-            LazyLock::new(talon_telemetry::Operation::disabled);
-        match self.dispatch {
-            Some(dispatch) => future.with_subscriber(dispatch).await,
-            None => DISABLED.scope(future).await,
+        Self {
+            operation: talon_telemetry::Operation::request(parent, record),
+            dispatch,
         }
     }
-}
-pub(super) fn with_parent<'a>(
-    options: RequestOptions<'a>,
-    parent: Option<&'a TraceContext>,
-) -> RequestOptions<'a> {
-    options.with_parent(parent.map_or(TraceParent::Root, TraceParent::Explicit))
+    pub fn options<'a>(&'a self, options: RequestOptions<'a>) -> RequestOptions<'a> {
+        options.with_parent(
+            self.operation
+                .carrier()
+                .map_or(TraceParent::Root, TraceParent::Explicit),
+        )
+    }
+    pub async fn run<F: Future>(&self, future: F) -> F::Output {
+        let future = self.operation.scope(future);
+        match &self.dispatch {
+            Some(dispatch) => future.with_subscriber(dispatch.clone()).await,
+            None => future.await,
+        }
+    }
 }
 
 fn nanos(time: SystemTime) -> u64 {
@@ -168,8 +172,7 @@ impl StorageTracer {
             &carrier(parent.span().span_context()),
             nanos(builder.start_time.unwrap_or_else(SystemTime::now)),
             &attributes(builder.attributes.as_deref().unwrap_or_default()),
-        )
-        .unwrap_or_else(|_| cxx::SharedPtr::null());
+        );
         let sc = native
             .as_ref()
             .and_then(|span| ffi::talon_span_context(span).ok())
@@ -227,8 +230,8 @@ impl Tracer for StorageTracer {
                 &attributes(builder.attributes.as_deref().unwrap_or_default()),
             );
         }
-        // The layer drops this return value immediately; the C++ span has
-        // already ended, and sampled_context supplied its identity earlier.
+        // The layer drops this immediately. C++ has queued span completion,
+        // and sampled_context supplied the span's identity earlier.
         NoopSpan::DEFAULT
     }
 }

@@ -164,13 +164,15 @@ Talon SDK 随 Storage 一起构建，使用 `tracing-opentelemetry` 连接 Talon
 
 宿主只需调用既有的 `SetTracerProvider(provider)` 和 `AttachParent`。非空 provider 自动初始化 Talon SDK 的 recording 支持；不增加 Talon 初始化接口，不读取 `TALON_TELEMETRY_MODE` 来决定开关，也不创建 Rust exporter 或安装全局 subscriber。SDK 的 `talon.stat`、`talon.read`、`talon.rpc` 等 spans 通过内部桥接交给同一个 C++ provider，使用 `milvus-storage` instrumentation scope。
 
-每次 stat/read 在提交到 Tokio 前捕获当前 Storage parent、provider 和 span 预算。SDK 通过显式 `RequestOptions` 获取 parent；局部 subscriber 按 future poll 激活和恢复。span 创建时由 C++ provider 决定采样并产生实际 span ID，该 ID 用于后续 RPC 的父上下文。完成时转交 Talon 的标量属性、状态与起止时间，沿用宿主的 exporter 和 flush/shutdown 生命周期。SDK 不会单独重采样未采样 parent。
+每次 stat、read、load 和 batch load 在提交到 Tokio 前捕获当前 Storage parent、provider、完成队列和 span 预算。SDK 通过显式 `RequestOptions` 获取 parent；请求的 tracing scope 和局部 subscriber 按 future poll 激活和恢复。span 创建时由 C++ provider 决定采样并产生实际 span ID，该 ID 用于后续 RPC 的父上下文。完成时转交 Talon 的标量属性、状态与起止时间，沿用宿主的 exporter 和 flush/shutdown 生命周期。SDK 不会单独重采样未采样 parent。
 
-共享 Talon client/reader 不保存请求 parent。无有效 parent、未配置 provider、或新请求遇到 `SetTracerProvider(nullptr)` 时，SDK 在请求级 disabled scope 中执行，不创建根 trace，也不注入 v2 trace metadata。已提交请求持有旧 provider 快照直到完成；更换或关闭 provider 不改变它们的归属。SDK spans 与 Storage spans 共用 `max_spans_per_operation` 预算，超额 spans 被抑制，RPC 继续传播可用的上层 parent。
+共享 Talon client/reader 不保存请求 parent。无有效 parent、未配置 provider、或新请求遇到 `SetTracerProvider(nullptr)` 时，该请求不会启用 SDK tracing，不创建根 trace，也不注入 v2 trace metadata。独立的 membership discovery 同样不创建或传播 trace。已提交请求持有旧 provider 快照直到完成；更换或关闭 provider 不改变它们的归属。SDK spans 与 Storage spans 共用 `max_spans_per_operation` 预算，超额 spans 被抑制，RPC 继续传播可用的上层 parent。
 
-远端传播仍受协议兼容性约束：部署确认 Coordinator/Worker 支持 Talon v2 后，设置 `TALON_TELEMETRY_V2_ENDPOINTS` 为允许的端点列表，或在全部端点已升级时设为 `*`。默认未声明能力的端点继续使用 v1，本地 SDK spans 仍可记录；不会通过失败重试探测 v2，也不会因开启 Storage telemetry 自动改变远端服务的 tracing 策略。
+Metadata loader 的 hookless 执行期间同样禁用 Talon SDK spans，避免 SDK 回调在结果发布前重入。请求捕获宿主完成队列时，Talon SDK spans 由宿主 drain 结束和导出。没有完成队列时增加 `MissingCompletionQueue` 计数，SDK 只传播符合条件的 parent。
 
-适配依赖 Talon [#594](https://github.com/milvus-io/talon/pull/594) 的 `Operation::disabled()` 请求级开关。其余初始化由 Storage 内部完成。配置初始化失败时 `SetTracerProvider` 返回错误并保留此前的 Storage 配置；宿主应检查已有 API 的返回值。
+远端传播仍受协议兼容性约束：部署确认 Coordinator/Worker 支持 Talon v2 后，设置 `TALON_TELEMETRY_V2_ENDPOINTS` 为允许的端点列表，或在全部端点已升级时设为 `*`。无 namespace 或 Broker 协议要求时，未声明能力的端点继续使用 v1，本地 SDK spans 仍可记录；不会通过失败重试探测 v2，也不会因开启 Storage telemetry 自动改变远端服务的 tracing 策略。
+
+`vendor/talon-telemetry` 在固定版本 `c275f27f` 上回移 Talon [#594](https://github.com/milvus-io/talon/pull/594) 的请求级禁用，并增加请求级启用模式。Cargo 的 Git-source patch 保证 SDK、transport 和 Storage 使用同一个 telemetry 实例，其他 Talon 包仍保持固定版本。固定版本支持这两种请求级控制后应移除本地补丁。其余初始化由 Storage 内部完成。配置初始化失败时 `SetTracerProvider` 返回错误并保留此前的 Storage 配置；宿主应检查已有 API 的返回值。
 
 ## 埋点、完成与错误
 

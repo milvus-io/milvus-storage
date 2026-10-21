@@ -5,6 +5,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 
+[workspace]
+members = ["vendor/talon-telemetry"]
+
 [lib]
 crate-type = ["staticlib"]
 
@@ -127,6 +130,11 @@ lance-file = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7c
 lance-index = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
 lance-io = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
 lance-table = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
+
+# Keep the current SDK revision while backporting request-local suppression.
+# Remove after the pinned Talon includes milvus-io/talon#594.
+[patch."https://github.com/milvus-io/talon.git"]
+talon-telemetry = { path = "vendor/talon-telemetry" }
 
 [lints.rust]
 deprecated = "deny"

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <opentelemetry/trace/trace_state.h>
+#include "milvus-storage/common/fiu_local.h"
 
 namespace milvus_storage::talon::ffi {
 namespace ot = opentelemetry::trace;
@@ -72,11 +73,10 @@ struct TalonSpanEnd final : tracing::TraceCompletionNode {
 }  // namespace
 struct TalonSpan {
   TalonSpan(std::shared_ptr<TalonTrace> trace, uint64_t start_ns, Clock::time_point start_steady)
-      : trace(std::move(trace)), start_ns(start_ns), start_steady(start_steady) {
-    if (tracing::ExternalCompletions(*this->trace)) {
-      completion = std::make_unique<TalonSpanEnd>(this->trace);
-    }
-  }
+      : trace(std::move(trace)),
+        start_ns(start_ns),
+        start_steady(start_steady),
+        completion(std::make_unique<TalonSpanEnd>(this->trace)) {}
   ~TalonSpan() {
     if (completion && span) {
       ot::EndSpanOptions options;
@@ -85,14 +85,10 @@ struct TalonSpan {
     }
   }
   void End(const ot::EndSpanOptions& options) const noexcept {
-    if (const auto& queue = tracing::ExternalCompletions(*trace)) {
-      if (completion) {
-        completion->span = span;
-        completion->options = options;
-        queue->Enqueue(completion.release());
-      }
-    } else {
-      span->End(options);
+    if (completion) {
+      completion->span = span;
+      completion->options = options;
+      tracing::ExternalCompletions(*trace)->Enqueue(completion.release());
     }
   }
 
@@ -104,32 +100,43 @@ struct TalonSpan {
 };
 std::shared_ptr<TalonTrace> capture_talon_trace() noexcept { return tracing::CaptureExternalTrace(); }
 TraceCarrier talon_trace_parent(const TalonTrace& trace) { return Carrier(tracing::ExternalParent(trace)); }
+bool talon_trace_can_record(const TalonTrace& trace) noexcept {
+  return static_cast<bool>(tracing::ExternalCompletions(trace));
+}
 std::shared_ptr<TalonSpan> start_talon_span(const std::shared_ptr<TalonTrace>& trace,
                                             rust::Str name,
                                             uint8_t kind,
                                             const TraceCarrier& parent,
                                             uint64_t start_ns,
-                                            rust::Slice<const SpanAttribute> attributes) {
-  if (!trace)
+                                            rust::Slice<const SpanAttribute> attributes) noexcept {
+  if (!trace || !talon_trace_can_record(*trace))
     return nullptr;
-  // Talon's W3C parser marks every carrier remote. These SDK spans are in the
-  // same process: preserve the original parent's bit, and keep SDK children local.
-  const auto original = tracing::ExternalParent(*trace);
-  const bool remote = original.IsRemote() && original.trace_id() == ot::TraceId(parent.trace_id) &&
-                      original.span_id() == ot::SpanId(parent.span_id);
-  auto parent_context = Context(parent, remote);
-  if (!parent_context.IsValid())
-    return nullptr;
-  ot::StartSpanOptions options;
-  options.parent = parent_context;
-  options.kind = kind == 1 ? ot::SpanKind::kClient : ot::SpanKind::kInternal;
-  const auto start_system = std::chrono::system_clock::time_point(std::chrono::nanoseconds(start_ns));
-  const auto start_steady = Clock::now() - (std::chrono::system_clock::now() - start_system);
-  options.start_system_time = start_system;
-  options.start_steady_time = start_steady;
-  auto span = std::make_shared<TalonSpan>(trace, start_ns, start_steady);
-  span->span = tracing::StartExternalSpan(*trace, View(name), Attributes(attributes), options);
-  return span->span ? span : nullptr;
+  try {
+    // W3C marks every carrier remote. Keep the original parent's remote bit
+    // and treat SDK children as local when invoking the host sampler.
+    const auto original = tracing::ExternalParent(*trace);
+    const bool remote = original.IsRemote() && original.trace_id() == ot::TraceId(parent.trace_id) &&
+                        original.span_id() == ot::SpanId(parent.span_id);
+    auto parent_context = Context(parent, remote);
+    if (!parent_context.IsValid())
+      return nullptr;
+    ot::StartSpanOptions options;
+    options.parent = parent_context;
+    options.kind = kind == 1 ? ot::SpanKind::kClient : ot::SpanKind::kInternal;
+    const auto start_system = std::chrono::system_clock::time_point(std::chrono::nanoseconds(start_ns));
+    const auto start_steady = Clock::now() - (std::chrono::system_clock::now() - start_system);
+    options.start_system_time = start_system;
+    options.start_steady_time = start_steady;
+    FIU_DO_ON(FIUKEY_TRACING_TALON_SPAN_OOM, { throw std::bad_alloc(); });
+    auto span = std::make_shared<TalonSpan>(trace, start_ns, start_steady);
+    span->span = tracing::StartExternalSpan(*trace, View(name), Attributes(attributes), options);
+    return span->span ? span : nullptr;
+  } catch (const std::exception& error) {
+    tracing::RecordFailure(tracing::TraceFailure::Create, &error);
+  } catch (...) {
+    tracing::RecordFailure(tracing::TraceFailure::Create);
+  }
+  return nullptr;
 }
 TraceCarrier talon_span_context(const TalonSpan& span) { return Carrier(span.span->GetContext()); }
 void finish_talon_span(const TalonSpan& span,

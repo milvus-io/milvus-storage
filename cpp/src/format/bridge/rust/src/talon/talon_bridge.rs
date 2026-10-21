@@ -52,6 +52,7 @@ pub mod ffi {
         type TalonSpan;
         fn capture_talon_trace() -> SharedPtr<TalonTrace>;
         fn talon_trace_parent(trace: &TalonTrace) -> Result<TraceCarrier>;
+        fn talon_trace_can_record(trace: &TalonTrace) -> bool;
         fn start_talon_span(
             trace: &SharedPtr<TalonTrace>,
             name: &str,
@@ -59,7 +60,7 @@ pub mod ffi {
             parent: &TraceCarrier,
             start_ns: u64,
             attributes: &[SpanAttribute],
-        ) -> Result<SharedPtr<TalonSpan>>;
+        ) -> SharedPtr<TalonSpan>;
         fn talon_span_context(span: &TalonSpan) -> Result<TraceCarrier>;
         fn finish_talon_span(
             span: &TalonSpan,
@@ -370,12 +371,11 @@ pub unsafe extern "C" fn talon_object_stat_async(
     };
     let reader = reader.clone();
     let context_addr = context as usize;
-    let mut trace = telemetry::RequestTrace::capture();
-    let parent = trace.parent.take();
-    crate::TOKIO_RT.spawn(trace.run(async move {
-        let options = telemetry::with_parent(reader.client.request_options(), parent.as_ref());
-        let result = match AssertUnwindSafe(reader.resolved_stat(&options))
-            .catch_unwind()
+    let trace = telemetry::RequestTrace::capture();
+    crate::TOKIO_RT.spawn(async move {
+        let options = trace.options(reader.client.request_options());
+        let result = match trace
+            .run(AssertUnwindSafe(reader.resolved_stat(&options)).catch_unwind())
             .await
         {
             Ok(Ok(stat)) => TalonIoResult {
@@ -391,7 +391,7 @@ pub unsafe extern "C" fn talon_object_stat_async(
             },
         };
         complete_talon_io(callback, context_addr as *mut c_void, result);
-    }));
+    });
 }
 
 unsafe fn submit_object_read_async(
@@ -455,11 +455,10 @@ unsafe fn submit_object_read_async(
         len: length as usize,
     };
     let context_addr = context as usize;
-    let mut trace = telemetry::RequestTrace::capture();
-    let parent = trace.parent.take();
-    crate::TOKIO_RT.spawn(trace.run(async move {
-        let options = telemetry::with_parent(reader.client.request_options(), parent.as_ref());
-        let read_result = AssertUnwindSafe(async {
+    let trace = telemetry::RequestTrace::capture();
+    crate::TOKIO_RT.spawn(async move {
+        let options = trace.options(reader.client.request_options());
+        let read = AssertUnwindSafe(async {
             let stat = if buffer.len == 0 {
                 None
             } else {
@@ -498,8 +497,8 @@ unsafe fn submit_object_read_async(
                     .await
             }
         })
-        .catch_unwind()
-        .await;
+        .catch_unwind();
+        let read_result = trace.run(read).await;
 
         let result = match read_result {
             Ok(Ok(bytes_written)) => TalonIoResult {
@@ -515,7 +514,7 @@ unsafe fn submit_object_read_async(
             },
         };
         complete_talon_io(callback, context_addr as *mut c_void, result);
-    }));
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -664,9 +663,11 @@ pub unsafe extern "C" fn talon_raw_stat_async(
     };
     // The C++ owner may be released immediately after submission.
     let client = Arc::clone(&unsafe { &*(client as *const TalonClient) }.inner);
+    let trace = telemetry::RequestTrace::capture();
     crate::TOKIO_RT.spawn(async move {
-        match AssertUnwindSafe(client.client.stat(&object, &client.request_options()))
-            .catch_unwind()
+        let options = trace.options(client.request_options());
+        match trace
+            .run(AssertUnwindSafe(client.client.stat(&object, &options)).catch_unwind())
             .await
         {
             Ok(Ok(stat)) => complete_raw(
@@ -808,30 +809,23 @@ pub unsafe extern "C" fn talon_raw_load_async(
         }
     };
     let client = Arc::clone(&unsafe { &*(client as *const TalonClient) }.inner);
+    let trace = telemetry::RequestTrace::capture();
     crate::TOKIO_RT.spawn(async move {
+        let options = trace.options(client.request_options());
         let operation = AssertUnwindSafe(async {
             if batch {
-                client
-                    .client
-                    .batch_load(&requests, &client.request_options())
-                    .await
+                client.client.batch_load(&requests, &options).await
             } else {
                 let request = &requests[0];
                 client
                     .client
-                    .load(
-                        &request.object,
-                        &request.version,
-                        request.size,
-                        &client.request_options(),
-                    )
+                    .load(&request.object, &request.version, request.size, &options)
                     .await
                     .map(|result| vec![result])
             }
         })
-        .catch_unwind()
-        .await;
-        match operation {
+        .catch_unwind();
+        match trace.run(operation).await {
             Ok(Ok(results)) => {
                 let first = results.first();
                 complete_raw(

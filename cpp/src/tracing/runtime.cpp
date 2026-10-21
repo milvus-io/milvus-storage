@@ -396,8 +396,11 @@ std::shared_ptr<ExternalTrace> CaptureExternalTrace() noexcept {
     }
     if (!config->tracer)
       return nullptr;
-    if (!budget)
+    if (!context->completions) {
+      RecordFailure(TraceFailure::MissingCompletionQueue);
+    } else if (!budget) {
       budget = std::make_shared<Budget>();
+    }
     return std::make_shared<ExternalTrace>(
         ExternalTrace{std::move(config), std::move(budget), std::move(parent), context->completions});
   } catch (const std::exception& error) {
