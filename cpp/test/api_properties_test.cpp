@@ -58,6 +58,9 @@ TEST_F(APIPropertiesTest, basic) {
   milvus_storage::api::Properties pp{};
 
   // Test get default value
+  EXPECT_EQ(ArrowFileSystemConfig{}.request_timeout_ms, 10000);
+  EXPECT_EQ(GetValueNoError<int64_t>(std::make_shared<const api::Properties>(pp), PROPERTY_FS_REQUEST_TIMEOUT_MS),
+            10000);
   EXPECT_EQ(GetValueNoError<std::string>(std::make_shared<const api::Properties>(pp), PROPERTY_WRITER_COMPRESSION),
             "zstd");
   EXPECT_EQ(GetValueNoError<std::string>(std::make_shared<const api::Properties>(pp), PROPERTY_WRITER_FORMAT),

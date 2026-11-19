@@ -201,7 +201,7 @@ struct ArrowFileSystemConfig {
   // gcp_target_service_account selects impersonation with or without use_iam.
   bool use_iam = false;
   bool use_virtual_host = false;
-  int64_t request_timeout_ms = 3000;
+  int64_t request_timeout_ms = DEFAULT_FS_REQUEST_TIMEOUT_MS;
   // Native Broker clients use the timeout per request and the retry count on initial fetches.
   // Both fields apply to explicit AWS STS AssumeRole (fs.role_arn). Talon uses the timeout and its own retries.
   // The SDK controls timeouts and retries on these paths.

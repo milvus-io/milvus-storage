@@ -22,6 +22,7 @@
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <new>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
@@ -30,6 +31,7 @@
 #include <boost/beast.hpp>
 #include <optional>
 #include <stdexcept>
+#include <arrow/memory_pool.h>
 #include <arrow/result.h>
 #include <arrow/util/future.h>
 #include <arrow/util/thread_pool.h>
@@ -43,18 +45,59 @@
 #include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/filesystem/azure/azurefs.h"
 #include "milvus-storage/filesystem/azure/azurefs_internal.h"
+#include "milvus-storage/format/parquet/parquet_format_reader.h"
 
 namespace milvus_storage::fs {
 
-TEST(AzureErrorRequestIdTest, SDKRequestId) {
-  auto response =
-      std::make_unique<Azure::Core::Http::RawResponse>(1, 1, Azure::Core::Http::HttpStatusCode::Forbidden, "Forbidden");
-  response->SetHeader("x-ms-request-id", "header-request-id");
-  response->SetHeader("authorization", "must-not-be-logged");
-  Azure::Core::RequestFailedException exception(response);
-  exception.RequestId = "sdk-request-id";
-  exception.ErrorCode = "AuthorizationFailure";
-  const auto status = internal::AzureExceptionToStatus(exception, "HeadBlob");
+class TestAzureOptions : public ::testing::Test {
+  protected:
+  static void ConfigureToken(AzureOptions& options,
+                             std::shared_ptr<Azure::Core::Credentials::TokenCredential> credential) {
+    options.token_credential_ = std::move(credential);
+  }
+
+  using TokenCallback = std::function<Azure::Core::Credentials::AccessToken()>;
+
+  static AzureOptions WithCredentialError(TokenCallback error) {
+    class FailingCredential final : public Azure::Core::Credentials::TokenCredential {
+   public:
+      explicit FailingCredential(TokenCallback error) : TokenCredential("test"), error_(std::move(error)) {}
+      Azure::Core::Credentials::AccessToken GetToken(const Azure::Core::Credentials::TokenRequestContext&,
+                                                     const Azure::Core::Context&) const override {
+        return error_();
+      }
+
+   private:
+      const TokenCallback error_;
+    };
+    AzureOptions options;
+    options.account_name = "account";
+    options.token_credential_ = std::make_shared<FailingCredential>(std::move(error));
+    return options;
+  }
+};
+
+class AzureErrorRequestIdTest : public TestAzureOptions {
+  protected:
+  static Status ReadWithError(TokenCallback error) {
+    ARROW_ASSIGN_OR_RAISE(const auto fs, AzureFileSystem::Make(WithCredentialError(std::move(error))));
+    ARROW_ASSIGN_OR_RAISE(const auto file, fs->OpenInputFile("container/blob"));
+    uint8_t out = 0;
+    return file->ReadAt(0, 1, &out).status();
+  }
+};
+
+TEST_F(AzureErrorRequestIdTest, SDKRequestId) {
+  const auto status = ReadWithError([]() -> Azure::Core::Credentials::AccessToken {
+    auto response = std::make_unique<Azure::Core::Http::RawResponse>(1, 1, Azure::Core::Http::HttpStatusCode::Forbidden,
+                                                                     "Forbidden");
+    response->SetHeader("x-ms-request-id", "header-request-id");
+    response->SetHeader("authorization", "must-not-be-logged");
+    Azure::Core::RequestFailedException exception(response);
+    exception.RequestId = "sdk-request-id";
+    exception.ErrorCode = "AuthorizationFailure";
+    throw exception;
+  });
   EXPECT_TRUE(status.IsIOError());
   EXPECT_NE(status.message().find("request_id:sdk-request-id"), std::string::npos);
   EXPECT_EQ(status.message().find("header-request-id"), std::string::npos);
@@ -65,17 +108,19 @@ TEST(AzureErrorRequestIdTest, SDKRequestId) {
   EXPECT_NE(detail->extra_info().find("request_id:sdk-request-id"), std::string::npos);
 }
 
-TEST(AzureErrorRequestIdTest, ResponseHeadersForClassifiedAndUnclassifiedErrors) {
+TEST_F(AzureErrorRequestIdTest, ResponseHeadersForClassifiedAndUnclassifiedErrors) {
   for (const auto http_status :
        {Azure::Core::Http::HttpStatusCode::NotFound, Azure::Core::Http::HttpStatusCode::BadRequest}) {
     SCOPED_TRACE(static_cast<int>(http_status));
-    auto response = std::make_unique<Azure::Core::Http::RawResponse>(1, 1, http_status, "error");
-    response->SetHeader("X-Ms-Request-Id", "azure-header-request-id");
-    response->SetHeader("x-ms-client-request-id", "client-id-not-server-id");
-    Azure::Core::RequestFailedException exception(response);
-    // Exercise the fallback independently of SDK header marshalling.
-    exception.RequestId.clear();
-    const auto status = internal::AzureExceptionToStatus(exception, "HeadBlob");
+    const auto status = ReadWithError([http_status]() -> Azure::Core::Credentials::AccessToken {
+      auto response = std::make_unique<Azure::Core::Http::RawResponse>(1, 1, http_status, "error");
+      response->SetHeader("X-Ms-Request-Id", "azure-header-request-id");
+      response->SetHeader("x-ms-client-request-id", "client-id-not-server-id");
+      Azure::Core::RequestFailedException exception(response);
+      // Exercise the fallback independently of SDK header marshalling.
+      exception.RequestId.clear();
+      throw exception;
+    });
     EXPECT_TRUE(status.IsIOError());
     EXPECT_NE(status.message().find("request_id:azure-header-request-id"), std::string::npos);
     EXPECT_EQ(status.message().find("client-id-not-server-id"), std::string::npos);
@@ -90,29 +135,37 @@ TEST(AzureErrorRequestIdTest, ResponseHeadersForClassifiedAndUnclassifiedErrors)
   }
 }
 
-TEST(AzureErrorRequestIdTest, MappedNotFoundPreservesErrno) {
-  auto response =
-      std::make_unique<Azure::Core::Http::RawResponse>(1, 1, Azure::Core::Http::HttpStatusCode::NotFound, "Not Found");
-  response->SetHeader("x-ms-request-id", "head-blob-request-id");
-  const Azure::Core::RequestFailedException exception(response);
-  const auto not_found = arrow::Status::IOError("Path does not exist 'container/blob'")
-                             .WithDetail(arrow::internal::StatusDetailFromErrno(ENOENT));
-  const auto status = internal::WithAzureRequestId(not_found, exception);
+TEST_F(AzureErrorRequestIdTest, MappedNotFoundPreservesErrno) {
+  const auto options = WithCredentialError([]() -> Azure::Core::Credentials::AccessToken {
+    auto response = std::make_unique<Azure::Core::Http::RawResponse>(1, 1, Azure::Core::Http::HttpStatusCode::NotFound,
+                                                                     "Not Found");
+    response->SetHeader("x-ms-request-id", "head-blob-request-id");
+    throw Azure::Core::RequestFailedException(response);
+  });
+  const auto fs = AzureFileSystem::Make(options);
+  ASSERT_TRUE(fs.ok()) << fs.status();
+  const auto file = (*fs)->OpenInputFile("container/blob");
+  ASSERT_TRUE(file.ok()) << file.status();
+  const auto status = (*file)->GetSize().status();
   EXPECT_TRUE(status.IsIOError());
   EXPECT_EQ(arrow::internal::ErrnoFromStatus(status), ENOENT);
   EXPECT_EQ(status.message(), "Path does not exist 'container/blob' [request_id:head-blob-request-id]");
 }
 
-TEST(AzureErrorRequestIdTest, MissingRequestId) {
-  Azure::Core::RequestFailedException exception("client setup failed");
-  const auto status = internal::AzureExceptionToStatus(exception, "HeadBlob");
-  EXPECT_EQ(status.message(), "HeadBlob Azure Error: [] client setup failed");
+TEST_F(AzureErrorRequestIdTest, MissingRequestId) {
+  const auto status = ReadWithError([]() -> Azure::Core::Credentials::AccessToken {
+    throw Azure::Core::RequestFailedException("client setup failed");
+  });
+  EXPECT_TRUE(status.IsIOError());
+  EXPECT_NE(status.message().find("client setup failed"), std::string::npos);
+  EXPECT_EQ(status.message().find("request_id:"), std::string::npos);
   EXPECT_EQ(ExtendStatusDetail::UnwrapStatus(status), nullptr);
 }
 
-TEST(AzureErrorRequestIdTest, TransportErrorWithoutResponse) {
-  Azure::Core::Http::TransportException exception("connection refused");
-  const auto status = internal::AzureExceptionToStatus(exception, "HeadBlob");
+TEST_F(AzureErrorRequestIdTest, TransportErrorWithoutResponse) {
+  const auto status = ReadWithError([]() -> Azure::Core::Credentials::AccessToken {
+    throw Azure::Core::Http::TransportException("connection refused");
+  });
   EXPECT_NE(status.message().find("connection refused"), std::string::npos);
   EXPECT_EQ(status.message().find("request_id:"), std::string::npos);
   const auto detail = ExtendStatusDetail::UnwrapStatus(status);
@@ -349,6 +402,24 @@ TEST_F(TestAzureFileSystem, AsyncReadCompletesWithAuthenticationError) {
       [callback_done](const arrow::Result<int64_t>& result) mutable { callback_done.MarkFinished(result.status()); });
   ASSERT_TRUE(callback_done.Wait(5.0));
   CheckAuthenticationFailure(callback_done.status());
+}
+
+TEST_F(TestAzureOptions, ParquetFooterUsesConfiguredMemoryPool) {
+  arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+  std::atomic<int64_t> first_read_bytes{-1};
+  const auto options = WithCredentialError([&]() -> Azure::Core::Credentials::AccessToken {
+    // Capture the hinted footer allocation before Parquet can retry via ReadAt.
+    int64_t unset = -1;
+    first_read_bytes.compare_exchange_strong(unset, pool.bytes_allocated());
+    throw Azure::Core::Credentials::AuthenticationException("synthetic failure");
+  });
+  const auto fs = AzureFileSystem::Make(options, io::IOContext(&pool));
+  ASSERT_TRUE(fs.ok()) << fs.status();
+  constexpr int64_t kFooterSize = 4096;
+  parquet::ParquetFormatReader reader(*fs, "container/file", std::make_shared<const api::Properties>(), {}, nullptr,
+                                      8192, kFooterSize);
+  EXPECT_FALSE(reader.open().ok());
+  EXPECT_GE(first_read_bytes.load(), kFooterSize);
 }
 
 TEST_F(TestAzureFileSystem, AsyncGetSizeCompletesWithAuthenticationError) {
@@ -594,34 +665,6 @@ TEST(AzureFileSystem, ReadOperationsReturnTransportErrors) {
 // AzureOptions::FromUri tests (no network required)
 // ============================================================================
 
-class TestAzureOptions : public ::testing::Test {
-  protected:
-  static void ConfigureToken(AzureOptions& options,
-                             std::shared_ptr<Azure::Core::Credentials::TokenCredential> credential) {
-    options.token_credential_ = std::move(credential);
-  }
-
-  using TokenCallback = std::function<Azure::Core::Credentials::AccessToken()>;
-
-  static AzureOptions WithCredentialError(TokenCallback error) {
-    class FailingCredential final : public Azure::Core::Credentials::TokenCredential {
-   public:
-      explicit FailingCredential(TokenCallback error) : TokenCredential("test"), error_(std::move(error)) {}
-      Azure::Core::Credentials::AccessToken GetToken(const Azure::Core::Credentials::TokenRequestContext&,
-                                                     const Azure::Core::Context&) const override {
-        return error_();
-      }
-
-   private:
-      const TokenCallback error_;
-    };
-    AzureOptions options;
-    options.account_name = "account";
-    options.token_credential_ = std::make_shared<FailingCredential>(std::move(error));
-    return options;
-  }
-};
-
 namespace {
 // Send the response in two pieces so tests can delay either the headers or the body.
 class DelayedAzureServer {
@@ -711,6 +754,52 @@ std::pair<std::string, std::string> DelayEmptyResponse(const std::string&) {
   return {{}, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"};
 }
 }  // namespace
+
+TEST_F(TestAzureFileSystem, QueuedAsyncReadsSurviveClose) {
+  DelayedAzureServer server([](const std::string& request) {
+    const bool head = request.starts_with("HEAD ");
+    std::string response =
+        head ? "HTTP/1.1 200 OK\r\n" : "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/2\r\n";
+    response +=
+        "Content-Length: 2\r\nConnection: close\r\nETag: \"test\"\r\n"
+        "Last-Modified: Wed, 01 Jan 2025 00:00:00 GMT\r\nx-ms-blob-type: BlockBlob\r\n"
+        "x-ms-creation-time: Wed, 01 Jan 2025 00:00:00 GMT\r\nx-ms-server-encrypted: true\r\n\r\n";
+    if (!head) {
+      response += "xy";
+    }
+    return std::make_pair(std::move(response), std::string{});
+  });
+  auto options = LoopbackOptions(server, 5000);
+  ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+  const auto fs = AzureFileSystem::Make(options, io::IOContext(pool_.get()));
+  ASSERT_TRUE(fs.ok()) << fs.status();
+  auto opened = (*fs)->OpenInputFile("container/blob");
+  ASSERT_TRUE(opened.ok()) << opened.status();
+  auto file = std::move(opened).ValueOrDie();
+  auto* async_file = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
+  ASSERT_NE(async_file, nullptr);
+
+  // Hold the only IO worker until the file is closed and the caller releases it.
+  auto gate = arrow::Future<>::Make();
+  ASSERT_TRUE(pool_->Spawn([gate] { gate.Wait(5.0); }).ok());
+  uint8_t out[2] = {};
+  const auto size = async_file->GetSizeAsync();
+  const auto read = async_file->ReadAtAsyncInto(0, sizeof(out), out);
+  EXPECT_TRUE(file->Close().ok());
+  EXPECT_FALSE(size.is_finished());
+  EXPECT_FALSE(read.is_finished());
+  EXPECT_TRUE(async_file->GetSizeAsync().status().IsInvalid());
+  EXPECT_TRUE(async_file->ReadAtAsyncInto(0, sizeof(out), out).status().IsInvalid());
+  file.reset();
+  gate.MarkFinished();
+  pool_->WaitForIdle();
+
+  ASSERT_TRUE(size.status().ok()) << size.status();
+  ASSERT_TRUE(read.status().ok()) << read.status();
+  EXPECT_EQ(*size.result(), 2);
+  EXPECT_EQ(*read.result(), 2);
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(out), sizeof(out)), "xy");
+}
 
 TEST(AzureFileSystem, DataDeadlineCanBeDisabledForSlowMetadata) {
   const std::string head =
@@ -949,6 +1038,24 @@ TEST_F(TestAzureOptions, CredentialFailureCompletesAsyncReadWithStatus) {
   // escaped auth exception terminates the worker instead of completing this Future.
   EXPECT_NO_THROW(CheckAuthenticationFailure(file->ReadAsync(0, 1).result().status()));
   ASSERT_TRUE(file->Close().ok());
+}
+
+TEST_F(TestAzureOptions, AllocationFailureReturnsOutOfMemory) {
+  const std::bad_alloc failure;
+  const auto options = WithCredentialError([&failure]() -> Azure::Core::Credentials::AccessToken { throw failure; });
+  const auto fs = AzureFileSystem::Make(options);
+  ASSERT_TRUE(fs.ok()) << fs.status();
+  const auto file = (*fs)->OpenInputFile("container/blob");
+  ASSERT_TRUE(file.ok()) << file.status();
+  auto* const async_file = dynamic_cast<NonBlockingRandomAccessFile*>(file->get());
+  ASSERT_NE(async_file, nullptr);
+
+  uint8_t out = 0;
+  for (const auto& status : {async_file->GetSizeAsync().status(), async_file->ReadAtAsyncInto(0, 1, &out).status(),
+                             (*fs)->GetFileInfo("container/blob").status()}) {
+    EXPECT_TRUE(status.IsOutOfMemory()) << status;
+    EXPECT_EQ(status.message(), failure.what());
+  }
 }
 
 TEST_F(TestAzureOptions, ExplicitCancellationBeforeDataDeadlineStaysCancelled) {

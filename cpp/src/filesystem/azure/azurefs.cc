@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 
 #include "milvus-storage/filesystem/azure/azurefs.h"
@@ -178,7 +179,6 @@ std::optional<milvus_storage::ExtendStatusCode> ClassifyAzureError(
   }
 }
 
-namespace {
 std::string_view AzureRequestId(const Azure::Core::RequestFailedException& exception) {
   if (!exception.RequestId.empty()) {
     return exception.RequestId;
@@ -192,7 +192,6 @@ std::string_view AzureRequestId(const Azure::Core::RequestFailedException& excep
   }
   return {};
 }
-}  // namespace
 
 Status WithAzureRequestId(Status status, const Azure::Core::RequestFailedException& exception) {
   const auto request_id = AzureRequestId(exception);
@@ -202,25 +201,6 @@ Status WithAzureRequestId(Status status, const Azure::Core::RequestFailedExcepti
   return status.WithMessage(status.message(), " [request_id:", request_id, "]");
 }
 
-Status AzureExceptionToStatus(const Azure::Core::RequestFailedException& exception, std::string_view prefix) {
-  // StatusCode alone cannot distinguish transport failures from failed copies.
-  const bool transport_failure = dynamic_cast<const Azure::Core::Http::TransportException*>(&exception) != nullptr;
-  const auto code = ClassifyAzureError(static_cast<int>(exception.StatusCode), exception.ErrorCode, transport_failure);
-  std::stringstream message;
-  message << prefix << " Azure Error: [" << exception.ErrorCode << "] " << exception.what();
-  if (exception.StatusCode != Azure::Core::Http::HttpStatusCode::None) {
-    message << " http_status=" << static_cast<int>(exception.StatusCode);
-  }
-  const std::string_view original_message(exception.what());
-  if (!exception.Message.empty() && original_message.find(exception.Message) == std::string_view::npos) {
-    message << " service_message=" << exception.Message;
-  }
-  auto status = WithAzureRequestId(Status::IOError(message.str()), exception);
-  if (!code.has_value()) {
-    return status;
-  }
-  return milvus_storage::MakeExtendError(*code, status.message(), status.message());
-}
 }  // namespace internal
 // --- End namespace bridge ---
 
@@ -455,9 +435,8 @@ bool AzureOptions::Equals(const AzureOptions& other) const {
   return false;
 }
 
-namespace {
-std::string BuildBaseUrl(const std::string& scheme, const std::string& authority,
-                         const std::string& account_name) {
+static std::string BuildBaseUrl(const std::string& scheme, const std::string& authority,
+                                const std::string& account_name) {
   std::string url;
   url += scheme + "://";
   if (!authority.empty()) {
@@ -519,9 +498,25 @@ static std::string DiagnosticUrl(std::string url) {
 
 template <typename... PrefixArgs>
 Status ExceptionToStatus(const Azure::Core::RequestFailedException& exception, PrefixArgs&&... prefix_args) {
-  std::stringstream ss;
-  (ss << ... << std::forward<PrefixArgs>(prefix_args));
-  return internal::AzureExceptionToStatus(exception, ss.str());
+  // StatusCode alone cannot distinguish transport failures from failed copies.
+  const bool transport_failure = dynamic_cast<const Http::TransportException*>(&exception) != nullptr;
+  const auto code =
+      internal::ClassifyAzureError(static_cast<int>(exception.StatusCode), exception.ErrorCode, transport_failure);
+  std::stringstream message;
+  (message << ... << std::forward<PrefixArgs>(prefix_args));
+  message << " Azure Error: [" << exception.ErrorCode << "] " << exception.what();
+  if (exception.StatusCode != Http::HttpStatusCode::None) {
+    message << " http_status=" << static_cast<int>(exception.StatusCode);
+  }
+  const std::string_view original_message(exception.what());
+  if (!exception.Message.empty() && original_message.find(exception.Message) == std::string_view::npos) {
+    message << " service_message=" << exception.Message;
+  }
+  const auto status = internal::WithAzureRequestId(Status::IOError(message.str()), exception);
+  if (!code.has_value()) {
+    return status;
+  }
+  return milvus_storage::MakeExtendError(*code, status.message(), status.message());
 }
 
 template <typename... PrefixArgs>
@@ -532,10 +527,12 @@ Status ExceptionToStatus(const Azure::Core::Credentials::AuthenticationException
 
 template <typename... PrefixArgs>
 Status ExceptionToStatus(const std::exception& exception, PrefixArgs&&... prefix_args) {
+  if (dynamic_cast<const std::bad_alloc*>(&exception) != nullptr) {
+    return Status::OutOfMemory(exception.what());
+  }
   // Typed SDK failures are handled before this last-resort boundary fallback.
   return Status::UnknownError(std::forward<PrefixArgs>(prefix_args)..., " Unexpected exception: ", exception.what());
 }
-}  // namespace
 
 std::string AzureOptions::AccountBlobUrl(const std::string& account_name) const {
   return BuildBaseUrl(blob_storage_scheme, blob_storage_authority, account_name);
@@ -1132,9 +1129,11 @@ class ObjectInputFile final : public io::RandomAccessFile,
 
   // RandomAccessFile APIs
 
+  const io::IOContext& io_context() const override { return io_context_; }
+
   Result<std::shared_ptr<const KeyValueMetadata>> ReadMetadata() override {
     RETURN_NOT_OK(CheckClosed("read metadata"));
-    RETURN_NOT_OK(EnsureProperties(/*need_metadata=*/true));
+    RETURN_NOT_OK(EnsureProperties(*blob_client_, /*need_metadata=*/true));
     std::lock_guard<std::mutex> lock(metadata_mutex_);
     return metadata_;
   }
@@ -1159,7 +1158,11 @@ class ObjectInputFile final : public io::RandomAccessFile,
 
   Result<int64_t> GetSize() override {
     RETURN_NOT_OK(CheckClosed("size"));
-    RETURN_NOT_OK(EnsureProperties(/*need_metadata=*/false));
+    return GetSizeImpl(*blob_client_);
+  }
+
+  Result<int64_t> GetSizeImpl(const Blobs::BlobClient& client) {
+    RETURN_NOT_OK(EnsureProperties(client, /*need_metadata=*/false));
     return GetCachedContentLength();
   }
 
@@ -1173,16 +1176,18 @@ class ObjectInputFile final : public io::RandomAccessFile,
       return Future<int64_t>::MakeFinished(content_length);
     }
 
-    // Keep the file alive until the blocking Azure SDK call leaves the IO pool.
+    // Close() can release blob_client_ while this request is queued. Retain the
+    // client separately from the file, which owns the metadata cache.
     auto self = std::shared_ptr<ObjectInputFile>(shared_from_this(), this);
-    auto submitted = io_context_.executor()->Submit([self = std::move(self)]() -> Result<int64_t> {
-      try {
-        return self->GetSize();
-      } catch (const std::exception& exception) {
-        // Arrow executors do not translate exceptions into failed futures.
-        return ExceptionToStatus(exception, "GetSizeAsync failed for '", self->location_.all, "'.");
-      }
-    });
+    auto submitted =
+        io_context_.executor()->Submit([self = std::move(self), client = blob_client_]() -> Result<int64_t> {
+          try {
+            return self->GetSizeImpl(*client);
+          } catch (const std::exception& exception) {
+            // Arrow executors do not translate exceptions into failed futures.
+            return ExceptionToStatus(exception, "GetSizeAsync failed for '", self->location_.all, "'.");
+          }
+        });
     if (!submitted.ok()) {
       return Future<int64_t>::MakeFinished(submitted.status());
     }
@@ -1199,6 +1204,10 @@ class ObjectInputFile final : public io::RandomAccessFile,
 
   Result<int64_t> ReadAt(int64_t position, int64_t nbytes, void* out) override {
     RETURN_NOT_OK(CheckClosed("read"));
+    return ReadAtImpl(*blob_client_, position, nbytes, out);
+  }
+
+  Result<int64_t> ReadAtImpl(const Blobs::BlobClient& client, int64_t position, int64_t nbytes, void* out) {
     ARROW_ASSIGN_OR_RAISE(nbytes, GetReadSize(position, nbytes));
     if (nbytes == 0) {
       return 0;
@@ -1209,15 +1218,13 @@ class ObjectInputFile final : public io::RandomAccessFile,
     Storage::Blobs::DownloadBlobToOptions download_options;
     download_options.Range = range;
     const auto on_error = [&](const auto& exception) -> Status {
-      return ExceptionToStatus(exception, "DownloadTo from '", DiagnosticUrl(blob_client_->GetUrl()), "' at position ",
+      return ExceptionToStatus(exception, "DownloadTo from '", DiagnosticUrl(client.GetUrl()), "' at position ",
                                position, " for ", nbytes,
                                " bytes failed. ReadAt failed to read the required byte range.");
     };
     DataRequestDeadline deadline(request_timeout_ms_);
     try {
-      auto result =
-          blob_client_->DownloadTo(reinterpret_cast<uint8_t*>(out), nbytes,
-                                   download_options, deadline.NewContext());
+      auto result = client.DownloadTo(reinterpret_cast<uint8_t*>(out), nbytes, download_options, deadline.NewContext());
       const auto bytes_read = result.Value.ContentRange.Length.Value();
       if (bytes_read < 0 || bytes_read > nbytes) {
         return Status::IOError("Unexpected DownloadTo Content-Range length ", bytes_read, " for '", location_.all,
@@ -1264,17 +1271,14 @@ class ObjectInputFile final : public io::RandomAccessFile,
       return Future<int64_t>::MakeFinished(0);
     }
 
-    // Azure SDK reads are blocking, so they run on the filesystem's Arrow IO pool.
-    // Parquet CPU work and continuations run on the caller's separate Folly pool.
-    // With this separation, even a synchronous footer wait on the CPU side does
-    // not occupy an IO worker, so this submission cannot cause a same-pool deadlock.
-    // Keep blocking Parquet opens off this IO pool if supplying a custom IOContext.
-    // The caller owns `out`; the file owns itself until the submitted read completes.
+    // Offload the blocking Azure SDK read to the filesystem's IO pool.
+    // See AzureFileSystem::Make for executor isolation requirements.
+    // The caller owns `out`. Keep the client alive even if Talon closes the origin file.
     auto self = std::shared_ptr<ObjectInputFile>(shared_from_this(), this);
-    auto submitted =
-        io_context_.executor()->Submit([self = std::move(self), position, nbytes, out]() -> Result<int64_t> {
+    auto submitted = io_context_.executor()->Submit(
+        [self = std::move(self), client = blob_client_, position, nbytes, out]() -> Result<int64_t> {
           try {
-            return self->ReadAt(position, nbytes, out);
+            return self->ReadAtImpl(*client, position, nbytes, out);
           } catch (const std::exception& exception) {
             return ExceptionToStatus(exception, "ReadAtAsyncInto failed for '", self->location_.all, "' at position ",
                                      position, " for ", nbytes, " bytes.");
@@ -1330,17 +1334,17 @@ class ObjectInputFile final : public io::RandomAccessFile,
     return nbytes;
   }
 
-  Status EnsureProperties(bool need_metadata) {
+  Status EnsureProperties(const Blobs::BlobClient& client, bool need_metadata) {
     if (GetCachedContentLength() != kNoSize && (!need_metadata || HasCachedMetadata())) {
       return Status::OK();
     }
 
     const auto on_error = [&](const auto& exception) -> Status {
-      return ExceptionToStatus(exception, "GetProperties failed for '", DiagnosticUrl(blob_client_->GetUrl()), "'.");
+      return ExceptionToStatus(exception, "GetProperties failed for '", DiagnosticUrl(client.GetUrl()), "'.");
     };
     DataRequestDeadline deadline(request_timeout_ms_);
     try {
-      auto properties = blob_client_->GetProperties({}, deadline.NewContext());
+      auto properties = client.GetProperties({}, deadline.NewContext());
       if (MetadataIndicatesIsDirectory(properties.Value.Metadata)) {
         return NotAFile(location_);
       }
@@ -2137,6 +2141,8 @@ Result<HNSSupport> CheckIfHierarchicalNamespaceIsEnabled(
     return on_error(exception);
   } catch (const Azure::Core::Credentials::AuthenticationException& exception) {
     return on_error(exception);
+  } catch (const std::bad_alloc& exception) {
+    return Status::OutOfMemory(exception.what());
   } catch (const std::exception& exception) {
     return Status::UnknownError("Check for Hierarchical Namespace support on '", DiagnosticUrl(adlfs_client.GetUrl()),
                                 "' failed: ", typeid(exception).name(), ": ", exception.what());

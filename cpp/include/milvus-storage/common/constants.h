@@ -27,6 +27,8 @@ inline const std::string STORAGE_VERSION_KEY = "storage_version";
 inline constexpr char ROW_GROUP_META_KEY[] = "row_group_metadata";
 
 inline const int64_t DEFAULT_ARROW_FILESYSTEM_S3_REQUEST_TIMEOUT_SEC = 10;
+// Match Milvus minio.requestTimeoutMs for object storage I/O.
+inline constexpr int64_t DEFAULT_FS_REQUEST_TIMEOUT_MS = 10000;
 inline constexpr int64_t DEFAULT_CREDENTIAL_REQUEST_TIMEOUT_MS = 3000;
 inline constexpr int64_t MIN_CREDENTIAL_REQUEST_TIMEOUT_MS = 500;
 inline constexpr int64_t MAX_CREDENTIAL_REQUEST_TIMEOUT_MS = INT32_MAX;
