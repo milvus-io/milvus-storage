@@ -102,6 +102,7 @@ using ::milvus_storage::fs::internal::OutcomeToResult;
 using ::milvus_storage::fs::internal::OutcomeToStatus;
 using ::milvus_storage::fs::internal::S3Backend;
 using ::milvus_storage::fs::internal::ToAwsString;
+using ::milvus_storage::fs::internal::WithS3RequestId;
 
 namespace S3Model = Aws::S3::Model;
 
@@ -385,7 +386,7 @@ class ObjectInputFile final : public arrow::io::RandomAccessFile {
     auto outcome = client_lock.Move()->HeadObject(req);
     if (!outcome.IsSuccess()) {
       if (IsNotFound(outcome.GetError())) {
-        return PathNotFound(path_);
+        return WithS3RequestId(PathNotFound(path_), outcome.GetError());
       } else {
         return ErrorToStatus(std::forward_as_tuple("When reading information for key '", path_.key, "' in bucket '",
                                                    path_.bucket, "': "),
@@ -2222,7 +2223,7 @@ arrow::Status MultiPartUploadS3FS::DeleteFile(const std::string& s) {
   auto outcome = client_lock.Move()->HeadObject(req);
   if (!outcome.IsSuccess()) {
     if (IsNotFound(outcome.GetError())) {
-      return PathNotFound(path);
+      return WithS3RequestId(PathNotFound(path), outcome.GetError());
     } else {
       return ErrorToStatus(
           std::forward_as_tuple("When getting information for key '", path.key, "' in bucket '", path.bucket, "': "),
