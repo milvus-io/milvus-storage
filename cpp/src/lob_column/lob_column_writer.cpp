@@ -233,8 +233,19 @@ class LobColumnWriterImpl : public LobColumnWriter {
       ARROW_RETURN_NOT_OK(fs_->CreateDir(parent_dir, true));
     }
 
+    // Enable Vortex Zstd compression for TEXT LOB files unless explicitly configured.
+    auto writer_properties = config_.properties ? config_.properties : std::make_shared<const api::Properties>();
+    if (config_.data_type == LobDataType::kText &&
+        writer_properties->find(PROPERTY_WRITER_VORTEX_ENABLE_ZSTD) == writer_properties->end()) {
+      auto props = *writer_properties;
+      if (auto err = api::SetValue(props, PROPERTY_WRITER_VORTEX_ENABLE_ZSTD, "true"); err.has_value()) {
+        return arrow::Status::Invalid(*err);
+      }
+      writer_properties = std::make_shared<const api::Properties>(std::move(props));
+    }
+
     // create vortex writer
-    ARROW_ASSIGN_OR_RAISE(vortex_writer_, vortex::VortexFileWriter::Open(fs_, schema, file_path, config_.properties));
+    ARROW_ASSIGN_OR_RAISE(vortex_writer_, vortex::VortexFileWriter::Open(fs_, schema, file_path, writer_properties));
 
     // add placeholder entry - will be updated with actual stats when file is closed
     created_files_.push_back(LobFileResult{file_path, 0, 0, 0});
@@ -273,13 +284,13 @@ class LobColumnWriterImpl : public LobColumnWriter {
     }
 
     ARROW_ASSIGN_OR_RAISE(auto cgfile, vortex_writer_->Close());
-    (void)cgfile;
 
     if (!created_files_.empty()) {
       auto& last_file = created_files_.back();
       last_file.total_rows = current_file_rows_;
       last_file.valid_rows = current_file_rows_;
-      last_file.file_size_bytes = static_cast<int64_t>(current_file_bytes_);
+      last_file.file_size_bytes =
+          cgfile.Get<int64_t>(api::kPropertyFileSize, static_cast<int64_t>(current_file_bytes_));
     }
 
     vortex_writer_.reset();

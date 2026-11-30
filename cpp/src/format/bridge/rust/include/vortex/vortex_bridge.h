@@ -185,8 +185,12 @@ uint64_t VortexEofSize();
 
 class VortexWriter {
   public:
-  static arrow::Result<VortexWriter> Open(
-      uint8_t* fs_rawptr, const std::string& path, bool enable_stats, uint32_t format_version, uint64_t row_group_size);
+  static arrow::Result<VortexWriter> Open(uint8_t* fs_rawptr,
+                                          const std::string& path,
+                                          bool enable_stats,
+                                          uint32_t format_version,
+                                          uint64_t row_group_size,
+                                          bool enable_zstd = false);
 
   arrow::Status Write(ArrowSchema& in_schema, ArrowArray& in_array);
   arrow::Status Flush();

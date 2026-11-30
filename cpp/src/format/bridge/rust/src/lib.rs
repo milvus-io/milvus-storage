@@ -621,6 +621,7 @@ pub mod vortex_ffi {
             enable_stats: bool,
             format_version: u32,
             row_group_size: u64,
+            enable_zstd: bool,
         ) -> Result<Box<VortexWriter>>;
         unsafe fn write(
             self: &mut VortexWriter,
