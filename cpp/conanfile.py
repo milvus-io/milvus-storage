@@ -233,6 +233,8 @@ class StorageConan(ConanFile):
         tc.cache_variables["CMAKE_POLICY_DEFAULT_CMP0077"] = "NEW"
         # CMake 4.x: use upper-case <PACKAGENAME>_ROOT variables in find_package
         tc.cache_variables["CMAKE_POLICY_DEFAULT_CMP0144"] = "NEW"
+        # Use the same default Rust toolchain as CI before Corrosion resolves rustc and cargo.
+        tc.cache_variables["Rust_TOOLCHAIN"] = os.environ.get("RUSTUP_TOOLCHAIN") or "1.95.0"
 
         cppstd = self.settings.compiler.get_safe("cppstd")
         if cppstd:

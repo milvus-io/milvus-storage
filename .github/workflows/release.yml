@@ -77,6 +77,9 @@ jobs:
           # || true: Conan 2.x errors if the remote already exists (e.g. restored from cache)
           conan remote add default-conan-local2 https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local2 || true
 
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.95.0
+
       - name: Build C++ library for Python
         working-directory: ./cpp
         run: make python-lib
@@ -190,6 +193,9 @@ jobs:
           conan profile detect --force
           # || true: Conan 2.x errors if the remote already exists (e.g. restored from cache)
           conan remote add default-conan-local2 https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local2 || true
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.95.0
 
       - name: Build JNI Library
         working-directory: ./cpp
