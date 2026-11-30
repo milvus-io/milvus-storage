@@ -101,24 +101,38 @@ typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadata
     return arrow::Status::CapacityError("Format reader metadata size exceeds int64");
   }
   const ResourceUsage usage{static_cast<int64_t>(bytes), 0};
-  const ResourceUsage extra{std::max<int64_t>(0, usage.memory_bytes - load_reservation.memory_bytes), 0};
-  bool reserved = false;
+
+  ARROW_ASSIGN_OR_RAISE(auto cached, get(key));
+  if (cached) {
+    return cached;
+  }
+
+  const auto extra = reserve_for_load(std::max<int64_t>(0, usage.memory_bytes - load_reservation.memory_bytes));
   auto refund = folly::makeGuard([&] {
-    if (reserved) {
-      cache_->UnReserve(extra);
+    if (extra.ok()) {
+      release_load_reservation(*extra);
     }
   });
-  // Only a new entry needs any remaining bytes. A concurrent winner is pinned directly.
-  return FromPin(cache_->GetOrCreate(key, [&]() -> typename KVCache::CreateResult {
-    if (extra.memory_bytes > 0) {
-      const auto admission = cache_->Reserve(extra);
-      if (!admission) {
-        return folly::makeUnexpected(admission.error());
-      }
-      reserved = true;
+
+  try {
+    std::unique_ptr<MetadataPtr> value;
+    // Pair the final lookup with Put so competing publishers reuse the same entry.
+    std::unique_lock<std::mutex> lock(mutex_);
+    auto pin = cache_->Get(key);
+    if (!pin || *pin) {
+      lock.unlock();
+      return FromPin(std::move(pin));
     }
-    return std::pair{std::make_unique<MetadataPtr>(std::move(metadata)), usage};
-  }));
+    if (!extra.ok()) {
+      return extra.status();
+    }
+    value = std::make_unique<MetadataPtr>(std::move(metadata));
+    pin = cache_->Put(key, value, usage);
+    lock.unlock();
+    return FromPin(std::move(pin));
+  } catch (const std::bad_alloc& error) {
+    return arrow::Status::OutOfMemory(error.what());
+  }
 }
 
 template <typename ReaderT>
