@@ -94,7 +94,6 @@ using ::milvus_storage::S3Options;
 using ::milvus_storage::fs::internal::ConnectRetryStrategy;
 using ::milvus_storage::fs::internal::DetectS3Backend;
 using ::milvus_storage::fs::internal::ErrorToStatus;
-using ::milvus_storage::fs::internal::WithS3RequestId;
 using ::milvus_storage::fs::internal::FromAwsDatetime;
 using ::milvus_storage::fs::internal::FromAwsString;
 using ::milvus_storage::fs::internal::IsAlreadyExists;
@@ -103,6 +102,7 @@ using ::milvus_storage::fs::internal::OutcomeToResult;
 using ::milvus_storage::fs::internal::OutcomeToStatus;
 using ::milvus_storage::fs::internal::S3Backend;
 using ::milvus_storage::fs::internal::ToAwsString;
+using ::milvus_storage::fs::internal::WithS3RequestId;
 
 namespace S3Model = Aws::S3::Model;
 
