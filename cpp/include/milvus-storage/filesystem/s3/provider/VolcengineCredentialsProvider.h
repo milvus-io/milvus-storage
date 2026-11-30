@@ -18,6 +18,8 @@
 
 #include "VolcengineSTSClient.h"
 
+#include "STSClientUtils.h"
+
 namespace milvus_storage {
 
 class VolcengineSTSAssumeRoleWebIdentityCredentialsProvider : public Aws::Auth::AWSCredentialsProvider {
@@ -29,7 +31,8 @@ class VolcengineSTSAssumeRoleWebIdentityCredentialsProvider : public Aws::Auth::
   // becomes the AssumeRoleWithOIDC DurationSeconds. Callers must supply the
   // active FileSystemConfig::load_frequency; the inner client clamps the
   // value into Volcengine STS's [900, 43200] window.
-  explicit VolcengineSTSAssumeRoleWebIdentityCredentialsProvider(int duration_seconds);
+  explicit VolcengineSTSAssumeRoleWebIdentityCredentialsProvider(int duration_seconds,
+                                                                 const STSRequestOptions& sts_options = {});
 
   // Per-tenant ctor: RoleTrn (and optionally session name) are supplied by the
   // caller, typically from an external-table spec (extfs.role_arn). The OIDC
@@ -37,7 +40,8 @@ class VolcengineSTSAssumeRoleWebIdentityCredentialsProvider : public Aws::Auth::
   // is the VKE-injected machine identity and never appears in a user spec.
   VolcengineSTSAssumeRoleWebIdentityCredentialsProvider(const Aws::String& role_arn,
                                                         const Aws::String& session_name,
-                                                        int duration_seconds);
+                                                        int duration_seconds,
+                                                        const STSRequestOptions& sts_options = {});
   Aws::Auth::AWSCredentials GetAWSCredentials() override;
 
   protected:
@@ -46,7 +50,7 @@ class VolcengineSTSAssumeRoleWebIdentityCredentialsProvider : public Aws::Auth::
   private:
   // Shared setup for both ctors: validates token file / role arn, defaults the
   // session name, and builds the STS client. Sets m_initialized on success.
-  void InitClient();
+  void InitClient(const STSRequestOptions& sts_options);
   void RefreshIfExpired();
   Aws::String CalculateQueryString() const;
 

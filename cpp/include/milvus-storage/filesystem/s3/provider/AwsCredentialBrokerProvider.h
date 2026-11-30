@@ -25,6 +25,7 @@
 #include <aws/core/http/HttpClient.h>
 #include <aws/core/utils/DateTime.h>
 
+#include "milvus-storage/common/constants.h"
 #include "milvus-storage/filesystem/credential_broker.h"
 
 namespace milvus_storage {
@@ -45,9 +46,10 @@ struct AwsCredentialBrokerConfig {
   // Cache refresh follows the response's expiredAt rather than this requested duration.
   int32_t duration_seconds = 900;
   // Timeout per HTTP attempt, including each retry of an initial credential fetch.
-  int64_t request_timeout_ms = 3000;
+  int64_t request_timeout_ms = DEFAULT_CREDENTIAL_REQUEST_TIMEOUT_MS;
   bool use_iam = false;
   std::string csp = credential_broker::kCspAws;
+  int32_t initial_retry_count = DEFAULT_CREDENTIAL_REQUEST_RETRY_COUNT;
 
   bool operator==(const AwsCredentialBrokerConfig& other) const = default;
 };

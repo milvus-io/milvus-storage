@@ -1,5 +1,4 @@
 #include "milvus-storage/filesystem/s3/provider/TencentCloudOIDCAssumeRoleChainProvider.h"
-#include "milvus-storage/filesystem/s3/provider/STSClientUtils.h"
 
 #include <aws/core/client/DefaultRetryStrategy.h>
 #include <aws/core/platform/Environment.h>
@@ -13,7 +12,8 @@ constexpr int kRefreshGraceMs = 180 * 1000;
 
 TencentCloudOIDCAssumeRoleChainProvider::TencentCloudOIDCAssumeRoleChainProvider(const Aws::String& target_role_arn,
                                                                                  const Aws::String& target_session_name,
-                                                                                 const Aws::String& target_external_id)
+                                                                                 const Aws::String& target_external_id,
+                                                                                 const STSRequestOptions& sts_options)
     : m_region(Aws::Environment::GetEnv("TKE_REGION")),
       m_targetRoleArn(target_role_arn),
       m_targetSessionName(target_session_name),
@@ -24,12 +24,12 @@ TencentCloudOIDCAssumeRoleChainProvider::TencentCloudOIDCAssumeRoleChainProvider
     return;
   if (m_targetSessionName.empty())
     m_targetSessionName = Aws::Utils::UUID::RandomUUID();
-  m_innerOidc = Aws::MakeUnique<TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider>(kLogTag);
+  m_innerOidc = Aws::MakeUnique<TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider>(kLogTag, sts_options);
   Aws::Client::ClientConfiguration config(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
   config.scheme = Aws::Http::Scheme::HTTPS;
-  ApplySTSTimeouts(config);
+  ApplySTSTimeouts(config, sts_options);
   config.region = m_region;
-  config.retryStrategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>(kLogTag, kSTSMaxRetries);
+  config.retryStrategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>(kLogTag, sts_options.retry_count);
   m_stsClient = Aws::MakeUnique<TencentCloudSTSCredentialsClient>(kLogTag, config);
 }
 

@@ -168,7 +168,7 @@ ArrowFileSystemConfig MakeConfig() {
   config.region = "us-central1";
   config.gcp_target_service_account = "reader@project.iam.gserviceaccount.com";
   config.load_frequency = 3600;
-  config.request_timeout_ms = 1000;
+  config.cred_request_timeout_ms = 1000;
   return config;
 }
 
@@ -312,14 +312,19 @@ TEST_F(GcpBrokerCredentialProviderTest, FailedRefreshKeepsValidTokenWithSingleAt
 
 TEST_F(GcpBrokerCredentialProviderTest, InitialFailureReturnsNoHeader) {
   const auto now = std::chrono::system_clock::from_time_t(1785146400);
-  auto transport = std::make_shared<MockTransport>();
-  for (int i = 0; i < 4; ++i) {
-    transport->Enqueue(Azure::Core::Http::HttpStatusCode::ServiceUnavailable, "{}");
-  }
-  auto client = MakeBrokerClient(MakeConfig(), transport, [now] { return now; });
+  for (const int32_t retry_count : {0, 1, 3}) {
+    SCOPED_TRACE(retry_count);
+    auto config = MakeConfig();
+    config.cred_request_retry_count = retry_count;
+    auto transport = std::make_shared<MockTransport>();
+    for (int32_t attempt = 0; attempt <= retry_count; ++attempt) {
+      transport->Enqueue(Azure::Core::Http::HttpStatusCode::ServiceUnavailable, "{}");
+    }
+    auto client = MakeBrokerClient(config, transport, [now] { return now; });
 
-  EXPECT_FALSE(ReadHeader(client).ok());
-  EXPECT_EQ(transport->RequestCount(), 4u);
+    EXPECT_FALSE(ReadHeader(client).ok());
+    EXPECT_EQ(transport->RequestCount(), static_cast<size_t>(retry_count + 1));
+  }
 }
 
 TEST_F(GcpBrokerCredentialProviderTest, BrokerAccessDeniedUsesInitialRetriesAndBackoff) {

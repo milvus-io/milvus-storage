@@ -15,7 +15,6 @@
  */
 
 #include "milvus-storage/filesystem/s3/provider/AliyunCredentialsProvider.h"
-#include "milvus-storage/filesystem/s3/provider/STSClientUtils.h"
 
 #include "milvus-storage/common/log.h"
 
@@ -39,7 +38,8 @@ static const char STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG[] =
 static const int STS_CREDENTIAL_PROVIDER_EXPIRATION_GRACE_PERIOD =
     180 * 1000;  // [aliyun] supports 1800 second at most, here we use their default: 180s -> 180*1k ms
 
-AliyunSTSAssumeRoleWebIdentityCredentialsProvider::AliyunSTSAssumeRoleWebIdentityCredentialsProvider()
+AliyunSTSAssumeRoleWebIdentityCredentialsProvider::AliyunSTSAssumeRoleWebIdentityCredentialsProvider(
+    const STSRequestOptions& sts_options)
     : m_initialized(false) {
   // check environment variables
   // not need in [aliyun]
@@ -62,11 +62,11 @@ AliyunSTSAssumeRoleWebIdentityCredentialsProvider::AliyunSTSAssumeRoleWebIdentit
     }
   }
 
-  InitializeClient();
+  InitializeClient(sts_options);
 }
 
 AliyunSTSAssumeRoleWebIdentityCredentialsProvider::AliyunSTSAssumeRoleWebIdentityCredentialsProvider(
-    const Aws::String& role_arn, const Aws::String& session_name)
+    const Aws::String& role_arn, const Aws::String& session_name, const STSRequestOptions& sts_options)
     : m_initialized(false) {
   m_roleArn = role_arn;
   m_sessionName = session_name;
@@ -74,10 +74,10 @@ AliyunSTSAssumeRoleWebIdentityCredentialsProvider::AliyunSTSAssumeRoleWebIdentit
   // read by AliyunSTSCredentialsClient from env. Caller is authoritative for
   // role_arn / session_name, so no profile-config fallback here.
   m_tokenFile = Aws::Environment::GetEnv("ALIBABA_CLOUD_OIDC_TOKEN_FILE");
-  InitializeClient();
+  InitializeClient(sts_options);
 }
 
-void AliyunSTSAssumeRoleWebIdentityCredentialsProvider::InitializeClient() {
+void AliyunSTSAssumeRoleWebIdentityCredentialsProvider::InitializeClient(const STSRequestOptions& sts_options) {
   if (m_tokenFile.empty()) {
     LOG_STORAGE_WARNING_ << fmt::format(
         "[{}] Token file must be specified to use STS AssumeRole web identity creds "
@@ -120,7 +120,7 @@ void AliyunSTSAssumeRoleWebIdentityCredentialsProvider::InitializeClient() {
 
   Aws::Client::ClientConfiguration config(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
   config.scheme = Aws::Http::Scheme::HTTPS;
-  ApplySTSTimeouts(config);
+  ApplySTSTimeouts(config, sts_options);
   // not need in [aliyun]
   // config.region = tmpRegion;
 
@@ -129,7 +129,7 @@ void AliyunSTSAssumeRoleWebIdentityCredentialsProvider::InitializeClient() {
   retryableErrors.emplace_back("InvalidIdentityToken");
 
   config.retryStrategy = Aws::MakeShared<Aws::Client::SpecifiedRetryableErrorsRetryStrategy>(
-      STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, retryableErrors, 3 /*maxRetries*/);
+      STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, retryableErrors, sts_options.retry_count);
 
   m_client = Aws::MakeUnique<AliyunSTSCredentialsClient>(STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, config);
   m_initialized = true;

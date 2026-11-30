@@ -55,7 +55,8 @@ class AWS_CORE_API VolcengineOIDCAssumeRoleChainProvider : public ::Aws::Auth::A
   // the value into Volcengine STS's [900, 43200] window.
   VolcengineOIDCAssumeRoleChainProvider(const ::Aws::String& target_role_trn,
                                         const ::Aws::String& target_session_name,
-                                        int duration_seconds);
+                                        int duration_seconds,
+                                        const STSRequestOptions& sts_options = {});
 
   ::Aws::Auth::AWSCredentials GetAWSCredentials() override;
 

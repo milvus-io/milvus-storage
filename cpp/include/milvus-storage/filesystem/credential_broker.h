@@ -55,6 +55,7 @@ inline constexpr char kOrigin[] = "origin";
 // Talon origin fields; region shares kRegion with the Broker request.
 inline constexpr char kEndpoint[] = "endpoint";
 inline constexpr char kUseVirtualHost[] = "use_virtual_host";
+// Talon uses this origin field for Broker HTTP and for its RPC acquisition budget.
 inline constexpr char kRequestTimeoutMs[] = "request_timeout_ms";
 
 }  // namespace milvus_storage::credential_broker

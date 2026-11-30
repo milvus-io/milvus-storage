@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include "milvus-storage/filesystem/s3/provider/VolcengineOIDCAssumeRoleChainProvider.h"
-#include "milvus-storage/filesystem/s3/provider/STSClientUtils.h"
 
 #include "milvus-storage/common/log.h"
 
@@ -33,7 +32,8 @@ static const int kRefreshGraceMs = 180 * 1000;
 
 VolcengineOIDCAssumeRoleChainProvider::VolcengineOIDCAssumeRoleChainProvider(const Aws::String& target_role_trn,
                                                                              const Aws::String& target_session_name,
-                                                                             int duration_seconds)
+                                                                             int duration_seconds,
+                                                                             const STSRequestOptions& sts_options)
     : m_targetRoleTrn(target_role_trn), m_targetSessionName(target_session_name) {
   if (m_targetSessionName.empty()) {
     m_targetSessionName = Aws::Utils::UUID::RandomUUID();
@@ -46,15 +46,16 @@ VolcengineOIDCAssumeRoleChainProvider::VolcengineOIDCAssumeRoleChainProvider(con
   // VOLCENGINE_OIDC_TOKEN_FILE / VOLCENGINE_OIDC_ROLE_SESSION_NAME. The dispatch
   // layer in s3_filesystem_producer.cpp pre-flights the token file and role trn
   // before constructing this provider, so we do not re-validate here.
-  m_innerOidc = Aws::MakeUnique<VolcengineSTSAssumeRoleWebIdentityCredentialsProvider>(kLogTag, duration_seconds);
+  m_innerOidc =
+      Aws::MakeUnique<VolcengineSTSAssumeRoleWebIdentityCredentialsProvider>(kLogTag, duration_seconds, sts_options);
 
   // Step 2: cross-account AssumeRole client, V4-signed over HTTPS. IMDS is
   // disabled for the same reason as the step-1 provider: VKE pods cannot reach
   // 169.254.169.254 and the probe would stall every refresh.
   Aws::Client::ClientConfiguration cfg(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
   cfg.scheme = Aws::Http::Scheme::HTTPS;
-  ApplySTSTimeouts(cfg);
-  cfg.retryStrategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>(kLogTag, kSTSMaxRetries);
+  ApplySTSTimeouts(cfg, sts_options);
+  cfg.retryStrategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>(kLogTag, sts_options.retry_count);
   m_stsClient = Aws::MakeUnique<VolcengineSTSCredentialsClient>(kLogTag, cfg, duration_seconds);
 
   LOG_STORAGE_INFO_ << fmt::format(

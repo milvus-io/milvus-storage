@@ -407,6 +407,8 @@ TEST_F(TalonBrokerRequestTest, S3DescriptorIncludesOriginAndEscapedIdentity) {
   properties[PROPERTY_FS_ROLE_ARN] = std::string("arn:aws:iam::123456789012:role/reader");
   properties[PROPERTY_FS_EXTERNAL_ID] = std::string("quoted\"identity\\value");
   properties[PROPERTY_FS_USE_VIRTUAL_HOST] = true;
+  properties[PROPERTY_FS_REQUEST_TIMEOUT_MS] = int64_t{9100};
+  properties[PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS] = int64_t{1400};
   nlohmann::json descriptor;
   CaptureRequest(properties, "aws", "s3://bucket/key", Operation::Stat, descriptor);
   ASSERT_FALSE(descriptor.empty());
@@ -420,7 +422,7 @@ TEST_F(TalonBrokerRequestTest, S3DescriptorIncludesOriginAndEscapedIdentity) {
   EXPECT_EQ(descriptor["origin"], (nlohmann::json{{"endpoint", "https://s3.us-west-2.amazonaws.com"},
                                                   {"region", "us-west-2"},
                                                   {"use_virtual_host", true},
-                                                  {"request_timeout_ms", 3000}}));
+                                                  {"request_timeout_ms", 1400}}));
 }
 
 class TalonGcpBrokerRequestTest : public TalonBrokerRequestTest, public ::testing::WithParamInterface<bool> {};
@@ -440,6 +442,7 @@ TEST_P(TalonGcpBrokerRequestTest, GcpImplicitStatUsesBearerBackendAndRetainsDesc
   properties[PROPERTY_FS_USE_SSL] = true;
   properties[PROPERTY_FS_BUCKET_NAME] = std::string("bucket");
   properties[PROPERTY_FS_GCP_TARGET_SERVICE_ACCOUNT] = std::string("reader@example.iam.gserviceaccount.com");
+  properties[PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS] = int64_t{1200};
   nlohmann::json descriptor;
   CaptureRequest(properties, "gcp", "gcs://bucket/key", Operation::ImplicitStat, descriptor, nullptr,
                  use_worker_broker);
@@ -449,6 +452,7 @@ TEST_P(TalonGcpBrokerRequestTest, GcpImplicitStatUsesBearerBackendAndRetainsDesc
   EXPECT_EQ(descriptor["request"]["gcpServiceAccountEmail"], "reader@example.iam.gserviceaccount.com");
   EXPECT_FALSE(descriptor["request"].contains("credentialType"));
   EXPECT_EQ(descriptor["origin"]["endpoint"], "https://storage.googleapis.com");
+  EXPECT_EQ(descriptor["origin"]["request_timeout_ms"], 1200);
 }
 
 INSTANTIATE_TEST_SUITE_P(BrokerUrl, TalonGcpBrokerRequestTest, ::testing::Bool());
@@ -959,6 +963,7 @@ TEST(TalonRawBridgeTest, AzureBrokerIamValidatesActiveRequestConfiguration) {
   config.bucket_name = "container";
   config.credential_endpoint = "https://broker/credentials";
   config.use_iam = true;
+  config.request_timeout_ms = 0;
   EXPECT_TRUE(talon::TalonClient::Make(config).ok());
   auto missing_account = config;
   missing_account.access_key_id.clear();
@@ -967,7 +972,7 @@ TEST(TalonRawBridgeTest, AzureBrokerIamValidatesActiveRequestConfiguration) {
   missing_bucket.bucket_name.clear();
   EXPECT_TRUE(talon::TalonClient::Make(missing_bucket).status().IsInvalid());
   auto invalid_timeout = config;
-  invalid_timeout.request_timeout_ms = 0;
+  invalid_timeout.cred_request_timeout_ms = -1;
   EXPECT_TRUE(talon::TalonClient::Make(invalid_timeout).status().IsInvalid());
   config.credential_endpoint = "file:///credentials";
   ASSERT_AND_ASSIGN(const auto client, talon::TalonClient::Make(config));

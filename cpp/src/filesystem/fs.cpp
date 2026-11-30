@@ -99,6 +99,8 @@ std::string ArrowFileSystemConfig::GetCacheKey() const {
   hash_combine(ssl_ca_cert);
   hash_combine(use_virtual_host);
   hash_combine(request_timeout_ms);
+  hash_combine(cred_request_timeout_ms);
+  hash_combine(cred_request_retry_count);
   hash_combine(max_connections);
   hash_combine(crt_queue_sizes);
   hash_combine(multi_part_upload_size);
@@ -201,7 +203,8 @@ std::string ArrowFileSystemConfig::ToString() const {
      << ", region=" << region << ", use_ssl=" << std::boolalpha << use_ssl
      << ", ssl_ca_cert_length=" << ssl_ca_cert.size()  // only print cert length
      << ", use_iam=" << std::boolalpha << use_iam << ", use_virtual_host=" << std::boolalpha << use_virtual_host
-     << ", request_timeout_ms=" << request_timeout_ms << ", max_connections=" << max_connections
+     << ", request_timeout_ms=" << request_timeout_ms << ", cred_request_timeout_ms=" << cred_request_timeout_ms
+     << ", cred_request_retry_count=" << cred_request_retry_count << ", max_connections=" << max_connections
      << ", crt_queue_sizes=" << crt_queue_sizes
      << ", tls_min_version=" << (tls_min_version.empty() ? "(default)" : tls_min_version)
      << ", use_crc32c_checksum=" << std::boolalpha << use_crc32c_checksum << ", s3_use_crt=" << std::boolalpha
@@ -352,6 +355,21 @@ arrow::Status ArrowFileSystemConfig::create_file_system_config(
   ARROW_ASSIGN_OR_RAISE(result.use_virtual_host, api::GetValue<bool>(properties_map, PROPERTY_FS_USE_VIRTUAL_HOST));
   ARROW_ASSIGN_OR_RAISE(result.request_timeout_ms,
                         api::GetValue<int64_t>(properties_map, PROPERTY_FS_REQUEST_TIMEOUT_MS));
+  ARROW_ASSIGN_OR_RAISE(result.cred_request_timeout_ms,
+                        api::GetValue<int64_t>(properties_map, PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS));
+  ARROW_ASSIGN_OR_RAISE(result.cred_request_retry_count,
+                        api::GetValue<int32_t>(properties_map, PROPERTY_FS_CRED_REQUEST_RETRY_COUNT));
+  // Typed Properties can bypass the range checks in SetValue.
+  if (result.cred_request_timeout_ms < MIN_CREDENTIAL_REQUEST_TIMEOUT_MS ||
+      result.cred_request_timeout_ms > MAX_CREDENTIAL_REQUEST_TIMEOUT_MS) {
+    return arrow::Status::Invalid(PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS, " must be in [",
+                                  MIN_CREDENTIAL_REQUEST_TIMEOUT_MS, ", ", MAX_CREDENTIAL_REQUEST_TIMEOUT_MS, "]");
+  }
+  if (result.cred_request_retry_count < 0 || result.cred_request_retry_count > MAX_CREDENTIAL_REQUEST_RETRY_COUNT) {
+    return arrow::Status::Invalid(PROPERTY_FS_CRED_REQUEST_RETRY_COUNT, " must be in [0, ",
+                                  MAX_CREDENTIAL_REQUEST_RETRY_COUNT, "]");
+  }
+
   ARROW_ASSIGN_OR_RAISE(result.gcp_native_without_auth,
                         api::GetValue<bool>(properties_map, PROPERTY_FS_GCP_NATIVE_WITHOUT_AUTH));
   ARROW_ASSIGN_OR_RAISE(result.gcp_credential_json,
@@ -414,19 +432,16 @@ arrow::Status ArrowFileSystemConfig::create_file_system_config(
   if (result.IsAwsCredentialBrokerEnabled()) {
     if (result.use_iam) {
       // Broker IAM uses the broker Pod's identity and does not require a target role.
-      if (result.region.empty() || result.request_timeout_ms <= 0 || result.load_frequency < 900 ||
-          result.load_frequency > 3600) {
+      if (result.region.empty() || result.load_frequency < 900 || result.load_frequency > 3600) {
         return arrow::Status::Invalid(
-            "AWS credential broker IAM requires fs.region, positive "
-            "fs.request_timeout_ms, and fs.load_frequency in [900, 3600]");
+            "AWS credential broker IAM requires fs.region and fs.load_frequency in [900, 3600]");
       }
     } else {
       // AssumeRole requires the target role; external_id remains optional.
-      if (result.region.empty() || result.role_arn.empty() || result.request_timeout_ms <= 0 ||
-          result.load_frequency < 900 || result.load_frequency > 3600) {
+      if (result.region.empty() || result.role_arn.empty() || result.load_frequency < 900 ||
+          result.load_frequency > 3600) {
         return arrow::Status::Invalid(
-            "AWS credential broker AssumeRole requires fs.region, fs.role_arn, positive "
-            "fs.request_timeout_ms, and fs.load_frequency in [900, 3600]");
+            "AWS credential broker AssumeRole requires fs.region, fs.role_arn, and fs.load_frequency in [900, 3600]");
       }
     }
     arrow::util::Uri endpoint;
@@ -437,10 +452,8 @@ arrow::Status ArrowFileSystemConfig::create_file_system_config(
   }
 
   if (result.IsAzureCredentialBrokerEnabled()) {
-    if (result.access_key_id.empty() || result.bucket_name.empty() || result.request_timeout_ms <= 0) {
-      return arrow::Status::Invalid(
-          "Azure credential broker mode requires fs.access_key_id, fs.bucket_name, and a positive "
-          "fs.request_timeout_ms");
+    if (result.access_key_id.empty() || result.bucket_name.empty()) {
+      return arrow::Status::Invalid("Azure credential broker mode requires fs.access_key_id and fs.bucket_name");
     }
     if (result.use_iam) {
       if (result.load_frequency < 900 || result.load_frequency > 3600) {
@@ -460,9 +473,8 @@ arrow::Status ArrowFileSystemConfig::create_file_system_config(
   }
 
   if (result.IsGcpCredentialBrokerEnabled()) {
-    if (result.bucket_name.empty() || result.request_timeout_ms <= 0) {
-      return arrow::Status::Invalid(
-          "GCP credential broker mode requires fs.bucket_name and a positive fs.request_timeout_ms");
+    if (result.bucket_name.empty()) {
+      return arrow::Status::Invalid("GCP credential broker mode requires fs.bucket_name");
     }
     if (!result.use_iam && result.gcp_target_service_account.empty()) {
       return arrow::Status::Invalid("GCP credential broker AssumeRole requires fs.gcp_target_service_account");

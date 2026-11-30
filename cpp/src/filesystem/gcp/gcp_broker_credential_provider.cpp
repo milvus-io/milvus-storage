@@ -42,7 +42,6 @@ namespace {
 
 // Same freshness window and initial retry policy as the Azure SAS provider.
 constexpr auto kRefreshOffset = std::chrono::seconds(60);
-constexpr int kMaxInitialRetries = 3;
 // After a failed fetch, callers without a valid token get the failure back
 // without contacting the Broker again for this long.
 constexpr auto kFailureBackoff = std::chrono::seconds(2);
@@ -108,7 +107,8 @@ struct GcpBrokerCredentialProvider::BrokerConfig {
   std::string bucket;
   std::string target_service_account;
   int32_t duration_seconds = 900;
-  int64_t request_timeout_ms = 3000;
+  int64_t request_timeout_ms = DEFAULT_CREDENTIAL_REQUEST_TIMEOUT_MS;
+  int32_t initial_retry_count = DEFAULT_CREDENTIAL_REQUEST_RETRY_COUNT;
   bool use_iam = false;
 };
 
@@ -122,7 +122,8 @@ GcpBrokerCredentialProvider::GcpBrokerCredentialProvider(const ArrowFileSystemCo
           .bucket = config.bucket_name,
           .target_service_account = config.use_iam ? "" : config.gcp_target_service_account,
           .duration_seconds = config.load_frequency,
-          .request_timeout_ms = config.request_timeout_ms,
+          .request_timeout_ms = config.cred_request_timeout_ms,
+          .initial_retry_count = config.cred_request_retry_count,
           .use_iam = config.use_iam,
       })),
       transport_(std::move(transport)),
@@ -276,15 +277,15 @@ arrow::Result<std::string> GcpBrokerCredentialProvider::FetchTokenWithRetries(bo
                                                                               TimePoint* expires_at) const {
   auto fetched = FetchToken(clock_(), expires_at);
   auto retry_delay = std::chrono::milliseconds(100);
-  for (int retries = 0; allow_retries && !fetched.ok() && retries < kMaxInitialRetries; ++retries) {
+  for (int32_t retries = 0; allow_retries && !fetched.ok() && retries < config_->initial_retry_count; ++retries) {
     if (fetched.status().IsInvalid())
       break;
     LOG_STORAGE_WARNING_ << "GCP credential broker fetch failed: " << fetched.status().ToString()
-                         << ", endpoint=" << config_->endpoint << ", retry=" << retries + 1 << "/" << kMaxInitialRetries
-                         << ", retry_delay_ms=" << retry_delay.count();
+                         << ", endpoint=" << config_->endpoint << ", retry=" << retries + 1 << "/"
+                         << config_->initial_retry_count << ", retry_delay_ms=" << retry_delay.count();
     std::this_thread::sleep_for(retry_delay);
     fetched = FetchToken(clock_(), expires_at);
-    retry_delay *= 2;
+    retry_delay = std::min(retry_delay * 2, std::chrono::milliseconds(1000));
   }
   return fetched;
 }

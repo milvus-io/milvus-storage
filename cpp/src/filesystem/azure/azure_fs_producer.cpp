@@ -131,8 +131,9 @@ arrow::Result<ArrowFileSystemPtr> AzureFileSystemProducer::Make() {
         .tenant_id = config_.use_iam ? "" : config_.azure_tenant_id,
         .account_name = config_.access_key_id,
         .duration_seconds = config_.load_frequency,
-        .request_timeout_ms = config_.request_timeout_ms,
+        .request_timeout_ms = config_.cred_request_timeout_ms,
         .use_iam = config_.use_iam,
+        .initial_retry_count = config_.cred_request_retry_count,
     };
     ARROW_RETURN_NOT_OK(
         options.ConfigureSASTokenPolicy(std::make_shared<fs::AzureSasTokenPolicy>(std::move(broker_config))));

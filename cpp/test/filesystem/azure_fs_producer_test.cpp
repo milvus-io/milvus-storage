@@ -96,7 +96,7 @@ ArrowFileSystemConfig ExternalBrokerConfig(const std::string& address) {
   config.azure_client_id = "client-id";
   config.azure_tenant_id = "tenant-id";
   config.region = "eastus";
-  config.request_timeout_ms = 1000;
+  config.cred_request_timeout_ms = 1000;
   config.load_frequency = 900;
   return config;
 }

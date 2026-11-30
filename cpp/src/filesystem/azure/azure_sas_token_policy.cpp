@@ -38,7 +38,6 @@
 namespace milvus_storage::fs {
 
 static constexpr auto kRefreshOffset = std::chrono::seconds(60);
-static constexpr int kMaxInitialRetries = 3;
 
 struct AzureSasTokenPolicy::SharedState {
   struct CachedSasToken {
@@ -220,10 +219,11 @@ arrow::Result<std::string> AzureSasTokenPolicy::GetSasToken() const {
   auto fetched = FetchSasToken(now, &expires_at);
   auto retry_delay = std::chrono::milliseconds(100);
   // Cached refreshes remain single attempts, even when the cached SAS expired.
-  for (int retries = 0; !had_cached_sas && !fetched.ok() && retries < kMaxInitialRetries; ++retries) {
+  for (int32_t retries = 0; !had_cached_sas && !fetched.ok() && retries < state_->config.initial_retry_count;
+       ++retries) {
     LOG_STORAGE_WARNING_ << "Azure SAS credential broker initial fetch failed: " << fetched.status().ToString()
                          << ", endpoint=" << state_->config.endpoint << ", retry=" << retries + 1 << "/"
-                         << kMaxInitialRetries << ", retry_delay_ms=" << retry_delay.count();
+                         << state_->config.initial_retry_count << ", retry_delay_ms=" << retry_delay.count();
     std::this_thread::sleep_for(retry_delay);
     fetched = FetchSasToken(state_->clock(), &expires_at);
     retry_delay = std::min(retry_delay * 2, std::chrono::milliseconds(1000));
