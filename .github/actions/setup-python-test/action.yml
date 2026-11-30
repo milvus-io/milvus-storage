@@ -54,7 +54,7 @@ runs:
 
     - name: Setup Rust
       id: rust-toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@1.95.0
 
     - name: Restore Rust build cache
       id: rust-cache

@@ -101,6 +101,7 @@ A high-performance columnar storage engine built on Apache Arrow, designed for v
 - CMake >= 3.20.0
 - C++20 compiler (GCC 10+, Clang 10+, Apple Clang 12+)
 - Conan >= 2.0
+- Rust 1.95.0 (`rustup toolchain install 1.95.0 --profile minimal`)
 
 
 ### Build from Source (C++)
@@ -154,6 +155,7 @@ See [docs/integration-test-design.md](docs/integration-test-design.md) for test 
 | Option | Description |
 |--------|-------------|
 | `BUILD_TYPE=Debug/Release` | Build type |
+| `RUSTUP_TOOLCHAIN` | Rust toolchain for the C++ build, defaults to `1.95.0` |
 | `WITH_AZURE_FS=ON` | Azure filesystem support |
 | `WITH_JNI=ON` | Java JNI bindings |
 | `WITH_PYTHON_BINDING=ON` | Python bindings |
