@@ -52,23 +52,23 @@ A high-performance columnar storage engine built on Apache Arrow, designed for v
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                            Format Layer                                     │
 │    ┌─────────────┐      ┌─────────────┐      ┌───────────────────────────┐ │
-│    │   Parquet   │      │   Vortex    │      │    Lance (Read Only)      │ │
+│    │   Parquet   │      │   Vortex    │      │  Read-Only Table Formats  │ │
 │    └─────────────┘      └─────────────┘      └───────────────────────────┘ │
 └─────────────────────────────────────────────────────────────────────────────┘
                                       │                                │
                                       ▼                                ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                          Filesystem Layer                                   │
-│  ┌───────┐ ┌───────┐ ┌───────┐ ┌───────┐ ┌───────┐ ┌────────┐ ┌────────┐  │
-│  │ Local │ │AWS S3 │ │  GCS  │ │ Azure │ │Aliyun │ │Tencent │ │ Huawei │  │
-│  └───────┘ └───────┘ └───────┘ └───────┘ └───────┘ └────────┘ └────────┘  │
+│  ┌─────┐ ┌──────┐ ┌─────┐ ┌──────┐ ┌───────┐ ┌────────┐ ┌────────┐ ┌─────┐  │
+│  │Local│ │AWS S3│ │ GCS │ │Azure │ │Aliyun │ │Tencent │ │ Huawei │ │ TOS │  │
+│  └─────┘ └──────┘ └─────┘ └──────┘ └───────┘ └────────┘ └────────┘ └─────┘  │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Features
 
 - **Column Group Storage** - Organize columns into groups for optimal I/O and compression
-- **Multi-Format Support** - Parquet (primary), Vortex, and Lance formats
+- **Multi-Format Support** - Parquet (primary) and Vortex, with read-only table support for Lance, Iceberg, Paimon, and Delta Lake
 - **Transaction Support** - ACID-like semantics with manifest versioning and conflict resolution
 - **Cloud Native** - Built-in support for major cloud storage providers
 - **Multi-Language SDKs** - Python, Java/Scala, Rust, and C++ bindings
@@ -84,6 +84,23 @@ A high-performance columnar storage engine built on Apache Arrow, designed for v
 | Aliyun OSS | Supported |
 | Tencent COS | Supported |
 | Huawei Cloud OBS | Supported |
+| Volcengine TOS | Supported |
+
+Set `fs.storage_type=remote` and configure `fs.cloud_provider`, `fs.address`, `fs.bucket_name`, and provider-specific settings such as `fs.region`. Use `fs.use_ssl=true` for HTTPS. An external source uses `extfs.<name>.*` with the same property suffixes. The `scheme://endpoint/bucket/key` URI selects the source by endpoint and bucket, and `fs.*` selects the filesystem where exploration writes its manifest.
+
+- **Access Keys and IAM** - Authenticate directly with static access keys or the runtime's cloud identity.
+- **Cross-Account Access** - Access storage in another account or project through native role assumption or service account impersonation.
+- **Credential Broker** - A broker provides short-lived credentials using its own cloud identity or a configured target identity.
+
+### Remote I/O
+
+The S3 filesystem uses the AWS Common Runtime (CRT) by default for asynchronous object reads and supported uploads. CRT fetches the byte ranges requested by readers and handles parallel part transfers and retries for multipart uploads. GCS uploads use the S3 SDK.
+
+### Talon
+
+Talon routes remote reads through a shared block cache so readers can reuse data fetched from object storage. If a Talon read fails, Storage can retry it against the origin.
+
+To enable Talon on a remote filesystem, set `fs.talon.coordinator` to the coordinator's `host:port` address and set `fs.talon.mode=1` for full read routing. Use `fs.talon.mode=2` to route only small read requests through Talon.
 
 ## Language SDKs
 
@@ -92,7 +109,6 @@ A high-performance columnar storage engine built on Apache Arrow, designed for v
 | C++ | Primary | Core implementation |
 | Python | Supported | FFI bindings with PyArrow integration |
 | Java/Scala | Supported | JNI bindings |
-| Rust | Supported | DataFusion TableProvider integration |
 
 ## Development
 
@@ -142,10 +158,10 @@ cd python && pip install -e ".[dev]" && cd ..
 pip install -r tests/requirements.txt
 
 # Run integration tests
-cd tests && pytest integration/ -v
+(cd tests && pytest integration/ -v)
 
 # Run stress tests (quick validation)
-cd tests && pytest stress/ --stress-scale=0.01 -v
+(cd tests && pytest stress/ --stress-scale=0.01 -v)
 ```
 
 See [docs/integration-test-design.md](docs/integration-test-design.md) for test design details.
@@ -156,9 +172,10 @@ See [docs/integration-test-design.md](docs/integration-test-design.md) for test 
 |--------|-------------|
 | `BUILD_TYPE=Debug/Release` | Build type |
 | `RUSTUP_TOOLCHAIN` | Rust toolchain for the C++ build, defaults to `1.95.0` |
-| `WITH_AZURE_FS=ON` | Azure filesystem support |
-| `WITH_JNI=ON` | Java JNI bindings |
-| `WITH_PYTHON_BINDING=ON` | Python bindings |
+| `USE_JNI=True` | Java JNI bindings |
+| `USE_PYTHON_BINDING=True` | Python bindings |
+
+`make build` enables ASan by default. Set `USE_ASAN=False` when building Python or Java bindings. The `python-lib` and `java-lib` targets disable ASan automatically.
 
 ## Quick Start
 
@@ -167,6 +184,23 @@ See [python/tests/test_write_read.py](python/tests/test_write_read.py) for Pytho
 For comprehensive integration tests, see [tests/integration/](tests/integration/).
 
 For benchmarks, see [cpp/benchmark/benchmark.md](cpp/benchmark/benchmark.md) and [docs/multi-format-benchmark-design.md](docs/multi-format-benchmark-design.md).
+
+### External Tables
+
+Use `ExternalTable.explore` to write a manifest referencing existing files or table fragments. Read it with `ExternalTable.read_manifest` using the same filesystem properties. Once the file row ranges are ready, convert `manifest.column_groups` with `ColumnGroups.from_list()` and pass the result, a PyArrow schema, and the filesystem properties to `Reader` to access the data in place.
+
+| Format | API Value | Source |
+|--------|-----------|--------|
+| Parquet | `parquet` | Directory of data files |
+| Vortex | `vortex` | Directory of data files |
+| Lance | `lance-table` | Dataset root |
+| Apache Iceberg | `iceberg-table` | Table metadata JSON file |
+| Apache Paimon | `paimon-table` | Table root |
+| Delta Lake | `deltalake-table` | Table root containing `_delta_log` |
+
+Set `reader.exttable.snapshot_id` during exploration to select a Lance, Iceberg, Paimon, or Delta Lake snapshot. The default `-1` selects the current snapshot. Delta Lake version `0` selects the first commit. See the [Delta Lake reader details](cpp/src/format/deltalake/README.md).
+
+For Parquet and Vortex, use `ExternalTable.get_file_info` to resolve row counts and set each file's row range before reading. See [external table integration examples](tests/integration/external_table/).
 
 ### Code Style
 
