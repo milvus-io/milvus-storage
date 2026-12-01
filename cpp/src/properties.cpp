@@ -382,7 +382,8 @@ static std::unordered_map<std::string, PropertyInfo> property_infos = {
                       ValidatePropertyType()),
     REGISTER_PROPERTY(PROPERTY_FS_REQUEST_TIMEOUT_MS,
                       PropertyType::INT64,
-                      "The request timeout in milliseconds for object storage I/O.",
+                      "The request timeout in milliseconds for object storage I/O. For Azure data operations, "
+                      "a non-positive value disables the configured deadline.",
                       int64_t(3000),
                       ValidatePropertyType()),
     REGISTER_PROPERTY(PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS,

@@ -27,6 +27,7 @@
 #include <arrow/status.h>
 
 #include "milvus-storage/filesystem/azure/azure_fs_producer.h"
+#include "milvus-storage/filesystem/azure/azure_sas_token_policy.h"
 #include "milvus-storage/filesystem/azure/azurefs.h"
 #include "milvus-storage/filesystem/fs.h"
 
@@ -109,6 +110,33 @@ class AzureFileSystemProducerTest : public ::testing::Test {
   protected:
   ScopedAzureEnv env_;
 };
+
+TEST_F(AzureFileSystemProducerTest, AppliesBrokerSettingsWithDataDeadlineDisabled) {
+  auto config = ExternalBrokerConfig("core.windows.net");
+  config.request_timeout_ms = 0;
+  config.cred_request_timeout_ms = 750;
+  config.cred_request_retry_count = 1;
+  const auto actual = AzureFileSystemProducer(config).Make();
+  ASSERT_TRUE(actual.ok()) << actual.status();
+
+  fs::AzureOptions expected_options;
+  expected_options.account_name = config.access_key_id;
+  expected_options.request_timeout_ms = 0;
+  auto broker =
+      std::make_shared<fs::AzureSasTokenPolicy>(fs::AzureSasBrokerConfig{.endpoint = config.credential_endpoint,
+                                                                         .region = config.region,
+                                                                         .bucket = config.bucket_name,
+                                                                         .client_id = config.azure_client_id,
+                                                                         .tenant_id = config.azure_tenant_id,
+                                                                         .account_name = config.access_key_id,
+                                                                         .duration_seconds = config.load_frequency,
+                                                                         .request_timeout_ms = 750,
+                                                                         .initial_retry_count = 1});
+  ASSERT_TRUE(expected_options.ConfigureSASTokenPolicy(std::move(broker)).ok());
+  const auto expected = fs::AzureFileSystem::Make(expected_options);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  EXPECT_TRUE((*actual)->Equals(**expected));
+}
 
 TEST_F(AzureFileSystemProducerTest, ExternalRejectsInvalidAccountNamesInEveryCredentialMode) {
   auto shared_key = BaseConfig();
@@ -243,6 +271,7 @@ TEST_F(AzureFileSystemProducerTest, ExternalIamSelectsWorkloadIdentityWithoutAcc
 
   fs::AzureOptions expected;
   expected.account_name = config.access_key_id;
+  expected.request_timeout_ms = config.request_timeout_ms;
   ASSERT_TRUE(expected.ConfigureWorkloadIdentityCredential().ok());
 
   // Construction is lazy: no token file or Azure endpoint is needed. Compare

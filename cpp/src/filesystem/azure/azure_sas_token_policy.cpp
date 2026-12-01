@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "milvus-storage/filesystem/azure/azure_sas_token_policy.h"
+#include "milvus-storage/filesystem/azure/azurefs_internal.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -127,8 +128,7 @@ arrow::Result<std::string> AzureSasTokenPolicy::FetchSasToken(TimePoint now, Tim
     // The injected clock controls credential freshness only. Azure evaluates
     // context deadlines against the real system clock. Each attempt gets its
     // own request timeout, including reading the response body.
-    const auto deadline = Azure::DateTime(std::chrono::system_clock::now() +
-                                          std::chrono::milliseconds(state_->config.request_timeout_ms));
+    const auto deadline = internal::AzureRequestDeadline(std::chrono::milliseconds(state_->config.request_timeout_ms));
     const auto context = Azure::Core::Context().WithDeadline(deadline);
     auto response = state_->transport->Send(request, context);
     request_completed = true;
@@ -262,6 +262,7 @@ std::unique_ptr<Azure::Core::Http::RawResponse> AzureSasTokenPolicy::Send(
     Azure::Core::Http::Request& request,
     Azure::Core::Http::Policies::NextHttpPolicy next_policy,
     const Azure::Core::Context& context) const {
+  context.ThrowIfCancelled();
   auto sas_token = GetSasToken();
   if (!sas_token.ok()) {
     // Stop the Azure pipeline before it sends an unauthenticated request. The

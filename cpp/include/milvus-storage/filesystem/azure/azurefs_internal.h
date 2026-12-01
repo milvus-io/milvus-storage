@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <optional>
 #include <string_view>
 
@@ -40,6 +41,14 @@ using arrow::Result;
 struct AzureOptions;
 
 namespace internal {
+
+// Clamp large millisecond values before converting to the system clock's duration.
+inline std::chrono::system_clock::time_point AzureRequestDeadline(std::chrono::milliseconds timeout) {
+  const auto now = std::chrono::system_clock::now();
+  const auto remaining =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::time_point::max() - now);
+  return now + (timeout < remaining ? timeout : remaining);
+}
 
 /// \brief Map an Azure failure onto the shared ExtendStatusCode taxonomy.
 ///

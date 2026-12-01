@@ -415,6 +415,7 @@ bool AzureOptions::Equals(const AzureOptions& other) const {
                       dfs_storage_scheme == other.dfs_storage_scheme &&
                       default_metadata == other.default_metadata &&
                       account_name == other.account_name &&
+                      request_timeout_ms == other.request_timeout_ms &&
                       credential_kind_ == other.credential_kind_;
   if (!equals) {
     return false;
@@ -462,6 +463,18 @@ std::string BuildBaseUrl(const std::string& scheme, const std::string& authority
 }
 
 using Azure::Core::Credentials::AuthenticationException;
+using Azure::Core::OperationCancelledException;
+
+Core::Context RequestContext(int64_t timeout_ms, const Core::Context& parent = {}) {
+  if (timeout_ms <= 0) {
+    return parent;
+  }
+  return parent.WithDeadline(internal::AzureRequestDeadline(std::chrono::milliseconds(timeout_ms)));
+}
+
+Status RequestCancelled(const OperationCancelledException& exception) {
+  return Status::Cancelled("Azure storage request cancelled: ", exception.what());
+}
 
 Status AuthenticationError() {
   // Credential acquisition fails locally. SDK error text can contain secrets.
@@ -955,10 +968,11 @@ class ObjectInputFile final : public io::RandomAccessFile {
  public:
   ObjectInputFile(std::shared_ptr<Blobs::BlobClient> blob_client,
                   const io::IOContext& io_context, AzureLocation location,
-                  int64_t size = kNoSize)
+                  int64_t request_timeout_ms, int64_t size = kNoSize)
       : blob_client_(std::move(blob_client)),
         io_context_(io_context),
         location_(std::move(location)),
+        request_timeout_ms_(request_timeout_ms),
         content_length_(size) {}
 
   Status Init() {
@@ -1044,7 +1058,7 @@ class ObjectInputFile final : public io::RandomAccessFile {
     try {
       auto result =
           blob_client_->DownloadTo(reinterpret_cast<uint8_t*>(out), nbytes,
-                                   download_options);
+                                   download_options, RequestContext(request_timeout_ms_));
       const auto bytes_read = result.Value.ContentRange.Length.Value();
       if (bytes_read < 0 || bytes_read > nbytes) {
         return Status::IOError("Unexpected DownloadTo Content-Range length ",
@@ -1053,6 +1067,8 @@ class ObjectInputFile final : public io::RandomAccessFile {
       }
       RETURN_NOT_OK(CacheContentLengthFromRead(result.Value));
       return bytes_read;
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Azure::Core::RequestFailedException& exception) {
@@ -1113,7 +1129,7 @@ class ObjectInputFile final : public io::RandomAccessFile {
     }
 
     try {
-      auto properties = blob_client_->GetProperties();
+      auto properties = blob_client_->GetProperties({}, RequestContext(request_timeout_ms_));
       if (MetadataIndicatesIsDirectory(properties.Value.Metadata)) {
         return NotAFile(location_);
       }
@@ -1125,6 +1141,8 @@ class ObjectInputFile final : public io::RandomAccessFile {
       }
       SetCachedContentLength(content_length);
       return Status::OK();
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Azure::Core::RequestFailedException& exception) {
@@ -1172,6 +1190,7 @@ class ObjectInputFile final : public io::RandomAccessFile {
   std::shared_ptr<Blobs::BlobClient> blob_client_;
   const io::IOContext io_context_;
   AzureLocation location_;
+  const int64_t request_timeout_ms_;
 
   bool closed_ = false;
   int64_t pos_ = 0;
@@ -1181,12 +1200,18 @@ class ObjectInputFile final : public io::RandomAccessFile {
 };
 
 Status CreateEmptyBlockBlob(const Blobs::BlockBlobClient& block_blob_client,
+                            int64_t request_timeout_ms,
                             const std::shared_ptr<milvus_storage::FilesystemMetrics>& metrics) {
   if (metrics) {
     metrics->IncrementMultiPartUploadCreated();
   }
   try {
-    block_blob_client.UploadFrom(nullptr, 0);
+    block_blob_client.UploadFrom(nullptr, 0, {}, RequestContext(request_timeout_ms));
+  } catch (const OperationCancelledException& exception) {
+    if (metrics) {
+      metrics->IncrementFailedCount();
+    }
+    return RequestCancelled(exception);
   } catch (const AuthenticationException&) {
     if (metrics) {
       metrics->IncrementFailedCount();
@@ -1205,6 +1230,7 @@ Status CreateEmptyBlockBlob(const Blobs::BlockBlobClient& block_blob_client,
 }
 
 Status CreateEmptyBlockBlobConditional(Blobs::BlockBlobClient& block_blob_client,
+                                       int64_t request_timeout_ms,
                                        const std::shared_ptr<milvus_storage::FilesystemMetrics>& metrics) {
   if (metrics) {
     metrics->IncrementMultiPartUploadCreated();
@@ -1213,7 +1239,12 @@ Status CreateEmptyBlockBlobConditional(Blobs::BlockBlobClient& block_blob_client
     Blobs::UploadBlockBlobOptions options;
     options.AccessConditions.IfNoneMatch = Azure::ETag::Any();
     auto body = Core::IO::MemoryBodyStream(nullptr, 0);
-    block_blob_client.Upload(body, options);
+    block_blob_client.Upload(body, options, RequestContext(request_timeout_ms));
+  } catch (const OperationCancelledException& exception) {
+    if (metrics) {
+      metrics->IncrementFailedCount();
+    }
+    return RequestCancelled(exception);
   } catch (const AuthenticationException&) {
     if (metrics) {
       metrics->IncrementFailedCount();
@@ -1231,9 +1262,11 @@ Status CreateEmptyBlockBlobConditional(Blobs::BlockBlobClient& block_blob_client
 }
 
 Result<Blobs::Models::GetBlockListResult> GetBlockList(
-    std::shared_ptr<Blobs::BlockBlobClient> block_blob_client) {
+    std::shared_ptr<Blobs::BlockBlobClient> block_blob_client, int64_t request_timeout_ms) {
   try {
-    return block_blob_client->GetBlockList().Value;
+    return block_blob_client->GetBlockList({}, RequestContext(request_timeout_ms)).Value;
+  } catch (const OperationCancelledException& exception) {
+    return RequestCancelled(exception);
   } catch (const AuthenticationException&) {
     return AuthenticationError();
   } catch (Storage::StorageException& exception) {
@@ -1246,6 +1279,7 @@ Result<Blobs::Models::GetBlockListResult> GetBlockList(
 Status CommitBlockList(std::shared_ptr<Storage::Blobs::BlockBlobClient> block_blob_client,
                        const std::vector<std::string>& block_ids,
                        const Blobs::CommitBlockListOptions& options,
+                       int64_t request_timeout_ms,
                        const std::shared_ptr<milvus_storage::FilesystemMetrics>& metrics) {
   if (metrics) {
     metrics->IncrementMultiPartUploadFinished();
@@ -1255,7 +1289,12 @@ Status CommitBlockList(std::shared_ptr<Storage::Blobs::BlockBlobClient> block_bl
     // of overlapping block_ids the newly staged block ids will always replace the
     // previously committed blocks.
     // https://learn.microsoft.com/en-us/rest/api/storageservices/put-block-list?tabs=microsoft-entra-id#request-body
-    block_blob_client->CommitBlockList(block_ids, options);
+    block_blob_client->CommitBlockList(block_ids, options, RequestContext(request_timeout_ms));
+  } catch (const OperationCancelledException& exception) {
+    if (metrics) {
+      metrics->IncrementFailedCount();
+    }
+    return RequestCancelled(exception);
   } catch (const AuthenticationException&) {
     if (metrics) {
       metrics->IncrementFailedCount();
@@ -1273,13 +1312,18 @@ Status CommitBlockList(std::shared_ptr<Storage::Blobs::BlockBlobClient> block_bl
 }
 
 Status StageBlock(Blobs::BlockBlobClient* block_blob_client, const std::string& id,
-                  Core::IO::MemoryBodyStream& content, int64_t content_length,
+                  Core::IO::MemoryBodyStream& content, int64_t content_length, int64_t request_timeout_ms,
                   const std::shared_ptr<milvus_storage::FilesystemMetrics>& metrics) {
   if (metrics) {
     metrics->IncrementWriteCount();
   }
   try {
-    block_blob_client->StageBlock(id, content);
+    block_blob_client->StageBlock(id, content, {}, RequestContext(request_timeout_ms));
+  } catch (const OperationCancelledException& exception) {
+    if (metrics) {
+      metrics->IncrementFailedCount();
+    }
+    return RequestCancelled(exception);
   } catch (const AuthenticationException&) {
     if (metrics) {
       metrics->IncrementFailedCount();
@@ -1325,6 +1369,7 @@ class ObjectAppendStream final : public io::OutputStream {
       : block_blob_client_(std::move(block_blob_client)),
         io_context_(io_context),
         location_(location),
+        request_timeout_ms_(options.request_timeout_ms),
         background_writes_(options.background_writes),
         block_upload_size_(block_upload_size),
         conditional_write_(conditional_write),
@@ -1348,18 +1393,20 @@ class ObjectAppendStream final : public io::OutputStream {
       // On hierarchical namespace CreateEmptyBlockBlob will fail if there is an existing
       // directory so we don't need to check like we do on flat namespace.
       if (conditional_write_) {
-        RETURN_NOT_OK(CreateEmptyBlockBlobConditional(*block_blob_client_, metrics_));
+        RETURN_NOT_OK(CreateEmptyBlockBlobConditional(*block_blob_client_, request_timeout_ms_, metrics_));
       } else {
-        RETURN_NOT_OK(CreateEmptyBlockBlob(*block_blob_client_, metrics_));
+        RETURN_NOT_OK(CreateEmptyBlockBlob(*block_blob_client_, request_timeout_ms_, metrics_));
       }
     } else {
       try {
-        auto properties = block_blob_client_->GetProperties();
+        auto properties = block_blob_client_->GetProperties({}, RequestContext(request_timeout_ms_));
         if (MetadataIndicatesIsDirectory(properties.Value.Metadata)) {
           return NotAFile(location_);
         }
         content_length_ = properties.Value.BlobSize;
         pos_ = content_length_;
+      } catch (const OperationCancelledException& exception) {
+        return RequestCancelled(exception);
       } catch (const AuthenticationException&) {
         return AuthenticationError();
       } catch (const Storage::StorageException& exception) {
@@ -1368,7 +1415,7 @@ class ObjectAppendStream final : public io::OutputStream {
           // marker or an implied directory. Ensure there is no directory before starting
           // a new empty file.
           RETURN_NOT_OK(ensure_not_flat_namespace_directory());
-          RETURN_NOT_OK(CreateEmptyBlockBlob(*block_blob_client_, metrics_));
+          RETURN_NOT_OK(CreateEmptyBlockBlob(*block_blob_client_, request_timeout_ms_, metrics_));
         } else {
           return ExceptionToStatus(
               exception, "GetProperties failed for '", block_blob_client_->GetUrl(),
@@ -1382,7 +1429,7 @@ class ObjectAppendStream final : public io::OutputStream {
     upload_state_ = std::make_shared<UploadState>();
 
     if (content_length_ > 0) {
-      ARROW_ASSIGN_OR_RAISE(auto block_list, GetBlockList(block_blob_client_));
+      ARROW_ASSIGN_OR_RAISE(auto block_list, GetBlockList(block_blob_client_, request_timeout_ms_));
       for (auto block : block_list.CommittedBlocks) {
         upload_state_->block_ids.push_back(block.Name);
       }
@@ -1471,7 +1518,7 @@ class ObjectAppendStream final : public io::OutputStream {
     RETURN_NOT_OK(pending_blocks_completed.status());
     std::unique_lock<std::mutex> lock(upload_state_->mutex);
     return CommitBlockList(block_blob_client_, upload_state_->block_ids,
-                           commit_block_list_options_, metrics_);
+                           commit_block_list_options_, request_timeout_ms_, metrics_);
   }
 
   Future<> FlushAsync() {
@@ -1491,7 +1538,7 @@ class ObjectAppendStream final : public io::OutputStream {
     return pending_blocks_completed.Then([self = Self()] {
       std::unique_lock<std::mutex> lock(self->upload_state_->mutex);
       return CommitBlockList(self->block_blob_client_, self->upload_state_->block_ids,
-                             self->commit_block_list_options_, self->metrics_);
+                             self->commit_block_list_options_, self->request_timeout_ms_, self->metrics_);
     });
   }
 
@@ -1618,11 +1665,12 @@ class ObjectAppendStream final : public io::OutputStream {
 
       // The closure keeps the buffer and the upload state alive
       auto deferred = [owned_buffer, block_id, block_blob_client = block_blob_client_,
-                       state = upload_state_, metrics = metrics_]() mutable -> Status {
+                       state = upload_state_, request_timeout_ms = request_timeout_ms_,
+                       metrics = metrics_]() mutable -> Status {
         Core::IO::MemoryBodyStream block_content(owned_buffer->data(),
                                                  owned_buffer->size());
         auto status = StageBlock(block_blob_client.get(), block_id, block_content,
-                                 static_cast<int64_t>(owned_buffer->size()), metrics);
+                                 static_cast<int64_t>(owned_buffer->size()), request_timeout_ms, metrics);
         HandleUploadOutcome(state, status);
         return Status::OK();
       };
@@ -1631,7 +1679,8 @@ class ObjectAppendStream final : public io::OutputStream {
       auto append_data = reinterpret_cast<const uint8_t*>(data);
       Core::IO::MemoryBodyStream block_content(append_data, nbytes);
 
-      RETURN_NOT_OK(StageBlock(block_blob_client_.get(), block_id, block_content, nbytes, metrics_));
+      RETURN_NOT_OK(StageBlock(block_blob_client_.get(), block_id, block_content, nbytes,
+                               request_timeout_ms_, metrics_));
     }
 
     return Status::OK();
@@ -1658,6 +1707,7 @@ class ObjectAppendStream final : public io::OutputStream {
   std::shared_ptr<Blobs::BlockBlobClient> block_blob_client_;
   const io::IOContext io_context_;
   const AzureLocation location_;
+  const int64_t request_timeout_ms_;
   const bool background_writes_;
   const int64_t block_upload_size_;
   const bool conditional_write_;
@@ -1702,12 +1752,14 @@ Result<HNSSupport> CheckIfHierarchicalNamespaceIsEnabled(
     auto directory_client = adlfs_client.GetDirectoryClient("");
     // GetAccessControlList will fail on storage accounts
     // without hierarchical namespace enabled.
-    directory_client.GetAccessControlList();
+    directory_client.GetAccessControlList({}, RequestContext(options.request_timeout_ms));
     return HNSSupport::kEnabled;
   } catch (std::out_of_range& exception) {
     // Azurite issue detected.
     DCHECK(IsDfsEmulator(options));
     return HNSSupport::kDisabled;
+  } catch (const OperationCancelledException& exception) {
+    return RequestCancelled(exception);
   } catch (const AuthenticationException&) {
     return AuthenticationError();
   } catch (const Storage::StorageException& exception) {
@@ -1772,14 +1824,17 @@ const char kDelimiter[] = {internal::kSep, '\0'};
 /// \pre location.container is not empty.
 template <class ContainerClient>
 Result<FileInfo> GetContainerPropsAsFileInfo(const AzureLocation& location,
-                                             const ContainerClient& container_client) {
+                                             const ContainerClient& container_client,
+                                             int64_t request_timeout_ms) {
   DCHECK(!location.container.empty());
   FileInfo info{location.path.empty() ? location.all : location.container};
   try {
-    auto properties = container_client.GetProperties();
+    auto properties = container_client.GetProperties({}, RequestContext(request_timeout_ms));
     info.set_type(FileType::Directory);
     info.set_mtime(std::chrono::system_clock::time_point{properties.Value.LastModified});
     return info;
+  } catch (const OperationCancelledException& exception) {
+    return RequestCancelled(exception);
   } catch (const AuthenticationException&) {
     return AuthenticationError();
   } catch (const Storage::StorageException& exception) {
@@ -1794,10 +1849,12 @@ Result<FileInfo> GetContainerPropsAsFileInfo(const AzureLocation& location,
 
 template <class ContainerClient>
 Status CreateContainerIfNotExists(const std::string& container_name,
-                                  const ContainerClient& container_client) {
+                                  const ContainerClient& container_client, int64_t request_timeout_ms) {
   try {
-    container_client.CreateIfNotExists();
+    container_client.CreateIfNotExists({}, RequestContext(request_timeout_ms));
     return Status::OK();
+  } catch (const OperationCancelledException& exception) {
+    return RequestCancelled(exception);
   } catch (const AuthenticationException&) {
     return AuthenticationError();
   } catch (const Storage::StorageException& exception) {
@@ -1855,6 +1912,7 @@ class LeaseGuard {
   /// the true time_point.
   SteadyClock::time_point break_or_expires_at_;
   const std::unique_ptr<Blobs::BlobLeaseClient> lease_client_;
+  const int64_t request_timeout_ms_;
   bool release_attempt_pending_ = true;
 
   /// \brief The latest known expiry time of a lease guarded by this class
@@ -1866,10 +1924,10 @@ class LeaseGuard {
 
  public:
   LeaseGuard(std::unique_ptr<Blobs::BlobLeaseClient> lease_client,
-             std::chrono::seconds lease_duration)
+             std::chrono::seconds lease_duration, int64_t request_timeout_ms)
       : break_or_expires_at_(SteadyClock::now() +
                              std::min(kMaxLeaseDuration, lease_duration)),
-        lease_client_(std::move(lease_client)) {
+        lease_client_(std::move(lease_client)), request_timeout_ms_(request_timeout_ms) {
     DCHECK(lease_duration <= kMaxLeaseDuration);
     DCHECK(this->lease_client_);
   }
@@ -1892,7 +1950,9 @@ class LeaseGuard {
   Status DoRelease() {
     DCHECK(release_attempt_pending_);
     try {
-      lease_client_->Release();
+      lease_client_->Release({}, RequestContext(request_timeout_ms_));
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -1934,10 +1994,12 @@ class LeaseGuard {
     Blobs::BreakLeaseOptions options;
     options.BreakPeriod = break_period;
     try {
-      lease_client_->Break(options);
+      lease_client_->Break(options, RequestContext(request_timeout_ms_));
       break_or_expires_at_ =
           std::min(break_or_expires_at_,
                    SteadyClock::now() + break_period.ValueOr(std::chrono::seconds{0}));
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -2032,6 +2094,10 @@ class AzureFileSystem::Impl {
   Impl(AzureOptions options, io::IOContext io_context)
       : io_context_(std::move(io_context)), options_(std::move(options)) {}
 
+  Core::Context DataRequestContext(const Core::Context& parent = {}) const {
+    return RequestContext(options_.request_timeout_ms, parent);
+  }
+
  public:
   static Result<std::unique_ptr<AzureFileSystem::Impl>> Make(AzureOptions options,
                                                              io::IOContext io_context) {
@@ -2119,7 +2185,7 @@ class AzureFileSystem::Impl {
     options.AccessConditions.LeaseId = std::move(lease_id);
     try {
       FileInfo info{location.all};
-      auto properties = file_client.GetProperties(options);
+      auto properties = file_client.GetProperties(options, DataRequestContext());
       if (properties.Value.IsDirectory) {
         info.set_type(FileType::Directory);
       } else if (internal::HasTrailingSlash(location.path)) {
@@ -2136,6 +2202,8 @@ class AzureFileSystem::Impl {
       info.set_mtime(
           std::chrono::system_clock::time_point{properties.Value.LastModified});
       return info;
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -2162,7 +2230,7 @@ class AzureFileSystem::Impl {
 
     try {
       FileInfo info{location.all};
-      auto list_response = container_client.ListBlobsByHierarchy(kDelimiter, options);
+      auto list_response = container_client.ListBlobsByHierarchy(kDelimiter, options, DataRequestContext());
       // Since PageSizeHint=1, we expect at most one entry in either Blobs or
       // BlobPrefixes. A BlobPrefix always ends with kDelimiter ("/"), so we can
       // distinguish between a directory and a file by checking if we received a
@@ -2204,7 +2272,7 @@ class AzureFileSystem::Impl {
           // Therefore we make an extra list operation with the trailing slash to confirm
           // whether the path is a directory.
           options.Prefix = internal::EnsureTrailingSlash(location.path);
-          auto list_with_trailing_slash_response = container_client.ListBlobs(options);
+          auto list_with_trailing_slash_response = container_client.ListBlobs(options, DataRequestContext());
           if (!list_with_trailing_slash_response.Blobs.empty()) {
             info.set_type(FileType::Directory);
             return info;
@@ -2213,6 +2281,8 @@ class AzureFileSystem::Impl {
       }
       info.set_type(FileType::NotFound);
       return info;
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -2250,7 +2320,7 @@ class AzureFileSystem::Impl {
     FileInfo info;
     if (location.path.empty()) {
       ARROW_ASSIGN_OR_RAISE(info,
-                            GetContainerPropsAsFileInfo(location, container_client));
+                            GetContainerPropsAsFileInfo(location, container_client, options_.request_timeout_ms));
     } else {
       ARROW_ASSIGN_OR_RAISE(info, GetFileInfo(container_client, location));
     }
@@ -2268,13 +2338,15 @@ class AzureFileSystem::Impl {
     Blobs::ListBlobContainersOptions options;
     try {
       auto container_list_response =
-          blob_service_client_->ListBlobContainers(options, context);
+          blob_service_client_->ListBlobContainers(options, DataRequestContext(context));
       for (; container_list_response.HasPage();
-           container_list_response.MoveToNextPage(context)) {
+           container_list_response.MoveToNextPage(DataRequestContext(context))) {
         for (const auto& container : container_list_response.BlobContainers) {
           RETURN_NOT_OK(on_container(container));
         }
       }
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -2311,8 +2383,8 @@ class AzureFileSystem::Impl {
 
     auto base_path_depth = internal::GetAbstractPathDepth(base_location.path);
     try {
-      auto list_response = directory_client.ListPaths(select.recursive, options, context);
-      for (; list_response.HasPage(); list_response.MoveToNextPage(context)) {
+      auto list_response = directory_client.ListPaths(select.recursive, options, DataRequestContext(context));
+      for (; list_response.HasPage(); list_response.MoveToNextPage(DataRequestContext(context))) {
         if (list_response.Paths.empty()) {
           continue;
         }
@@ -2332,6 +2404,8 @@ class AzureFileSystem::Impl {
           }
         }
       }
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -2403,8 +2477,8 @@ class AzureFileSystem::Impl {
 
     try {
       auto list_response =
-          container_client.ListBlobsByHierarchy(/*delimiter=*/"/", options, context);
-      for (; list_response.HasPage(); list_response.MoveToNextPage(context)) {
+          container_client.ListBlobsByHierarchy(/*delimiter=*/"/", options, DataRequestContext(context));
+      for (; list_response.HasPage(); list_response.MoveToNextPage(DataRequestContext(context))) {
         if (list_response.Blobs.empty() && list_response.BlobPrefixes.empty()) {
           continue;
         }
@@ -2447,6 +2521,8 @@ class AzureFileSystem::Impl {
           RETURN_NOT_OK(process_prefix(list_response.BlobPrefixes[blob_prefix_index]));
         }
       }
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -2527,7 +2603,7 @@ class AzureFileSystem::Impl {
         GetBlobClient(location.container, location.path));
 
     auto ptr = std::make_shared<ObjectInputFile>(blob_client, fs->io_context(),
-                                                 std::move(location));
+                                                 std::move(location), options_.request_timeout_ms);
     RETURN_NOT_OK(ptr->Init());
     return ptr;
   }
@@ -2546,7 +2622,7 @@ class AzureFileSystem::Impl {
         GetBlobClient(location.container, location.path));
 
     auto ptr = std::make_shared<ObjectInputFile>(blob_client, fs->io_context(),
-                                                 std::move(location), info.size());
+                                                 std::move(location), options_.request_timeout_ms, info.size());
     RETURN_NOT_OK(ptr->Init());
     return ptr;
   }
@@ -2584,10 +2660,12 @@ class AzureFileSystem::Impl {
       ARROW_ASSIGN_OR_RAISE(auto container,
                             AzureLocation::FromString(location.container));
       ARROW_ASSIGN_OR_RAISE(auto container_info,
-                            GetContainerPropsAsFileInfo(container, container_client));
+                            GetContainerPropsAsFileInfo(container, container_client, options_.request_timeout_ms));
       if (container_info.type() == FileType::NotFound) {
         try {
-          container_client.CreateIfNotExists();
+          container_client.CreateIfNotExists({}, DataRequestContext());
+        } catch (const OperationCancelledException& exception) {
+          return RequestCancelled(exception);
         } catch (const AuthenticationException&) {
           return AuthenticationError();
         } catch (const Storage::StorageException& exception) {
@@ -2617,6 +2695,8 @@ class AzureFileSystem::Impl {
         const auto& nonexistent_location = nonexistent_locations[i - 1];
         try {
           create_if_not_exists(container_client, nonexistent_location);
+        } catch (const OperationCancelledException& exception) {
+          return RequestCancelled(exception);
         } catch (const AuthenticationException&) {
           return AuthenticationError();
         } catch (const Storage::StorageException& exception) {
@@ -2637,6 +2717,8 @@ class AzureFileSystem::Impl {
       try {
         create_if_not_exists(container_client, location);
         return Status::OK();
+      } catch (const OperationCancelledException& exception) {
+        return RequestCancelled(exception);
       } catch (const AuthenticationException&) {
         return AuthenticationError();
       } catch (const Storage::StorageException& exception) {
@@ -2659,10 +2741,10 @@ class AzureFileSystem::Impl {
                                const AzureLocation& location, bool recursive) {
     return CreateDirTemplate(
         adlfs_client,
-        [](const auto& adlfs_client, const auto& location) {
+        [this](const auto& adlfs_client, const auto& location) {
           auto directory_client = adlfs_client.GetDirectoryClient(
               std::string(internal::RemoveTrailingSlash(location.path)));
-          directory_client.CreateIfNotExists();
+          directory_client.CreateIfNotExists({}, DataRequestContext());
         },
         location, recursive);
   }
@@ -2732,7 +2814,7 @@ class AzureFileSystem::Impl {
     // https://github.com/fsspec/adlfs/blob/32132c4094350fca2680155a5c236f2e9f991ba5/adlfs/spec.py#L855-L870
     Blobs::UploadBlockBlobFromOptions blob_options;
     blob_options.Metadata.emplace(kFlatNamespaceIsDirectoryMetadataKey, "true");
-    block_blob_client.UploadFrom(nullptr, 0, blob_options);
+    block_blob_client.UploadFrom(nullptr, 0, blob_options, DataRequestContext());
   }
 
  public:
@@ -2751,6 +2833,8 @@ class AzureFileSystem::Impl {
     try {
       EnsureEmptyDirExistsImplThatThrows(container_client, location.path);
       return Status::OK();
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -2767,10 +2851,12 @@ class AzureFileSystem::Impl {
     DCHECK(!location.container.empty());
     DCHECK(location.path.empty());
     try {
-      auto response = container_client.Delete();
+      auto response = container_client.Delete({}, DataRequestContext());
       // Only the "*IfExists" functions ever set Deleted to false.
       // All the others either succeed or throw an exception.
       DCHECK(response.Value.Deleted);
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -2821,7 +2907,7 @@ class AzureFileSystem::Impl {
     // trusted only if preserve_dir_marker_blob is true.
     bool found_dir_marker_blob = false;
     try {
-      auto list_response = container_client.ListBlobs(options);
+      auto list_response = container_client.ListBlobs(options, DataRequestContext());
       if (list_response.Blobs.empty()) {
         if (require_dir_to_exist) {
           return PathNotFound(location);
@@ -2832,7 +2918,7 @@ class AzureFileSystem::Impl {
           }
         }
       }
-      for (; list_response.HasPage(); list_response.MoveToNextPage()) {
+      for (; list_response.HasPage(); list_response.MoveToNextPage(DataRequestContext())) {
         if (list_response.Blobs.empty()) {
           continue;
         }
@@ -2867,7 +2953,7 @@ class AzureFileSystem::Impl {
             }
           }
           if (!deferred_responses.empty()) {
-            container_client.SubmitBatch(batch);
+            container_client.SubmitBatch(batch, {}, DataRequestContext());
           }
         } catch (const Storage::StorageException& exception) {
           return ExceptionToStatus(exception, "Failed to delete blobs in a directory: ",
@@ -2919,6 +3005,8 @@ class AzureFileSystem::Impl {
         }
       }
       return Status::OK();
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -2952,11 +3040,13 @@ class AzureFileSystem::Impl {
     DataLake::DeleteDirectoryOptions options;
     options.AccessConditions.LeaseId = std::move(lease_id);
     try {
-      auto response = recursive ? directory_client.DeleteRecursive(options)
-                                : directory_client.DeleteEmpty(options);
+      auto response = recursive ? directory_client.DeleteRecursive(options, DataRequestContext())
+                                : directory_client.DeleteEmpty(options, DataRequestContext());
       // Only the "*IfExists" functions ever set Deleted to false.
       // All the others either succeed or throw an exception.
       DCHECK(response.Value.Deleted);
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -2979,13 +3069,13 @@ class AzureFileSystem::Impl {
       const AzureLocation& location, bool missing_dir_ok) {
     auto directory_client = adlfs_client.GetDirectoryClient(location.path);
     try {
-      auto list_response = directory_client.ListPaths(false);
-      for (; list_response.HasPage(); list_response.MoveToNextPage()) {
+      auto list_response = directory_client.ListPaths(false, {}, DataRequestContext());
+      for (; list_response.HasPage(); list_response.MoveToNextPage(DataRequestContext())) {
         for (const auto& path : list_response.Paths) {
           if (path.IsDirectory) {
             auto sub_directory_client = adlfs_client.GetDirectoryClient(path.Name);
             try {
-              sub_directory_client.DeleteRecursive();
+              sub_directory_client.DeleteRecursive({}, DataRequestContext());
             } catch (const Storage::StorageException& exception) {
               return ExceptionToStatus(
                   exception, "Failed to delete a sub directory: ", location.container,
@@ -2997,7 +3087,7 @@ class AzureFileSystem::Impl {
             }
             auto sub_file_client = adlfs_client.GetFileClient(path.Name);
             try {
-              sub_file_client.Delete();
+              sub_file_client.Delete({}, DataRequestContext());
             } catch (const Storage::StorageException& exception) {
               return ExceptionToStatus(
                   exception, "Failed to delete a sub file: ", location.container,
@@ -3007,6 +3097,8 @@ class AzureFileSystem::Impl {
         }
       }
       return Status::OK();
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -3036,8 +3128,10 @@ class AzureFileSystem::Impl {
     auto lease_client = std::make_unique<Blobs::BlobLeaseClient>(
         std::move(container_client), std::move(lease_id));
     try {
-      [[maybe_unused]] auto result = lease_client->Acquire(lease_duration);
+      [[maybe_unused]] auto result = lease_client->Acquire(lease_duration, {}, DataRequestContext());
       DCHECK_EQ(result.Value.LeaseId, lease_client->GetLeaseId());
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -3078,8 +3172,10 @@ class AzureFileSystem::Impl {
     auto lease_client = std::make_unique<Blobs::BlobLeaseClient>(std::move(blob_client),
                                                                  std::move(lease_id));
     try {
-      [[maybe_unused]] auto result = lease_client->Acquire(lease_duration);
+      [[maybe_unused]] auto result = lease_client->Acquire(lease_duration, {}, DataRequestContext());
       DCHECK_EQ(result.Value.LeaseId, lease_client->GetLeaseId());
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -3146,17 +3242,19 @@ class AzureFileSystem::Impl {
     auto file_client = adlfs_client.GetFileClient(path_no_trailing_slash);
     try {
       // This is necessary to avoid deletion of directories via DeleteFile.
-      auto properties = file_client.GetProperties();
+      auto properties = file_client.GetProperties({}, DataRequestContext());
       if (properties.Value.IsDirectory) {
         return internal::NotAFile(location.all);
       }
       if (internal::HasTrailingSlash(location.path)) {
         return internal::NotADir(location.all);
       }
-      auto response = file_client.Delete();
+      auto response = file_client.Delete({}, DataRequestContext());
       // Only the "*IfExists" functions ever set Deleted to false.
       // All the others either succeed or throw an exception.
       DCHECK(response.Value.Deleted);
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -3224,7 +3322,7 @@ class AzureFileSystem::Impl {
                                              /*allow_missing=*/true));
       if (file_blob_lease_client) {
         file_blob_lease_guard.emplace(std::move(file_blob_lease_client),
-                                      kFileBlobLeaseTime);
+                                      kFileBlobLeaseTime, options_.request_timeout_ms);
         // Ensure the empty directory marker blob of the parent exists before the file is
         // deleted.
         //
@@ -3247,10 +3345,12 @@ class AzureFileSystem::Impl {
       options.AccessConditions.LeaseId = file_blob_lease_guard->LeaseId();
     }
     try {
-      auto response = blob_client.Delete(options);
+      auto response = blob_client.Delete(options, DataRequestContext());
       // Only the "*IfExists" functions ever set Deleted to false.
       // All the others either succeed or throw an exception.
       DCHECK(response.Value.Deleted);
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -3285,7 +3385,7 @@ class AzureFileSystem::Impl {
     // If src and dest are the same, we only have to check src exists.
     if (src.container == dest.container) {
       ARROW_ASSIGN_OR_RAISE(auto info,
-                            GetContainerPropsAsFileInfo(src, src_container_client));
+                            GetContainerPropsAsFileInfo(src, src_container_client, options_.request_timeout_ms));
       if (info.type() == FileType::NotFound) {
         return PathNotFound(src);
       }
@@ -3297,7 +3397,7 @@ class AzureFileSystem::Impl {
     // before rename and (2) it works as a way of checking the container exists.
     ARROW_ASSIGN_OR_RAISE(auto src_lease_client,
                           AcquireContainerLease(src, kLeaseDuration));
-    LeaseGuard src_lease_guard{std::move(src_lease_client), kLeaseDuration};
+    LeaseGuard src_lease_guard{std::move(src_lease_client), kLeaseDuration, options_.request_timeout_ms};
     // Check dest.container doesn't exist or is empty.
     auto dest_container_client = GetBlobContainerClient(dest.container);
     std::optional<LeaseGuard> dest_lease_guard;
@@ -3307,17 +3407,19 @@ class AzureFileSystem::Impl {
         auto dest_lease_client,
         AcquireContainerLease(dest, kLeaseDuration, /*allow_missing_container*/ true));
     if (dest_lease_client) {
-      dest_lease_guard.emplace(std::move(dest_lease_client), kLeaseDuration);
+      dest_lease_guard.emplace(std::move(dest_lease_client), kLeaseDuration, options_.request_timeout_ms);
       dest_exists = true;
       // Emptiness check after successful acquisition of the lease.
       Blobs::ListBlobsOptions list_blobs_options;
       list_blobs_options.PageSizeHint = 1;
       try {
-        auto dest_list_response = dest_container_client.ListBlobs(list_blobs_options);
+        auto dest_list_response = dest_container_client.ListBlobs(list_blobs_options, DataRequestContext());
         dest_is_empty = dest_list_response.Blobs.empty();
         if (!dest_is_empty) {
           return NotEmpty(dest);
         }
+      } catch (const OperationCancelledException& exception) {
+        return RequestCancelled(exception);
       } catch (const AuthenticationException&) {
         return AuthenticationError();
       } catch (const Storage::StorageException& exception) {
@@ -3333,8 +3435,10 @@ class AzureFileSystem::Impl {
       options.SourceAccessConditions.LeaseId = src_lease_guard.LeaseId();
       try {
         RETURN_NOT_OK(src_lease_guard.BreakBeforeDeletion(kTimeNeededForContainerRename));
-        blob_service_client_->RenameBlobContainer(src.container, dest.container, options);
+        blob_service_client_->RenameBlobContainer(src.container, dest.container, options, DataRequestContext());
         src_lease_guard.Forget();
+      } catch (const OperationCancelledException& exception) {
+        return RequestCancelled(exception);
       } catch (const AuthenticationException&) {
         return AuthenticationError();
       } catch (const Storage::StorageException& exception) {
@@ -3366,7 +3470,7 @@ class AzureFileSystem::Impl {
       Blobs::ListBlobsOptions list_blobs_options;
       list_blobs_options.PageSizeHint = 1;
       try {
-        auto src_list_response = src_container_client.ListBlobs(list_blobs_options);
+        auto src_list_response = src_container_client.ListBlobs(list_blobs_options, DataRequestContext());
         if (!src_list_response.Blobs.empty()) {
           // Reminder: dest is used here because we're semantically replacing dest
           // with src. By deleting src if it's empty just like dest.
@@ -3386,12 +3490,14 @@ class AzureFileSystem::Impl {
         }
         try {
           RETURN_NOT_OK(src_lease_guard.BreakBeforeDeletion(kTimeNeededForContainerDeletion));
-          src_container_client.Delete(options);
+          src_container_client.Delete(options, DataRequestContext());
           src_lease_guard.Forget();
         } catch (const Storage::StorageException& exception) {
           return ExceptionToStatus(exception, "Failed to delete empty container: '",
                                    src.container, "': ", src_container_client.GetUrl());
         }
+      } catch (const OperationCancelledException& exception) {
+        return RequestCancelled(exception);
       } catch (const AuthenticationException&) {
         return AuthenticationError();
       } catch (const Storage::StorageException& exception) {
@@ -3408,7 +3514,7 @@ class AzureFileSystem::Impl {
     // Check Move pre-condition 1 -- `src` must exist.
     auto container_client = GetBlobContainerClient(src.container);
     ARROW_ASSIGN_OR_RAISE(auto src_info,
-                          GetContainerPropsAsFileInfo(src, container_client));
+                          GetContainerPropsAsFileInfo(src, container_client, options_.request_timeout_ms));
     if (src_info.type() == FileType::NotFound) {
       return PathNotFound(src);
     }
@@ -3452,7 +3558,7 @@ class AzureFileSystem::Impl {
     // Ensure that src exists and, if path has a trailing slash, that it's a directory.
     ARROW_ASSIGN_OR_RAISE(auto src_lease_client,
                           AcquireBlobLease(src, kLeaseDuration, /*allow_missing=*/false));
-    LeaseGuard src_lease_guard{std::move(src_lease_client), kLeaseDuration};
+    LeaseGuard src_lease_guard{std::move(src_lease_client), kLeaseDuration, options_.request_timeout_ms};
     // It might be necessary to check src is a directory 0-3 times in this function,
     // so we use a lazy evaluation function to avoid redundant calls to GetFileInfo().
     std::optional<bool> src_is_dir_opt{};
@@ -3481,7 +3587,7 @@ class AzureFileSystem::Impl {
                           AcquireBlobLease(dest, kLeaseDuration, /*allow_missing=*/true));
     std::optional<LeaseGuard> dest_lease_guard;
     if (dest_lease_client) {
-      dest_lease_guard.emplace(std::move(dest_lease_client), kLeaseDuration);
+      dest_lease_guard.emplace(std::move(dest_lease_client), kLeaseDuration, options_.request_timeout_ms);
       // Perform all the checks on dest (and src) before proceeding with the rename.
       auto dest_adlfs_client = GetFileSystemClient(dest.container);
       ARROW_ASSIGN_OR_RAISE(auto dest_info, GetFileInfo(dest_adlfs_client, dest,
@@ -3533,8 +3639,10 @@ class AzureFileSystem::Impl {
         options.AccessConditions.LeaseId = dest_lease_guard->LeaseId();
       }
       RETURN_NOT_OK(src_lease_guard.BreakBeforeDeletion(kTimeNeededForFileOrDirectoryRename));
-      src_adlfs_client.RenameFile(src_path, dest_path, options);
+      src_adlfs_client.RenameFile(src_path, dest_path, options, DataRequestContext());
       src_lease_guard.Forget();
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -3616,10 +3724,13 @@ class AzureFileSystem::Impl {
       // We use StartCopyFromUri instead of CopyFromUri because it supports blobs larger
       // than 256 MiB and it doesn't require generating a SAS token to authenticate
       // reading a source blob in the same storage account.
-      auto copy_operation = dest_blob_client.StartCopyFromUri(src_url);
+      auto context = DataRequestContext();
+      auto copy_operation = dest_blob_client.StartCopyFromUri(src_url, {}, context);
       // For large blobs, the copy operation may be slow so we need to poll until it
       // completes. We use a polling interval of 1 second.
-      copy_operation.PollUntilDone(std::chrono::milliseconds(1000));
+      copy_operation.PollUntilDone(std::chrono::milliseconds(1000), context);
+    } catch (const OperationCancelledException& exception) {
+      return RequestCancelled(exception);
     } catch (const AuthenticationException&) {
       return AuthenticationError();
     } catch (const Storage::StorageException& exception) {
@@ -3686,7 +3797,7 @@ Result<FileInfo> AzureFileSystem::GetFileInfo(const std::string& path) {
     // We have a container, but no path within the container.
     // The container itself represents a directory.
     auto container_client = impl_->GetBlobContainerClient(location.container);
-    return GetContainerPropsAsFileInfo(location, container_client);
+    return GetContainerPropsAsFileInfo(location, container_client, options().request_timeout_ms);
   }
   return impl_->GetFileInfoOfPathWithinContainer(location);
 }
@@ -3712,7 +3823,7 @@ Status AzureFileSystem::CreateDir(const std::string& path, bool recursive) {
   if (location.path.empty()) {
     // If the path is just the container, the parent (root) trivially exists,
     // and the CreateDir operation comes down to just creating the container.
-    return CreateContainerIfNotExists(location.container, container_client);
+    return CreateContainerIfNotExists(location.container, container_client, options().request_timeout_ms);
   }
 
   auto adlfs_client = impl_->GetFileSystemClient(location.container);
@@ -3723,7 +3834,7 @@ Status AzureFileSystem::CreateDir(const std::string& path, bool recursive) {
       auto parent = location.parent();
       return PathNotFound(parent);
     }
-    RETURN_NOT_OK(CreateContainerIfNotExists(location.container, container_client));
+    RETURN_NOT_OK(CreateContainerIfNotExists(location.container, container_client, options().request_timeout_ms));
     // Perform a second check for HNS support after creating the container.
     ARROW_ASSIGN_OR_RAISE(hns_support, impl_->HierarchicalNamespaceSupport(adlfs_client));
     if (hns_support == HNSSupport::kContainerNotFound) {
@@ -3812,7 +3923,7 @@ Status AzureFileSystem::DeleteFile(const std::string& path) {
   if (location.path.empty()) {
     // Container paths (locations w/o path) are either not found or represent directories.
     ARROW_ASSIGN_OR_RAISE(auto container_info,
-                          GetContainerPropsAsFileInfo(location, container_client));
+                          GetContainerPropsAsFileInfo(location, container_client, options().request_timeout_ms));
     return container_info.IsDirectory() ? NotAFile(location) : PathNotFound(location);
   }
   auto adlfs_client = impl_->GetFileSystemClient(location.container);
