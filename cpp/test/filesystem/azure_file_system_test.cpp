@@ -35,6 +35,7 @@
 #include <azure/storage/files/datalake.hpp>
 
 #include "milvus-storage/common/extend_status.h"
+#include "milvus-storage/ffi_internal/result.h"
 #include "milvus-storage/filesystem/azure/azurefs.h"
 #include "milvus-storage/filesystem/azure/azurefs_internal.h"
 
@@ -329,8 +330,10 @@ AzureOptions LoopbackOptions(const DelayedAzureServer& server, int64_t timeout_m
 }
 
 void CheckDataDeadline(const arrow::Status& status) {
-  ASSERT_TRUE(status.IsCancelled()) << status;
-  EXPECT_NE(status.message().find("Azure storage request cancelled"), std::string::npos) << status;
+  const auto detail = ExtendStatusDetail::UnwrapStatus(status);
+  ASSERT_NE(detail, nullptr) << status;
+  EXPECT_EQ(detail->code(), ExtendStatusCode::StorageTransientTimeout);
+  EXPECT_TRUE(detail->retryable());
 }
 
 std::pair<std::string, std::string> DelayEmptyResponse(const std::string&) {
@@ -375,6 +378,26 @@ TEST(AzureFileSystem, DataDeadlineCanBeDisabledForSlowMetadata) {
       ASSERT_TRUE(size.ok()) << size.status();
       EXPECT_EQ(*size, 2);
     }
+  }
+}
+
+TEST(AzureFileSystem, DataDeadlineDuringServerBusyRetryReachesFfiAsTimeout) {
+  DelayedAzureServer server([](const auto&) {
+    return std::pair<std::string, std::string>{
+        "HTTP/1.1 503 Server Busy\r\nx-ms-error-code: ServerBusy\r\nx-ms-retry-after-ms: 450\r\n"
+        "Content-Length: 0\r\nConnection: close\r\n\r\n",
+        {}};
+  });
+  for (const int64_t timeout_ms : {300, 0}) {
+    SCOPED_TRACE(timeout_ms);
+    auto options = LoopbackOptions(server, timeout_ms);
+    ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+    const auto fs = AzureFileSystem::Make(options);
+    ASSERT_TRUE(fs.ok()) << fs.status();
+    const auto status = (*fs)->GetFileInfo("container").status();
+    EXPECT_EQ(FFIErrorCodeFromExtendStatus(status, LOON_ARROW_ERROR),
+              timeout_ms > 0 ? LOON_TRANSIENT_TIMEOUT : LOON_TRANSIENT_THROTTLING)
+        << status;
   }
 }
 
@@ -559,6 +582,31 @@ TEST_F(TestAzureOptions, CredentialFailureCompletesAsyncReadWithStatus) {
   // escaped auth exception terminates the worker instead of completing this Future.
   EXPECT_NO_THROW(CheckAuthenticationFailure(file->ReadAsync(0, 1).result().status()));
   ASSERT_TRUE(file->Close().ok());
+}
+
+TEST_F(TestAzureOptions, ExplicitCancellationBeforeDataDeadlineStaysCancelled) {
+  class CancelledCredential final : public Azure::Core::Credentials::TokenCredential {
+ public:
+    CancelledCredential() : TokenCredential("cancelled") {}
+
+    Azure::Core::Credentials::AccessToken GetToken(const Azure::Core::Credentials::TokenRequestContext&,
+                                                   const Azure::Core::Context& context) const override {
+      auto cancelled = context;
+      cancelled.Cancel();
+      cancelled.ThrowIfCancelled();
+      return {};
+    }
+  };
+
+  AzureOptions options;
+  options.account_name = "synthetic-account";
+  options.request_timeout_ms = 60000;
+  ConfigureToken(options, std::make_shared<CancelledCredential>());
+  const auto fs = AzureFileSystem::Make(options);
+  ASSERT_TRUE(fs.ok()) << fs.status();
+  const auto status = (*fs)->GetFileInfo("container").status();
+  EXPECT_TRUE(status.IsCancelled()) << status;
+  EXPECT_EQ(ExtendStatusDetail::UnwrapStatus(status), nullptr);
 }
 
 TEST_F(TestAzureOptions, FromUriBlobStorage) {
