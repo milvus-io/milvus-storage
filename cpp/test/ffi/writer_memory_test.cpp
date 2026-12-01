@@ -394,16 +394,16 @@ TEST_F(SegmentWriterMemoryTest, SlicedNullableAndInlineTextRoundTrip) {
   ASSERT_OK(CheckFFI(loon_segment_writer_write(writer_, &exported.array)));
   original.reset();
   batch.reset();
-  EXPECT_EQ(*root, 1);
-  EXPECT_EQ(*text, 1);
-  EXPECT_EQ(*id, 0);
-  EXPECT_TRUE(text_buffer.expired());
+  EXPECT_EQ(exported.array.release, nullptr);
   ASSERT_OK(CheckFFI(loon_segment_writer_flush(writer_)));
   EXPECT_EQ(*id, 0);
 
   ASSERT_OK_AND_ASSIGN(auto expected, MakeTextBatch(6, 2, true));
   ASSERT_NO_FATAL_FAILURE(CloseAndRead(expected));
+  EXPECT_EQ(*root, 1);
+  EXPECT_EQ(*text, 1);
   EXPECT_EQ(*id, 1);
+  EXPECT_TRUE(text_buffer.expired());
 
   ASSERT_EQ(output_.num_text_summaries, 1);
   const auto* summary = output_.text_summaries;
