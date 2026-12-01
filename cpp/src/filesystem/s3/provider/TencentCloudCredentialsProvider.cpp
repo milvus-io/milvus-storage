@@ -15,7 +15,6 @@
  */
 
 #include "milvus-storage/filesystem/s3/provider/TencentCloudCredentialsProvider.h"
-#include "milvus-storage/filesystem/s3/provider/STSClientUtils.h"
 
 #include "milvus-storage/common/log.h"
 
@@ -30,7 +29,8 @@ namespace milvus_storage {
 static const char STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG[] = "TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider";
 static const int STS_CREDENTIAL_PROVIDER_EXPIRATION_GRACE_PERIOD = 180 * 1000;  // tencent cloud support 180s.
 
-TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider::TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider()
+TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider::TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider(
+    const STSRequestOptions& sts_options)
     : m_initialized(false) {
   m_region = Aws::Environment::GetEnv("TKE_REGION");
   m_roleArn = Aws::Environment::GetEnv("TKE_ROLE_ARN");
@@ -90,7 +90,7 @@ TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider::TencentCloudSTSAssumeRo
 
   Aws::Client::ClientConfiguration config(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
   config.scheme = Aws::Http::Scheme::HTTPS;
-  ApplySTSTimeouts(config);
+  ApplySTSTimeouts(config, sts_options);
   config.region = m_region;
 
   Aws::Vector<Aws::String> retryableErrors;
@@ -98,7 +98,7 @@ TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider::TencentCloudSTSAssumeRo
   retryableErrors.emplace_back("InvalidIdentityToken");
 
   config.retryStrategy = Aws::MakeShared<Aws::Client::SpecifiedRetryableErrorsRetryStrategy>(
-      STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, retryableErrors, 3 /*maxRetries*/);
+      STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, retryableErrors, sts_options.retry_count);
 
   m_client = Aws::MakeUnique<TencentCloudSTSCredentialsClient>(STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, config);
   m_initialized = true;

@@ -374,6 +374,47 @@ TEST_F(ExternalFilesystemTest, AwsCredentialBrokerExternalConfig) {
     ASSERT_TRUE(default_result.ok()) << default_result.status();
     EXPECT_EQ(default_result->GetCacheKey(), result->GetCacheKey());
 
+    const std::pair<const char*, api::PropertyVariant> invalid_credential_options[] = {
+        {PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS, int64_t{0}},
+        {PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS, MIN_CREDENTIAL_REQUEST_TIMEOUT_MS - 1},
+        {PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS, MAX_CREDENTIAL_REQUEST_TIMEOUT_MS + 1},
+        {PROPERTY_FS_CRED_REQUEST_RETRY_COUNT, int32_t{-1}},
+        {PROPERTY_FS_CRED_REQUEST_RETRY_COUNT, MAX_CREDENTIAL_REQUEST_RETRY_COUNT + 1},
+    };
+    for (const auto& [key, value] : invalid_credential_options) {
+      SCOPED_TRACE(key);
+      auto invalid = default_props;
+      invalid[key] = value;
+      const auto invalid_config = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid));
+      EXPECT_TRUE(invalid_config.status().IsInvalid()) << invalid_config.status();
+      EXPECT_NE(invalid_config.status().message().find(key), std::string::npos);
+    }
+
+    auto maximum = default_props;
+    maximum[PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS] = MAX_CREDENTIAL_REQUEST_TIMEOUT_MS;
+    maximum[PROPERTY_FS_CRED_REQUEST_RETRY_COUNT] = MAX_CREDENTIAL_REQUEST_RETRY_COUNT;
+    const auto maximum_config = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(maximum));
+    EXPECT_TRUE(maximum_config.ok()) << maximum_config.status();
+
+    auto tuned = props;
+    tuned["extfs.broker.request_timeout_ms"] = std::string("0");
+    tuned["extfs.broker.cred_request_timeout_ms"] = std::string("500");
+    tuned["extfs.broker.cred_request_retry_count"] = std::string("0");
+    const auto tuned_config = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(tuned),
+                                                              "s3://s3.us-west-2.amazonaws.com/customer-bucket/file");
+    ASSERT_TRUE(tuned_config.ok()) << tuned_config.status();
+    EXPECT_EQ(tuned_config->request_timeout_ms, 0);
+    EXPECT_EQ(tuned_config->cred_request_timeout_ms, 500);
+    EXPECT_EQ(tuned_config->cred_request_retry_count, 0);
+    EXPECT_EQ(result->cred_request_timeout_ms, DEFAULT_CREDENTIAL_REQUEST_TIMEOUT_MS);
+    EXPECT_EQ(result->cred_request_retry_count, 3);
+    auto other_timeout = *tuned_config;
+    other_timeout.cred_request_timeout_ms = 501;
+    EXPECT_NE(tuned_config->GetCacheKey(), other_timeout.GetCacheKey());
+    auto other_retries = *tuned_config;
+    other_retries.cred_request_retry_count = 1;
+    EXPECT_NE(tuned_config->GetCacheKey(), other_retries.GetCacheKey());
+
     const auto valid = props;
     for (const auto* field : {"region", "role_arn"}) {
       auto invalid = valid;
@@ -407,8 +448,11 @@ TEST_F(ExternalFilesystemTest, AwsCredentialBrokerExternalConfig) {
     ASSERT_TRUE(result.ok()) << result.status();
     EXPECT_TRUE(result->IsAwsCredentialBrokerEnabled());
     EXPECT_FALSE(result->IsAwsCredentialBrokerEnabled(/*include_iam=*/false));
-    for (const auto& [field, value] :
-         {std::pair{"region", ""}, {"request_timeout_ms", "0"}, {"load_frequency", "3601"}}) {
+    for (const auto& [field, value] : {std::pair{"region", ""},
+                                       {"cred_request_timeout_ms", "0"},
+                                       {"cred_request_timeout_ms", "499"},
+                                       {"cred_request_retry_count", "-1"},
+                                       {"load_frequency", "3601"}}) {
       auto invalid_iam = props;
       invalid_iam[std::string("extfs.broker.") + field] = std::string(value);
       EXPECT_FALSE(FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid_iam),
@@ -516,11 +560,6 @@ TEST_F(ExternalFilesystemTest, AzureBrokerIamValidatesActiveConfiguration) {
     invalid[PROPERTY_FS_LOAD_FREQUENCY] = duration;
     EXPECT_TRUE(FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid)).status().IsInvalid());
   }
-  auto invalid_timeout = props;
-  invalid_timeout[PROPERTY_FS_REQUEST_TIMEOUT_MS] = int64_t{0};
-  EXPECT_TRUE(
-      FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid_timeout)).status().IsInvalid());
-
   auto unused_broker = props;
   unused_broker[PROPERTY_FS_CREDENTIAL_ENDPOINT] = std::string();
   unused_broker[PROPERTY_FS_AZURE_CLIENT_ID] = std::string("unused-client");
@@ -567,10 +606,6 @@ TEST_F(ExternalFilesystemTest, GcpCredentialBrokerConfigValidation) {
   missing_bucket[PROPERTY_FS_BUCKET_NAME] = std::string();
   EXPECT_TRUE(
       FilesystemCache::resolve_config(std::make_shared<const api::Properties>(missing_bucket)).status().IsInvalid());
-  auto invalid_timeout = broker_iam;
-  invalid_timeout[PROPERTY_FS_REQUEST_TIMEOUT_MS] = int64_t{0};
-  EXPECT_TRUE(
-      FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid_timeout)).status().IsInvalid());
   broker_iam[PROPERTY_FS_CREDENTIAL_ENDPOINT] = std::string();
   EXPECT_TRUE(FilesystemCache::resolve_config(std::make_shared<const api::Properties>(broker_iam)).ok());
 }

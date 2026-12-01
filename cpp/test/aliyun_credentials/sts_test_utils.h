@@ -32,6 +32,7 @@
 #include <vector>
 
 #include <aws/core/Aws.h>
+#include <aws/core/client/RetryStrategy.h>
 #include <aws/core/http/HttpClient.h>
 #include <aws/core/http/HttpClientFactory.h>
 #include <aws/core/http/standard/StandardHttpRequest.h>
@@ -157,6 +158,7 @@ class STSHttpFactory : public Aws::Http::HttpClientFactory {
   struct Timeouts {
     long connect_ms;
     long total_ms;
+    long max_attempts;
   };
   explicit STSHttpFactory(std::shared_ptr<STSHttpClient> client,
                           std::shared_ptr<std::vector<Timeouts>> timeouts = nullptr)
@@ -164,7 +166,8 @@ class STSHttpFactory : public Aws::Http::HttpClientFactory {
   std::shared_ptr<Aws::Http::HttpClient> CreateHttpClient(
       const Aws::Client::ClientConfiguration& config) const override {
     if (timeouts_) {
-      timeouts_->push_back({config.connectTimeoutMs, config.httpRequestTimeoutMs});
+      timeouts_->push_back({config.connectTimeoutMs, config.httpRequestTimeoutMs,
+                            config.retryStrategy ? config.retryStrategy->GetMaxAttempts() : 0});
     }
     return client_;
   }

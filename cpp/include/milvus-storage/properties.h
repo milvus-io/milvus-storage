@@ -87,6 +87,8 @@ struct PropertyInfo {
 #define PROPERTY_FS_USE_IAM "fs.use_iam"
 #define PROPERTY_FS_USE_VIRTUAL_HOST "fs.use_virtual_host"
 #define PROPERTY_FS_REQUEST_TIMEOUT_MS "fs.request_timeout_ms"
+#define PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS "fs.cred_request_timeout_ms"
+#define PROPERTY_FS_CRED_REQUEST_RETRY_COUNT "fs.cred_request_retry_count"
 #define PROPERTY_FS_GCP_NATIVE_WITHOUT_AUTH "fs.gcp_native_without_auth"
 #define PROPERTY_FS_GCP_CREDENTIAL_JSON "fs.gcp_credential_json"
 #define PROPERTY_FS_USE_CUSTOM_PART_UPLOAD "fs.use_custom_part_upload"

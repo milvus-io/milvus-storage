@@ -413,17 +413,21 @@ TEST(AzureSasTokenPolicyTest, RetriesTimedOutInitialRequestsUpToLimit) {
     }
   };
 
-  auto transport = std::make_shared<TimeoutTransport>();
-  auto config = MakeConfig();
-  config.request_timeout_ms = 20;
-  AzureSasTokenPolicy policy(config, transport);
-  bool called = false;
-  std::map<std::string, std::string> query;
-  auto response = SendRequest(policy, &called, &query);
-  EXPECT_EQ(response->GetStatusCode(), Azure::Core::Http::HttpStatusCode::Unauthorized);
-  EXPECT_NE(response->GetReasonPhrase().find("broker connection timed out"), std::string::npos);
-  EXPECT_EQ(transport->attempts, 4);
-  EXPECT_FALSE(called);
+  for (const int32_t retry_count : {0, 1, 3}) {
+    SCOPED_TRACE(retry_count);
+    auto transport = std::make_shared<TimeoutTransport>();
+    auto config = MakeConfig();
+    config.request_timeout_ms = 20;
+    config.initial_retry_count = retry_count;
+    AzureSasTokenPolicy policy(config, transport);
+    bool called = false;
+    std::map<std::string, std::string> query;
+    auto response = SendRequest(policy, &called, &query);
+    EXPECT_EQ(response->GetStatusCode(), Azure::Core::Http::HttpStatusCode::Unauthorized);
+    EXPECT_NE(response->GetReasonPhrase().find("broker connection timed out"), std::string::npos);
+    EXPECT_EQ(transport->attempts, retry_count + 1);
+    EXPECT_FALSE(called);
+  }
 }
 
 TEST(AzureSasTokenPolicyTest, ConcurrentInitialRequestsShareFetchRetries) {

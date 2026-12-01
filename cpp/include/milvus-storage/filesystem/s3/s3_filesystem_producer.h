@@ -28,6 +28,8 @@
 
 namespace milvus_storage {
 
+struct STSRequestOptions;
+
 /// Shared AWS credential-source policy for storage filesystems and external
 /// callers such as Milvus ChunkManager.
 ///
@@ -58,6 +60,7 @@ class S3FileSystemProducer : public FileSystemProducer {
   arrow::Status ConfigureAssumeRoleCredentials(S3Options& options) const;
   arrow::Status ConfigureAliyunAssumeRoleCredentials(S3Options& options) const;
   arrow::Status ConfigureVolcengineAssumeRoleCredentials(S3Options& options) const;
+  [[nodiscard]] STSRequestOptions GetSTSRequestOptions() const;
 
   std::shared_ptr<Aws::Auth::AWSCredentialsProvider> CreateCredentialsProvider();
 

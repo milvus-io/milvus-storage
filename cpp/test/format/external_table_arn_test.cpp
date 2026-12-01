@@ -882,7 +882,7 @@ class ExternalTableAzureArnTest : public ::testing::TestWithParam<std::string> {
     api::SetValue(write_props_, PROPERTY_FS_AZURE_TENANT_ID, tenant_id_.c_str());
     api::SetValue(write_props_, PROPERTY_FS_CREDENTIAL_ENDPOINT, credential_endpoint_.c_str());
     api::SetValue(write_props_, PROPERTY_FS_LOAD_FREQUENCY, "3600");
-    api::SetValue(write_props_, PROPERTY_FS_REQUEST_TIMEOUT_MS, "10000");
+    api::SetValue(write_props_, PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS, "10000");
     api::SetValue(write_props_, PROPERTY_FS_USE_SSL, "true");
 
     // Read properties: broker configuration only. No account key is forwarded.
@@ -896,7 +896,7 @@ class ExternalTableAzureArnTest : public ::testing::TestWithParam<std::string> {
     api::SetValue(read_props_, "extfs.azsas.azure_tenant_id", tenant_id_.c_str());
     api::SetValue(read_props_, "extfs.azsas.credential_endpoint", credential_endpoint_.c_str());
     api::SetValue(read_props_, "extfs.azsas.load_frequency", "3600");
-    api::SetValue(read_props_, "extfs.azsas.request_timeout_ms", "10000");
+    api::SetValue(read_props_, "extfs.azsas.cred_request_timeout_ms", "10000");
     api::SetValue(read_props_, "extfs.azsas.use_ssl", "true");
 
     FilesystemCache::getInstance().clean();
@@ -928,7 +928,7 @@ class ExternalTableAzureArnTest : public ::testing::TestWithParam<std::string> {
         {"extfs.azsas.azure_tenant_id", tenant_id_},
         {"extfs.azsas.credential_endpoint", credential_endpoint_},
         {"extfs.azsas.load_frequency", "3600"},
-        {"extfs.azsas.request_timeout_ms", "10000"},
+        {"extfs.azsas.cred_request_timeout_ms", "10000"},
         {"extfs.azsas.use_ssl", "true"},
     };
   }
@@ -1152,6 +1152,7 @@ class ExternalTableS3BrokerTest : public ExternalTableArnTest {
         {"extfs.s3broker.credential_endpoint", broker_relay_->endpoint()},
         {"extfs.s3broker.load_frequency", "3600"},
         {"extfs.s3broker.request_timeout_ms", "75000"},
+        {"extfs.s3broker.cred_request_timeout_ms", "75000"},
     };
     for (const auto& [key, value] : property_pairs_) {
       const auto error = api::SetValue(read_props_, key.c_str(), value.c_str());

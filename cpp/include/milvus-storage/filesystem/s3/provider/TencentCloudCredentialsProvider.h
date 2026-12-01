@@ -23,6 +23,7 @@
 #include <aws/core/internal/AWSHttpResourceClient.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include "TencentCloudSTSClient.h"
+#include "STSClientUtils.h"
 
 namespace milvus_storage {
 
@@ -33,7 +34,7 @@ namespace milvus_storage {
  */
 class AWS_CORE_API TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider : public Aws::Auth::AWSCredentialsProvider {
   public:
-  TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider();
+  explicit TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider(const STSRequestOptions& sts_options = {});
 
   /**
    * Retrieves the credentials if found, otherwise returns empty credential set.

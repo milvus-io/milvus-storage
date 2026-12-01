@@ -10,7 +10,8 @@ class AWS_CORE_API TencentCloudOIDCAssumeRoleChainProvider : public Aws::Auth::A
   public:
   TencentCloudOIDCAssumeRoleChainProvider(const Aws::String& target_role_arn,
                                           const Aws::String& target_session_name,
-                                          const Aws::String& target_external_id = "");
+                                          const Aws::String& target_external_id = "",
+                                          const STSRequestOptions& sts_options = {});
   Aws::Auth::AWSCredentials GetAWSCredentials() override;
 
   protected:

@@ -5,6 +5,7 @@
 #include <aws/core/auth/AWSCredentialsProvider.h>
 
 #include "HuaweiCloudSTSClient.h"
+#include "STSClientUtils.h"
 
 namespace milvus_storage {
 
@@ -14,7 +15,7 @@ class HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider : public Aws::Auth:
   friend class HuaweiCloudCredentialsProviderTestHelper;
 
   public:
-  HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider();
+  explicit HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider(const STSRequestOptions& sts_options = {});
   Aws::Auth::AWSCredentials GetAWSCredentials() override;
 
   protected:

@@ -24,6 +24,8 @@
 #include <azure/core/http/policies/policy.hpp>
 #include <azure/core/http/transport.hpp>
 
+#include "milvus-storage/common/constants.h"
+
 namespace milvus_storage::fs {
 
 struct AzureSasBrokerConfig {
@@ -34,8 +36,9 @@ struct AzureSasBrokerConfig {
   std::string tenant_id;
   std::string account_name;
   int32_t duration_seconds = 900;
-  int64_t request_timeout_ms = 3000;
+  int64_t request_timeout_ms = DEFAULT_CREDENTIAL_REQUEST_TIMEOUT_MS;
   bool use_iam = false;
+  int32_t initial_retry_count = DEFAULT_CREDENTIAL_REQUEST_RETRY_COUNT;
 
   bool operator==(const AzureSasBrokerConfig& other) const = default;
 };

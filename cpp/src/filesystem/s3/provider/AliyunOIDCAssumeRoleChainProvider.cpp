@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include "milvus-storage/filesystem/s3/provider/AliyunOIDCAssumeRoleChainProvider.h"
-#include "milvus-storage/filesystem/s3/provider/STSClientUtils.h"
 
 #include "milvus-storage/common/log.h"
 
@@ -31,7 +30,8 @@ static const int kRefreshGraceMs = 180 * 1000;
 
 AliyunOIDCAssumeRoleChainProvider::AliyunOIDCAssumeRoleChainProvider(const Aws::String& target_role_arn,
                                                                      const Aws::String& target_session_name,
-                                                                     const Aws::String& target_external_id)
+                                                                     const Aws::String& target_external_id,
+                                                                     const STSRequestOptions& sts_options)
     : m_targetRoleArn(target_role_arn),
       m_targetSessionName(target_session_name),
       m_targetExternalId(target_external_id) {
@@ -45,12 +45,12 @@ AliyunOIDCAssumeRoleChainProvider::AliyunOIDCAssumeRoleChainProvider(const Aws::
   // s3_filesystem_producer.cpp pre-flights ALIBABA_CLOUD_OIDC_TOKEN_FILE and
   // ALIBABA_CLOUD_OIDC_PROVIDER_ARN before constructing this provider, so we
   // do not re-validate here.
-  m_innerOidc = Aws::MakeUnique<AliyunSTSAssumeRoleWebIdentityCredentialsProvider>(kLogTag);
+  m_innerOidc = Aws::MakeUnique<AliyunSTSAssumeRoleWebIdentityCredentialsProvider>(kLogTag, sts_options);
 
   Aws::Client::ClientConfiguration cfg(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
   cfg.scheme = Aws::Http::Scheme::HTTPS;
-  ApplySTSTimeouts(cfg);
-  cfg.retryStrategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>(kLogTag, kSTSMaxRetries);
+  ApplySTSTimeouts(cfg, sts_options);
+  cfg.retryStrategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>(kLogTag, sts_options.retry_count);
   m_stsClient = Aws::MakeUnique<AliyunRAMSTSClient>(kLogTag, cfg);
 
   LOG_STORAGE_INFO_ << fmt::format(

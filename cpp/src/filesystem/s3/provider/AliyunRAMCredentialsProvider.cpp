@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include "milvus-storage/filesystem/s3/provider/AliyunRAMCredentialsProvider.h"
-#include "milvus-storage/filesystem/s3/provider/STSClientUtils.h"
 
 #include "milvus-storage/common/log.h"
 
@@ -53,16 +52,16 @@ static const int kImdsV2TtlSecs = 21600;
 
 namespace {
 
-std::shared_ptr<Aws::Http::HttpClient> MakeImdsHttpClient() {
+std::shared_ptr<Aws::Http::HttpClient> MakeImdsHttpClient(const long request_timeout_ms) {
   Aws::Client::ClientConfiguration cfg(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
   cfg.scheme = Aws::Http::Scheme::HTTP;
   // IMDS answers in milliseconds on a healthy VM; a multi-second stall means
   // the service is unreachable (e.g. not an ECS). Short caps keep a broken
   // refresh from blocking callers holding the credentials lock.
   cfg.connectTimeoutMs = 2000;
-  cfg.requestTimeoutMs = 5000;
+  cfg.requestTimeoutMs = request_timeout_ms;
   // The IMDS calls run under the reload lock as well; bound each whole request.
-  cfg.httpRequestTimeoutMs = 5000;
+  cfg.httpRequestTimeoutMs = request_timeout_ms;
   cfg.retryStrategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>(kLogTag, 0 /*maxRetries*/);
   return Aws::Http::CreateHttpClient(cfg);
 }
@@ -108,8 +107,8 @@ struct ImdsCreds {
   std::string security_token;
 };
 
-bool FetchImdsCreds(ImdsCreds& out) {
-  auto http = MakeImdsHttpClient();
+bool FetchImdsCreds(const long request_timeout_ms, ImdsCreds& out) {
+  auto http = MakeImdsHttpClient(request_timeout_ms);
   if (!http)
     return false;
 
@@ -172,16 +171,20 @@ bool FetchImdsCreds(ImdsCreds& out) {
 
 AliyunRAMCredentialsProvider::AliyunRAMCredentialsProvider(const Aws::String& role_arn,
                                                            const Aws::String& role_session_name,
-                                                           const Aws::String& external_id)
-    : m_roleArn(role_arn), m_roleSessionName(role_session_name), m_externalId(external_id) {
+                                                           const Aws::String& external_id,
+                                                           const STSRequestOptions& sts_options)
+    : m_roleArn(role_arn),
+      m_roleSessionName(role_session_name),
+      m_externalId(external_id),
+      m_imdsRequestTimeoutMs(sts_options.timeout_ms) {
   if (m_roleSessionName.empty()) {
     m_roleSessionName = Aws::Utils::UUID::RandomUUID();
   }
 
   Aws::Client::ClientConfiguration cfg(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
   cfg.scheme = Aws::Http::Scheme::HTTPS;
-  ApplySTSTimeouts(cfg);
-  cfg.retryStrategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>(kLogTag, kSTSMaxRetries);
+  ApplySTSTimeouts(cfg, sts_options);
+  cfg.retryStrategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>(kLogTag, sts_options.retry_count);
   m_stsClient = Aws::MakeUnique<AliyunRAMSTSClient>(kLogTag, cfg);
 
   LOG_STORAGE_INFO_ << fmt::format("[{}] Created RAM provider for role_arn={} session={} external_id_set={}", kLogTag,
@@ -219,7 +222,7 @@ void AliyunRAMCredentialsProvider::Reload() {
   LOG_STORAGE_INFO_ << fmt::format("[{}] Credentials missing or expiring; refreshing via IMDS → AssumeRole.", kLogTag);
 
   ImdsCreds imds;
-  if (!FetchImdsCreds(imds)) {
+  if (!FetchImdsCreds(m_imdsRequestTimeoutMs, imds)) {
     LOG_STORAGE_ERROR_ << fmt::format("[{}] Failed to fetch ECS IMDS credentials", kLogTag);
     return;
   }

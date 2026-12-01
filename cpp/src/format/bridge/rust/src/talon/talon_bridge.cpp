@@ -241,8 +241,9 @@ bool ShouldTalonUseCredentialBroker(const ArrowFileSystemConfig& config) {
 arrow::Result<std::string> TalonClient::BuildCredentialBrokerIAMJson(const ArrowFileSystemConfig& config) {
   // Broker IAM ignores target identity fields, even when they are present in the filesystem config.
   nlohmann::json request = {{credential_broker::kCredentialType, credential_broker::kIam}};
-  if (config.request_timeout_ms <= 0 || config.bucket_name.empty()) {
-    return arrow::Status::Invalid("Talon credential Broker requires fs.bucket_name and positive fs.request_timeout_ms");
+  if (config.cred_request_timeout_ms <= 0 || config.bucket_name.empty()) {
+    return arrow::Status::Invalid("Talon credential Broker requires fs.bucket_name and a valid ",
+                                  PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS);
   }
   request[credential_broker::kCsp] = config.cloud_provider;
   request[credential_broker::kRegion] = config.region;
@@ -277,9 +278,11 @@ arrow::Result<std::string> TalonClient::BuildCredentialBrokerIAMJson(const Arrow
   if (endpoint.empty()) {
     return arrow::Status::Invalid("Talon credential Broker requires fs.address");
   }
+  // origin.request_timeout_ms limits each HTTP request the worker sends to the Broker.
+  // The client uses it to budget credential acquisition within the worker RPC deadline.
   nlohmann::json origin = {{credential_broker::kEndpoint, StorageUri::BuildEndpointUrl(endpoint, config.use_ssl)},
                            {credential_broker::kUseVirtualHost, use_virtual_host},
-                           {credential_broker::kRequestTimeoutMs, config.request_timeout_ms}};
+                           {credential_broker::kRequestTimeoutMs, config.cred_request_timeout_ms}};
   if (!config.region.empty()) {
     origin[credential_broker::kRegion] = config.region;
   }
@@ -297,8 +300,9 @@ arrow::Result<std::string> TalonClient::BuildCredentialBrokerIAMJson(const Arrow
 
 arrow::Result<std::string> TalonClient::BuildCredentialBrokerARNJson(const ArrowFileSystemConfig& config) {
   nlohmann::json request = nlohmann::json::object();
-  if (config.request_timeout_ms <= 0 || config.bucket_name.empty()) {
-    return arrow::Status::Invalid("Talon credential Broker requires fs.bucket_name and positive fs.request_timeout_ms");
+  if (config.cred_request_timeout_ms <= 0 || config.bucket_name.empty()) {
+    return arrow::Status::Invalid("Talon credential Broker requires fs.bucket_name and a valid ",
+                                  PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS);
   }
   request[credential_broker::kCsp] = config.cloud_provider;
   request[credential_broker::kRegion] = config.region;
@@ -357,9 +361,11 @@ arrow::Result<std::string> TalonClient::BuildCredentialBrokerARNJson(const Arrow
   if (endpoint.empty()) {
     return arrow::Status::Invalid("Talon credential Broker requires fs.address");
   }
+  // origin.request_timeout_ms limits each HTTP request the worker sends to the Broker.
+  // The client uses it to budget credential acquisition within the worker RPC deadline.
   nlohmann::json origin = {{credential_broker::kEndpoint, StorageUri::BuildEndpointUrl(endpoint, config.use_ssl)},
                            {credential_broker::kUseVirtualHost, use_virtual_host},
-                           {credential_broker::kRequestTimeoutMs, config.request_timeout_ms}};
+                           {credential_broker::kRequestTimeoutMs, config.cred_request_timeout_ms}};
   if (!config.region.empty()) {
     origin[credential_broker::kRegion] = config.region;
   }

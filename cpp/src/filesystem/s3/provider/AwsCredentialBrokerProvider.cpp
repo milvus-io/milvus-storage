@@ -36,8 +36,6 @@ using ::milvus_storage::fs::internal::ToAwsString;
 
 namespace milvus_storage {
 
-static constexpr int kMaxInitialRetries = 3;
-
 AwsCredentialBrokerProvider::AwsCredentialBrokerProvider(AwsCredentialBrokerConfig config, Clock clock)
     : config_(std::move(config)), clock_(clock ? std::move(clock) : Clock([] { return Aws::Utils::DateTime::Now(); })) {
   // The broker uses its own workload identity; do not probe local AWS metadata.
@@ -73,10 +71,11 @@ arrow::Result<Aws::Auth::AWSCredentials> AwsCredentialBrokerProvider::GetCredent
   auto retry_delay = std::chrono::milliseconds(100);
   // Match Azure SAS: only initial fetches retry; cached refreshes stay single
   // attempts, even after expiration. Each HTTP attempt gets its own timeout.
-  for (int retries = 0; !had_cached_credentials && !fetched.ok() && retries < kMaxInitialRetries; ++retries) {
+  for (int32_t retries = 0; !had_cached_credentials && !fetched.ok() && retries < config_.initial_retry_count;
+       ++retries) {
     LOG_STORAGE_WARNING_ << "AWS credential broker initial fetch failed: " << fetched.status().ToString()
-                         << ", endpoint=" << config_.endpoint << ", retry=" << retries + 1 << "/" << kMaxInitialRetries
-                         << ", retry_delay_ms=" << retry_delay.count();
+                         << ", endpoint=" << config_.endpoint << ", retry=" << retries + 1 << "/"
+                         << config_.initial_retry_count << ", retry_delay_ms=" << retry_delay.count();
     std::this_thread::sleep_for(retry_delay);
     fetched = FetchCredentials();
     retry_delay = std::min(retry_delay * 2, std::chrono::milliseconds(1000));

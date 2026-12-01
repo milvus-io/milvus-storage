@@ -46,6 +46,8 @@ namespace {
 // verify normal/urgent cooldown blocking and natural retry after cooldown.
 class ReloadableHuaweiProvider : public HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider {
   public:
+  using HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider::HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider;
+
   void RetryNow() {
     Aws::Utils::Threading::WriterLockGuard guard(m_reloadLock);
     Reload();
@@ -78,35 +80,46 @@ class NativeSTSCredentialsTest : public ::testing::TestWithParam<std::string> {
       Env("ALIBABA_CLOUD_ROLE_ARN", "acs:ram::111:role/machine");
       Env("ALIBABA_CLOUD_OIDC_TOKEN_FILE", token_path_.string());
       Env("ALIBABA_CLOUD_OIDC_PROVIDER_ARN", "synthetic-provider");
-      if (Chain())
-        provider_ = std::make_unique<AliyunOIDCAssumeRoleChainProvider>("acs:ram::222:role/target", "test");
-      else
-        provider_ = std::make_unique<AliyunRAMCredentialsProvider>("acs:ram::222:role/target", "test");
     } else if (Tencent()) {
       Env("TKE_REGION", "ap-guangzhou");
       Env("TKE_ROLE_ARN", "qcs::cam::uin/111:roleName/machine");
       Env("TKE_WEB_IDENTITY_TOKEN_FILE", token_path_.string());
       Env("TKE_PROVIDER_ID", "synthetic-provider");
-      if (Chain())
-        provider_ =
-            std::make_unique<TencentCloudOIDCAssumeRoleChainProvider>("qcs::cam::uin/222:roleName/target", "test");
-      else
-        provider_ = std::make_unique<TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider>();
     } else if (Huawei()) {
       Env("HUAWEICLOUD_SDK_REGION", "cn-north-4");
       Env("HUAWEICLOUD_SDK_PROJECT_ID", "synthetic-project");
       Env("HUAWEICLOUD_SDK_ID_TOKEN_FILE", token_path_.string());
       Env("HUAWEICLOUD_SDK_IDP_ID", "synthetic-provider");
-      provider_ = std::make_unique<ReloadableHuaweiProvider>();
     } else {
       Env("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::111:role/machine");
       Env("VOLCENGINE_OIDC_TOKEN_FILE", token_path_.string());
       Env("VOLCENGINE_OIDC_STS_ENDPOINT", "sts.volcengineapi.com");
-      if (Chain())
-        provider_ = std::make_unique<VolcengineOIDCAssumeRoleChainProvider>("trn:iam::222:role/target", "test", 900);
-      else
-        provider_ = std::make_unique<VolcengineSTSAssumeRoleWebIdentityCredentialsProvider>(900);
     }
+    provider_ = MakeProvider({});
+  }
+
+  std::unique_ptr<Aws::Auth::AWSCredentialsProvider> MakeProvider(const STSRequestOptions& sts_options) {
+    if (Aliyun()) {
+      if (Chain()) {
+        return std::make_unique<AliyunOIDCAssumeRoleChainProvider>("acs:ram::222:role/target", "test", "", sts_options);
+      }
+      return std::make_unique<AliyunRAMCredentialsProvider>("acs:ram::222:role/target", "test", "", sts_options);
+    }
+    if (Tencent()) {
+      if (Chain()) {
+        return std::make_unique<TencentCloudOIDCAssumeRoleChainProvider>("qcs::cam::uin/222:roleName/target", "test",
+                                                                         "", sts_options);
+      }
+      return std::make_unique<TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider>(sts_options);
+    }
+    if (Huawei()) {
+      return std::make_unique<ReloadableHuaweiProvider>(sts_options);
+    }
+    if (Chain()) {
+      return std::make_unique<VolcengineOIDCAssumeRoleChainProvider>("trn:iam::222:role/target", "test", 900,
+                                                                     sts_options);
+    }
+    return std::make_unique<VolcengineSTSAssumeRoleWebIdentityCredentialsProvider>(900, sts_options);
   }
 
   void TearDown() override {
@@ -496,6 +509,24 @@ TEST_P(NativeSTSCredentialsTest, HttpClientsBoundEachAttempt) {
   for (const auto& timeouts : *client_timeouts_) {
     EXPECT_GT(timeouts.total_ms, 0);
     if (timeouts.connect_ms == kSTSConnectTimeoutMs && timeouts.total_ms == kSTSAttemptTimeoutMs) {
+      ++sts_clients;
+    }
+  }
+  EXPECT_GE(sts_clients, Chain() ? 2u : 1u);
+}
+
+TEST_P(NativeSTSCredentialsTest, STSClientsHonorConfiguredAttemptOptions) {
+  const STSRequestOptions options{.timeout_ms = 1250, .retry_count = 0};
+  client_timeouts_->clear();
+  provider_ = MakeProvider(options);
+  LoadOld(3600);
+
+  size_t sts_clients = 0;
+  for (const auto& timeouts : *client_timeouts_) {
+    // Include the IMDS client created during a RAM provider reload.
+    EXPECT_EQ(timeouts.total_ms, options.timeout_ms);
+    if (timeouts.connect_ms == kSTSConnectTimeoutMs) {
+      EXPECT_EQ(timeouts.max_attempts, options.retry_count + 1);
       ++sts_clients;
     }
   }

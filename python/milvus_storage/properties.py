@@ -23,6 +23,8 @@ _PROPERTY_KEY_MAPPING = {
     "FS_USE_IAM": "loon_properties_fs_use_iam",
     "FS_USE_VIRTUAL_HOST": "loon_properties_fs_use_virtual_host",
     "FS_REQUEST_TIMEOUT_MS": "loon_properties_fs_request_timeout_ms",
+    "FS_CRED_REQUEST_TIMEOUT_MS": "loon_properties_fs_cred_request_timeout_ms",
+    "FS_CRED_REQUEST_RETRY_COUNT": "loon_properties_fs_cred_request_retry_count",
     "FS_GCP_NATIVE_WITHOUT_AUTH": "loon_properties_fs_gcp_native_without_auth",
     "FS_GCP_CREDENTIAL_JSON": "loon_properties_fs_gcp_credential_json",
     "FS_USE_CUSTOM_PART_UPLOAD": "loon_properties_fs_use_custom_part_upload",

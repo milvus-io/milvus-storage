@@ -24,32 +24,23 @@
 #include <aws/core/utils/memory/stl/AWSStringStream.h>
 #include <aws/core/utils/stream/ResponseStream.h>
 
+#include "milvus-storage/common/constants.h"
+
 namespace milvus_storage {
 
-// Credential providers call STS while they hold their reload lock, so every
-// request signed by the provider waits for the call, including its retries.
-//
-// Each attempt has to connect within kSTSConnectTimeoutMs, the SDK default, and
-// finish within kSTSAttemptTimeoutMs, TLS and the response included. DNS counts
-// against both limits, but curl cannot interrupt a lookup in progress, so an
-// attempt lasts at least as long as its lookup. The SDK defaults have no limit
-// on the whole attempt, and their no-progress limit also counts the uploaded
-// body, so a stalled attempt ran for about 9 s, and one whose response body
-// trickled ran for as long as the trickle lasted. The cost of the shorter
-// limit: an STS that takes 5 to 9 s to answer used to succeed and now fails
-// the attempt.
-//
-// The second-hop and AWS role_arn STS clients retry a call that fails with an
-// error the SDK treats as retryable up to kSTSMaxRetries times, as the first
-// hops already did. With the SDK's default retry strategy (10 retries), the
-// backoff alone took about 25.6 s when STS kept failing.
 inline constexpr long kSTSConnectTimeoutMs = 1000;
 inline constexpr long kSTSAttemptTimeoutMs = 5000;
-inline constexpr long kSTSMaxRetries = 3;
 
-inline void ApplySTSTimeouts(Aws::Client::ClientConfiguration& config) {
+struct STSRequestOptions {
+  long timeout_ms = kSTSAttemptTimeoutMs;
+  int32_t retry_count = DEFAULT_CREDENTIAL_REQUEST_RETRY_COUNT;
+};
+
+// STS runs under the provider's reload lock. Bound each exchange, including
+// the response body, with the configured timeout. Blocking DNS can overrun it.
+inline void ApplySTSTimeouts(Aws::Client::ClientConfiguration& config, const STSRequestOptions& options) {
   config.connectTimeoutMs = kSTSConnectTimeoutMs;
-  config.httpRequestTimeoutMs = kSTSAttemptTimeoutMs;
+  config.httpRequestTimeoutMs = options.timeout_ms;
 }
 
 // SetResendableBody sets body as the content of request and makes every attempt

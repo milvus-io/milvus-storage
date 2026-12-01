@@ -30,6 +30,7 @@
 #include <fmt/format.h>
 
 #include "milvus-storage/common/config.h"
+#include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/common/lrucache.h"
 #include "milvus-storage/filesystem/observable.h"
@@ -201,6 +202,22 @@ struct ArrowFileSystemConfig {
   bool use_iam = false;
   bool use_virtual_host = false;
   int64_t request_timeout_ms = 3000;
+  // Native Broker clients use the timeout per request and the retry count on initial fetches.
+  // Both fields apply to explicit AWS STS AssumeRole (fs.role_arn). Talon uses the timeout and its own retries.
+  // The SDK controls timeouts and retries on these paths.
+  // AWS
+  // - Web Identity (IRSA), the AWS CRT provider calls STS.
+  // - EC2 instance profile, the AWS SDK queries IMDS.
+  // - AssumeRole source credentials, the AWS SDK's default chain obtains signing credentials.
+  // GCP
+  // - Application Default Credentials (including VM identity), the Google Cloud SDK fetches tokens.
+  // - Service account impersonation, the Google Cloud SDK calls IAM Credentials.
+  // Azure
+  // - Workload Identity, Azure Identity exchanges the federated token.
+  // - Managed Identity, Azure Identity calls the managed identity endpoint.
+  // - Service principal (client secret), Azure Identity uses EnvironmentCredential.
+  int64_t cred_request_timeout_ms = DEFAULT_CREDENTIAL_REQUEST_TIMEOUT_MS;
+  int32_t cred_request_retry_count = DEFAULT_CREDENTIAL_REQUEST_RETRY_COUNT;
   bool gcp_native_without_auth = false;  // Deprecated
   std::string gcp_credential_json = "";  // Deprecated
   bool use_custom_part_upload = true;    // Deprecated

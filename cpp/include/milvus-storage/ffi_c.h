@@ -99,6 +99,8 @@ FFI_EXPORT extern const char* loon_properties_fs_ssl_ca_cert;
 FFI_EXPORT extern const char* loon_properties_fs_use_iam;
 FFI_EXPORT extern const char* loon_properties_fs_use_virtual_host;
 FFI_EXPORT extern const char* loon_properties_fs_request_timeout_ms;
+FFI_EXPORT extern const char* loon_properties_fs_cred_request_timeout_ms;
+FFI_EXPORT extern const char* loon_properties_fs_cred_request_retry_count;
 FFI_EXPORT extern const char* loon_properties_fs_gcp_native_without_auth;
 FFI_EXPORT extern const char* loon_properties_fs_gcp_credential_json;
 FFI_EXPORT extern const char* loon_properties_fs_use_custom_part_upload;

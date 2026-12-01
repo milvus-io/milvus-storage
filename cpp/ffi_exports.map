@@ -54,6 +54,8 @@
     loon_properties_fs_use_iam;
     loon_properties_fs_use_virtual_host;
     loon_properties_fs_request_timeout_ms;
+    loon_properties_fs_cred_request_timeout_ms;
+    loon_properties_fs_cred_request_retry_count;
     loon_properties_fs_gcp_native_without_auth;
     loon_properties_fs_gcp_credential_json;
     loon_properties_fs_use_custom_part_upload;

@@ -163,6 +163,8 @@ _ffi.cdef(
     extern const char* loon_properties_fs_use_iam;
     extern const char* loon_properties_fs_use_virtual_host;
     extern const char* loon_properties_fs_request_timeout_ms;
+    extern const char* loon_properties_fs_cred_request_timeout_ms;
+    extern const char* loon_properties_fs_cred_request_retry_count;
     extern const char* loon_properties_fs_gcp_native_without_auth;
     extern const char* loon_properties_fs_gcp_credential_json;
     extern const char* loon_properties_fs_use_custom_part_upload;

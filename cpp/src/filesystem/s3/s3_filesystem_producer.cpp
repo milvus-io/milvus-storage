@@ -219,9 +219,10 @@ arrow::Status S3FileSystemProducer::ConfigureCredentials(S3Options& options) {
         .role_arn = config_.use_iam ? "" : config_.role_arn,
         .external_id = config_.use_iam ? "" : config_.external_id,
         .duration_seconds = config_.load_frequency,
-        .request_timeout_ms = config_.request_timeout_ms,
+        .request_timeout_ms = config_.cred_request_timeout_ms,
         .use_iam = config_.use_iam,
         .csp = csp,
+        .initial_retry_count = config_.cred_request_retry_count,
     });
     options.credentials_kind = S3CredentialsKind::Role;
   } else if (!config_.role_arn.empty()) {
@@ -257,9 +258,10 @@ arrow::Status S3FileSystemProducer::ConfigureAssumeRoleCredentials(S3Options& op
     if (!config_.region.empty()) {
       sts_config.region = config_.region.c_str();
     }
-    ApplySTSTimeouts(sts_config);
+    const auto sts_options = GetSTSRequestOptions();
+    ApplySTSTimeouts(sts_config, sts_options);
     sts_config.retryStrategy =
-        Aws::MakeShared<Aws::Client::DefaultRetryStrategy>("S3FileSystemProducer", kSTSMaxRetries);
+        Aws::MakeShared<Aws::Client::DefaultRetryStrategy>("S3FileSystemProducer", sts_options.retry_count);
     auto sts_client = Aws::MakeShared<Aws::STS::STSClient>("S3FileSystemProducer", sts_config);
     options.ConfigureAssumeRoleCredentials(config_.role_arn, config_.session_name, config_.external_id,
                                            config_.load_frequency, sts_client);
@@ -276,7 +278,8 @@ arrow::Status S3FileSystemProducer::ConfigureAssumeRoleCredentials(S3Options& op
           "TKE_WEB_IDENTITY_TOKEN_FILE and TKE_PROVIDER_ID in process environment");
     }
     options.credentials_provider = Aws::MakeShared<TencentCloudOIDCAssumeRoleChainProvider>(
-        "TencentCloudOIDCAssumeRoleChainProvider", config_.role_arn, config_.session_name, config_.external_id);
+        "TencentCloudOIDCAssumeRoleChainProvider", config_.role_arn, config_.session_name, config_.external_id,
+        GetSTSRequestOptions());
     options.credentials_kind = S3CredentialsKind::WebIdentity;
   } else {
     return arrow::Status::Invalid("role_arn not supported for cloud provider: ", config_.cloud_provider);
@@ -300,7 +303,8 @@ arrow::Status S3FileSystemProducer::ConfigureAliyunAssumeRoleCredentials(S3Optio
       LOG_STORAGE_WARNING_ << "Aliyun RAM AssumeRole refresh grace is fixed; load_frequency ignored";
     }
     options.credentials_provider = Aws::MakeShared<AliyunRAMCredentialsProvider>(
-        "AliyunRAMCredentialsProvider", config_.role_arn, config_.session_name, config_.external_id);
+        "AliyunRAMCredentialsProvider", config_.role_arn, config_.session_name, config_.external_id,
+        GetSTSRequestOptions());
     options.credentials_kind = S3CredentialsKind::Role;
   } else {
     // OIDC chain path: the machine identity (token file, provider ARN,
@@ -328,7 +332,8 @@ arrow::Status S3FileSystemProducer::ConfigureAliyunAssumeRoleCredentials(S3Optio
     // external_id is forwarded to step 2 only — Aliyun's
     // AssumeRoleWithOIDC has no ExternalId concept.
     options.credentials_provider = Aws::MakeShared<AliyunOIDCAssumeRoleChainProvider>(
-        "AliyunOIDCAssumeRoleChainProvider", config_.role_arn, config_.session_name, config_.external_id);
+        "AliyunOIDCAssumeRoleChainProvider", config_.role_arn, config_.session_name, config_.external_id,
+        GetSTSRequestOptions());
     options.credentials_kind = S3CredentialsKind::WebIdentity;
   }
   return arrow::Status::OK();
@@ -364,9 +369,14 @@ arrow::Status S3FileSystemProducer::ConfigureVolcengineAssumeRoleCredentials(S3O
   // inner STS client clamps the value into Volcengine's [900, 43200]
   // window; the refresh grace itself is a separate 3-minute watermark.
   options.credentials_provider = Aws::MakeShared<VolcengineOIDCAssumeRoleChainProvider>(
-      "VolcengineOIDCAssumeRoleChainProvider", config_.role_arn, config_.session_name, config_.load_frequency);
+      "VolcengineOIDCAssumeRoleChainProvider", config_.role_arn, config_.session_name, config_.load_frequency,
+      GetSTSRequestOptions());
   options.credentials_kind = S3CredentialsKind::WebIdentity;
   return arrow::Status::OK();
+}
+
+STSRequestOptions S3FileSystemProducer::GetSTSRequestOptions() const {
+  return {static_cast<long>(config_.cred_request_timeout_ms), config_.cred_request_retry_count};
 }
 
 std::shared_ptr<Aws::Auth::AWSCredentialsProvider> S3FileSystemProducer::CreateCredentialsProvider() {
@@ -396,12 +406,12 @@ std::shared_ptr<Aws::Auth::AWSCredentialsProvider> S3FileSystemProducer::CreateC
 
 std::shared_ptr<Aws::Auth::AWSCredentialsProvider> S3FileSystemProducer::CreateHuaweiCredentialsProvider() {
   return Aws::MakeShared<HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider>(
-      "HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider");
+      "HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider", GetSTSRequestOptions());
 }
 
 std::shared_ptr<Aws::Auth::AWSCredentialsProvider> S3FileSystemProducer::CreateVolcengineCredentialsProvider() {
   return Aws::MakeShared<VolcengineSTSAssumeRoleWebIdentityCredentialsProvider>(
-      "VolcengineSTSAssumeRoleWebIdentityCredentialsProvider", config_.load_frequency);
+      "VolcengineSTSAssumeRoleWebIdentityCredentialsProvider", config_.load_frequency, GetSTSRequestOptions());
 }
 
 std::shared_ptr<Aws::Auth::AWSCredentialsProvider> S3FileSystemProducer::CreateAwsCredentialsProvider() {
@@ -410,12 +420,12 @@ std::shared_ptr<Aws::Auth::AWSCredentialsProvider> S3FileSystemProducer::CreateA
 
 std::shared_ptr<Aws::Auth::AWSCredentialsProvider> S3FileSystemProducer::CreateAliyunCredentialsProvider() {
   return Aws::MakeShared<AliyunSTSAssumeRoleWebIdentityCredentialsProvider>(
-      "AliyunSTSAssumeRoleWebIdentityCredentialsProvider");
+      "AliyunSTSAssumeRoleWebIdentityCredentialsProvider", GetSTSRequestOptions());
 }
 
 std::shared_ptr<Aws::Auth::AWSCredentialsProvider> S3FileSystemProducer::CreateTencentCredentialsProvider() {
   return Aws::MakeShared<TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider>(
-      "TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider");
+      "TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider", GetSTSRequestOptions());
 }
 
 arrow::Result<ArrowFileSystemPtr> S3FileSystemProducer::Make() {

@@ -2041,7 +2041,7 @@ TEST(AwsBrokerLiveTest, ReadsExistingObjectWithBrokerCredentials) {
   // even though the successful filesystem has already cached valid credentials.
   AwsCredentialBrokerProvider denied({config.credential_endpoint, config.region, config.role_arn,
                                       config.external_id + "-invalid", config.load_frequency,
-                                      config.request_timeout_ms});
+                                      config.cred_request_timeout_ms});
   const auto credentials = denied.GetCredentials();
   ASSERT_FALSE(credentials.ok());
   EXPECT_NE(credentials.status().message().find("AWS credential broker"), std::string::npos);
@@ -2243,26 +2243,41 @@ TEST_F(S3ProviderTest, AwsBrokerRejectsInvalidResponses) {
 }
 
 TEST_F(S3ProviderTest, AwsBrokerRetriesAfterInitialFailure) {
-  auto provider = std::make_shared<AwsCredentialBrokerProvider>(
-      AwsCredentialBrokerConfig{"http://broker/v1/credentials/assume-role", "us-west-2", "role", "", 900, 1000});
-  for (int attempt = 0; attempt < 4; ++attempt) {
+  ArrowFileSystemConfig config;
+  config.region = "us-west-2";
+  config.role_arn = "role";
+  config.credential_endpoint = "http://broker/v1/credentials/assume-role";
+  config.request_timeout_ms = 9100;
+  config.cred_request_timeout_ms = 1000;
+  for (const int32_t retry_count : {0, 1, 3}) {
+    SCOPED_TRACE(retry_count);
+    config.cred_request_retry_count = retry_count;
+    ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config).CreateS3Options());
+    EXPECT_DOUBLE_EQ(options.request_timeout, 9.1);
+    auto provider = std::dynamic_pointer_cast<AwsCredentialBrokerProvider>(options.credentials_provider);
+    ASSERT_NE(provider, nullptr);
+    const auto previous_requests = mock_client_->GetRecordedRequests().size();
+    for (int32_t attempt = 0; attempt <= retry_count; ++attempt) {
+      mock_client_->EnqueueResponse(
+          config.credential_endpoint, Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE,
+          nlohmann::json({{"msg", "broker unavailable"}, {"detail", "attempt " + std::to_string(attempt)}}).dump());
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = provider->GetCredentials();
+    ASSERT_FALSE(result.ok());
+    if (retry_count == 3) {
+      EXPECT_GE(std::chrono::steady_clock::now() - started, std::chrono::milliseconds(700));
+    }
+    EXPECT_NE(result.status().ToString().find("503"), std::string::npos);
+    EXPECT_NE(result.status().ToString().find("attempt " + std::to_string(retry_count)), std::string::npos);
+    ASSERT_EQ(mock_client_->GetRecordedRequests().size() - previous_requests, static_cast<size_t>(retry_count + 1));
     mock_client_->EnqueueResponse(
-        "http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE,
-        nlohmann::json({{"msg", "broker unavailable"}, {"detail", "attempt " + std::to_string(attempt)}}).dump());
+        config.credential_endpoint, Aws::Http::HttpResponseCode::OK,
+        AwsBrokerResponse("recovered-key", Aws::Utils::DateTime::Now() + std::chrono::seconds(900)));
+    EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "recovered-key");
+    EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "recovered-key");
+    EXPECT_EQ(mock_client_->GetRecordedRequests().size() - previous_requests, static_cast<size_t>(retry_count + 2));
   }
-  const auto started = std::chrono::steady_clock::now();
-  const auto result = provider->GetCredentials();
-  ASSERT_FALSE(result.ok());
-  EXPECT_GE(std::chrono::steady_clock::now() - started, std::chrono::milliseconds(700));
-  EXPECT_NE(result.status().ToString().find("503"), std::string::npos);
-  EXPECT_NE(result.status().ToString().find("attempt 3"), std::string::npos);
-  ASSERT_EQ(mock_client_->GetRecordedRequests().size(), 4);
-  mock_client_->EnqueueResponse(
-      "http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK,
-      AwsBrokerResponse("recovered-key", Aws::Utils::DateTime::Now() + std::chrono::seconds(900)));
-  EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "recovered-key");
-  EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "recovered-key");
-  EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 5);
 }
 
 TEST_F(S3ProviderTest, AwsBrokerDispatcherSelectsBrokerInsteadOfDirectSts) {
@@ -2330,6 +2345,14 @@ TEST_F(S3ProviderTest, AwsBrokerOptionsCompareIdentityWithoutFetchingCredentials
   ASSERT_AND_ASSIGN(auto first, S3FileSystemProducer(config).CreateS3Options());
   ASSERT_AND_ASSIGN(auto same, S3FileSystemProducer(config).CreateS3Options());
   EXPECT_TRUE(first.Equals(same));
+  auto tuned_config = config;
+  tuned_config.cred_request_timeout_ms = 1200;
+  ASSERT_AND_ASSIGN(auto tuned_timeout, S3FileSystemProducer(tuned_config).CreateS3Options());
+  EXPECT_FALSE(first.Equals(tuned_timeout));
+  tuned_config.cred_request_timeout_ms = DEFAULT_CREDENTIAL_REQUEST_TIMEOUT_MS;
+  tuned_config.cred_request_retry_count = 1;
+  ASSERT_AND_ASSIGN(auto tuned_retry_count, S3FileSystemProducer(tuned_config).CreateS3Options());
+  EXPECT_FALSE(first.Equals(tuned_retry_count));
   config.credential_endpoint = "http://other-broker/v1/credentials/assume-role";
   ASSERT_AND_ASSIGN(auto other, S3FileSystemProducer(config).CreateS3Options());
   EXPECT_FALSE(first.Equals(other));
