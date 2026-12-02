@@ -8,15 +8,16 @@ use std::fmt::{Display, Formatter};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use arrow::array::ArrayData;
+use arrow::compute::nullif;
+use arrow::ffi::FFI_ArrowArray;
 use arrow_array::cast::AsArray;
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{
-    Array, ArrayRef as ArrowArrayRef, FixedSizeBinaryArray, FixedSizeListArray, RecordBatch,
-    RecordBatchReader, StructArray, UInt8Array, make_array,
+    Array, ArrayRef as ArrowArrayRef, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray,
+    RecordBatch, RecordBatchReader, StructArray, UInt8Array, UInt64Array, make_array,
 };
-use arrow::array::ArrayData;
-use arrow::ffi::FFI_ArrowArray;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 
 use vortex::array::arrow::{ArrowSessionExt, FromArrowArray};
@@ -72,6 +73,7 @@ fn footer_start_from_segments(segments: &[SegmentSpec]) -> Result<u64, VortexErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::Float64Array;
     use vortex::buffer::Alignment;
 
     #[test]
@@ -83,6 +85,48 @@ mod tests {
         }];
 
         assert!(footer_start_from_segments(&segments).is_err());
+    }
+
+    #[test]
+    fn zone_map_float_bounds_require_known_zero_nan_count() -> Result<()> {
+        let bounds: ArrowArrayRef = Arc::new(Float64Array::from(vec![5.0, 5.0, 5.0]));
+        let null_counts: ArrowArrayRef = Arc::new(UInt64Array::from(vec![0, 1, 0]));
+        let nan_counts: ArrowArrayRef = Arc::new(UInt64Array::from(vec![Some(0), Some(1), None]));
+        for (counts, expected_nulls) in [
+            (Some(nan_counts), [false, true, true]),
+            (None, [true, true, true]),
+        ] {
+            let mut fields = vec![
+                (Stat::Min.name(), bounds.clone()),
+                (Stat::Max.name(), bounds.clone()),
+                (Stat::NullCount.name(), null_counts.clone()),
+            ];
+            if let Some(counts) = counts {
+                fields.push((Stat::NaNCount.name(), counts));
+            }
+            let (fields, arrays): (Vec<_>, _) = fields
+                .into_iter()
+                .map(|(name, array)| (Field::new(name, array.data_type().clone(), true), array))
+                .unzip();
+            let column_stats: ArrowArrayRef =
+                Arc::new(StructArray::try_new(fields.into(), arrays, None)?);
+            let zones = StructArray::try_from(vec![("value", column_stats)])?;
+            let batch = zone_map_statistics_batch(&zones)?;
+            let zone = batch.column(0).as_struct();
+            for stat in [Stat::Min, Stat::Max] {
+                let bound = zone.column_by_name(stat.name()).unwrap();
+                for (index, is_null) in expected_nulls.into_iter().enumerate() {
+                    assert_eq!(bound.is_null(index), is_null);
+                }
+            }
+            assert_eq!(
+                zone.column_by_name(Stat::NullCount.name())
+                    .unwrap()
+                    .to_data(),
+                null_counts.to_data(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1121,7 +1165,18 @@ impl VortexWriter {
                 )));
             }
 
-            let tail_size = file_size - footer_start;
+            // The Milvus V2 writer places the ZoneMap segments before the footer.
+            // Include them in the tail read hint so the initial read caches them.
+            let mut tail_start = footer_start;
+            let root = footer.layout();
+            if root.encoding_id().as_ref() == LAYOUT_ID {
+                let mut zones = Vec::new();
+                collect_layout_segment_ids(&root.child(1)?, &mut zones)?;
+                for segment_id in zones {
+                    tail_start = tail_start.min(footer.segment_map()[segment_id].offset);
+                }
+            }
+            let tail_size = file_size - tail_start;
             let eof_size = vortex::file::EOF_SIZE as u64;
             if tail_size < eof_size {
                 return Err(Box::new(vortex::error::vortex_err!(
@@ -1186,6 +1241,48 @@ fn default_ffi_coalescing_window() -> crate::vortex_ffi::CoalescingWindow {
 
 pub(crate) fn vortex_eof_size() -> u64 {
     vortex::file::EOF_SIZE as u64
+}
+
+fn zone_map_statistics_batch(zones: &StructArray) -> Result<RecordBatch> {
+    let mut columns = zones.columns().to_vec();
+    for column in &mut columns {
+        let zone = column.as_struct();
+        let bounds = [Stat::Min, Stat::Max].map(|stat| zone.fields().find(stat.name()));
+        if !bounds
+            .iter()
+            .flatten()
+            .any(|(_, field)| field.data_type().is_floating())
+        {
+            continue;
+        }
+
+        // Vortex excludes NaNs from its bounds. Its comparisons use a total order.
+        let nan_counts = zone
+            .column_by_name(Stat::NaNCount.name())
+            .and_then(|counts| counts.as_any().downcast_ref::<UInt64Array>());
+        let mask: BooleanArray = (0..zone.len())
+            .map(|row| {
+                nan_counts.is_none_or(|counts| counts.is_null(row) || counts.value(row) != 0)
+            })
+            .collect();
+        if mask.true_count() == 0 {
+            continue;
+        }
+        let mut stats = zone.columns().to_vec();
+        for (index, _) in bounds.into_iter().flatten() {
+            stats[index] = nullif(stats[index].as_ref(), &mask)?;
+        }
+        *column = Arc::new(StructArray::try_new(
+            zone.fields().clone(),
+            stats,
+            zone.nulls().cloned(),
+        )?);
+    }
+    Ok(RecordBatch::from(StructArray::try_new(
+        zones.fields().clone(),
+        columns,
+        zones.nulls().cloned(),
+    )?))
 }
 
 impl VortexFile {
@@ -1346,6 +1443,64 @@ impl VortexFile {
         Ok(root.child(1)?.row_count())
     }
 
+    pub(crate) unsafe fn read_row_group_zone_maps_async(
+        &self,
+        out_stream: *mut u8,
+        callback: usize,
+        context: usize,
+    ) -> Result<()> {
+        use futures::FutureExt;
+
+        let callback: VortexAsyncCallback = unsafe { std::mem::transmute(callback) };
+        let inner = self.inner.clone();
+        let out_stream = out_stream as usize;
+
+        crate::TOKIO_RT.spawn(async move {
+            let read = async move {
+                let session = inner.session();
+                let zones = crate::vortex_layout_strategy_v2::read_row_group_zone_maps(
+                    inner.footer().layout(),
+                    inner.segment_source(),
+                    session,
+                )
+                .await?;
+                let batch = if let Some(zones) = zones {
+                    let mut ctx = session.create_execution_ctx();
+                    let target = session.arrow().to_arrow_field("", zones.dtype())?;
+                    let array = session
+                        .arrow()
+                        .execute_arrow(zones, Some(&target), &mut ctx)?;
+                    zone_map_statistics_batch(array.as_struct())?
+                } else {
+                    RecordBatch::new_empty(Arc::new(Schema::empty()))
+                };
+                let reader = VecBatchReader {
+                    schema: batch.schema(),
+                    batches: vec![batch].into_iter(),
+                };
+                Ok::<_, anyhow::Error>(FFI_ArrowArrayStream::new(Box::new(reader)))
+            };
+            match std::panic::AssertUnwindSafe(read).catch_unwind().await {
+                Ok(Ok(stream)) => {
+                    let out_stream = out_stream as *mut FFI_ArrowArrayStream;
+                    unsafe { std::ptr::write(out_stream, stream) };
+                    unsafe { callback(context as *mut c_void, out_stream, std::ptr::null()) };
+                }
+                Ok(Err(error)) => callback_error(
+                    callback,
+                    context as *mut c_void,
+                    format!("Failed to read Vortex ZoneMap: {error:#}"),
+                ),
+                Err(_) => callback_error(
+                    callback,
+                    context as *mut c_void,
+                    "vortex async ZoneMap read panicked",
+                ),
+            }
+        });
+        Ok(())
+    }
+
     pub(crate) fn row_group_zone_map_data_before_zones(&self) -> Result<bool> {
         let root = self.inner.footer().layout();
         if root.encoding_id().as_ref() != LAYOUT_ID {
@@ -1385,7 +1540,7 @@ impl VortexFile {
         sorted_u64_segment_ids(segment_ids)
     }
 
-    /// Returns [offset, length] for the full footer/tail region.
+    /// Returns [offset, length] for the physical footer and EOF marker.
     pub(crate) fn footer_byte_range(&self, file_size: u64) -> Result<Vec<u64>> {
         let footer = self.inner.footer();
         let footer_start = footer_start_from_segments(footer.segment_map())?;
@@ -1634,7 +1789,7 @@ async fn open_file_impl(
         open_options = open_options.with_file_size(file_size);
     }
     if footer_size > 0 {
-        // Use cached footer size as initial read size to read entire footer in one IO.
+        // The tail read hint can cover both the footer and the ZoneMap segments.
         // Add EOF_SIZE for the EOF marker (version + postscript length + magic) that follows the footer.
         open_options =
             open_options.with_initial_read_size(footer_size as usize + vortex::file::EOF_SIZE);

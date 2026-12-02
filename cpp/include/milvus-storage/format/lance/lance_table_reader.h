@@ -87,8 +87,8 @@ class LanceTableReader final : public FormatReader, public std::enable_shared_fr
 
   [[nodiscard]] folly::SemiFuture<arrow::Status> open_async() override;
 
-  // get the row group infos
-  [[nodiscard]] arrow::Result<std::vector<RowGroupInfo>> get_row_group_infos() override;
+  // get the metadata for the chunks
+  [[nodiscard]] arrow::Result<std::vector<ChunkMetadata>> get_chunk_metadatas() override;
 
   [[nodiscard]] arrow::Result<std::vector<uint64_t>> get_rg_column_memsz(int64_t row_group_index) const override;
 
@@ -169,7 +169,7 @@ class LanceTableReader final : public FormatReader, public std::enable_shared_fr
   uint64_t logical_chunk_rows_;
   uint64_t num_deletions_ = 0;  // physical_rows - logical_rows
   std::shared_ptr<const std::vector<uint64_t>> column_memory_weights_;
-  std::vector<RowGroupInfo> row_group_infos_;
+  std::vector<ChunkMetadata> row_group_infos_;
   std::unique_ptr<BlockingFragmentReader> fragment_reader_;
 };
 

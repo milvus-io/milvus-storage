@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 #include "format/deltalake/deltalake_common.h"
+#include "milvus-storage/format/format_statistics.h"
 #include "milvus-storage/common/lrucache.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
 
@@ -168,8 +169,9 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
     source->physical_file.path = resolved.path;
   ARROW_ASSIGN_OR_RAISE(source->parquet, parquet::ParquetFormatReader::MetaTrait::load_metadata(
                                              source->physical_file, properties, key_retriever));
+  const auto& physical_groups = source->parquet->row_group_infos;
   uint64_t physical_rows = 0;
-  for (const auto& group : source->parquet->row_group_infos) {
+  for (const auto& group : physical_groups) {
     if (group.start_offset != physical_rows || group.end_offset < group.start_offset)
       return arrow::Status::Invalid("Invalid Delta physical row group offsets");
     physical_rows = group.end_offset;
@@ -183,6 +185,15 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
   metadata->cache_key = descriptor.FileCacheKey(file);
   metadata->path = file.path;
   metadata->file_schema = table->schema;
+  // Resolve statistics against the full logical file schema once for all readers of this metadata.
+  std::unordered_map<std::string, std::string> statistics_columns;
+  if (std::any_of(physical_groups.begin(), physical_groups.end(),
+                  [](const auto& group) { return group.column_statistics != nullptr; })) {
+    ARROW_ASSIGN_OR_RAISE(auto plan, source->kernel->Plan(*table->snapshot, table->schema->field_names()));
+    for (const auto& column : plan->StatisticsColumns()) {
+      statistics_columns.emplace(std::string(column.physical_name), std::string(column.logical_name));
+    }
+  }
   // A changed schema can introduce data-dependent allocation (nested casts,
   // constants, missing arrays). Preserve the existing unavailable-estimate API.
   // Partition fields may also be materialized in Parquet. Kernel still
@@ -191,7 +202,7 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
       !table->snapshot->HasPartitionColumns() && source->parquet->file_schema->Equals(*table->schema, false);
   uint64_t offset = 0;
   const auto deleted = source->kernel->Deletions();
-  for (const auto& physical : source->parquet->row_group_infos) {
+  for (const auto& physical : physical_groups) {
     const auto first = std::lower_bound(deleted.begin(), deleted.end(), physical.start_offset);
     const auto last = std::lower_bound(first, deleted.end(), physical.end_offset);
     const uint64_t rows = physical.end_offset - physical.start_offset;
@@ -200,7 +211,8 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
     const auto size = available && rows
                           ? static_cast<uint64_t>(static_cast<unsigned __int128>(physical.memory_size) * live / rows)
                           : 0;
-    metadata->row_group_infos.push_back(RowGroupInfo{offset, offset + live, size, available});
+    auto& group = metadata->row_group_infos.emplace_back(ChunkMetadata{offset, offset + live, size, available});
+    group.column_statistics = ApplyLogicalChunkStatistics(physical, live, &statistics_columns);
     offset += live;
   }
   if (offset != source->kernel->LiveRows())
@@ -208,7 +220,7 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
   // Charge only this file's state. The shared snapshot must not be counted
   // once for every file entry; cache_size remains an approximate estimate.
   metadata->cache_size = sizeof(Metadata) + sizeof(DeltaFileMetadata) + source->parquet->cache_size +
-                         source->kernel->MemorySize() + metadata->row_group_infos.size() * sizeof(RowGroupInfo);
+                         source->kernel->MemorySize() + metadata->row_group_infos.size() * sizeof(ChunkMetadata);
   metadata->payload = Payload{std::move(table), std::move(source), properties, key_retriever};
   return MetadataPtr(std::move(metadata));
 }
@@ -256,21 +268,22 @@ arrow::Status DeltaLakeFormatReader::open() {
 }
 
 std::shared_ptr<arrow::Schema> DeltaLakeFormatReader::get_schema() const { return metadata_->file_schema; }
-arrow::Result<std::vector<RowGroupInfo>> DeltaLakeFormatReader::get_row_group_infos() {
+arrow::Result<std::vector<ChunkMetadata>> DeltaLakeFormatReader::get_chunk_metadatas() {
   if (!parquet_) {
     auto groups = metadata_->row_group_infos;
     for (auto& group : groups) group.read_size = 0;
     return groups;
   }
-  ARROW_ASSIGN_OR_RAISE(auto groups, parquet_->get_row_group_infos());
+  ARROW_ASSIGN_OR_RAISE(auto groups, parquet_->get_chunk_metadatas());
   if (groups.size() != metadata_->row_group_infos.size())
     return arrow::Status::Invalid("Delta projected row group count differs from file metadata");
   for (size_t index = 0; index < groups.size(); ++index) {
-    const auto read_size = groups[index].read_size;
-    groups[index] = metadata_->row_group_infos[index];
+    auto& group = groups[index];
+    const auto projected_read_size = group.read_size;
+    group = metadata_->row_group_infos[index];
     // Surviving rows still require the group's full projected physical bytes.
     // Output-memory estimates and live offsets belong to the logical group.
-    groups[index].read_size = groups[index].start_offset == groups[index].end_offset ? 0 : read_size;
+    group.read_size = group.start_offset == group.end_offset ? 0 : projected_read_size;
   }
   return groups;
 }
@@ -374,7 +387,7 @@ class DeltaLakeFormatReader::RangeReader final : public arrow::RecordBatchReader
   public:
   RangeReader(std::shared_ptr<DeltaLakeFormatReader> reader,
               std::shared_ptr<arrow::Schema> schema,
-              std::span<const RowGroupInfo> groups,
+              std::span<const ChunkMetadata> groups,
               uint64_t start,
               uint64_t end)
       : reader_(std::move(reader)), schema_(std::move(schema)), groups_(groups), start_(start), end_(end) {
@@ -382,7 +395,7 @@ class DeltaLakeFormatReader::RangeReader final : public arrow::RecordBatchReader
     // beyond the requested offset rather than scanning every preceding group.
     const auto first =
         std::upper_bound(groups_.begin(), groups_.end(), start_,
-                         [](uint64_t offset, const RowGroupInfo& group) { return offset < group.end_offset; });
+                         [](uint64_t offset, const ChunkMetadata& group) { return offset < group.end_offset; });
     index_ = first - groups_.begin();
   }
   std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
@@ -414,7 +427,7 @@ class DeltaLakeFormatReader::RangeReader final : public arrow::RecordBatchReader
   std::shared_ptr<DeltaLakeFormatReader> reader_;
   std::shared_ptr<arrow::Schema> schema_;
   // reader_ retains the immutable file metadata underlying this view.
-  std::span<const RowGroupInfo> groups_;
+  std::span<const ChunkMetadata> groups_;
   uint64_t start_, end_;
   size_t index_ = 0;
 };

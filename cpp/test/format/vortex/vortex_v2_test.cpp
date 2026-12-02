@@ -110,6 +110,7 @@ class VortexV2Test : public ::testing::Test {
 
 TEST_F(VortexV2Test, TestV2StatsEnabledUsesRowGroupZoneMapLayout) {
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS, "true");
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, std::to_string(128 * 1024).c_str());
 
   ASSERT_AND_ASSIGN(auto vx_writer,
@@ -138,10 +139,38 @@ TEST_F(VortexV2Test, TestV2StatsEnabledUsesRowGroupZoneMapLayout) {
   ASSERT_AND_ASSIGN(auto zone_map_segment_ids, vxfile.ZoneMapSegmentIds());
   ASSERT_FALSE(zone_map_segment_ids.empty());
 
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, std::to_string(recordBatchsRows()).c_str()),
+            std::nullopt);
   auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
                                               std::make_shared<const api::Properties>(properties_), data_columns(),
                                               vx_file_size, vx_footer_size);
   ASSERT_STATUS_OK(vx_reader.open());
+  ASSERT_AND_ASSIGN(auto chunks, vx_reader.get_chunk_metadatas());
+  ASSERT_EQ(chunks.size(), splits.size());
+  const auto& last_chunk = chunks.back();
+  ASSERT_NE(last_chunk.column_statistics, nullptr);
+  const auto& last_id = last_chunk.column_statistics->at("id");
+  ASSERT_NE(last_id.min, nullptr);
+  ASSERT_NE(last_id.max, nullptr);
+  EXPECT_TRUE(last_id.min->Equals(arrow::Int64Scalar(static_cast<int64_t>(last_chunk.start_offset))));
+  EXPECT_TRUE(last_id.max->Equals(arrow::Int64Scalar(static_cast<int64_t>(last_chunk.end_offset - 1))));
+  EXPECT_EQ(last_id.null_count, 0u);
+
+  ASSERT_GT(splits.front(), 1u);
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, std::to_string(splits.front() - 1).c_str()),
+            std::nullopt);
+  auto split_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
+                                                 std::make_shared<const api::Properties>(properties_), data_columns(),
+                                                 vx_file_size, vx_footer_size);
+  ASSERT_STATUS_OK(split_reader.open());
+  ASSERT_AND_ASSIGN(auto split_chunks, split_reader.get_chunk_metadatas());
+  ASSERT_GT(split_chunks.size(), chunks.size());
+  ASSERT_NE(split_chunks.front().column_statistics, nullptr);
+  const auto& split_id = split_chunks.front().column_statistics->at("id");
+  ASSERT_NE(split_id.max, nullptr);
+  EXPECT_TRUE(split_id.max->Equals(arrow::Int64Scalar(static_cast<int64_t>(splits.front() - 1))));
+  EXPECT_EQ(split_id.null_count, std::nullopt);
+
   ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, recordBatchsRows(), kSmallCoalescingWindow));
   ASSERT_AND_ASSIGN(auto rb, ChunkedArrayToRecordBatch(chunked_array));
   ASSERT_EQ(recordBatchsRows(), rb->num_rows());
@@ -286,7 +315,7 @@ TEST_F(VortexV2Test, TestV2RowGroupWrite) {
   }
 
   // --- get_chunk: per row-group read ---
-  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
   ASSERT_GT(rg_infos.size(), 1u);
   uint64_t offset = 0;
   for (size_t i = 0; i < rg_infos.size(); ++i) {
@@ -558,7 +587,7 @@ TEST_F(VortexV2Test, TestV2RowGroupSplitsBySize) {
                                  std::make_shared<const api::Properties>(properties_), std::vector<std::string>{"str"});
   ASSERT_STATUS_OK(vx_reader.open());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
 
   // batch1: 8192 rows * 128B utf8 (132 B/row with offsets) ≈ 1.03 MB
   // batch2: 8192 rows * 512B utf8 (516 B/row with offsets) ≈ 4.03 MB
@@ -678,7 +707,7 @@ TEST_F(VortexV2Test, TestV2RowGroupMultiColumnSplitsBySize) {
                                               std::vector<std::string>{"col_a", "col_b", "col_c"});
   ASSERT_STATUS_OK(vx_reader.open());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
 
   // Each batch ≈ 14.1 MB, limit 10MB → each batch should be split into ~2 row groups
   // 4 batches → expect ~6-8 row groups (with cross-batch merging and EOF tail)

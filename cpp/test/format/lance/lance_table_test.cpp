@@ -44,6 +44,7 @@
 #include <arrow/type_fwd.h>
 #include <arrow/array.h>
 #include <arrow/record_batch.h>
+#include <arrow/scalar.h>
 #include <arrow/builder.h>
 #include <arrow/type.h>
 #include <arrow/util/key_value_metadata.h>
@@ -66,6 +67,7 @@
 #include "milvus-storage/format/lance/lance_format.h"
 #include "milvus-storage/format/lance/lance_table_writer.h"
 #include "milvus-storage/format/lance/lance_table_reader.h"
+#include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/lance/lance_common.h"
 #include "milvus-storage/reader.h"
 #include "test_env.h"
@@ -576,7 +578,7 @@ TEST_F(LanceBasicTest, AimdRetriesFfiThrottlingDuringRangeRead) {
   LanceTableReader reader(throttling_fs, parsed_uri.first, parsed_uri.second, schema_,
                           std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(reader.open());
-  ASSERT_AND_ASSIGN(auto row_groups, reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_groups, reader.get_chunk_metadatas());
   ASSERT_FALSE(row_groups.empty());
 
   remaining_failures->store(4, std::memory_order_relaxed);
@@ -967,6 +969,152 @@ TEST(LanceReaderAsyncTest, SupportsAsyncMetadataCache) {
   EXPECT_TRUE((FormatReaderWithAsyncMetadata<LanceTableReader>));
 }
 
+TEST(LanceZoneMapTest, LoadsBoundsFromCoveringZone) {
+  ASSERT_AND_ASSIGN(auto directory, arrow::internal::TemporaryDir::Make("lance-zonemap-"));
+  const auto root = directory->path().ToString();
+  const auto uri = (boost::filesystem::path(root) / "zonemap.lance").string();
+  const auto schema = arrow::schema({arrow::field("value", arrow::int64()), arrow::field("other", arrow::int32())});
+  arrow::Int64Builder values_builder;
+  ASSERT_STATUS_OK(values_builder.Append(3));
+  ASSERT_STATUS_OK(values_builder.AppendNull());
+  ASSERT_STATUS_OK(values_builder.AppendValues({2, 100, 4, 5, 6, 7, 8, 9, 10, 11}));
+  ASSERT_AND_ASSIGN(auto values, values_builder.Finish());
+  ASSERT_AND_ASSIGN(auto other_values, arrow::MakeArrayFromScalar(arrow::Int32Scalar(42), values->length()));
+  const auto batch = arrow::RecordBatch::Make(schema, values->length(), {values, other_values});
+  ASSERT_AND_ASSIGN(auto batch_reader, arrow::RecordBatchReader::Make({batch}));
+  ArrowArrayStream stream{};
+  ASSERT_STATUS_OK(arrow::ExportRecordBatchReader(batch_reader, &stream));
+  ASSERT_AND_ASSIGN(auto fragment_ids, BlockingDataset::WriteDataset(uri, &stream));
+  ASSERT_EQ(fragment_ids.size(), 1);
+  const auto fragment_id = fragment_ids.front();
+
+  // Version 3 has both indexes. Version 4 deletes the null at row 1.
+  ASSERT_STATUS_OK(BlockingDataset::CreateScalarIndex(uri, "value", "zonemap", R"({"rows_per_zone":4})"));
+  const auto indices_dir = boost::filesystem::path(uri) / "_indices";
+  const auto value_index = boost::filesystem::directory_iterator(indices_dir);
+  ASSERT_NE(value_index, boost::filesystem::directory_iterator{});
+  const auto value_index_path = value_index->path() / "zonemap.lance";
+  ASSERT_TRUE(boost::filesystem::exists(value_index_path));
+  ASSERT_STATUS_OK(BlockingDataset::CreateScalarIndex(uri, "other", "zonemap", R"({"rows_per_zone":4})"));
+  ASSERT_STATUS_OK(BlockingDataset::DeleteRows(uri, "value IS NULL"));
+
+  auto filesystem =
+      std::make_shared<arrow::fs::SubTreeFileSystem>(root, std::make_shared<arrow::fs::LocalFileSystem>());
+  api::Properties properties;
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_FS_STORAGE_TYPE, "local"), std::nullopt);
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_FS_ROOT_PATH, root.c_str()), std::nullopt);
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "4"), std::nullopt);
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
+  const auto read_properties = std::make_shared<const api::Properties>(properties);
+  LanceTableReader no_index_reader(filesystem, uri, fragment_id, schema, read_properties, {"value"}, 1);
+  ASSERT_STATUS_OK(no_index_reader.open());
+  ASSERT_AND_ASSIGN(auto no_index_chunks, no_index_reader.get_chunk_metadatas());
+  ASSERT_EQ(no_index_chunks.size(), 3);
+  for (const auto& chunk : no_index_chunks) {
+    EXPECT_EQ(chunk.column_statistics, nullptr);
+  }
+
+  auto reader = std::make_shared<LanceTableReader>(filesystem, uri, fragment_id, schema, read_properties,
+                                                   std::vector<std::string>{"value"}, 3);
+  ASSERT_STATUS_OK(reader->open_async().get());
+  ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_metadatas());
+  ASSERT_EQ(chunks.size(), 3);
+  EXPECT_EQ(chunks.front().end_offset, 4);
+  ASSERT_NE(chunks.front().column_statistics, nullptr);
+  const auto& indexed = chunks.front().column_statistics->at("value");
+  ASSERT_NE(indexed.min, nullptr);
+  ASSERT_NE(indexed.max, nullptr);
+  EXPECT_TRUE(indexed.min->Equals(arrow::Int64Scalar(2)));
+  EXPECT_TRUE(indexed.max->Equals(arrow::Int64Scalar(100)));
+  EXPECT_EQ(indexed.null_count, 1);
+  const auto& other = chunks.front().column_statistics->at("other");
+  ASSERT_NE(other.min, nullptr);
+  ASSERT_NE(other.max, nullptr);
+  EXPECT_TRUE(other.min->Equals(arrow::Int32Scalar(42)));
+  EXPECT_TRUE(other.max->Equals(arrow::Int32Scalar(42)));
+  EXPECT_EQ(other.null_count, 0);
+
+  const api::ColumnGroupFile file{
+      .path = MakeLanceUri(uri, fragment_id),
+      .start_index = 0,
+      .end_index = values->length(),
+      .properties = {{kDatasetVersionProperty, "3"}},
+  };
+  ASSERT_AND_ASSIGN(auto metadata, LanceTableReader::MetaTrait::load_metadata_async(file, read_properties, {}).get());
+  ASSERT_AND_ASSIGN(auto first,
+                    LanceTableReader::MetaTrait::create_from_metadata(metadata, file, schema, {"value"}, ""));
+  ASSERT_AND_ASSIGN(auto second,
+                    LanceTableReader::MetaTrait::create_from_metadata_async(metadata, file, nullptr, {}, "").get());
+  ASSERT_AND_ASSIGN(auto first_chunks, first->get_chunk_metadatas());
+  ASSERT_AND_ASSIGN(auto second_chunks, second->get_chunk_metadatas());
+  ASSERT_EQ(first_chunks.size(), chunks.size());
+  ASSERT_EQ(second_chunks.size(), chunks.size());
+  ASSERT_NE(first_chunks.front().column_statistics, nullptr);
+  EXPECT_EQ(first_chunks.front().column_statistics, second_chunks.front().column_statistics);
+
+  auto misaligned_properties = properties;
+  ASSERT_EQ(api::SetValue(misaligned_properties, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "3"), std::nullopt);
+  const auto subset_properties = std::make_shared<const api::Properties>(misaligned_properties);
+  LanceTableReader misaligned_reader(filesystem, uri, fragment_id, schema, subset_properties, {"value"}, 3);
+  ASSERT_STATUS_OK(misaligned_reader.open());
+  ASSERT_AND_ASSIGN(auto misaligned_chunks, misaligned_reader.get_chunk_metadatas());
+  ASSERT_EQ(misaligned_chunks.size(), 4);
+  EXPECT_EQ(misaligned_chunks.front().end_offset, 3);
+  ASSERT_NE(misaligned_chunks.front().column_statistics, nullptr);
+  const auto& covered = misaligned_chunks.front().column_statistics->at("value");
+  ASSERT_NE(covered.min, nullptr);
+  ASSERT_NE(covered.max, nullptr);
+  EXPECT_TRUE(covered.min->Equals(*indexed.min));
+  // The fourth row contributes the zone maximum beyond this three-row chunk.
+  EXPECT_TRUE(covered.max->Equals(*indexed.max));
+  EXPECT_EQ(covered.null_count, std::nullopt);
+  EXPECT_EQ(misaligned_chunks[1].column_statistics, nullptr);
+
+  LanceTableReader deleted_reader(filesystem, uri, fragment_id, schema, subset_properties, {"value"}, 4);
+  ASSERT_STATUS_OK(deleted_reader.open());
+  ASSERT_AND_ASSIGN(auto deleted_chunks, deleted_reader.get_chunk_metadatas());
+  ASSERT_EQ(deleted_chunks.size(), 4);
+  EXPECT_EQ(deleted_chunks.back().end_offset, 11);
+  // The first chunk covers physical rows 0, 2, and 3. The zone still counts row 1.
+  ASSERT_NE(deleted_chunks.front().column_statistics, nullptr);
+  const auto& after_delete = deleted_chunks.front().column_statistics->at("value");
+  ASSERT_NE(after_delete.min, nullptr);
+  ASSERT_NE(after_delete.max, nullptr);
+  EXPECT_TRUE(after_delete.min->Equals(*indexed.min));
+  EXPECT_TRUE(after_delete.max->Equals(*indexed.max));
+  EXPECT_EQ(after_delete.null_count, std::nullopt);
+
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "false"), std::nullopt);
+  LanceTableReader disabled_reader(filesystem, uri, fragment_id, schema,
+                                   std::make_shared<const api::Properties>(properties), {"value"}, 3);
+  ASSERT_STATUS_OK(disabled_reader.open());
+  ASSERT_AND_ASSIGN(auto disabled_chunks, disabled_reader.get_chunk_metadatas());
+  ASSERT_EQ(disabled_chunks.size(), 3);
+  EXPECT_EQ(disabled_chunks.front().column_statistics, nullptr);
+
+  // The new snapshot starts with cold ZoneMap caches.
+  ASSERT_STATUS_OK(BlockingDataset::DeleteRows(uri, "value = 11"));
+  bool removed_index = false;
+  for (const auto& index : boost::filesystem::directory_iterator(indices_dir)) {
+    const auto path = index.path() / "zonemap.lance";
+    if (path != value_index_path && boost::filesystem::remove(path)) {
+      removed_index = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(removed_index);
+
+  LanceTableReader missing_index_reader(filesystem, uri, fragment_id, schema, subset_properties, {"value"}, 5);
+  ASSERT_STATUS_OK(missing_index_reader.open());
+  ASSERT_AND_ASSIGN(auto missing_index_chunks, missing_index_reader.get_chunk_metadatas());
+  ASSERT_FALSE(missing_index_chunks.empty());
+  ASSERT_NE(missing_index_chunks.front().column_statistics, nullptr);
+  EXPECT_TRUE(missing_index_chunks.front().column_statistics->contains("value"));
+  EXPECT_FALSE(missing_index_chunks.front().column_statistics->contains("other"));
+  ASSERT_AND_ASSIGN(auto live_chunk, missing_index_reader.get_chunk(0));
+  EXPECT_EQ(live_chunk->num_rows(), 3);
+}
+
 TEST(LanceReaderAsyncTest, FailedBridgeSubmissionDoesNotInvokeCallback) {
   int callbacks = 0;
   const auto callback = [](void* context, uint64_t, const char*) { ++*static_cast<int*>(context); };
@@ -1149,7 +1297,7 @@ TEST_F(LanceBasicTest, AsyncRangeAndTakePreserveProjectionMetadataAndDeletedRows
                                                    std::make_shared<const api::Properties>(properties_),
                                                    std::vector<std::string>{"name", "id"});
   ASSERT_STATUS_OK(std::move(reader->open_async()).get());
-  ASSERT_AND_ASSIGN(auto groups, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto groups, reader->get_chunk_metadatas());
   ASSERT_FALSE(groups.empty());
   EXPECT_EQ(groups.back().end_offset, batch->num_rows() - 20);
 
@@ -1158,6 +1306,8 @@ TEST_F(LanceBasicTest, AsyncRangeAndTakePreserveProjectionMetadataAndDeletedRows
   ASSERT_AND_ASSIGN(auto actual, range_table->CombineChunksToBatch());
   ASSERT_AND_ASSIGN(auto expected, test_batch_->Slice(23, 12)->SelectColumns({1, 0}));
   EXPECT_TRUE(actual->Equals(*expected, true));
+
+  EXPECT_EQ(groups.front().column_statistics, nullptr);
 
   std::vector<int64_t> rows(12);
   std::iota(rows.begin(), rows.end(), 3);
@@ -1590,7 +1740,7 @@ TEST_F(LanceBasicTest, VersionedFileOpensExploredSnapshot) {
   ASSERT_AND_ASSIGN(auto reader,
                     format.create_reader(schema_, first_snapshot_files[0],
                                          std::make_shared<const api::Properties>(properties_), {}, nullptr));
-  ASSERT_AND_ASSIGN(auto row_groups, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_groups, reader->get_chunk_metadatas());
   ASSERT_FALSE(row_groups.empty());
   EXPECT_EQ(row_groups.back().end_offset, test_batch_->num_rows());
 }
@@ -1702,7 +1852,7 @@ TEST_F(LanceBasicTest, DifferentFragmentsShareDatasetMetadata) {
               << ", dataset=" << metadata->payload.dataset.get() << std::endl;
     ASSERT_AND_ASSIGN(auto reader, LanceTableReader::MetaTrait::create_from_metadata(metadata, files[i], schema_,
                                                                                      std::vector<std::string>{}, ""));
-    ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_chunk_metadatas());
     ASSERT_FALSE(row_group_infos.empty());
     loaded_metadata.emplace_back(metadata);
     readers.emplace_back(std::move(reader));
@@ -1881,7 +2031,7 @@ TEST_F(LanceBasicTest, TestBasic) {
       LanceTableReader reader(fs_, reader_uri, fragment_id, schema_,
                               std::make_shared<const api::Properties>(properties_));
       ASSERT_STATUS_OK(reader.open());
-      ASSERT_AND_ASSIGN(auto rgs, reader.get_row_group_infos());
+      ASSERT_AND_ASSIGN(auto rgs, reader.get_chunk_metadatas());
       ASSERT_FALSE(rgs.empty());
       total_rows += rgs.back().end_offset;
     }
@@ -1942,7 +2092,7 @@ TEST_F(LanceBasicTest, TestReaderHandlesFragmentMissingNullableDatasetColumn) {
   ASSERT_STATUS_OK(reader.open());
   ASSERT_EQ(reader.get_schema()->num_fields(), evolved_schema->num_fields());
 
-  ASSERT_AND_ASSIGN(auto row_groups, reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_groups, reader.get_chunk_metadatas());
   ASSERT_FALSE(row_groups.empty());
   for (size_t row_group_index = 0; row_group_index < row_groups.size(); ++row_group_index) {
     ASSERT_AND_ASSIGN(auto memory_sizes, reader.get_rg_column_memsz(row_group_index));
@@ -1984,7 +2134,7 @@ TEST_F(LanceBasicTest, TestRead) {
   LanceTableReader reader(fs_, reader_uri, fragment_ids[0], schema_,
                           std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(reader.open());
-  ASSERT_AND_ASSIGN(auto rgs, reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rgs, reader.get_chunk_metadatas());
   ASSERT_FALSE(rgs.empty());
   ASSERT_EQ(rgs.back().end_offset, large_batch->num_rows());
   ArrowSchema fragment_schema{};
@@ -1995,7 +2145,7 @@ TEST_F(LanceBasicTest, TestRead) {
   ASSERT_EQ(fragment_column_memory_sizes.size(), schema_->num_fields());
   auto estimated_memory_size =
       std::accumulate(rgs.begin(), rgs.end(), uint64_t{0},
-                      [](uint64_t total, const RowGroupInfo& rg) { return total + rg.memory_size; });
+                      [](uint64_t total, const ChunkMetadata& rg) { return total + rg.memory_size; });
   ASSERT_AND_ASSIGN(auto fragment_memory_size, fragment_reader->EstimateFragmentMemory());
   ASSERT_EQ(estimated_memory_size, fragment_memory_size);
   ASSERT_EQ(std::accumulate(fragment_column_memory_sizes.begin(), fragment_column_memory_sizes.end(), uint64_t{0}),
@@ -2045,7 +2195,7 @@ TEST_F(LanceBasicTest, TestRead) {
     LanceTableReader projection_reader(fs_, reader_uri, fragment_ids[0], projection_schema,
                                        std::make_shared<const api::Properties>(properties_));
     ASSERT_STATUS_OK(projection_reader.open());
-    ASSERT_AND_ASSIGN(auto projection_rgs, projection_reader.get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto projection_rgs, projection_reader.get_chunk_metadatas());
     ASSERT_EQ(projection_rgs.size(), rgs.size());
     for (size_t rg_idx = 0; rg_idx < rgs.size(); ++rg_idx) {
       ASSERT_EQ(projection_rgs[rg_idx].start_offset, rgs[rg_idx].start_offset);
@@ -2532,7 +2682,7 @@ TEST_F(LanceBasicTest, EstimatedMemoryAccountsForDeletions) {
   ASSERT_STATUS_OK(reader.open());
   EXPECT_EQ(deletion_metrics->GetReadCount(), 1);
   EXPECT_GT(deletion_metrics->GetReadBytes(), 0);
-  ASSERT_AND_ASSIGN(auto rgs, reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rgs, reader.get_chunk_metadatas());
   ASSERT_EQ(rgs.size(), 1);
   ASSERT_EQ(rgs[0].end_offset, kRows - kDeletedRows);
   ASSERT_AND_ASSIGN(auto chunk, reader.get_chunk(0));
@@ -2604,10 +2754,10 @@ TEST_F(LanceBasicTest, FixedSizeListUsesExactMemoryEstimate) {
   LanceTableReader reader(fs_, parsed_uri.first, parsed_uri.second, vector_schema,
                           std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(reader.open());
-  ASSERT_AND_ASSIGN(auto rgs, reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rgs, reader.get_chunk_metadatas());
   auto estimated_memory_size =
       std::accumulate(rgs.begin(), rgs.end(), uint64_t{0},
-                      [](uint64_t total, const RowGroupInfo& rg) { return total + rg.memory_size; });
+                      [](uint64_t total, const ChunkMetadata& rg) { return total + rg.memory_size; });
   ASSERT_EQ(estimated_memory_size, GetRecordBatchMemorySize(batch));
 }
 
@@ -2622,7 +2772,7 @@ TEST_F(LanceBasicTest, MemorySizeEstimationFailureDoesNotBlockOpen) {
   ASSERT_AND_ASSIGN(auto cgfile, writer.Close());
   ASSERT_AND_ASSIGN(auto parsed_uri, ParseLanceUri(cgfile.path));
 
-  auto assert_memory_size_unavailable = [](const std::vector<RowGroupInfo>& row_group_infos) {
+  auto assert_memory_size_unavailable = [](const std::vector<ChunkMetadata>& row_group_infos) {
     ASSERT_FALSE(row_group_infos.empty());
     for (const auto& row_group_info : row_group_infos) {
       EXPECT_FALSE(row_group_info.memory_size_available);
@@ -2637,7 +2787,7 @@ TEST_F(LanceBasicTest, MemorySizeEstimationFailureDoesNotBlockOpen) {
     LanceTableReader reader(fs_, parsed_uri.first, parsed_uri.second, schema_,
                             std::make_shared<const api::Properties>(properties_));
     ASSERT_STATUS_OK(reader.open());
-    ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_chunk_metadatas());
     assert_memory_size_unavailable(row_group_infos);
     EXPECT_TRUE(reader.get_rg_column_memsz(0).status().IsNotImplemented());
     ASSERT_AND_ASSIGN(auto chunk, reader.get_chunk(0));
@@ -2655,7 +2805,7 @@ TEST_F(LanceBasicTest, MemorySizeEstimationFailureDoesNotBlockOpen) {
 
   ASSERT_AND_ASSIGN(auto cached_reader, LanceTableReader::MetaTrait::create_from_metadata(
                                             metadata, cgfile, schema_, std::vector<std::string>{}, ""));
-  ASSERT_AND_ASSIGN(auto cached_row_group_infos, cached_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto cached_row_group_infos, cached_reader->get_chunk_metadatas());
   assert_memory_size_unavailable(cached_row_group_infos);
   EXPECT_TRUE(cached_reader->get_rg_column_memsz(0).status().IsNotImplemented());
   ASSERT_AND_ASSIGN(auto chunk, cached_reader->get_chunk(0));
@@ -2698,7 +2848,7 @@ TEST_F(LanceBasicTest, LegacyFormatReadsWhenMemoryEstimateIsUnavailable) {
   LanceTableReader reader(fs_, parsed_uri.first, parsed_uri.second, vector_schema,
                           std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(reader.open());
-  ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_chunk_metadatas());
   ASSERT_FALSE(row_group_infos.empty());
   for (size_t row_group_index = 0; row_group_index < row_group_infos.size(); ++row_group_index) {
     EXPECT_FALSE(row_group_infos[row_group_index].memory_size_available);
@@ -2769,7 +2919,7 @@ TEST_F(LanceBasicTest, CachedCreateReaderReappliesProjection) {
 
   ASSERT_AND_ASSIGN(auto id_reader, LanceTableReader::MetaTrait::create_from_metadata(
                                         id_metadata, cgfile, nullptr /* read_schema */, {"id"}, ""));
-  ASSERT_AND_ASSIGN(auto id_rgs, id_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto id_rgs, id_reader->get_chunk_metadatas());
   ASSERT_FALSE(id_rgs.empty());
   for (size_t rg_idx = 0; rg_idx < id_rgs.size(); ++rg_idx) {
     ASSERT_AND_ASSIGN(auto memory_sizes, id_reader->get_rg_column_memsz(rg_idx));
@@ -2788,7 +2938,7 @@ TEST_F(LanceBasicTest, CachedCreateReaderReappliesProjection) {
 
   ASSERT_AND_ASSIGN(auto value_reader, LanceTableReader::MetaTrait::create_from_metadata(
                                            value_metadata, cgfile, nullptr /* read_schema */, {"value"}, ""));
-  ASSERT_AND_ASSIGN(auto value_rgs, value_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto value_rgs, value_reader->get_chunk_metadatas());
   ASSERT_FALSE(value_rgs.empty());
   ASSERT_AND_ASSIGN(auto value_chunk, value_reader->get_chunk(0));
   ASSERT_EQ(value_chunk->num_columns(), 1);
@@ -3078,7 +3228,7 @@ TEST_F(LanceBasicTest, TestStorageOptionsIntegration) {
   ASSERT_AND_ASSIGN(
       auto reader,
       format.create_reader(schema_, cgfile, std::make_shared<const api::Properties>(properties_), {}, nullptr));
-  ASSERT_AND_ASSIGN(auto rgs, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rgs, reader->get_chunk_metadatas());
   ASSERT_FALSE(rgs.empty());
   ASSERT_EQ(rgs.back().end_offset, test_batch_->num_rows());
 

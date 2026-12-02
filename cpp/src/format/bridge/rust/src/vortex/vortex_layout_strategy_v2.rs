@@ -598,6 +598,34 @@ pub(crate) fn prune_row_groups(
     reader.prune_row_group_ids(expr, candidate_row_group_ids)
 }
 
+pub(crate) async fn read_row_group_zone_maps(
+    layout: &LayoutRef,
+    segment_source: Arc<dyn SegmentSource>,
+    session: &VortexSession,
+) -> VortexResult<Option<ArrayRef>> {
+    let Some(layout) = layout.as_opt::<RowGroupZoneMap>() else {
+        return Ok(None);
+    };
+    let rg_count = usize::try_from(layout.metadata.rg_count)
+        .map_err(|_| vortex_err!("Too many row groups for {LAYOUT_ID}"))?;
+    let reader = RowGroupZoneMapReader::try_new(
+        layout.clone(),
+        LAYOUT_ID.into(),
+        segment_source,
+        session,
+        &LayoutReaderContext::default(),
+    )?;
+    reader
+        .zones_child()?
+        .projection_evaluation(
+            &(0..layout.metadata.rg_count),
+            &root(),
+            MaskFuture::new_true(rg_count),
+        )?
+        .await
+        .map(Some)
+}
+
 impl LayoutReader for RowGroupZoneMapReader {
     fn name(&self) -> &Arc<str> {
         &self.name

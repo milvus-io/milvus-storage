@@ -899,7 +899,7 @@ TEST_F(ParquetFileWriterTest, FooterSizeNotMatch) {
         /*key_retriever=*/nullptr, cached_file_size, footer_size);
     ASSERT_STATUS_OK(reader.open());
 
-    ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_chunk_metadatas());
     ASSERT_GT(row_group_infos.size(), 0u);
 
     // Read first row group to verify data integrity
@@ -952,7 +952,7 @@ TEST_F(ParquetFileWriterTest, StructRoundTripThroughParquetFormatReader) {
       fs_, temp_file, std::make_shared<const api::Properties>(properties_), /*needed_columns=*/{},
       /*key_retriever=*/nullptr, file_size, footer_size);
   ASSERT_STATUS_OK(reader.open());
-  ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_chunk_metadatas());
   ASSERT_EQ(row_group_infos.size(), 1);
 
   ASSERT_AND_ASSIGN(auto read_batch, reader.get_chunk(0));
@@ -994,7 +994,7 @@ TEST_F(ParquetFileWriterTest, DISABLED_FixedSizeListRoundTripThroughParquetForma
       fs_, temp_file, std::make_shared<const api::Properties>(properties_), /*needed_columns=*/{},
       /*key_retriever=*/nullptr, file_size, footer_size);
   ASSERT_STATUS_OK(reader.open());
-  ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_chunk_metadatas());
   ASSERT_EQ(row_group_infos.size(), 1);
 
   ASSERT_AND_ASSIGN(auto read_batch, reader.get_chunk(0));

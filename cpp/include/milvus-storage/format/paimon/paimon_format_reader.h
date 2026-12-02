@@ -40,7 +40,7 @@ class PaimonFormatReader final : public FormatReader {
                    parquet::ParquetFormatReader::MetaTrait::MetadataPtr,
                    vortex::VortexFormatReader::MetaTrait::MetadataPtr>
           direct_file_metadata;
-      std::vector<RowGroupInfo> direct_physical_row_groups;
+      std::vector<ChunkMetadata> direct_physical_row_groups;
       std::shared_ptr<const std::vector<uint64_t>> sorted_deletions;
       // Shared projection-agnostic bridge handle for the data-split read
       // path. Creating it resolves the table schema and the pinned snapshot;
@@ -69,7 +69,7 @@ class PaimonFormatReader final : public FormatReader {
 
   ~PaimonFormatReader() override;
   [[nodiscard]] arrow::Status open() override;
-  [[nodiscard]] arrow::Result<std::vector<RowGroupInfo>> get_row_group_infos() override;
+  [[nodiscard]] arrow::Result<std::vector<ChunkMetadata>> get_chunk_metadatas() override;
   [[nodiscard]] arrow::Result<std::vector<uint64_t>> get_rg_column_memsz(int64_t row_group_index) const override;
   [[nodiscard]] arrow::Result<std::shared_ptr<arrow::RecordBatch>> get_chunk(const int& row_group_index) override;
   [[nodiscard]] arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> get_chunks(

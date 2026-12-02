@@ -16,9 +16,11 @@
 
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/format/vortex/vortex_planner.h"
+#include "runtime/bridge_util.h"
 #include "vortex/vortex_bridge.h"
 
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -39,6 +41,7 @@
 #include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/common/log.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/format/format_statistics.h"
 
 namespace milvus_storage::vortex {
 
@@ -244,15 +247,15 @@ static arrow::Result<std::vector<uint64_t>> get_vortex_splits(const VortexFile& 
   return std::move(splits).ValueOrDie();
 }
 
-static arrow::Result<std::vector<RowGroupInfo>> create_row_group_infos(
+static arrow::Result<std::vector<ChunkMetadata>> create_row_group_infos(
     uint64_t rows_in_file,
     const std::vector<uint64_t>& row_ranges,
     const std::optional<MemorySizeEstimate>& memory_size_estimate) {
   if (rows_in_file == 0) {
-    return std::vector<RowGroupInfo>{};
+    return std::vector<ChunkMetadata>{};
   }
 
-  std::vector<RowGroupInfo> result;
+  std::vector<ChunkMetadata> result;
   result.reserve(row_ranges.size());
   uint64_t last_offset = 0;
 
@@ -266,7 +269,7 @@ static arrow::Result<std::vector<RowGroupInfo>> create_row_group_infos(
       memory_size = static_cast<uint64_t>(static_cast<unsigned __int128>(memory_size_estimate->total_size) * row_range /
                                           rows_in_file);
     }
-    result.emplace_back(RowGroupInfo{
+    result.emplace_back(ChunkMetadata{
         .start_offset = last_offset,
         .end_offset = last_offset + row_range,
         .memory_size = memory_size,
@@ -626,7 +629,7 @@ arrow::Status VortexFormatReader::open() {
           ? std::make_shared<const std::vector<uint64_t>>(std::move(memory_size_estimate->column_sizes))
           : nullptr;
 
-  return arrow::Status::OK();
+  return load_statistics();
 }
 
 folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
@@ -654,6 +657,8 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
     return folly::makeSemiFuture(split_row_indices_result.status());
   }
   split_row_indices_ = std::move(split_row_indices_result).ValueUnsafe();
+  FOLLY_ARROW_ASSIGN_OR_RAISE(const auto enable_statistics,
+                              api::GetValue<bool>(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC));
   if (read_schema_ && read_schema_->num_fields() == 0) {
     read_schema_ = nullptr;
   }
@@ -662,7 +667,7 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
   auto semi_future = ctx->promise.getSemiFuture();
   // The callback imports the owned Rust handle and publishes reader state only
   // after schema and logical chunk metadata have both been derived successfully.
-  ctx->initialize = [self = std::move(self)](uintptr_t handle) -> arrow::Status {
+  ctx->initialize = [self](uintptr_t handle) -> arrow::Status {
     ARROW_ASSIGN_OR_RAISE(auto vxfile_unique, VortexFile::FromRawHandle(handle));
     auto vxfile = std::shared_ptr<VortexFile>(std::move(vxfile_unique));
     ARROW_ASSIGN_OR_RAISE(auto file_schema, import_vortex_file_schema(*vxfile));
@@ -689,7 +694,19 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
 
   vortex_open_file_async(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_.data(), path_.size(), file_size_,
                          footer_size_, vortex_open_async_callback, static_cast<void*>(raw_ctx));
-  return semi_future;
+  if (!enable_statistics) {
+    return semi_future;
+  }
+  return std::move(semi_future)
+      .deferValue([self = std::move(self)](arrow::Status status) -> folly::SemiFuture<arrow::Status> {
+        FOLLY_ARROW_RETURN_NOT_OK(status);
+        return self->load_statistics_async().deferValue([self](arrow::Status status) {
+          if (!status.ok()) {
+            self->vxfile_.reset();
+          }
+          return status;
+        });
+      });
 }
 
 std::shared_ptr<arrow::Schema> VortexFormatReader::get_schema() const { return file_schema_; }
@@ -725,7 +742,7 @@ arrow::Result<std::shared_ptr<arrow::Schema>> VortexFormatReader::output_schema(
   return project_schema(file_schema_, proj_cols_);
 }
 
-arrow::Result<std::vector<RowGroupInfo>> VortexFormatReader::get_row_group_infos() {
+arrow::Result<std::vector<ChunkMetadata>> VortexFormatReader::get_chunk_metadatas() {
   assert(vxfile_);
   return row_group_infos_;
 }
@@ -1047,9 +1064,9 @@ static void vortex_take_async_callback(void* ctx_raw,
   }
 }
 
-static void vortex_read_range_async_callback(void* ctx_raw,
-                                             ArrowArrayStream* /*out_stream*/,
-                                             const char* error_msg) noexcept {
+static void vortex_record_batch_reader_async_callback(void* ctx_raw,
+                                                      ArrowArrayStream* /*out_stream*/,
+                                                      const char* error_msg) noexcept {
   // Reclaim the callback context exactly once after Rust publishes the stream.
   std::unique_ptr<VortexAsyncContext<std::shared_ptr<arrow::RecordBatchReader>>> ctx(
       static_cast<VortexAsyncContext<std::shared_ptr<arrow::RecordBatchReader>>*>(ctx_raw));
@@ -1072,10 +1089,50 @@ static void vortex_read_range_async_callback(void* ctx_raw,
     }
     ctx->promise.setValue(internal::WrapVortexRecordBatchReader(reader_result.ValueOrDie()));
   } catch (const std::exception& e) {
-    set_vortex_callback_exception(ctx->promise, "Failed to process vortex range-read result", e.what());
+    set_vortex_callback_exception(ctx->promise, "Failed to process vortex record batch result", e.what());
   } catch (...) {
-    set_vortex_callback_exception(ctx->promise, "Failed to process vortex range-read result", "unknown exception");
+    set_vortex_callback_exception(ctx->promise, "Failed to process vortex record batch result", "unknown exception");
   }
+}
+
+arrow::Status VortexFormatReader::load_statistics() {
+  auto status = load_statistics_async().get();
+  if (!status.ok()) {
+    vxfile_.reset();
+  }
+  return status;
+}
+
+folly::SemiFuture<arrow::Status> VortexFormatReader::load_statistics_async() {
+  FOLLY_ARROW_ASSIGN_OR_RAISE(const auto enable_statistics,
+                              api::GetValue<bool>(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC));
+  if (row_group_infos_.empty() || !enable_statistics) {
+    return folly::makeSemiFuture(arrow::Status::OK());
+  }
+  FOLLY_ARROW_ASSIGN_OR_RAISE(const auto zone_count, vxfile_->RowGroupZoneMapCount());
+  if (zone_count == 0) {
+    return folly::makeSemiFuture(arrow::Status::OK());
+  }
+
+  using Context = VortexAsyncContext<std::shared_ptr<arrow::RecordBatchReader>>;
+  auto ctx = std::make_unique<Context>();
+  auto future = ctx->promise.getSemiFuture();
+  auto* raw = ctx.release();
+  auto submitted = vxfile_->ReadRowGroupZoneMapsAsync(raw->stream, vortex_record_batch_reader_async_callback, raw);
+  if (!submitted.ok()) {
+    std::unique_ptr<Context> failed(raw);
+    failed->promise.setValue(std::move(submitted));
+  }
+
+  return std::move(future).deferValue([this](arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> result) {
+    ARROW_ASSIGN_OR_RAISE(auto reader, std::move(result));
+    std::shared_ptr<arrow::RecordBatch> zones;
+    ARROW_RETURN_NOT_OK(reader->ReadNext(&zones));
+    if (!zones || zones->num_rows() == 0) {
+      return arrow::Status::OK();
+    }
+    return ApplyZoneMapStatistics(*zones, row_group_infos_);
+  });
 }
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatReader::take_async(
@@ -1152,7 +1209,8 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> Vort
 
   // Rust collects the selected batches on Tokio, writes the Arrow C stream into
   // raw_ctx, and invokes the callback that fulfills this Folly future.
-  vortex_scan_collect_async(handle, &raw_ctx->stream, vortex_read_range_async_callback, static_cast<void*>(raw_ctx));
+  vortex_scan_collect_async(handle, &raw_ctx->stream, vortex_record_batch_reader_async_callback,
+                            static_cast<void*>(raw_ctx));
   return semi_future;
 }
 

@@ -43,6 +43,7 @@
 #include "milvus-storage/common/macro.h"  // for UNLIKELY
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/format/format_statistics.h"
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
 #include "milvus-storage/format/deltalake/deltalake_format_reader.h"
 #include "milvus-storage/format/lance/lance_table_reader.h"
@@ -52,7 +53,6 @@
 
 namespace milvus_storage::api {
 
-using milvus_storage::RowGroupInfo;
 using ChunkRBMapResult = arrow::Result<std::unordered_map<int64_t, std::shared_ptr<arrow::RecordBatch>>>;
 
 template <typename ReaderT>
@@ -94,19 +94,19 @@ class ColumnGroupReaderImpl : public ColumnGroupReader {
     size_t file_index;
     ColumnGroupFile file;
     std::shared_ptr<ReaderT> reader;
-    std::vector<RowGroupInfo> row_group_infos;
+    std::vector<ChunkMetadata> row_group_infos;
     std::shared_ptr<arrow::Schema> file_schema;
   };
 
   [[nodiscard]] arrow::Status append_file_metadata(size_t file_idx,
                                                    const ColumnGroupFile& cg_file,
-                                                   const std::vector<RowGroupInfo>& row_group_in_file,
+                                                   const std::vector<ChunkMetadata>& row_group_in_file,
                                                    size_t& rows_in_all_files);
 
   ChunkRBMapResult read_chunks_from_files(const std::vector<int64_t>& task_indices);
   arrow::Result<std::shared_ptr<ReaderT>> open_reader_for_file(size_t file_index);
   folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> open_reader_for_file_async(
-      size_t file_index, folly::CancellationToken cancellation = {});
+      size_t file_index, folly::CancellationToken cancellation);
 
   protected:
   std::shared_ptr<arrow::Schema> schema_;
@@ -119,7 +119,6 @@ class ColumnGroupReaderImpl : public ColumnGroupReader {
 
   // will be initialized after call open()
   std::vector<ChunkInfo> chunk_infos_;
-  std::vector<std::vector<RowGroupInfo>> row_group_infos_;
   std::shared_ptr<arrow::Schema> file_schema_;
   size_t total_rows_ = 0;
 
@@ -157,9 +156,8 @@ ColumnGroupReaderImpl<ReaderT>::ColumnGroupReaderImpl(
 template <typename ReaderT>
 arrow::Status ColumnGroupReaderImpl<ReaderT>::append_file_metadata(size_t file_idx,
                                                                    const ColumnGroupFile& cg_file,
-                                                                   const std::vector<RowGroupInfo>& row_group_in_file,
+                                                                   const std::vector<ChunkMetadata>& row_group_in_file,
                                                                    size_t& rows_in_all_files) {
-  row_group_infos_[file_idx] = row_group_in_file;
   if (row_group_in_file.empty()) {
     return arrow::Status::OK();
   }
@@ -188,6 +186,16 @@ arrow::Status ColumnGroupReaderImpl<ReaderT>::append_file_metadata(size_t file_i
           chunk_memory_size = static_cast<uint64_t>(static_cast<unsigned __int128>(row_group_in_file[j].memory_size) *
                                                     overlap_rows / row_group_rows);
         }
+        auto column_statistics = row_group_in_file[j].column_statistics;
+        if (column_statistics && overlap_rows != row_group_rows) {
+          // Bounds and Bloom filters still cover the slice. The null count
+          // must describe only the rows in that slice.
+          auto statistics = std::make_shared<ChunkMetadata::ColumnStatistics>(*column_statistics);
+          for (auto& [name, column] : *statistics) {
+            column.null_count = SubsetNullCount(column.null_count, row_group_rows, overlap_rows);
+          }
+          column_statistics = std::move(statistics);
+        }
 
         rows_in_file += overlap_rows;
         // global_row_end is exclusive across the whole column group and powers
@@ -202,6 +210,7 @@ arrow::Status ColumnGroupReaderImpl<ReaderT>::append_file_metadata(size_t file_i
             .avg_memory_size = chunk_memory_size,
             .memory_size_available = row_group_in_file[j].memory_size_available,
             .read_size = row_group_in_file[j].read_size,
+            .column_statistics = std::move(column_statistics),
         });
       }
     }
@@ -222,6 +231,7 @@ arrow::Status ColumnGroupReaderImpl<ReaderT>::append_file_metadata(size_t file_i
           .avg_memory_size = row_group_in_file[j].memory_size,
           .memory_size_available = row_group_in_file[j].memory_size_available,
           .read_size = row_group_in_file[j].read_size,
+          .column_statistics = row_group_in_file[j].column_statistics,
       });
     }
   }
@@ -321,8 +331,6 @@ arrow::Status ColumnGroupReaderImpl<ReaderT>::open() {
   const auto& cg_files = column_group_->files;
 
   size_t rows_in_all_files = 0;
-  row_group_infos_.clear();
-  row_group_infos_.resize(cg_files.size());
   file_schema_.reset();
   format_readers_.clear();
   format_readers_.resize(cg_files.size());
@@ -337,7 +345,7 @@ arrow::Status ColumnGroupReaderImpl<ReaderT>::open() {
     }
 
     ARROW_ASSIGN_OR_RAISE(format_readers_[file_idx], open_reader_for_file(file_idx));
-    ARROW_ASSIGN_OR_RAISE(auto row_group_in_file, format_readers_[file_idx]->get_row_group_infos());
+    ARROW_ASSIGN_OR_RAISE(auto row_group_in_file, format_readers_[file_idx]->get_chunk_metadatas());
     if (!file_schema_) {
       file_schema_ = format_readers_[file_idx]->get_schema();
     }
@@ -371,7 +379,7 @@ folly::SemiFuture<arrow::Status> ColumnGroupReaderImpl<ReaderT>::open_async(foll
             .deferValue([file_idx, cg_file](
                             arrow::Result<std::shared_ptr<ReaderT>>&& reader_result) -> arrow::Result<OpenedFile> {
               ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
-              ARROW_ASSIGN_OR_RAISE(auto row_group_infos, reader->get_row_group_infos());
+              ARROW_ASSIGN_OR_RAISE(auto row_group_infos, reader->get_chunk_metadatas());
               auto file_schema = reader->get_schema();
               return OpenedFile{file_idx, cg_file, std::move(reader), std::move(row_group_infos),
                                 std::move(file_schema)};
@@ -402,8 +410,6 @@ folly::SemiFuture<arrow::Status> ColumnGroupReaderImpl<ReaderT>::open_async(foll
         ARROW_RETURN_NOT_OK(cancelled);
         ARROW_RETURN_IF_CANCELLED(cancellation);
         chunk_infos_.clear();
-        row_group_infos_.clear();
-        row_group_infos_.resize(file_count);
         file_schema_.reset();
         format_readers_.clear();
         format_readers_.resize(file_count);

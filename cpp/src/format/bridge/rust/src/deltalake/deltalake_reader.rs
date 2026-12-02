@@ -23,6 +23,7 @@ use lru::LruCache;
 
 use crate::deltalake_bridgeimpl::{DeltaSnapshotContext, delta_file_key, live_rows};
 use crate::deltalake_engine::DeltaEngine;
+use crate::deltalake_ffi::DeltaStatisticsColumn;
 use crate::deltalake_projection::FileProjection;
 
 const INVALID: &str = "[delta:error=invalid]";
@@ -290,6 +291,41 @@ pub struct DeltaReadPlan {
 impl DeltaReadPlan {
     pub fn delta_plan_columns(&self) -> &[String] {
         self.input.columns()
+    }
+
+    pub fn delta_plan_statistics_columns(&self) -> Vec<DeltaStatisticsColumn> {
+        let scan = &self.projection.scan;
+        let table = scan.snapshot().table_configuration();
+        let mode = table.column_mapping_mode();
+        scan.logical_schema()
+            .fields()
+            .enumerate()
+            .filter_map(|(index, logical)| {
+                if logical.is_metadata_column()
+                    || table.logical_partition_columns().contains(logical.name())
+                {
+                    return None;
+                }
+                let physical = self
+                    .projection
+                    .physical_schema
+                    .index_of(logical.physical_name(mode))
+                    .ok()?;
+                let source = self.input.source_field(physical)?;
+                let logical_type = self.projection.output_schema.field(index).data_type();
+                // Keep the file's resolved name and require the value and its
+                // type to pass through unchanged so the Bloom hash stays valid.
+                if source.data_type() != logical_type
+                    || self.projection.physical_schema.field(physical).data_type() != logical_type
+                {
+                    return None;
+                }
+                Some(DeltaStatisticsColumn {
+                    physical_name: source.name().clone(),
+                    logical_name: logical.name().clone(),
+                })
+            })
+            .collect()
     }
 
     pub unsafe fn delta_plan_export_schema(&self, output: usize) -> Result<()> {
