@@ -13,7 +13,7 @@ io-trace = []
 talon = ["dep:talon"]
 
 [dependencies]
-talon = { package = "talon-rust-client", git = "https://github.com/milvus-io/talon.git", rev = "e47894bd0b96da799e4b3003e93f0212a4da0d3a", optional = true }
+talon = { package = "talon-rust-client", git = "https://github.com/milvus-io/talon.git", rev = "c275f27f7b791da63144994da59d9754346fe107", optional = true }
 
 # common dependencies
 anyhow = "1.0.99"
