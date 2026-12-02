@@ -109,7 +109,7 @@ TEST_F(IcebergIntegrationTest, ExploreAndReadBasic) {
                                          std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   // 4. Read all row groups
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ASSERT_GE(rg_infos.size(), 1);
 
   int64_t total_rows = 0;
@@ -200,7 +200,7 @@ TEST_F(IcebergIntegrationTest, ExploreAndReadWithPositionalDeletes) {
                                          std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   // 4. Read and count rows — should be num_rows - deleted_positions.size()
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   int64_t total_rows = 0;
   std::vector<int64_t> all_ids;
 

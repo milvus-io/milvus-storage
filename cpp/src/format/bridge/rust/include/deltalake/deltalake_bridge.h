@@ -85,6 +85,9 @@ class BlockingDeltaReadPlan {
   public:
   explicit BlockingDeltaReadPlan(rust::Box<ffi::DeltaReadPlan> impl) : impl_(std::move(impl)) {}
   std::vector<std::string> Columns() const;
+  [[nodiscard]] rust::Vec<ffi::DeltaStatisticsColumn> StatisticsColumns() const {
+    return impl_->delta_plan_statistics_columns();
+  }
   arrow::Result<std::shared_ptr<arrow::Schema>> Schema() const;
   arrow::Result<std::shared_ptr<arrow::RecordBatch>> Apply(const std::shared_ptr<arrow::RecordBatch>& batch) const;
 

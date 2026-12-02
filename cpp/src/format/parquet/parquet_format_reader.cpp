@@ -21,6 +21,7 @@
 #include <new>
 #include <numeric>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include <algorithm>
@@ -32,6 +33,7 @@
 #include <arrow/extension_type.h>
 #include <arrow/io/caching.h>
 #include <arrow/record_batch.h>
+#include <arrow/scalar.h>
 #include <arrow/table.h>
 #include <arrow/table_builder.h>
 #include <arrow/type.h>
@@ -41,7 +43,11 @@
 #include <folly/futures/Promise.h>
 #include <parquet/file_reader.h>
 #include <parquet/arrow/schema.h>
+#include <parquet/bloom_filter.h>
+#include <parquet/bloom_filter_reader.h>
+#include <parquet/exception.h>
 #include <parquet/metadata.h>
+#include <parquet/statistics.h>
 #include <parquet/type_fwd.h>
 
 #include "milvus-storage/format/parquet/folly_arrow_executor.h"
@@ -52,6 +58,7 @@
 #include "milvus-storage/common/macro.h"  // for UNLIKELY
 #include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/format/format_statistics.h"
 
 namespace milvus_storage::parquet {
 
@@ -59,13 +66,121 @@ static constexpr int64_t kParquetFooterTrailerSize = 8;
 static constexpr int64_t kParquetMagicSize = 4;
 static constexpr char kParquetMagic[] = "PAR1";
 
-static arrow::Result<std::vector<RowGroupInfo>> try_build_row_group_infos(
+class ParquetChunkBloomFilter final : public ChunkBloomFilter {
+  public:
+  ParquetChunkBloomFilter(std::unique_ptr<::parquet::BloomFilter> filter, std::shared_ptr<arrow::DataType> type)
+      : filter_(std::move(filter)), type_(std::move(type)) {}
+
+  arrow::Result<bool> may_contain(const arrow::Scalar& value) const override {
+    if (!value.is_valid || !value.type->Equals(type_)) {
+      return arrow::Status::Invalid("Bloom filter requires a non-null scalar of type ", type_->ToString());
+    }
+
+    switch (type_->id()) {
+      case arrow::Type::INT8:
+        return filter_->FindHash(filter_->Hash(static_cast<const arrow::Int8Scalar&>(value).value));
+      case arrow::Type::UINT8:
+        return filter_->FindHash(filter_->Hash(static_cast<const arrow::UInt8Scalar&>(value).value));
+      case arrow::Type::INT16:
+        return filter_->FindHash(filter_->Hash(static_cast<const arrow::Int16Scalar&>(value).value));
+      case arrow::Type::UINT16:
+        return filter_->FindHash(filter_->Hash(static_cast<const arrow::UInt16Scalar&>(value).value));
+      case arrow::Type::INT32:
+        return filter_->FindHash(filter_->Hash(static_cast<const arrow::Int32Scalar&>(value).value));
+      case arrow::Type::UINT32:
+        return filter_->FindHash(
+            filter_->Hash(static_cast<int32_t>(static_cast<const arrow::UInt32Scalar&>(value).value)));
+      case arrow::Type::INT64:
+        return filter_->FindHash(filter_->Hash(static_cast<const arrow::Int64Scalar&>(value).value));
+      case arrow::Type::UINT64:
+        return filter_->FindHash(
+            filter_->Hash(static_cast<int64_t>(static_cast<const arrow::UInt64Scalar&>(value).value)));
+      case arrow::Type::STRING:
+      case arrow::Type::BINARY:
+      case arrow::Type::LARGE_STRING:
+      case arrow::Type::LARGE_BINARY: {
+        const auto bytes = static_cast<const arrow::BaseBinaryScalar&>(value).view();
+        if (bytes.size() > std::numeric_limits<uint32_t>::max()) {
+          return arrow::Status::Invalid("Scalar exceeds the Parquet BYTE_ARRAY length limit");
+        }
+        const ::parquet::ByteArray encoded(static_cast<uint32_t>(bytes.size()),
+                                           reinterpret_cast<const uint8_t*>(bytes.data()));
+        return filter_->FindHash(filter_->Hash(&encoded));
+      }
+      default:
+        return arrow::Status::NotImplemented("Bloom filter lookup for Arrow type ", type_->ToString());
+    }
+  }
+
+  private:
+  const std::unique_ptr<::parquet::BloomFilter> filter_;
+  const std::shared_ptr<arrow::DataType> type_;
+};
+
+static arrow::Result<ChunkColumnStatistics> read_parquet_column_statistics(::parquet::ParquetFileReader& reader,
+                                                                           const ::parquet::RowGroupMetaData& row_group,
+                                                                           int row_group_index,
+                                                                           int leaf_column_index,
+                                                                           const arrow::Field& field,
+                                                                           const std::string& path,
+                                                                           const bool load_bloom_filter) {
+  ChunkColumnStatistics result;
+  const auto& type = field.type();
+  bool reading_bloom_filter = false;
+  try {
+    const auto column = row_group.ColumnChunk(leaf_column_index);
+    const auto statistics = column->statistics();
+    if (statistics && statistics->HasNullCount()) {
+      const auto count = statistics->null_count();
+      if (count < 0 || count > row_group.num_rows()) {
+        return arrow::Status::Invalid("Invalid Parquet null count for column ", field.name(), " in ", path);
+      }
+      result.null_count = static_cast<uint64_t>(count);
+    }
+    if (statistics && statistics->HasMinMax()) {
+      std::shared_ptr<arrow::Scalar> min, max;
+      const auto status = ::parquet::arrow::StatisticsAsScalars(*statistics, &min, &max);
+      if (!status.IsNotImplemented()) {
+        ARROW_RETURN_NOT_OK(status);
+        if (min && min->is_valid && min->type->Equals(type)) {
+          result.min = std::move(min);
+        }
+        if (max && max->is_valid && max->type->Equals(type)) {
+          result.max = std::move(max);
+        }
+      }
+    }
+    // Arrow 17 also rejects encrypted column filters when there is no file decryptor.
+    if (load_bloom_filter && column->bloom_filter_offset() && !column->crypto_metadata()) {
+      reading_bloom_filter = true;
+      const auto filters = reader.GetBloomFilterReader().RowGroup(row_group_index);
+      // Will do IO if the bloom filter exists and needs to be read.
+      auto filter = filters ? filters->GetColumnBloomFilter(leaf_column_index) : nullptr;
+      if (filter) {
+        result.bloom_filter = std::make_shared<ParquetChunkBloomFilter>(std::move(filter), type);
+      }
+    }
+    return result;
+  } catch (const ::parquet::ParquetStatusException& e) {
+    // Bloom filters are optional. Keep the column statistics collected above
+    // when Arrow reports NotImplemented while reading a filter.
+    if (reading_bloom_filter && e.status().IsNotImplemented()) {
+      return result;
+    }
+    return e.status();
+  } catch (const ::parquet::ParquetException& e) {
+    return arrow::Status::Invalid("Failed to read Parquet statistics for column ", field.name(), " in ", path, ": ",
+                                  e.what());
+  }
+}
+
+static arrow::Result<std::vector<ChunkMetadata>> try_build_row_group_infos(
     const std::shared_ptr<::parquet::FileMetaData>& metadata);
-static arrow::Result<std::vector<RowGroupInfo>> create_row_group_infos_from_metadata(
+static arrow::Result<std::vector<ChunkMetadata>> create_row_group_infos_from_metadata(
     const std::shared_ptr<::parquet::FileMetaData>& metadata,
     const std::vector<int>& column_indices,
     const std::string& path,
-    std::vector<RowGroupInfo> row_group_infos = {});
+    std::vector<ChunkMetadata> row_group_infos = {});
 static ::parquet::ReaderProperties make_reader_properties(
     const std::function<std::string(const std::string&)>& key_retriever);
 static std::shared_ptr<arrow::Buffer> try_read_footer_buffer(const std::shared_ptr<arrow::io::RandomAccessFile>& file,
@@ -157,10 +272,10 @@ static ArrowFuture transfer_arrow_future(ArrowFuture arrow_future,
   return transferred;
 }
 
-static arrow::Result<std::vector<RowGroupInfo>> try_build_row_group_infos(
+static arrow::Result<std::vector<ChunkMetadata>> try_build_row_group_infos(
     const std::shared_ptr<::parquet::FileMetaData>& metadata) {
   try {
-    std::vector<RowGroupInfo> row_group_infos;
+    std::vector<ChunkMetadata> row_group_infos;
     auto key_value_metadata = metadata->key_value_metadata();
     if (!key_value_metadata) {
       return row_group_infos;
@@ -176,7 +291,7 @@ static arrow::Result<std::vector<RowGroupInfo>> try_build_row_group_infos(
     size_t offset = 0;
     for (size_t i = 0; i < row_group_metadatas.size(); ++i) {
       auto row_group_metadata = row_group_metadatas.Get(i);
-      row_group_infos.emplace_back(RowGroupInfo{
+      row_group_infos.emplace_back(ChunkMetadata{
           .start_offset = offset,
           .end_offset = offset + row_group_metadata.row_num(),
           .memory_size = row_group_metadata.memory_size(),
@@ -194,11 +309,11 @@ static arrow::Result<std::vector<RowGroupInfo>> try_build_row_group_infos(
   }
 }
 
-static arrow::Result<std::vector<RowGroupInfo>> create_row_group_infos_from_metadata(
+static arrow::Result<std::vector<ChunkMetadata>> create_row_group_infos_from_metadata(
     const std::shared_ptr<::parquet::FileMetaData>& metadata,
     const std::vector<int>& column_indices,
     const std::string& path,
-    std::vector<RowGroupInfo> row_group_infos) {
+    std::vector<ChunkMetadata> row_group_infos) {
   // Keep the existing row-group memory estimate as the total-size anchor: prefer
   // Milvus private metadata when available, otherwise fall back to the Parquet
   // footer's total byte size.
@@ -221,7 +336,7 @@ static arrow::Result<std::vector<RowGroupInfo>> create_row_group_infos_from_meta
         return arrow::Status::Invalid(
             fmt::format("Parquet row-group total byte size is negative. [path={}, row_group={}]", path, i));
       }
-      row_group_infos.emplace_back(RowGroupInfo{
+      row_group_infos.emplace_back(ChunkMetadata{
           .start_offset = offset,
           .end_offset = offset + static_cast<size_t>(row_group_meta->num_rows()),
           .memory_size = static_cast<uint64_t>(total_byte_size),
@@ -605,6 +720,7 @@ arrow::Status ParquetFormatReader::finish_open(std::shared_ptr<::parquet::arrow:
                           get_leaf_column_indices(*file_schema, needed_columns_, path_));
     ARROW_ASSIGN_OR_RAISE(auto row_group_infos, create_row_group_infos_from_metadata(
                                                     parquet_reader->metadata(), projected_leaf_column_indices, path_));
+    ARROW_RETURN_NOT_OK(load_statistics(*file_reader, *file_schema, row_group_infos));
 
     // Commit only after schema, row-group metadata, and projection have all
     // been validated successfully. These moves do not allocate.
@@ -1070,12 +1186,64 @@ folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async() {
 
               auto file_reader = std::move(file_reader_result).ValueOrDie();
               (void)talon::internal::ControlTalonForFile(footer_stream.get(), false);
+              // FIXME: Load Bloom filters asynchronously. finish_open() can issue
+              // synchronous Bloom filter reads on the caller's executor.
               return self->finish_open(std::move(file_reader));
             });
   });
 }
 
-arrow::Result<std::vector<RowGroupInfo>> ParquetFormatReader::get_row_group_infos() { return row_group_infos_; }
+arrow::Result<std::vector<ChunkMetadata>> ParquetFormatReader::get_chunk_metadatas() { return row_group_infos_; }
+
+arrow::Status ParquetFormatReader::load_statistics(::parquet::arrow::FileReader& reader,
+                                                   const arrow::Schema& schema,
+                                                   std::vector<ChunkMetadata>& chunks) const {
+  ARROW_ASSIGN_OR_RAISE(const auto enable_statistics,
+                        api::GetValue<bool>(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC));
+  if (!enable_statistics) {
+    return arrow::Status::OK();
+  }
+  ARROW_ASSIGN_OR_RAISE(const auto enable_bloom_filter,
+                        api::GetValue<bool>(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_BLOOMFILTER));
+  auto& parquet_reader = *reader.parquet_reader();
+  const auto metadata = parquet_reader.metadata();
+  const auto leaf_offsets = get_leaf_column_offsets_by_field(schema);
+  std::vector<int> fields;
+  for (int index = 0; index < schema.num_fields(); ++index) {
+    const auto& field = schema.field(index);
+    // Leaf statistics cannot summarize a whole nested Arrow field.
+    if (field->type()->num_fields() == 0 && leaf_offsets[index + 1] - leaf_offsets[index] == 1 &&
+        (needed_columns_.empty() ||
+         std::find(needed_columns_.begin(), needed_columns_.end(), field->name()) != needed_columns_.end())) {
+      fields.push_back(index);
+    }
+  }
+  for (size_t index = 0; index < chunks.size(); ++index) {
+    auto& chunk = chunks[index];
+    if (chunk.start_offset == chunk.end_offset) {
+      continue;
+    }
+    const auto row_group_index = static_cast<int>(index);
+    const auto row_group = metadata->RowGroup(row_group_index);
+    std::shared_ptr<ChunkMetadata::ColumnStatistics> statistics;
+    for (const auto field_index : fields) {
+      const auto& field = schema.field(field_index);
+      // Arrow 17 cannot open a BloomFilterReader for a file with a decryptor.
+      ARROW_ASSIGN_OR_RAISE(auto column, read_parquet_column_statistics(parquet_reader, *row_group, row_group_index,
+                                                                        leaf_offsets[field_index], *field, path_,
+                                                                        enable_bloom_filter && !key_retriever_));
+      if (!column.min && !column.max && !column.null_count && !column.bloom_filter) {
+        continue;
+      }
+      if (!statistics) {
+        statistics = std::make_shared<ChunkMetadata::ColumnStatistics>();
+      }
+      statistics->emplace(field->name(), std::move(column));
+    }
+    chunk.column_statistics = std::move(statistics);
+  }
+  return arrow::Status::OK();
+}
 
 arrow::Result<std::vector<uint64_t>> ParquetFormatReader::get_rg_column_memsz(int64_t row_group_index) const {
   if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= row_group_infos_.size()) {
@@ -1290,7 +1458,7 @@ arrow::Result<std::vector<int>> ParquetFormatReader::get_chunk_indices(const std
 
   for (const auto& row_index : row_indices) {
     auto it = std::upper_bound(row_group_infos_.begin(), row_group_infos_.end(), row_index,
-                               [](int64_t val, const RowGroupInfo& info) { return val < info.start_offset; });
+                               [](int64_t val, const ChunkMetadata& info) { return val < info.start_offset; });
 
     bool found = false;
     if (it != row_group_infos_.begin()) {

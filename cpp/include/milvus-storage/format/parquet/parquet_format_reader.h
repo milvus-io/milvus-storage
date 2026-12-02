@@ -86,7 +86,7 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
   [[nodiscard]] folly::SemiFuture<arrow::Status> open_async() override;
 
   // get the row group infos
-  [[nodiscard]] arrow::Result<std::vector<RowGroupInfo>> get_row_group_infos() override;
+  [[nodiscard]] arrow::Result<std::vector<ChunkMetadata>> get_chunk_metadatas() override;
 
   [[nodiscard]] arrow::Result<std::vector<uint64_t>> get_rg_column_memsz(int64_t row_group_index) const override;
 
@@ -131,6 +131,10 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
   // returned as Status.
   [[nodiscard]] arrow::Status finish_open(std::shared_ptr<::parquet::arrow::FileReader> file_reader);
 
+  [[nodiscard]] arrow::Status load_statistics(::parquet::arrow::FileReader& reader,
+                                              const arrow::Schema& schema,
+                                              std::vector<ChunkMetadata>& chunks) const;
+
   // Resolve top-level column names to Parquet leaf indices and commit the
   // projection. An empty list selects every leaf column.
   [[nodiscard]] arrow::Status set_needed_columns(const std::vector<std::string>& needed_columns);
@@ -149,7 +153,7 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
   // init after open()/open_async()
   // Parquet ReadRowGroup expects leaf-column indices, not top-level Arrow field indices.
   std::vector<int> projected_leaf_column_indices_;
-  std::vector<RowGroupInfo> row_group_infos_;
+  std::vector<ChunkMetadata> row_group_infos_;
   std::shared_ptr<::parquet::arrow::FileReader> file_reader_;
 };  // ParquetFormatReader
 

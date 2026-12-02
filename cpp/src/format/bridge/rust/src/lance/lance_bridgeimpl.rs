@@ -11,19 +11,24 @@ use std::result::Result as RustResult;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use tokio::runtime::Handle;
+use tokio::sync::{Mutex, OnceCell};
 
+use arrow::compute::interleave;
 use arrow::datatypes::SchemaRef;
 use arrow::error::ArrowError;
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow_array::Array;
 use arrow_array::ffi::FFI_ArrowArray;
-use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
-use arrow_schema::Schema as ArrowSchema;
+use arrow_array::{
+    ArrayRef, RecordBatch, RecordBatchReader, StructArray, UInt32Array, UInt64Array, new_null_array,
+};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 
 use lance::dataset::AutoCleanupParams;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::cleanup::{CleanupPolicy, RemovalStats};
 use lance::dataset::fragment::{FileFragment, FileMetadataMap, FragReadConfig, FragmentReader};
+use lance::dataset::index::LanceIndexStoreExt;
 use lance::dataset::optimize::{CompactionOptions as RustCompactionOptions, compact_files};
 use lance::dataset::refs::{Ref, TagContents};
 use lance::dataset::scanner::Scanner;
@@ -37,7 +42,11 @@ use lance_encoding::version::LanceFileVersion;
 use crate::lance_ffi::{LanceColumnMemoryEstimate, LanceDataStorageFormat};
 
 use lance::index::DatasetIndexExt;
+use lance_index::IndexType;
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use lance_index::scalar::{IndexStore, ScalarIndexParams, lance_format::LanceIndexStore};
 use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::rowids::RowIdSequence;
 use lance_table::utils::stream::ReadBatchFutStream;
 
@@ -58,6 +67,103 @@ pub struct BlockingDataset {
     // The scheduler is dataset-local by default and domain-shared when explicitly
     // configured.
     scan_scheduler: Arc<OnceLock<Arc<ScanScheduler>>>,
+    zone_maps: Arc<ZoneMapCache>,
+}
+
+#[derive(Default)]
+struct ZoneMapCache {
+    indices: OnceCell<Arc<Vec<IndexMetadata>>>,
+    batches: Mutex<HashMap<uuid::Uuid, Arc<OnceCell<Arc<ZoneMapBatch>>>>>,
+}
+
+struct ZoneMapBatch {
+    ranges_by_fragment: HashMap<u64, Vec<ZoneMapRange>>,
+    statistics: RecordBatch,
+}
+
+struct ZoneMapRange {
+    start: u64,
+    end: u64,
+    row: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ZoneMapMatch {
+    batch_index: usize,
+    row: usize,
+    whole_zone: bool,
+}
+
+impl ZoneMapCache {
+    async fn load_batch(
+        &self,
+        dataset: &Dataset,
+        index: &IndexMetadata,
+    ) -> Result<Arc<ZoneMapBatch>> {
+        let cached = self
+            .batches
+            .lock()
+            .await
+            .entry(index.uuid)
+            .or_default()
+            .clone();
+        cached
+            .get_or_try_init(|| async {
+                let store = LanceIndexStore::from_dataset_for_existing(dataset, index).await?;
+                let file = store.open_index_file("zonemap.lance").await?;
+                let batch = file.read_range(0..file.num_rows(), None).await?;
+                let coordinate = |name| -> Result<&UInt64Array> {
+                    batch
+                        .column_by_name(name)
+                        .and_then(|array| array.as_any().downcast_ref::<UInt64Array>())
+                        .filter(|array| array.null_count() == 0)
+                        .ok_or_else(|| {
+                            LanceError::invalid_input(format!(
+                                "Invalid Lance ZoneMap column {name}"
+                            ))
+                        })
+                };
+                let fragments = coordinate("fragment_id")?;
+                let starts = coordinate("zone_start")?;
+                let lengths = coordinate("zone_length")?;
+                let nans = batch
+                    .column_by_name("nan_count")
+                    .and_then(|array| array.as_any().downcast_ref::<UInt32Array>())
+                    .filter(|array| array.null_count() == 0)
+                    .ok_or_else(|| {
+                        LanceError::invalid_input("Invalid Lance ZoneMap column nan_count")
+                    })?;
+                let mut ranges_by_fragment = HashMap::<u64, Vec<ZoneMapRange>>::new();
+                for row in 0..batch.num_rows() {
+                    // The ZoneMap and Arrow MinMax can order NaNs differently.
+                    if nans.value(row) == 0 {
+                        let start = starts.value(row);
+                        let end = start.checked_add(lengths.value(row)).ok_or_else(|| {
+                            LanceError::invalid_input("Lance ZoneMap row range overflows")
+                        })?;
+                        ranges_by_fragment
+                            .entry(fragments.value(row))
+                            .or_default()
+                            .push(ZoneMapRange { start, end, row });
+                    }
+                }
+                for ranges in ranges_by_fragment.values_mut() {
+                    ranges.sort_unstable_by_key(|range| range.start);
+                }
+                let schema = batch.schema();
+                let statistics = batch.project(&[
+                    schema.index_of("min")?,
+                    schema.index_of("max")?,
+                    schema.index_of("null_count")?,
+                ])?;
+                Ok::<_, LanceError>(Arc::new(ZoneMapBatch {
+                    ranges_by_fragment,
+                    statistics,
+                }))
+            })
+            .await
+            .map(Arc::clone)
+    }
 }
 
 /// Immutable file footers, deletion state, and stable row IDs for one snapshot's fragment.
@@ -97,6 +203,7 @@ impl BlockingDataset {
             inner,
             object_store,
             scan_scheduler: Arc::new(OnceLock::new()),
+            zone_maps: Arc::default(),
         })
     }
 
@@ -298,6 +405,8 @@ impl BlockingDataset {
     }
 
     pub fn compact(&mut self, options: RustCompactionOptions) -> Result<()> {
+        // Compaction can advance the dataset snapshot in place.
+        self.zone_maps = Arc::default();
         TOKIO_RT.block_on(compact_files(&mut self.inner, options, None))?;
         Ok(())
     }
@@ -415,6 +524,7 @@ async fn open_dataset_impl(
         inner,
         object_store,
         scan_scheduler: Arc::new(scan_scheduler),
+        zone_maps: Arc::default(),
     };
     Ok(Box::new(dataset))
 }
@@ -663,6 +773,36 @@ pub fn delete_rows(
     let mut dataset = TOKIO_RT.block_on(builder.load())?;
     TOKIO_RT.block_on(dataset.delete(predicate))?;
     Ok(())
+}
+
+pub fn create_scalar_index(
+    uri: &str,
+    column: &str,
+    index_type: &str,
+    index_params_json: &str,
+    storage_options_keys: Vec<String>,
+    storage_options_values: Vec<String>,
+) -> Result<()> {
+    let storage_options = vec_to_hashmap(storage_options_keys, storage_options_values);
+    let store_params = native_mutation_store_params(storage_options)?;
+    let read_params = ReadParams {
+        index_cache_size_bytes: 0,
+        metadata_cache_size_bytes: 0,
+        store_options: Some(store_params),
+        ..Default::default()
+    };
+    let params = ScalarIndexParams {
+        index_type: index_type.to_owned(),
+        params: (!index_params_json.is_empty()).then(|| index_params_json.to_owned()),
+    };
+    let builder = DatasetBuilder::from_uri(uri).with_read_params(read_params);
+    TOKIO_RT.block_on(async {
+        let mut dataset = builder.load().await?;
+        dataset
+            .create_index_builder(&[column], IndexType::Scalar, &params)
+            .await?;
+        Ok(())
+    })
 }
 
 /// Convert existing stable row IDs to external files for local cache tests.
@@ -933,6 +1073,255 @@ impl BlockingFragmentReader {
 
     pub fn get_files_metadata(&self) -> Box<FragmentFilesMetadata> {
         Box::new(self.files_metadata.clone())
+    }
+
+    pub unsafe fn read_fragment_zone_maps_async(
+        &self,
+        dataset: &BlockingDataset,
+        chunk_ends: &[u64],
+        callback: usize,
+        context: usize,
+    ) -> Result<()> {
+        let reader = self.clone();
+        let dataset = dataset.clone();
+        let chunk_ends = chunk_ends.to_vec();
+        unsafe {
+            spawn_lance_async(
+                async move {
+                    let Some(batch) = reader.fragment_zone_maps(&dataset, &chunk_ends).await?
+                    else {
+                        return Ok(0);
+                    };
+                    let schema = batch.schema();
+                    let batches = arrow_array::RecordBatchIterator::new([Ok(batch)], schema);
+                    let stream = FFI_ArrowArrayStream::new(Box::new(batches));
+                    Ok(Box::into_raw(Box::new(stream)) as u64)
+                },
+                callback,
+                context,
+            )
+        }
+    }
+
+    async fn fragment_zone_maps(
+        &self,
+        dataset: &BlockingDataset,
+        chunk_ends: &[u64],
+    ) -> Result<Option<RecordBatch>> {
+        if self.files_metadata.uri != dataset.inner.uri()
+            || self.files_metadata.version != dataset.inner.version().version
+        {
+            return Err(LanceError::invalid_input(
+                "Lance ZoneMap lookup requires the fragment reader's dataset snapshot",
+            ));
+        }
+        // Inspect the manifest descriptors before opening any index data.
+        let indices = dataset
+            .zone_maps
+            .indices
+            .get_or_try_init(|| async {
+                read_manifest_indexes(
+                    &dataset.object_store,
+                    dataset.inner.manifest_location(),
+                    dataset.inner.manifest(),
+                )
+                .await
+                .map(Arc::new)
+            })
+            .await?;
+        // Reuse can change physical row addresses while raw zones keep their original addresses.
+        if indices
+            .iter()
+            .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
+        {
+            return Ok(None);
+        }
+        let fragment_id = self.files_metadata.fragment_id;
+        let mut indices_by_field = HashMap::<i32, Vec<&IndexMetadata>>::new();
+        for index in indices.iter().filter(|index| {
+            index.index_version == 0
+                && index
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| bitmap.contains(fragment_id as u32))
+                && index
+                    .index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with(".ZoneMapIndexDetails"))
+        }) {
+            if let [field_id] = index.fields.as_slice() {
+                indices_by_field.entry(*field_id).or_default().push(index);
+            }
+        }
+        let schema = dataset.inner.schema();
+        let columns_by_index = self
+            .projection
+            .fields()
+            .iter()
+            .filter_map(|field| {
+                let field_id = schema.field(field.name())?.id;
+                Some((field, indices_by_field.get(&field_id)?))
+            })
+            .collect::<Vec<_>>();
+        if columns_by_index.is_empty() || chunk_ends.is_empty() {
+            return Ok(None);
+        }
+
+        // Resolve live-row offsets once so every indexed column can reuse the physical ranges.
+        let starts = std::iter::once(0).chain(chunk_ends.iter().copied());
+        let mut physical_chunks = Vec::with_capacity(chunk_ends.len());
+        for (start, end) in starts.zip(chunk_ends.iter().copied()) {
+            if start >= end || end > self.inner.num_rows() as u64 {
+                return Err(LanceError::invalid_input("Invalid Lance ZoneMap row range"));
+            }
+            let end = u32::try_from(end).map_err(|_| {
+                LanceError::invalid_input("Lance statistics row range must fit in uint32")
+            })?;
+            let physical_start = u64::from(self.logical_to_physical(start as u32));
+            let physical_end = u64::from(self.logical_to_physical(end - 1)) + 1;
+            let has_deleted_rows = physical_end - physical_start != u64::from(end) - start;
+            physical_chunks.push((physical_start..physical_end, has_deleted_rows));
+        }
+
+        // Overlap the index reads within this fragment's task.
+        let results =
+            futures::future::join_all(columns_by_index.iter().map(|&(field, indices)| {
+                self.read_column_zone_maps(dataset, field, indices, &physical_chunks)
+            }))
+            .await;
+        let mut columns = Vec::<(String, ArrayRef)>::with_capacity(columns_by_index.len());
+        for ((field, _), result) in columns_by_index.into_iter().zip(results) {
+            if let Some(zones) = result? {
+                columns.push((field.name().clone(), Arc::new(zones)));
+            }
+        }
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        // The batch has one row per logical chunk in input order.
+        Ok(Some(RecordBatch::try_from_iter(columns)?))
+    }
+
+    async fn read_column_zone_maps(
+        &self,
+        dataset: &BlockingDataset,
+        field: &ArrowField,
+        indices: &[&IndexMetadata],
+        chunks: &[(Range<u64>, bool)],
+    ) -> Result<Option<StructArray>> {
+        let mut matches = vec![None; chunks.len()];
+        let mut batches = Vec::new();
+        let needs_match = |matched: &Option<ZoneMapMatch>, has_deleted_rows: bool| {
+            matched
+                .as_ref()
+                .is_none_or(|matched| !matched.whole_zone && !has_deleted_rows)
+        };
+        for index in indices {
+            if !matches
+                .iter()
+                .zip(chunks)
+                .any(|(matched, (_, deleted))| needs_match(matched, *deleted))
+            {
+                break;
+            }
+            let batch = match dataset.zone_maps.load_batch(&dataset.inner, index).await {
+                Ok(batch) => batch,
+                Err(error) => {
+                    eprintln!(
+                        "Warning: Skipping Lance ZoneMap statistics for column {} (index {}): {error:#}",
+                        field.name(),
+                        index.uuid
+                    );
+                    return Ok(None);
+                }
+            };
+            if batch.statistics.column(0).data_type() != field.data_type()
+                || batch.statistics.column(1).data_type() != field.data_type()
+            {
+                continue;
+            }
+            let Some(ranges) = batch
+                .ranges_by_fragment
+                .get(&self.files_metadata.fragment_id)
+            else {
+                continue;
+            };
+            for ((chunk, deleted), matched) in chunks.iter().zip(&mut matches) {
+                if !needs_match(matched, *deleted) {
+                    continue;
+                }
+                let position = ranges.partition_point(|range| range.start <= chunk.start);
+                if position == 0 || ranges[position - 1].end < chunk.end {
+                    continue;
+                }
+                let range = &ranges[position - 1];
+                let whole_zone = !*deleted && range.start == chunk.start && range.end == chunk.end;
+                // Keep the first covering bounds and prefer an exact match when it can supply a null count.
+                if whole_zone || matched.is_none() {
+                    *matched = Some(ZoneMapMatch {
+                        batch_index: batches.len(),
+                        row: range.row,
+                        whole_zone,
+                    });
+                }
+            }
+            batches.push(batch);
+        }
+        if matches.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+
+        // Gather each bound into one array with one entry per logical chunk.
+        let missing = new_null_array(field.data_type(), 1);
+        let selection = matches
+            .iter()
+            .map(|matched| matched.map_or((0, 0), |matched| (matched.batch_index + 1, matched.row)))
+            .collect::<Vec<_>>();
+        let bounds = |column| {
+            let inputs = std::iter::once(missing.as_ref())
+                .chain(
+                    batches
+                        .iter()
+                        .map(|batch| batch.statistics.column(column).as_ref()),
+                )
+                .collect::<Vec<_>>();
+            interleave(&inputs, &selection)
+        };
+        let null_counts = matches
+            .iter()
+            .map(|matched| -> Result<Option<u64>> {
+                let Some(matched) = matched.filter(|matched| matched.whole_zone) else {
+                    return Ok(None);
+                };
+                let counts = batches[matched.batch_index]
+                    .statistics
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .filter(|counts| counts.is_valid(matched.row))
+                    .ok_or_else(|| {
+                        LanceError::invalid_input(format!(
+                            "Invalid Lance ZoneMap null count for column {}",
+                            field.name()
+                        ))
+                    })?;
+                Ok(Some(u64::from(counts.value(matched.row))))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(StructArray::try_new(
+            vec![
+                Arc::new(ArrowField::new("min", field.data_type().clone(), true)),
+                Arc::new(ArrowField::new("max", field.data_type().clone(), true)),
+                Arc::new(ArrowField::new("null_count", DataType::UInt64, true)),
+            ]
+            .into(),
+            vec![
+                bounds(0)?,
+                bounds(1)?,
+                Arc::new(UInt64Array::from(null_counts)),
+            ],
+            None,
+        )?))
     }
 
     /// Estimate all top-level dataset columns from retained footers, without I/O.

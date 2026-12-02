@@ -21,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <arrow/status.h>
@@ -35,10 +36,32 @@
 
 namespace milvus_storage {
 
+class ChunkBloomFilter {
+  public:
+  virtual ~ChunkBloomFilter() = default;
+
+  // A false result rules out the value for every row in the chunk. True allows false positives.
+  // The value must be non-null and use a column type supported by the filter.
+  [[nodiscard]] virtual arrow::Result<bool> may_contain(const arrow::Scalar& value) const = 0;
+};
+
+struct ChunkColumnStatistics {
+  // Conservative lower and upper bounds for the chunk's comparable values, in column order.
+  // A null pointer indicates that the corresponding bound is unavailable.
+  // Floating-point bounds may both be null when NaNs are present or cannot be ruled out.
+  std::shared_ptr<arrow::Scalar> min;
+  std::shared_ptr<arrow::Scalar> max;
+  // Set only when the null count for the chunk's actual rows is known.
+  std::optional<uint64_t> null_count;
+  // A filter must cover all rows in the chunk. It may also cover additional rows.
+  std::shared_ptr<const ChunkBloomFilter> bloom_filter;
+};
+
 using KeyRetriever = std::function<std::string(const std::string&)>;
 
-struct RowGroupInfo {
-  public:
+struct ChunkMetadata {
+  using ColumnStatistics = std::unordered_map<std::string, ChunkColumnStatistics>;
+
   size_t start_offset;
   size_t end_offset;
   uint64_t memory_size;
@@ -48,18 +71,18 @@ struct RowGroupInfo {
   bool memory_size_available = true;
   // Stored bytes for the projected columns of the whole row group, when known.
   std::optional<uint64_t> read_size;
+  // Null when the chunk has no available column statistics.
+  std::shared_ptr<const ColumnStatistics> column_statistics;
 
   std::string ToString() const;
 };
-
-arrow::Result<std::vector<uint64_t>> DistributeMemorySizes(uint64_t total_size, const std::vector<uint64_t>& weights);
 
 template <typename Payload>
 struct FormatReaderMetadata {
   std::string cache_key;
   std::string path;
   std::shared_ptr<arrow::Schema> file_schema;
-  std::vector<RowGroupInfo> row_group_infos;
+  std::vector<ChunkMetadata> row_group_infos;
   uint64_t cache_size = 0;
   Payload payload;
 };
@@ -96,11 +119,14 @@ class FormatReader {
   // shared_ptr-returning factories so shared_from_this() is always valid in native async overrides.
   [[nodiscard]] virtual folly::SemiFuture<arrow::Status> open_async();
 
-  // get the row group infos
-  [[nodiscard]] virtual arrow::Result<std::vector<RowGroupInfo>> get_row_group_infos() = 0;
+  // Return one metadata entry per chunk in the opened input, in chunk order.
+  // Offsets are half-open within that input's live rows before query filtering.
+  // Column statistics may include columns outside the read projection.
+  // This call performs no I/O.
+  [[nodiscard]] virtual arrow::Result<std::vector<ChunkMetadata>> get_chunk_metadatas() = 0;
 
   // Get per-column memory estimates for one row group in physical file schema order.
-  // The returned values sum to RowGroupInfo::memory_size.
+  // The returned values sum to ChunkMetadata::memory_size.
   [[nodiscard]] virtual arrow::Result<std::vector<uint64_t>> get_rg_column_memsz(int64_t row_group_index) const = 0;
 
   // get the chunk
@@ -115,7 +141,7 @@ class FormatReader {
 
   // create a streaming reader to read the rows in the range
   //
-  // If current format reader support `get_row_group_infos`,
+  // If current format reader support `get_chunk_metadatas`,
   // then the response from the streaming reader should no
   // longer be split from the middle of the row group. Otherwise,
   // there will be an additional memory copy.
@@ -187,7 +213,6 @@ class FormatReader {
       const std::shared_ptr<const api::Properties>& properties,
       const std::vector<std::string>& needed_columns,
       const std::function<std::string(const std::string&)>& key_retriever);
-
 };  // class FormatReader
 
 template <typename ReaderT>
@@ -216,7 +241,7 @@ concept FormatReaderWithMetadata =
       {
         ReaderT::MetaTrait::create_from_metadata(metadata, metadata_file, read_schema, needed_columns, predicate)
       } -> std::same_as<arrow::Result<std::shared_ptr<ReaderT>>>;
-      { metadata->row_group_infos } -> std::same_as<const std::vector<RowGroupInfo>&>;
+      { metadata->row_group_infos } -> std::same_as<const std::vector<ChunkMetadata>&>;
       { metadata->file_schema } -> std::same_as<const std::shared_ptr<arrow::Schema>&>;
     };
 

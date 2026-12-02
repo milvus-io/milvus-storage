@@ -72,6 +72,15 @@ impl FileProjection {
         &self.columns
     }
 
+    pub(crate) fn source_field(&self, index: usize) -> Option<&Field> {
+        match self.fields.get(index)? {
+            FieldProjection::Source(source, ArrayProjection::Identity) => {
+                Some(self.input_schema.field(*source))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn empty_batch(&self) -> Result<RecordBatch> {
         self.apply(RecordBatch::new_empty(self.input_schema.clone()))
     }
