@@ -130,6 +130,9 @@ struct ARROW_EXPORT AzureOptions {
   /// Whether OutputStream writes will be issued in the background, without blocking.
   bool background_writes = true;
 
+  /// Deadline in milliseconds for Azure SDK data operations. Non-positive values use SDK defaults.
+  int64_t request_timeout_ms = 0;
+
   private:
   enum class CredentialKind {
     kDefault,

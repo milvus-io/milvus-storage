@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "milvus-storage/filesystem/azure/azure_sas_token_policy.h"
+#include "milvus-storage/filesystem/azure/azurefs_internal.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -127,8 +128,7 @@ arrow::Result<std::string> AzureSasTokenPolicy::FetchSasToken(TimePoint now, Tim
     // The injected clock controls credential freshness only. Azure evaluates
     // context deadlines against the real system clock. Each attempt gets its
     // own request timeout, including reading the response body.
-    const auto deadline = Azure::DateTime(std::chrono::system_clock::now() +
-                                          std::chrono::milliseconds(state_->config.request_timeout_ms));
+    const auto deadline = internal::AzureRequestDeadline(std::chrono::milliseconds(state_->config.request_timeout_ms));
     const auto context = Azure::Core::Context().WithDeadline(deadline);
     auto response = state_->transport->Send(request, context);
     request_completed = true;
@@ -207,9 +207,10 @@ arrow::Result<std::string> AzureSasTokenPolicy::FetchSasToken(TimePoint now, Tim
   }
 }
 
-arrow::Result<std::string> AzureSasTokenPolicy::GetSasToken() const {
+arrow::Result<std::string> AzureSasTokenPolicy::GetSasToken(const Azure::Core::Context& context) const {
   std::lock_guard<std::mutex> lock(state_->mutex);
   const auto now = state_->clock();
+  context.ThrowIfCancelled();
   if (state_->cached.has_value() && IsFresh(state_->cached->expires_at, now)) {
     return state_->cached->sas_token;
   }
@@ -221,11 +222,14 @@ arrow::Result<std::string> AzureSasTokenPolicy::GetSasToken() const {
   // Cached refreshes remain single attempts, even when the cached SAS expired.
   for (int32_t retries = 0; !had_cached_sas && !fetched.ok() && retries < state_->config.initial_retry_count;
        ++retries) {
+    context.ThrowIfCancelled();
     LOG_STORAGE_WARNING_ << "Azure SAS credential broker initial fetch failed: " << fetched.status().ToString()
                          << ", endpoint=" << state_->config.endpoint << ", retry=" << retries + 1 << "/"
                          << state_->config.initial_retry_count << ", retry_delay_ms=" << retry_delay.count();
     std::this_thread::sleep_for(retry_delay);
-    fetched = FetchSasToken(state_->clock(), &expires_at);
+    const auto retry_now = state_->clock();
+    context.ThrowIfCancelled();
+    fetched = FetchSasToken(retry_now, &expires_at);
     retry_delay = std::min(retry_delay * 2, std::chrono::milliseconds(1000));
   }
   if (fetched.ok()) {
@@ -262,7 +266,9 @@ std::unique_ptr<Azure::Core::Http::RawResponse> AzureSasTokenPolicy::Send(
     Azure::Core::Http::Request& request,
     Azure::Core::Http::Policies::NextHttpPolicy next_policy,
     const Azure::Core::Context& context) const {
-  auto sas_token = GetSasToken();
+  context.ThrowIfCancelled();
+  auto sas_token = GetSasToken(context);
+  context.ThrowIfCancelled();
   if (!sas_token.ok()) {
     // Stop the Azure pipeline before it sends an unauthenticated request. The
     // Broker errors are kept in the reason phrase so callers can see the SAS
