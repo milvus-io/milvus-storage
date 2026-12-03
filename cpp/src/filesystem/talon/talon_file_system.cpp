@@ -65,15 +65,15 @@ struct TalonFileSystemState {
   LRUCache<std::string, TalonObjectStat> object_stats{kObjectStatCacheCapacity};
 };
 
-class TalonInputFile final : public arrow::io::RandomAccessFile, public NonBlockingRandomAccessFile {
+class TalonInputFileImpl final : public internal::TalonInputFile {
   using Reader = std::shared_ptr<TalonObjectReader>;
   using Metadata = std::shared_ptr<const arrow::KeyValueMetadata>;
 
   public:
-  TalonInputFile(std::shared_ptr<TalonFileSystemState> filesystem,
-                 std::shared_ptr<arrow::io::RandomAccessFile> origin_file,
-                 std::string key,
-                 Reader reader)
+  TalonInputFileImpl(std::shared_ptr<TalonFileSystemState> filesystem,
+                     std::shared_ptr<arrow::io::RandomAccessFile> origin_file,
+                     std::string key,
+                     Reader reader)
       : state_(std::make_shared<ReaderState>(
             std::move(filesystem), std::move(origin_file), std::move(key), std::move(reader))),
         pool_(state_->filesystem->io_context.pool()) {}
@@ -109,10 +109,14 @@ class TalonInputFile final : public arrow::io::RandomAccessFile, public NonBlock
   }
 
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
-    return ReadAtInto(position, nbytes, out, /*is_data_file_footer=*/false);
+    return ReadAtInto(position, nbytes, out, /*should_exact_read=*/false);
   }
 
-  arrow::Future<int64_t> ReadAtInto(int64_t position, int64_t nbytes, uint8_t* out, bool is_data_file_footer) {
+  arrow::Future<int64_t> ReadExactAtAsync(int64_t position, int64_t nbytes, uint8_t* out) override {
+    return ReadAtInto(position, nbytes, out, /*should_exact_read=*/true);
+  }
+
+  arrow::Future<int64_t> ReadAtInto(int64_t position, int64_t nbytes, uint8_t* out, bool should_exact_read) {
     auto read_size = GetReadSize(position, nbytes);
     if (!read_size.ok()) {
       return arrow::Future<int64_t>::MakeFinished(read_size.status());
@@ -136,7 +140,7 @@ class TalonInputFile final : public arrow::io::RandomAccessFile, public NonBlock
       return arrow::Future<int64_t>::MakeFinished(origin_file->ReadAt(position, nbytes, out));
     }
 
-    const bool use_exact = is_data_file_footer && ShouldUseExactRead(requested_bytes);
+    const bool use_exact = should_exact_read && ShouldUseExactRead(requested_bytes);
     return EnsureReaderAsync().Then([position, nbytes, out, use_exact, state = state_,
                                      metrics =
                                          state_->filesystem->metrics](const Reader& reader) -> arrow::Future<int64_t> {
@@ -165,12 +169,14 @@ class TalonInputFile final : public arrow::io::RandomAccessFile, public NonBlock
   }
 
   arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t nbytes) override {
-    return ReadAtBuffer(position, nbytes, /*is_data_file_footer=*/false);
+    return ReadAtBuffer(position, nbytes, /*should_exact_read=*/false);
   }
 
-  arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAtBuffer(int64_t position,
-                                                             int64_t nbytes,
-                                                             bool is_data_file_footer) {
+  arrow::Result<std::shared_ptr<arrow::Buffer>> ReadExact(int64_t position, int64_t nbytes) override {
+    return ReadAtBuffer(position, nbytes, /*should_exact_read=*/true);
+  }
+
+  arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAtBuffer(int64_t position, int64_t nbytes, bool should_exact_read) {
     const int64_t requested_bytes = nbytes;
     ARROW_ASSIGN_OR_RAISE(nbytes, GetReadSize(position, nbytes));
     if (!ShouldUseTalon(requested_bytes)) {
@@ -182,7 +188,7 @@ class TalonInputFile final : public arrow::io::RandomAccessFile, public NonBlock
     ARROW_ASSIGN_OR_RAISE(const auto reader, reader_future.result());
     ARROW_ASSIGN_OR_RAISE(nbytes, GetReadSize(position, nbytes, reader->KnownSize()));
     ARROW_ASSIGN_OR_RAISE(auto buffer, arrow::AllocateResizableBuffer(nbytes, pool_));
-    const auto read_future = ReadAtInto(position, requested_bytes, buffer->mutable_data(), is_data_file_footer);
+    const auto read_future = ReadAtInto(position, requested_bytes, buffer->mutable_data(), should_exact_read);
     ARROW_ASSIGN_OR_RAISE(const int64_t bytes_read, read_future.result());
     ARROW_RETURN_NOT_OK(buffer->Resize(bytes_read));
     return std::shared_ptr<arrow::Buffer>(std::move(buffer));
@@ -313,7 +319,9 @@ class TalonInputFile final : public arrow::io::RandomAccessFile, public NonBlock
   }
 
   bool ShouldUseExactRead(int64_t requested_bytes) const {
-    // Open-only routing uses a strict cutoff at the SDK's inclusive limit.
+    // Once Talon routing is selected, exact intent applies only in open-only mode.
+    // Compare the original length so EOF clamping cannot change the opcode.
+    // Requests at the SDK's inclusive limit still use ordinary Talon reads.
     return state_->filesystem->config.talon_open_only &&
            static_cast<uint64_t>(requested_bytes) < TalonMaxExactReadBytes();
   }
@@ -708,7 +716,7 @@ class TalonFileSystem final : public arrow::fs::FileSystem,
           state_->client->OpenObject(state_->config.cloud_provider, state_->config.bucket_name, key, initial_stat));
       reader = std::make_shared<TalonObjectReader>(std::move(initial_reader));
     }
-    return std::make_shared<TalonInputFile>(state_, std::move(origin_file), key, std::move(reader));
+    return std::make_shared<TalonInputFileImpl>(state_, std::move(origin_file), key, std::move(reader));
   }
 
   const ArrowFileSystemPtr origin_fs_;
@@ -720,29 +728,10 @@ class TalonFileSystem final : public arrow::fs::FileSystem,
 namespace internal {
 
 bool ControlTalonForFile(arrow::io::RandomAccessFile* file, bool enable) {
-  if (auto* talon_file = dynamic_cast<TalonInputFile*>(file)) {
+  if (auto* talon_file = dynamic_cast<TalonInputFileImpl*>(file)) {
     return talon_file->ControlTalon(enable);
   }
   return dynamic_cast<NonBlockingRandomAccessFile*>(file) != nullptr;
-}
-
-arrow::Result<std::shared_ptr<arrow::Buffer>> ReadDataFileFooterAt(arrow::io::RandomAccessFile& file,
-                                                                   int64_t offset,
-                                                                   int64_t length) {
-  if (auto* talon_file = dynamic_cast<TalonInputFile*>(&file)) {
-    return talon_file->ReadAtBuffer(offset, length, /*is_data_file_footer=*/true);
-  }
-  return file.ReadAt(offset, length);
-}
-
-arrow::Future<int64_t> ReadDataFileFooterAtAsyncInto(NonBlockingRandomAccessFile& file,
-                                                     int64_t offset,
-                                                     int64_t length,
-                                                     uint8_t* out) {
-  if (auto* talon_file = dynamic_cast<TalonInputFile*>(&file)) {
-    return talon_file->ReadAtInto(offset, length, out, /*is_data_file_footer=*/true);
-  }
-  return file.ReadAtAsyncInto(offset, length, out);
 }
 
 arrow::Result<ArrowFileSystemPtr> MakeTalonFileSystem(const ArrowFileSystemConfig& config,

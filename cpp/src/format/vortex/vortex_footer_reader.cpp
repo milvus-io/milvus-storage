@@ -72,9 +72,9 @@ static arrow::Status FillVortexRange(const std::shared_ptr<arrow::io::RandomAcce
   }
   const auto read_offset = static_cast<int64_t>(offset);
   const auto read_length = static_cast<int64_t>(length);
-  ARROW_ASSIGN_OR_RAISE(auto data, is_footer_read
-                                       ? talon::internal::ReadDataFileFooterAt(*source_file, read_offset, read_length)
-                                       : source_file->ReadAt(read_offset, read_length));
+  auto* talon_file = is_footer_read ? dynamic_cast<talon::internal::TalonInputFile*>(source_file.get()) : nullptr;
+  ARROW_ASSIGN_OR_RAISE(auto data, talon_file ? talon_file->ReadExact(read_offset, read_length)
+                                              : source_file->ReadAt(read_offset, read_length));
   if (!data || static_cast<uint64_t>(data->size()) != length) {
     return arrow::Status::IOError(
         fmt::format("Short read while filling vortex sparse file, offset={}, expect={}, got={}", offset, length,

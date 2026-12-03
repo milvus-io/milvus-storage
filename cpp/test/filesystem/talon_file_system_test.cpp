@@ -3893,8 +3893,8 @@ TEST_F(TalonFileSystemServiceFreeTest, VortexFormatReaderTagsOnlyItsFooterReques
   }
 }
 
-TEST_F(TalonFileSystemServiceFreeTest, OpenOnlyRoutesOnlyTaggedFootersBelowSdkLimitThroughExactRead) {
-  constexpr int64_t kSmallFooterLen = 64 * 1024;
+TEST_F(TalonFileSystemServiceFreeTest, OpenOnlyHonorsExactIntentBelowSdkLimit) {
+  constexpr int64_t kSmallReadLen = 64 * 1024;
   const auto max_exact_len = static_cast<int64_t>(talon::TalonMaxExactReadBytes());
   const auto over_exact_len = max_exact_len + 1;
   const auto object_size = 2 * max_exact_len;
@@ -3919,57 +3919,56 @@ TEST_F(TalonFileSystemServiceFreeTest, OpenOnlyRoutesOnlyTaggedFootersBelowSdkLi
     arrow::fs::FileInfo large_info("prefix/large.parquet", arrow::fs::FileType::File);
     large_info.set_size(object_size);
     ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile(large_info));
-    auto* const async_file = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
-    ASSERT_NE(async_file, nullptr);
+    auto* const talon_file = dynamic_cast<talon::internal::TalonInputFile*>(file.get());
+    ASSERT_NE(talon_file, nullptr);
 
-    // 1. Footer read below the SDK limit via ReadAt -> exact read.
-    const int64_t footer_offset = object_size - kSmallFooterLen;
-    ASSERT_AND_ASSIGN(auto small_footer, talon::internal::ReadDataFileFooterAt(*file, footer_offset, kSmallFooterLen));
-    ASSERT_EQ(small_footer->size(), kSmallFooterLen);
-    EXPECT_EQ(small_footer->data()[0], 0x5a);
+    // 1. A synchronous request below the SDK limit uses an exact read.
+    const int64_t small_offset = object_size - kSmallReadLen;
+    ASSERT_AND_ASSIGN(auto small_read, talon_file->ReadExact(small_offset, kSmallReadLen));
+    ASSERT_EQ(small_read->size(), kSmallReadLen);
+    EXPECT_EQ(small_read->data()[0], 0x5a);
 
-    // 2. Footer read one byte below the cutoff via the caller-buffer API.
+    // 2. A caller-buffer request one byte below the cutoff uses an exact read.
     std::vector<uint8_t> exact_out(max_exact_len - 1, 0);
-    ASSERT_AND_ASSIGN(
-        const auto exact_bytes,
-        talon::internal::ReadDataFileFooterAtAsyncInto(*async_file, 1, exact_out.size(), exact_out.data()).result());
+    ASSERT_AND_ASSIGN(const auto exact_bytes,
+                      talon_file->ReadExactAtAsync(1, exact_out.size(), exact_out.data()).result());
     EXPECT_EQ(exact_bytes, exact_out.size());
     EXPECT_EQ(exact_out.back(), 0x5a);
 
-    // 3. A footer request exactly at the cutoff uses ordinary routing.
+    // 3. A request exactly at the cutoff uses ordinary routing.
     const int64_t exact_boundary_offset = object_size - max_exact_len;
-    ASSERT_AND_ASSIGN(auto max_footer,
-                      talon::internal::ReadDataFileFooterAt(*file, exact_boundary_offset, max_exact_len));
-    ASSERT_EQ(max_footer->size(), max_exact_len);
-    EXPECT_EQ(max_footer->data()[0], 0x5a);
+    ASSERT_AND_ASSIGN(auto max_read, talon_file->ReadExact(exact_boundary_offset, max_exact_len));
+    ASSERT_EQ(max_read->size(), max_exact_len);
+    EXPECT_EQ(max_read->data()[0], 0x5a);
 
     // 4. A larger range uses the ordinary versioned read.
     std::vector<uint8_t> large_out(static_cast<size_t>(over_exact_len), 0);
-    ASSERT_AND_ASSIGN(
-        const auto large_bytes,
-        talon::internal::ReadDataFileFooterAtAsyncInto(*async_file, 0, over_exact_len, large_out.data()).result());
+    ASSERT_AND_ASSIGN(const auto large_bytes,
+                      talon_file->ReadExactAtAsync(0, over_exact_len, large_out.data()).result());
     EXPECT_EQ(large_bytes, over_exact_len);
     EXPECT_EQ(large_out[0], 0x5a);
 
     // 5. The requested size controls routing even when EOF shortens the range.
-    ASSERT_AND_ASSIGN(auto clipped, talon::internal::ReadDataFileFooterAt(*file, footer_offset, over_exact_len));
-    ASSERT_EQ(clipped->size(), kSmallFooterLen);
+    ASSERT_AND_ASSIGN(auto clipped, talon_file->ReadExact(small_offset, over_exact_len));
+    ASSERT_EQ(clipped->size(), kSmallReadLen);
     EXPECT_EQ(clipped->data()[0], 0x5a);
 
-    // 6. An identical untagged request uses ordinary Talon routing.
-    ASSERT_AND_ASSIGN(auto ordinary, file->ReadAsync(footer_offset, kSmallFooterLen).result());
-    ASSERT_EQ(ordinary->size(), kSmallFooterLen);
+    // 6. The ordinary API uses ordinary Talon routing for the same range.
+    ASSERT_AND_ASSIGN(auto ordinary, file->ReadAsync(small_offset, kSmallReadLen).result());
+    ASSERT_EQ(ordinary->size(), kSmallReadLen);
 
-    // 7. Disabling Talon routes even footer requests through origin.
+    // 7. Disabling Talon routes exact intent through the origin.
     EXPECT_FALSE(talon::internal::ControlTalonForFile(file.get(), false));
-    ASSERT_AND_ASSIGN(auto origin_data, talon::internal::ReadDataFileFooterAt(*file, 0, 16));
+    ASSERT_AND_ASSIGN(auto origin_data, talon_file->ReadExact(0, 16));
     EXPECT_EQ(origin_data->ToString(), std::string(16, 'x'));
     ASSERT_STATUS_OK(file->Close());
 
-    // 8. Footer reads also use exact RPCs after lazy initialization.
+    // 8. Exact intent also works after lazy initialization.
     origin->input_file = std::make_shared<MetadataInputFile>(4096);
     ASSERT_AND_ASSIGN(auto small_file, fs->OpenInputFile("prefix/small.parquet"));
-    ASSERT_AND_ASSIGN(auto small_obj_buf, talon::internal::ReadDataFileFooterAt(*small_file, 0, 4096));
+    auto* const small_talon_file = dynamic_cast<talon::internal::TalonInputFile*>(small_file.get());
+    ASSERT_NE(small_talon_file, nullptr);
+    ASSERT_AND_ASSIGN(auto small_obj_buf, small_talon_file->ReadExact(0, 4096));
     ASSERT_EQ(small_obj_buf->size(), 4096);
     EXPECT_EQ(small_obj_buf->data()[0], 0x5a);
     EXPECT_EQ(origin->input_file->async_metadata_read_calls.load(), 1);
@@ -3978,8 +3977,8 @@ TEST_F(TalonFileSystemServiceFreeTest, OpenOnlyRoutesOnlyTaggedFootersBelowSdkLi
     const auto reads = server.Reads();
     ASSERT_EQ(reads.size(), 7);
     EXPECT_EQ(reads[0].msg_type, expected_exact_msg);
-    EXPECT_EQ(reads[0].offset, static_cast<uint64_t>(footer_offset));
-    EXPECT_EQ(reads[0].length, static_cast<uint64_t>(kSmallFooterLen));
+    EXPECT_EQ(reads[0].offset, static_cast<uint64_t>(small_offset));
+    EXPECT_EQ(reads[0].length, static_cast<uint64_t>(kSmallReadLen));
     EXPECT_EQ(reads[1].msg_type, expected_exact_msg);
     EXPECT_EQ(reads[1].offset, 1);
     EXPECT_EQ(reads[1].length, static_cast<uint64_t>(max_exact_len - 1));
@@ -3990,15 +3989,42 @@ TEST_F(TalonFileSystemServiceFreeTest, OpenOnlyRoutesOnlyTaggedFootersBelowSdkLi
     EXPECT_EQ(reads[3].offset, 0);
     EXPECT_EQ(reads[3].length, static_cast<uint64_t>(over_exact_len));
     EXPECT_EQ(reads[4].msg_type, expected_versioned_msg);
-    EXPECT_EQ(reads[4].offset, static_cast<uint64_t>(footer_offset));
-    EXPECT_EQ(reads[4].length, static_cast<uint64_t>(kSmallFooterLen));
+    EXPECT_EQ(reads[4].offset, static_cast<uint64_t>(small_offset));
+    EXPECT_EQ(reads[4].length, static_cast<uint64_t>(kSmallReadLen));
     EXPECT_EQ(reads[5].msg_type, expected_versioned_msg);
-    EXPECT_EQ(reads[5].offset, static_cast<uint64_t>(footer_offset));
-    EXPECT_EQ(reads[5].length, static_cast<uint64_t>(kSmallFooterLen));
+    EXPECT_EQ(reads[5].offset, static_cast<uint64_t>(small_offset));
+    EXPECT_EQ(reads[5].length, static_cast<uint64_t>(kSmallReadLen));
     EXPECT_EQ(reads[6].msg_type, expected_exact_msg);
     EXPECT_EQ(reads[6].offset, 0);
     EXPECT_EQ(reads[6].length, 4096);
   }
+}
+
+TEST_F(TalonFileSystemServiceFreeTest, OpenOnlyExactIntentRespectsSmallReadThreshold) {
+  RecordingTalonServer server(/*fill_byte=*/0x5a);
+  auto config = Config();
+  config.talon_mode = TalonMode::SmallReads;
+  config.talon_open_only = true;
+  config.talon_small_read_threshold = 8;
+  config.talon_coordinator = server.Address();
+
+  auto origin = std::make_shared<RecordingFileSystem>("origin");
+  origin->input_file = std::make_shared<MetadataInputFile>(4096);
+  ASSERT_AND_ASSIGN(auto fs, Wrap(config, origin));
+  ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile("prefix/object"));
+  auto* const talon_file = dynamic_cast<talon::internal::TalonInputFile*>(file.get());
+  ASSERT_NE(talon_file, nullptr);
+
+  uint8_t out[16] = {};
+  ASSERT_AND_ASSIGN(auto buffer, talon_file->ReadExact(0, sizeof(out)));
+  EXPECT_EQ(buffer->ToString(), std::string(sizeof(out), 'x'));
+  ASSERT_AND_ASSIGN(auto bytes_read, talon_file->ReadExactAtAsync(0, sizeof(out), out).result());
+  EXPECT_EQ(bytes_read, sizeof(out));
+  EXPECT_EQ(std::string(reinterpret_cast<char*>(out), sizeof(out)), std::string(sizeof(out), 'x'));
+  EXPECT_EQ(origin->input_file->read_calls.load(), 2);
+  EXPECT_EQ(origin->input_file->async_metadata_read_calls.load(), 0);
+  EXPECT_TRUE(server.Reads().empty());
+  ASSERT_STATUS_OK(file->Close());
 }
 
 TEST_F(TalonFileSystemServiceFreeTest, AllModeKeepsOrdinaryReadsForSmallRanges) {
@@ -4022,10 +4048,10 @@ TEST_F(TalonFileSystemServiceFreeTest, AllModeKeepsOrdinaryReadsForSmallRanges) 
     arrow::fs::FileInfo info("prefix/all.parquet", arrow::fs::FileType::File);
     info.set_size(kLargeSize);
     ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile(info));
-    auto* const async_file = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
-    ASSERT_NE(async_file, nullptr);
+    auto* const talon_file = dynamic_cast<talon::internal::TalonInputFile*>(file.get());
+    ASSERT_NE(talon_file, nullptr);
 
-    ASSERT_AND_ASSIGN(auto buf1, talon::internal::ReadDataFileFooterAt(*file, kLargeSize - kSmallLen, kSmallLen));
+    ASSERT_AND_ASSIGN(auto buf1, talon_file->ReadExact(kLargeSize - kSmallLen, kSmallLen));
     ASSERT_EQ(buf1->size(), kSmallLen);
     EXPECT_EQ(buf1->data()[0], 0x5a);
 
@@ -4034,7 +4060,7 @@ TEST_F(TalonFileSystemServiceFreeTest, AllModeKeepsOrdinaryReadsForSmallRanges) 
     EXPECT_EQ(buf2->data()[0], 0x5a);
 
     std::vector<uint8_t> out(static_cast<size_t>(kSmallLen), 0);
-    ASSERT_AND_ASSIGN(const auto n, async_file->ReadAtAsyncInto(kSmallLen, kSmallLen, out.data()).result());
+    ASSERT_AND_ASSIGN(const auto n, talon_file->ReadExactAtAsync(kSmallLen, kSmallLen, out.data()).result());
     EXPECT_EQ(n, kSmallLen);
     EXPECT_EQ(out[0], 0x5a);
     ASSERT_STATUS_OK(file->Close());
@@ -4049,7 +4075,7 @@ TEST_F(TalonFileSystemServiceFreeTest, AllModeKeepsOrdinaryReadsForSmallRanges) 
 
 TEST_F(TalonFileSystemServiceFreeTest, OpenOnlyExactReadFailureFallsBackToOrigin) {
   constexpr int64_t kLargeSize = 2 * 1024 * 1024;
-  constexpr int64_t kFooterLen = 4096;
+  constexpr int64_t kReadLen = 4096;
 
   RecordingTalonServer server(/*fill_byte=*/0x5a, /*fail_reads=*/true);
   auto config = Config();
@@ -4065,17 +4091,19 @@ TEST_F(TalonFileSystemServiceFreeTest, OpenOnlyExactReadFailureFallsBackToOrigin
   arrow::fs::FileInfo info("prefix/fallback.parquet", arrow::fs::FileType::File);
   info.set_size(kLargeSize);
   ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile(info));
+  auto* const talon_file = dynamic_cast<talon::internal::TalonInputFile*>(file.get());
+  ASSERT_NE(talon_file, nullptr);
 
-  ASSERT_AND_ASSIGN(auto buf, talon::internal::ReadDataFileFooterAt(*file, kLargeSize - kFooterLen, kFooterLen));
-  ASSERT_EQ(buf->size(), kFooterLen);
-  EXPECT_EQ(buf->ToString(), std::string(kFooterLen, 'x'));
+  ASSERT_AND_ASSIGN(auto buf, talon_file->ReadExact(kLargeSize - kReadLen, kReadLen));
+  ASSERT_EQ(buf->size(), kReadLen);
+  EXPECT_EQ(buf->ToString(), std::string(kReadLen, 'x'));
   ASSERT_STATUS_OK(file->Close());
 
   const auto reads = server.Reads();
   ASSERT_EQ(reads.size(), 1);
   EXPECT_EQ(reads[0].msg_type, 12);  // GetExactRange.
-  EXPECT_EQ(reads[0].offset, kLargeSize - kFooterLen);
-  EXPECT_EQ(reads[0].length, kFooterLen);
+  EXPECT_EQ(reads[0].offset, kLargeSize - kReadLen);
+  EXPECT_EQ(reads[0].length, kReadLen);
   EXPECT_EQ(origin->input_file->read_calls.load(), 1);
   EXPECT_EQ(origin->input_open_calls, 1);
 

@@ -293,8 +293,10 @@ static std::shared_ptr<arrow::Buffer> try_read_footer_buffer(const std::shared_p
       return nullptr;
     }
     auto buf = std::move(maybe_buf).ValueOrDie();
-    auto read_result =
-        talon::internal::ReadDataFileFooterAtAsyncInto(*async_file, offset, size, buf->mutable_data()).result();
+    auto* talon_file = dynamic_cast<talon::internal::TalonInputFile*>(async_file);
+    auto read_future = talon_file ? talon_file->ReadExactAtAsync(offset, size, buf->mutable_data())
+                                  : async_file->ReadAtAsyncInto(offset, size, buf->mutable_data());
+    const auto& read_result = read_future.result();
     if (!read_result.ok()) {
       return nullptr;
     }
@@ -639,9 +641,10 @@ static arrow::Future<std::shared_ptr<arrow::Buffer>> read_footer_range_async(
       return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(maybe_buffer.status());
     }
     auto buffer = std::move(maybe_buffer).ValueUnsafe();
-    return transfer_arrow_future(
-               talon::internal::ReadDataFileFooterAtAsyncInto(*async_file, position, nbytes, buffer->mutable_data()),
-               executor)
+    auto* talon_file = dynamic_cast<talon::internal::TalonInputFile*>(async_file);
+    auto read_future = talon_file ? talon_file->ReadExactAtAsync(position, nbytes, buffer->mutable_data())
+                                  : async_file->ReadAtAsyncInto(position, nbytes, buffer->mutable_data());
+    return transfer_arrow_future(std::move(read_future), executor)
         .Then([buffer = std::move(buffer),
                nbytes](const int64_t bytes_read) mutable -> arrow::Result<std::shared_ptr<arrow::Buffer>> {
           if (bytes_read < 0 || bytes_read > nbytes) {
@@ -699,7 +702,9 @@ class ParquetOpenFile final : public arrow::io::RandomAccessFile {
   }
   arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t nbytes) override {
     if (reading_footer_) {
-      return talon::internal::ReadDataFileFooterAt(*file_, position, nbytes);
+      if (auto* talon_file = dynamic_cast<talon::internal::TalonInputFile*>(file_.get())) {
+        return talon_file->ReadExact(position, nbytes);
+      }
     }
     return file_->ReadAt(position, nbytes);
   }

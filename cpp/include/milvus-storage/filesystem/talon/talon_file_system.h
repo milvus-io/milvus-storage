@@ -18,12 +18,11 @@
 #include <memory>
 #include <string>
 
+#include <arrow/io/interfaces.h>
 #include <arrow/result.h>
 #include <arrow/type_fwd.h>
 
-namespace arrow::io {
-class RandomAccessFile;
-}
+#include "milvus-storage/filesystem/async_random_access_file.h"
 
 namespace arrow::fs {
 class FileSystem;
@@ -31,12 +30,24 @@ class FileSystem;
 
 namespace milvus_storage {
 struct ArrowFileSystemConfig;
-class NonBlockingRandomAccessFile;
 
 enum class TalonMode : uint8_t { Disabled, Full, SmallReads };
 }  // namespace milvus_storage
 
 namespace milvus_storage::talon::internal {
+
+class TalonInputFile : public arrow::io::RandomAccessFile, public NonBlockingRandomAccessFile {
+  public:
+  /// Request Talon's exact-range read policy for this call. Talon can use an
+  /// exact-range request when routing is active, open-only mode is enabled, and
+  /// the requested length before EOF clamping is below the SDK exact-read limit.
+  /// Other requests use the file's ordinary routing. Reads may be short at EOF.
+  virtual arrow::Result<std::shared_ptr<arrow::Buffer>> ReadExact(int64_t position, int64_t nbytes) = 0;
+
+  /// Apply the same policy to a caller-owned buffer. Keep the file open and the
+  /// destination valid and writable for nbytes until the future completes.
+  virtual arrow::Future<int64_t> ReadExactAtAsync(int64_t position, int64_t nbytes, uint8_t* out) = 0;
+};
 
 /// Update the existing file's routing flag for subsequent content reads.
 ///
@@ -52,16 +63,6 @@ namespace milvus_storage::talon::internal {
 /// The caller keeps the file open and alive while controlling and reading it.
 /// Each read captures the routing flag when it starts.
 bool ControlTalonForFile(arrow::io::RandomAccessFile* file, bool enable);
-
-/// Read a range requested by a data-file footer parser. The intent applies
-/// only to this call and leaves the file's existing routing policy in place.
-arrow::Result<std::shared_ptr<arrow::Buffer>> ReadDataFileFooterAt(arrow::io::RandomAccessFile& file,
-                                                                   int64_t offset,
-                                                                   int64_t length);
-arrow::Future<int64_t> ReadDataFileFooterAtAsyncInto(NonBlockingRandomAccessFile& file,
-                                                     int64_t offset,
-                                                     int64_t length,
-                                                     uint8_t* out);
 
 /// Creates a Talon read decorator around `origin_fs`.
 ///

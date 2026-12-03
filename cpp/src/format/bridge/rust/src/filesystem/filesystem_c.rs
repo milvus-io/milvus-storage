@@ -325,17 +325,9 @@ unsafe extern "C" {
         offset: u64,
         nbytes: u64,
         out_data: *mut u8,
+        should_exact_read: bool,
         callback: LoonFileSystemReadAsyncCallback,
         user_data: *mut std::ffi::c_void,
-    ) -> LoonFFIResult;
-
-    pub(crate) unsafe fn loon_filesystem_reader_read_data_file_footer_async(
-        reader: *mut c_void,
-        offset: u64,
-        nbytes: u64,
-        out_data: *mut u8,
-        callback: LoonFileSystemReadAsyncCallback,
-        user_data: *mut c_void,
     ) -> LoonFFIResult;
 }
 
@@ -476,17 +468,13 @@ async fn read_async_via_ffi(
     let state_ptr = Box::into_raw(state);
 
     {
-        let read = if is_footer_read {
-            loon_filesystem_reader_read_data_file_footer_async
-        } else {
-            loon_filesystem_reader_readat_async
-        };
         let mut result = unsafe {
-            read(
+            loon_filesystem_reader_readat_async(
                 reader.as_ptr(),
                 start,
                 len,
                 out_data,
+                is_footer_read,
                 async_read_callback,
                 state_ptr.cast::<c_void>(),
             )

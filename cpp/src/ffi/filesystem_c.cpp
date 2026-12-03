@@ -450,13 +450,13 @@ LoonFFIResult loon_filesystem_reader_supports_async(FileSystemReaderHandle handl
   RETURN_UNREACHABLE();
 }
 
-static LoonFFIResult ReadAtAsync(FileSystemReaderHandle handle,
-                                 uint64_t offset,
-                                 uint64_t nbytes,
-                                 uint8_t* out_data,
-                                 LoonFileSystemReadAsyncCallback callback,
-                                 void* user_data,
-                                 bool is_data_file_footer) {
+LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
+                                                  uint64_t offset,
+                                                  uint64_t nbytes,
+                                                  uint8_t* out_data,
+                                                  bool should_exact_read,
+                                                  LoonFileSystemReadAsyncCallback callback,
+                                                  void* user_data) {
   try {
     if (!handle || !out_data || nbytes == 0 || !callback) {
       RETURN_ERROR(LOON_INVALID_ARGS,
@@ -469,9 +469,9 @@ static LoonFFIResult ReadAtAsync(FileSystemReaderHandle handle,
       RETURN_ERROR(LOON_NOT_SUPPORT, "Reader does not support async read-at");
     }
 
-    auto future = is_data_file_footer
-                      ? talon::internal::ReadDataFileFooterAtAsyncInto(*async_file, offset, nbytes, out_data)
-                      : async_file->ReadAtAsyncInto(offset, nbytes, out_data);
+    auto* talon_file = should_exact_read ? dynamic_cast<talon::internal::TalonInputFile*>(async_file) : nullptr;
+    auto future = talon_file ? talon_file->ReadExactAtAsync(offset, nbytes, out_data)
+                             : async_file->ReadAtAsyncInto(offset, nbytes, out_data);
     future.AddCallback(
         [input_file, callback, user_data, nbytes, offset](const arrow::Result<int64_t>& read_result) mutable {
           (void)input_file;
@@ -501,25 +501,6 @@ static LoonFFIResult ReadAtAsync(FileSystemReaderHandle handle,
   }
 
   RETURN_UNREACHABLE();
-}
-
-LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
-                                                  uint64_t offset,
-                                                  uint64_t nbytes,
-                                                  uint8_t* out_data,
-                                                  LoonFileSystemReadAsyncCallback callback,
-                                                  void* user_data) {
-  return ReadAtAsync(handle, offset, nbytes, out_data, callback, user_data, /*is_data_file_footer=*/false);
-}
-
-// Internal Rust bridge entry point. Footer intent belongs to the individual request.
-extern "C" LoonFFIResult loon_filesystem_reader_read_data_file_footer_async(FileSystemReaderHandle handle,
-                                                                            uint64_t offset,
-                                                                            uint64_t nbytes,
-                                                                            uint8_t* out_data,
-                                                                            LoonFileSystemReadAsyncCallback callback,
-                                                                            void* user_data) {
-  return ReadAtAsync(handle, offset, nbytes, out_data, callback, user_data, /*is_data_file_footer=*/true);
 }
 
 /**

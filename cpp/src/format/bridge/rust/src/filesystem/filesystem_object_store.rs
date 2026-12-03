@@ -48,10 +48,7 @@ use crate::filesystem_c::{
     loon_filesystem_reader_control_talon, loon_filesystem_reader_destroy,
     loon_filesystem_reader_readat, reader_supports_async,
 };
-use crate::filesystem_c::{
-    LoonFFIResult, loon_filesystem_reader_read_data_file_footer_async,
-    loon_filesystem_reader_readat_async,
-};
+use crate::filesystem_c::{LoonFFIResult, loon_filesystem_reader_readat_async};
 use crate::lance_ffi::FileSystemWrapper;
 
 struct ObjectStoreAsyncReadCallbackState {
@@ -142,17 +139,13 @@ async fn read_object_store_async_via_ffi(
     let state_ptr = Box::into_raw(state);
 
     {
-        let read = if is_footer_read {
-            loon_filesystem_reader_read_data_file_footer_async
-        } else {
-            loon_filesystem_reader_readat_async
-        };
         let mut result = unsafe {
-            read(
+            loon_filesystem_reader_readat_async(
                 reader.as_ptr(),
                 range.start,
                 length,
                 out_data,
+                is_footer_read,
                 object_store_async_read_callback,
                 state_ptr.cast::<c_void>(),
             )
