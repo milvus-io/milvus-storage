@@ -1618,6 +1618,7 @@ async fn open_file_impl(
     path: String,
     file_size: u64,
     footer_size: u64,
+    cache_initial_read: bool,
 ) -> Result<Box<VortexFile>> {
     let default_window = default_ffi_coalescing_window();
     let read_source = ObjectStoreReadSourceCpp::new(
@@ -1628,7 +1629,9 @@ async fn open_file_impl(
         VORTEX_RT.handle(),
     )
     .map_err(VortexError::from)?;
-    let mut open_options = VORTEX_SESSION.open_options();
+    let mut open_options = VORTEX_SESSION
+        .open_options()
+        .with_initial_read_cache(cache_initial_read);
     if file_size > 0 {
         // Use pre-known file size to skip the S3 HEAD request that size() would trigger.
         open_options = open_options.with_file_size(file_size);
@@ -1663,11 +1666,22 @@ pub(crate) unsafe fn open_file(
     file_size: u64,
     footer_size: u64,
 ) -> Result<Box<VortexFile>> {
+    unsafe { open_file_with_options(fswrapper_ptr, path, file_size, footer_size, true) }
+}
+
+pub(crate) unsafe fn open_file_with_options(
+    fswrapper_ptr: *mut u8,
+    path: &str,
+    file_size: u64,
+    footer_size: u64,
+    cache_initial_read: bool,
+) -> Result<Box<VortexFile>> {
     VORTEX_RT.block_on(open_file_impl(
         fswrapper_ptr as usize,
         path.to_string(),
         file_size,
         footer_size,
+        cache_initial_read,
     ))
 }
 
@@ -1702,6 +1716,35 @@ pub unsafe extern "C" fn vortex_open_file_async(
     callback: VortexOpenAsyncCallback,
     ctx: *mut c_void,
 ) {
+    unsafe {
+        vortex_open_file_async_with_options(
+            fswrapper_ptr,
+            path,
+            path_len,
+            file_size,
+            footer_size,
+            true,
+            callback,
+            ctx,
+        )
+    }
+}
+
+/// Open with an explicit initial-read cache policy.
+///
+/// # Safety
+/// The same pointer and callback requirements as [`vortex_open_file_async`] apply.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vortex_open_file_async_with_options(
+    fswrapper_ptr: *mut u8,
+    path: *const u8,
+    path_len: usize,
+    file_size: u64,
+    footer_size: u64,
+    cache_initial_read: bool,
+    callback: VortexOpenAsyncCallback,
+    ctx: *mut c_void,
+) {
     if path.is_null() && path_len != 0 {
         open_callback_error(callback, ctx, "vortex async open received a null path");
         return;
@@ -1730,6 +1773,7 @@ pub unsafe extern "C" fn vortex_open_file_async(
             path,
             file_size,
             footer_size,
+            cache_initial_read,
         ))
         .catch_unwind()
         .await

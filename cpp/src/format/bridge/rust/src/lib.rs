@@ -665,6 +665,13 @@ pub mod vortex_ffi {
             file_size: u64,
             footer_size: u64,
         ) -> Result<Box<VortexFile>>;
+        unsafe fn open_file_with_options(
+            fswrapper_ptr: *mut u8,
+            path: &str,
+            file_size: u64,
+            footer_size: u64,
+            cache_initial_read: bool,
+        ) -> Result<Box<VortexFile>>;
 
         type VortexScanBuilder;
         fn with_filter(self: &mut VortexScanBuilder, filter: Box<Expr>);
