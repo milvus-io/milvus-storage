@@ -110,6 +110,119 @@ class LobColumnReaderTest : public ::testing::Test {
   folly::CPUThreadPoolExecutor executor_{1};
 };
 
+// Exercise the real LOB writer (including its compression opt-in), then a fresh
+// reader with sparse, out-of-order and duplicate references in both layouts.
+
+TEST_F(LobColumnReaderTest, SingleRowTextLobGroupsCompressAndRoundTrip) {
+  auto properties = *config_.properties;
+  ASSERT_FALSE(api::SetValue(properties, PROPERTY_WRITER_VORTEX_FORMAT_VERSION, "2").has_value());
+  ASSERT_FALSE(api::SetValue(properties, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, "1048576").has_value());
+  config_.properties = std::make_shared<const api::Properties>(std::move(properties));
+  config_.inline_threshold = 65536;
+  config_.max_lob_file_bytes = 4 * 1024 * 1024;
+  config_.flush_threshold_bytes = 4 * 1024 * 1024;
+
+  std::vector<std::string> values{"inline log"};
+  for (int row = 0; row < 3; ++row) {
+    std::string text;
+    const auto line = "kernel: connection reset by peer, row=" + std::to_string(row) + "\n";
+    while (text.size() < 1024 * 1024) text += line;
+    values.push_back(std::move(text));
+  }
+  auto writer_result = CreateLobColumnWriter(fs_, config_);
+  ASSERT_TRUE(writer_result.ok()) << writer_result.status();
+  auto writer = std::move(writer_result).ValueOrDie();
+  auto refs_result = writer->WriteBatch(values);
+  ASSERT_TRUE(refs_result.ok()) << refs_result.status();
+  auto encoded = std::move(refs_result).ValueOrDie();
+  auto files = writer->Close();
+  ASSERT_TRUE(files.ok()) << files.status();
+  ASSERT_FALSE(files->empty());
+  int64_t stored_bytes = 0;
+  for (const auto& file : *files) {
+    auto info = fs_->GetFileInfo(file.path);
+    ASSERT_TRUE(info.ok()) << info.status();
+    EXPECT_EQ(file.file_size_bytes, info->size());
+    stored_bytes += info->size();
+  }
+  // A singleton Constant array retains the entire large string. This fails if
+  // it short-circuits the TEXT LOB ZSTD scheme for these one-row groups.
+  EXPECT_LT(stored_bytes, 3 * 1024 * 1024 / 4);
+
+  auto created = CreateLobColumnReader(fs_, config_);
+  ASSERT_TRUE(created.ok()) << created.status();
+  auto reader = std::move(created).ValueOrDie();
+  std::vector<EncodedRef> refs;
+  std::vector<std::string> expected;
+  for (auto index : {3, 0, 1, 3, 2}) {
+    refs.push_back({encoded[index].data(), encoded[index].size()});
+    expected.push_back(values[index]);
+  }
+  auto result = reader->ReadBatchAsync(refs).via(&executor_).get();
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(result.ValueOrDie(), expected);
+  ASSERT_STATUS_OK(reader->Close());
+}
+
+TEST_F(LobColumnReaderTest, TextCompressionRoundTripBothLayouts) {
+  for (const char* version : {"1", "2"}) {
+    SCOPED_TRACE(version);
+    auto properties = *config_.properties;
+    ASSERT_FALSE(api::SetValue(properties, PROPERTY_WRITER_VORTEX_FORMAT_VERSION, version).has_value());
+    config_.properties = std::make_shared<const api::Properties>(std::move(properties));
+    config_.lob_base_path = test_dir_ + "/layout_" + version;
+    config_.inline_threshold = 65536;
+    config_.max_lob_file_bytes = 4 * 1024 * 1024;
+    std::vector<std::string> values{"inline log", ""};
+    for (int row = 0; row < 24; ++row) {
+      std::string value;
+      const auto line = "2005-11-10 host kernel: repeated diagnostic payload for row " + std::to_string(row) + "\n";
+      while (value.size() < 128 * 1024) value += line;
+      values.push_back(std::move(value));
+    }
+    auto writer_result = CreateLobColumnWriter(fs_, config_);
+    ASSERT_TRUE(writer_result.ok()) << writer_result.status();
+    auto writer = std::move(writer_result).ValueOrDie();
+    auto refs_result = writer->WriteBatch(values);
+    ASSERT_TRUE(refs_result.ok()) << refs_result.status();
+    auto encoded = std::move(refs_result).ValueOrDie();
+    auto files = writer->Close();
+    ASSERT_TRUE(files.ok()) << files.status();
+    ASSERT_FALSE(files->empty());
+    int64_t stored_bytes = 0;
+    for (const auto& file : *files) {
+      auto info = fs_->GetFileInfo(file.path);
+      ASSERT_TRUE(info.ok()) << info.status();
+      EXPECT_EQ(file.file_size_bytes, info->size());
+      stored_bytes += info->size();
+    }
+    if (std::string(version) == "2") {
+      EXPECT_LT(stored_bytes, 24 * 128 * 1024 / 4);
+    }
+    auto created = CreateLobColumnReader(fs_, config_);
+    ASSERT_TRUE(created.ok()) << created.status();
+    auto reader = std::move(created).ValueOrDie();
+    for (const auto& indices : {std::vector<size_t>{25, 0, 7, 2, 25, 1}, std::vector<size_t>{2, 3, 4, 5, 6, 7, 8, 9}}) {
+      std::vector<EncodedRef> refs;
+      std::vector<std::string> expected;
+      for (auto index : indices) {
+        refs.push_back({encoded[index].data(), encoded[index].size()});
+        expected.push_back(values[index]);
+      }
+      auto result = reader->ReadBatchAsync(refs).via(&executor_).get();
+      ASSERT_TRUE(result.ok()) << result.status();
+      EXPECT_EQ(result.ValueOrDie(), expected);
+      auto views = reader->ReadBatchViewsAsync(refs).via(&executor_).get();
+      ASSERT_TRUE(views.ok()) << views.status();
+      EXPECT_EQ(views->values, std::vector<std::string_view>(expected.begin(), expected.end()));
+      // The cached file reader still serves the original owned-string API.
+      auto again = reader->ReadBatchAsync(refs).via(&executor_).get();
+      ASSERT_TRUE(again.ok()) << again.status();
+      EXPECT_EQ(again.ValueOrDie(), expected);
+    }
+  }
+}
+
 TEST_F(LobColumnReaderTest, AsyncMultiFileOrderAndDuplicates) {
   std::vector<std::vector<uint8_t>> encoded;
   std::vector<std::string> values;
@@ -415,6 +528,14 @@ TEST_F(LobColumnReaderTest, AsyncEmptyInlineAndBinary) {
   auto result = reader->ReadBatchAsync(refs).via(&executor_).get();
   ASSERT_TRUE(result.ok()) << result.status();
   EXPECT_EQ(result.ValueOrDie(), values);
+  auto views = reader->ReadBatchViewsAsync(refs).via(&executor_).get();
+  ASSERT_TRUE(views.ok()) << views.status();
+  EXPECT_EQ(views->values, std::vector<std::string_view>(values.begin(), values.end()));
+  for (size_t i = 1; i < views->owners.size(); ++i) {
+    auto table = std::static_pointer_cast<const arrow::Table>(views->owners[i]);
+    EXPECT_EQ(table->field(0)->type()->id(), arrow::Type::BINARY_VIEW);
+    EXPECT_TRUE(table->ValidateFull().ok());
+  }
 }
 
 TEST_F(LobColumnReaderTest, ConcurrentAsyncCallsOverlapAndReuseWarmCache) {
@@ -1231,6 +1352,270 @@ TEST_F(LobColumnReaderTest, ReadLargeText) {
   ASSERT_EQ(read_result.ValueOrDie(), large_text);
 
   ASSERT_STATUS_OK(reader->Close());
+}
+
+TEST_F(LobColumnReaderTest, ViewsOwnBuffersAfterInputReaderAndCacheDestruction) {
+  const std::vector<std::string> expected{"short", std::string("a\0b", 3), GenerateRandomString(65536),
+                                          GenerateRandomString(131072), ""};
+  auto encoded = WriteTestData(expected);
+  std::vector<EncodedRef> refs;
+  for (size_t i : {3, 0, 2, 1, 3, 4}) refs.push_back({encoded[i].data(), encoded[i].size()});
+  auto created = CreateLobColumnReader(fs_, config_);
+  ASSERT_TRUE(created.ok());
+  auto reader = std::move(created).ValueOrDie();
+  auto pending = reader->ReadBatchViewsAsync(refs);
+  encoded.clear();
+  refs.clear();
+  reader->ClearCache();
+  ASSERT_TRUE(reader->Close().ok());
+  reader.reset();
+  auto result = std::move(pending).via(&executor_).get();
+  ASSERT_TRUE(result.ok()) << result.status();
+  auto batch = std::move(result).ValueOrDie();
+  ASSERT_EQ(batch.values.size(), 6);
+  // Duplicate references borrow exactly the same bytes, not equal copies.
+  EXPECT_EQ(batch.values[0].data(), batch.values[4].data());
+  auto copied = batch;
+  batch = {};
+  auto moved = std::move(copied);
+  size_t j = 0;
+  for (size_t i : {3, 0, 2, 1, 3, 4}) EXPECT_EQ(moved.values[j++], expected[i]);
+}
+
+TEST_F(LobColumnReaderTest, ViewsBorrowArrowBuffersAcrossFilesAndPreserveOrder) {
+  std::vector<std::vector<uint8_t>> encoded;
+  std::vector<std::string> expected;
+  for (size_t i = 0; i < 4; ++i) {
+    expected.push_back(GenerateRandomString(65536));
+    encoded.push_back(WriteTestData({expected.back()}).front());
+  }
+  auto created = CreateLobColumnReader(fs_, config_);
+  ASSERT_TRUE(created.ok());
+  auto reader = std::move(created).ValueOrDie();
+  std::vector<EncodedRef> refs;
+  for (size_t i : {2, 0, 3, 1, 2}) refs.push_back({encoded[i].data(), encoded[i].size()});
+  auto result = reader->ReadBatchViewsAsync(refs).via(&executor_).get();
+  ASSERT_TRUE(result.ok()) << result.status();
+  auto batch = std::move(result).ValueOrDie();
+  // First owner holds copied inline slots; subsequent owners are Arrow tables.
+  ASSERT_EQ(batch.owners.size(), 5);
+  for (const auto value : batch.values) {
+    bool borrowed = false;
+    for (size_t i = 1; i < batch.owners.size(); ++i) {
+      auto table = std::static_pointer_cast<const arrow::Table>(batch.owners[i]);
+      for (const auto& chunk : table->column(0)->chunks()) {
+        ASSERT_EQ(chunk->type_id(), arrow::Type::STRING_VIEW);
+        auto views = std::static_pointer_cast<arrow::StringViewArray>(chunk);
+        for (int64_t j = 0; j < views->length(); ++j) borrowed |= value.data() == views->GetView(j).data();
+      }
+    }
+    EXPECT_TRUE(borrowed);
+  }
+  size_t j = 0;
+  for (size_t i : {2, 0, 3, 1, 2}) EXPECT_EQ(batch.values[j++], expected[i]);
+}
+
+TEST_F(LobColumnReaderTest, ViewsEmptyInvalidAndClosedReader) {
+  auto encoded = WriteTestData({GenerateRandomString(65536)});
+  auto created = CreateLobColumnReader(fs_, config_);
+  ASSERT_TRUE(created.ok());
+  auto reader = std::move(created).ValueOrDie();
+  auto empty = reader->ReadBatchViewsAsync({}).via(&executor_).get();
+  ASSERT_TRUE(empty.ok());
+  EXPECT_TRUE(empty->values.empty());
+  std::vector<EncodedRef> bad{{encoded[0].data(), encoded[0].size() - 1}};
+  EXPECT_FALSE(reader->ReadBatchViewsAsync(bad).via(&executor_).get().ok());
+  std::vector<EncodedRef> good{{encoded[0].data(), encoded[0].size()}};
+  EXPECT_TRUE(reader->ReadBatchViewsAsync(good).via(&executor_).get().ok());
+  ASSERT_TRUE(reader->Close().ok());
+  EXPECT_FALSE(reader->ReadBatchViewsAsync(good).via(&executor_).get().ok());
+}
+
+TEST_F(LobColumnReaderTest, AsyncReadFailureDrainsOtherFilesAndRecoversViews) {
+  using namespace std::chrono_literals;
+  std::vector<std::string> values;
+  std::vector<std::vector<uint8_t>> encoded;
+  for (int i = 0; i < 2; ++i) {
+    values.push_back(GenerateRandomString(1024 * 1024));
+    encoded.push_back(WriteTestData({values.back()}).front());
+  }
+  // Put the failure first in file-map order. Without draining, returning its
+  // error would abandon the other file's still-blocked scan.
+  const auto first_id = DecodeLOBReference(encoded[0].data()).file_id;
+  const auto second_id = DecodeLOBReference(encoded[1].data()).file_id;
+  const size_t bad_index = first_id < second_id ? 0 : 1;
+  std::vector<EncodedRef> valid;
+  for (auto& ref : encoded) valid.push_back({ref.data(), ref.size()});
+  for (bool io_failure : {false, true}) {
+    SCOPED_TRACE(io_failure ? "async I/O error" : "ready error from out-of-range row");
+    auto gate = std::make_shared<LobReadGate>();
+    auto fs = std::make_shared<GatedLobFileSystem>(gate);
+    auto created = CreateLobColumnReader(fs, config_);
+    ASSERT_TRUE(created.ok());
+    auto reader = std::move(created).ValueOrDie();
+    auto warmup = reader->ReadBatch(valid);
+    ASSERT_TRUE(warmup.ok());
+    ASSERT_EQ(warmup.ValueOrDie(), values);
+    auto refs = valid;
+    constexpr size_t file_id_offset = LOB_REFERENCE_SIZE - UUID_BINARY_SIZE - sizeof(int32_t);
+    auto bad = EncodeLOBReference(encoded[bad_index].data() + file_id_offset, 1);
+    ASSERT_EQ(bad.size(), LOB_REFERENCE_SIZE);
+    if (io_failure) {
+      gate->fail_path = BuildLOBFilePath(config_.lob_base_path, DecodeLOBReference(encoded[bad_index].data()).file_id);
+    } else {
+      refs[bad_index] = {bad.data(), bad.size()};  // Valid reference, but the file has only row 0.
+    }
+    gate->hold = true;
+    auto worker = reader->ReadBatchViewsAsync(refs).via(&executor_);
+    const bool reading = gate->WaitForBlockedFiles();
+    const bool failed = !io_failure || gate->WaitForFailure();
+    const bool pending = !worker.isReady();
+    gate->Release();
+    auto result = std::move(worker).get();
+    EXPECT_TRUE(reading);
+    EXPECT_TRUE(failed);
+    EXPECT_TRUE(pending);
+    ASSERT_FALSE(result.ok());
+    if (io_failure) {
+      EXPECT_TRUE(result.status().IsIOError()) << result.status();
+      EXPECT_NE(result.status().message().find("injected async LOB read failure"), std::string::npos);
+    } else {
+      EXPECT_TRUE(result.status().IsInvalid()) << result.status();
+      EXPECT_NE(result.status().message().find("Row index out of range"), std::string::npos);
+    }
+    EXPECT_EQ(gate->active, 0);
+    gate->fail_path.clear();
+    auto recovered = reader->ReadBatchViewsAsync(valid).via(&executor_).get();
+    ASSERT_TRUE(recovered.ok()) << recovered.status();
+    EXPECT_EQ(recovered.ValueOrDie().values, std::vector<std::string_view>(values.begin(), values.end()));
+    ASSERT_TRUE(reader->Close().ok());
+  }
+}
+
+TEST_F(LobColumnReaderTest, CloseAndDestructionDoNotInterruptAdmittedAsyncReadsViews) {
+  const auto value = GenerateRandomString(1024 * 1024);
+  auto encoded = WriteTestData({value}).front();
+  std::vector<EncodedRef> refs{{encoded.data(), encoded.size()}};
+  for (bool warm : {false, true}) {
+    SCOPED_TRACE(warm);
+    auto gate = std::make_shared<LobReadGate>();
+    auto fs = std::make_shared<GatedLobFileSystem>(gate);
+    auto created = CreateLobColumnReader(fs, config_);
+    ASSERT_TRUE(created.ok());
+    auto reader = std::move(created).ValueOrDie();
+    if (warm)
+      ASSERT_TRUE(reader->ReadBatchViewsAsync(refs).via(&executor_).get().ok());
+    gate->hold = true;
+    auto pending = reader->ReadBatchViewsAsync(refs).via(&executor_);
+    const bool reading = gate->WaitForBlockedFiles();
+    auto close = std::async(std::launch::async, [&] { return reader->Close(); });
+    const auto closed = close.wait_for(std::chrono::seconds(1));
+    bool marked_closed = false;
+    bool rejects_sync = false;
+    bool rejects_async = false;
+    bool stays_closed = false;
+    arrow::Status close_status;
+    if (closed == std::future_status::ready) {
+      close_status = close.get();
+      marked_closed = reader->IsClosed();
+      rejects_sync = !reader->ReadBatch(refs).ok();
+      rejects_async = !reader->ReadBatchViewsAsync(refs).get().ok();
+      reader->ClearCache();
+      stays_closed = reader->IsClosed() && reader->Close().ok();
+      // Destroy the public reader while the admitted operation is still blocked.
+      reader.reset();
+    }
+    gate->Release();  // Always release before assertions or joining a regressed Close.
+    if (closed != std::future_status::ready)
+      close_status = close.get();
+    EXPECT_TRUE(close_status.ok());
+    EXPECT_TRUE(reading);
+    EXPECT_EQ(closed, std::future_status::ready);
+    EXPECT_TRUE(marked_closed);
+    EXPECT_TRUE(rejects_sync);
+    EXPECT_TRUE(rejects_async);
+    EXPECT_TRUE(stays_closed);
+    auto result = std::move(pending).get();
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(result.ValueOrDie().values, std::vector<std::string_view>{value});
+  }
+}
+
+TEST_F(LobColumnReaderTest, DeferredFutureOwnsResourcesAfterCloseAndDestructionViews) {
+  const auto value = GenerateRandomString(65536);
+  auto encoded = WriteTestData({value}).front();
+  std::vector<EncodedRef> refs{{encoded.data(), encoded.size()}};
+  auto created = CreateLobColumnReader(fs_, config_);
+  ASSERT_TRUE(created.ok());
+  auto reader = std::move(created).ValueOrDie();
+  auto pending = reader->ReadBatchViewsAsync(refs);
+  ASSERT_TRUE(reader->Close().ok());  // Must not wait for this unconsumed future.
+  reader.reset();
+  encoded.clear();
+  refs.clear();
+  auto result = std::move(pending).via(&executor_).get();
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(result.ValueOrDie().values, std::vector<std::string_view>{value});
+}
+
+TEST_F(LobColumnReaderTest, ConcurrentAsyncStringAndViewReadsShareCachedReader) {
+  const std::vector<std::string> values{std::string(1024, 'a'), std::string(2048, 'b')};
+  auto encoded = WriteTestData(values);
+  std::vector<EncodedRef> refs;
+  refs.reserve(encoded.size());
+  for (const auto& item : encoded) {
+    refs.push_back({item.data(), item.size()});
+  }
+  auto created = CreateLobColumnReader(fs_, config_);
+  ASSERT_TRUE(created.ok()) << created.status();
+  auto reader = std::move(created).ValueOrDie();
+
+  std::vector<folly::Future<arrow::Result<std::vector<std::string>>>> string_futures;
+  std::vector<folly::Future<arrow::Result<LobBatchViews>>> view_futures;
+  for (int i = 0; i < 8; ++i) {
+    string_futures.push_back(reader->ReadBatchAsync(refs).via(&executor_));
+    view_futures.push_back(reader->ReadBatchViewsAsync(refs).via(&executor_));
+  }
+  std::optional<LobBatchViews> retained;
+  for (size_t i = 0; i < string_futures.size(); ++i) {
+    auto strings = std::move(string_futures[i]).get();
+    ASSERT_TRUE(strings.ok()) << strings.status();
+    EXPECT_EQ(strings.ValueOrDie(), values);
+    auto views = std::move(view_futures[i]).get();
+    ASSERT_TRUE(views.ok()) << views.status();
+    EXPECT_EQ(views->values, std::vector<std::string_view>(values.begin(), values.end()));
+    if (!retained) {
+      retained = std::move(views).ValueOrDie();
+    }
+  }
+  ASSERT_STATUS_OK(reader->Close());
+  reader.reset();
+  encoded.clear();
+  refs.clear();
+  ASSERT_TRUE(retained.has_value());
+  EXPECT_EQ(retained->values, std::vector<std::string_view>(values.begin(), values.end()));
+}
+
+TEST_F(LobColumnReaderTest, ArrowViewsHandleShortLobUnicodeAndEmbeddedNul) {
+  config_.inline_threshold = 1;
+  const std::vector<std::string> expected{"ab", "日志🐱", std::string("a\0b", 3), std::string(65536, 'x'), ""};
+  auto encoded = WriteTestData(expected);
+  std::vector<EncodedRef> refs;
+  for (const auto& ref : encoded) refs.push_back({ref.data(), ref.size()});
+  auto created = CreateLobColumnReader(fs_, config_);
+  ASSERT_TRUE(created.ok());
+  auto reader = std::move(created).ValueOrDie();
+  auto pending = reader->ReadBatchViewsAsync(refs);
+  encoded.clear();
+  reader.reset();
+  auto result = std::move(pending).via(&executor_).get();
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(result->values, std::vector<std::string_view>(expected.begin(), expected.end()));
+  for (size_t i = 1; i < result->owners.size(); ++i) {
+    auto table = std::static_pointer_cast<const arrow::Table>(result->owners[i]);
+    EXPECT_EQ(table->field(0)->type()->id(), arrow::Type::STRING_VIEW);
+    EXPECT_TRUE(table->ValidateFull().ok());
+  }
 }
 
 }  // namespace milvus_storage::lob_column

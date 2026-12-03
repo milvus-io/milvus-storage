@@ -7672,6 +7672,7 @@ dependencies = [
  "uuid",
  "vortex",
  "vortex-btrblocks",
+ "vortex-compressor",
  "z85",
 ]
 

@@ -39,7 +39,8 @@ arrow::Result<std::unique_ptr<VortexFileWriter>> VortexFileWriter::Open(
           reinterpret_cast<uint8_t*>(fs_holder.get()), file_path,
           GetValueNoError<bool>(properties, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS),
           static_cast<uint32_t>(GetValueNoError<uint64_t>(properties, PROPERTY_WRITER_VORTEX_FORMAT_VERSION)),
-          GetValueNoError<uint64_t>(properties, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE)));
+          GetValueNoError<uint64_t>(properties, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE),
+          GetValueNoError<bool>(properties, PROPERTY_WRITER_VORTEX_ENABLE_ZSTD)));
   return std::unique_ptr<VortexFileWriter>(
       new VortexFileWriter(std::move(fs_holder), std::move(vx_writer), std::move(schema), file_path, properties));
 }

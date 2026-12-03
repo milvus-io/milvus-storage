@@ -59,7 +59,12 @@ use vortex::mask::Mask;
 use vortex::session::VortexSession;
 use vortex::session::registry::ReadContext;
 use vortex_btrblocks::schemes::float::ALPRDScheme;
+use vortex_btrblocks::schemes::string::{
+    FSSTScheme, NullDominatedSparseScheme, StringConstantScheme, StringDictScheme,
+};
 use vortex_btrblocks::{BtrBlocksCompressor, BtrBlocksCompressorBuilder, SchemeExt};
+
+use crate::vortex_bridgeimpl::StringZstdScheme;
 
 pub(crate) const LAYOUT_ID: &str = "milvus.v2_zoned_row_group";
 const METADATA_VERSION: u16 = 1;
@@ -1909,8 +1914,9 @@ pub fn build_row_group_strategy(
     row_group_max_size: u64,
     enable_zone_map: bool,
     stats: Arc<[Stat]>,
+    enable_zstd: bool,
 ) -> Arc<dyn LayoutStrategy> {
-    let data_strategy = build_data_strategy();
+    let data_strategy = build_data_strategy(enable_zstd);
     let row_group_options = RowGroupSplitOptions {
         block_size_minimum: row_group_max_size,
         canonicalize: false,
@@ -1945,13 +1951,29 @@ fn is_predefined_flat_data_dtype(dtype: &DType) -> bool {
     matches!(dtype, DType::FixedSizeList(..))
 }
 
-fn scan_optimized_compressor() -> BtrBlocksCompressor {
+fn scan_optimized_compressor(enable_zstd: bool) -> BtrBlocksCompressor {
     // ALP-RD saves a modest amount of remote IO for vector columns, but decoding it while
     // exporting List<Float32> to Arrow dominates scan/take latency in Vortex 0.75. Plain
     // primitive buffers are larger, yet materially faster for the query path this layout serves.
-    BtrBlocksCompressorBuilder::default()
-        .exclude_schemes([ALPRDScheme.id()])
-        .build()
+    if enable_zstd {
+        // Opt-in per-value Zstd compression for UTF-8 columns; skipping general UTF-8
+        // schemes avoids sampling overhead on large values and ensures single-row chunks
+        // still compress with Zstd.
+        BtrBlocksCompressorBuilder::default()
+            .exclude_schemes([
+                ALPRDScheme.id(),
+                StringDictScheme.id(),
+                FSSTScheme.id(),
+                StringConstantScheme.id(),
+                NullDominatedSparseScheme.id(),
+            ])
+            .with_new_scheme(&StringZstdScheme)
+            .build()
+    } else {
+        BtrBlocksCompressorBuilder::default()
+            .exclude_schemes([ALPRDScheme.id()])
+            .build()
+    }
 }
 
 #[async_trait]
@@ -1980,14 +2002,15 @@ impl LayoutStrategy for PredefinedFlatDataStrategy {
     }
 }
 
-fn build_data_strategy() -> Arc<dyn LayoutStrategy> {
+fn build_data_strategy(enable_zstd: bool) -> Arc<dyn LayoutStrategy> {
     let flat = FlatLayoutStrategy {
         inline_array_node: true,
         ..Default::default()
     };
     // Unlike the V1 strategy, V2 does not add a global dictionary layer before
     // data compression, so keep integer dictionary encoding enabled here.
-    let compress_flat = CompressingStrategy::new(flat.clone(), scan_optimized_compressor());
+    let compress_flat =
+        CompressingStrategy::new(flat.clone(), scan_optimized_compressor(enable_zstd));
     let data_child = PredefinedFlatDataStrategy::new(flat, compress_flat.clone());
     let chunked_inner = ChunkedLayoutStrategy::new(data_child);
     let validity = CollectStrategy::new(compress_flat);
@@ -2014,9 +2037,10 @@ fn build_zones_strategy() -> Arc<dyn LayoutStrategy> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vortex::array::arrays::{ChunkedArray, ConstantArray, FixedSizeListArray};
+    use vortex::array::arrays::{ChunkedArray, ConstantArray, FixedSizeListArray, VarBinViewArray};
     use vortex::array::stream::ArrayStreamExt;
     use vortex::buffer::{BitBufferMut, ByteBufferMut};
+    use vortex::encodings::zstd::Zstd;
     use vortex::expr::{and, gt_eq, lit, lt};
     use vortex::expr::stats::StatsProvider;
     use vortex::file::{OpenOptionsSessionExt, VortexWriteOptions};
@@ -2204,6 +2228,7 @@ mod tests {
                 row_group_max_size,
                 true,
                 stats.clone(),
+                false,
             ))
             .write(&mut buffer, input.to_array_stream())
             .await?;
@@ -2252,7 +2277,7 @@ mod tests {
 
         VortexWriteOptions::new(crate::VORTEX_SESSION.clone())
             .with_file_statistics(vec![])
-            .with_strategy(build_data_strategy())
+            .with_strategy(build_data_strategy(false))
             .write(&mut buffer, input.clone().to_array_stream())
             .await?;
 
@@ -2277,7 +2302,7 @@ mod tests {
 
         VortexWriteOptions::new(crate::VORTEX_SESSION.clone())
             .with_file_statistics(vec![])
-            .with_strategy(build_data_strategy())
+            .with_strategy(build_data_strategy(false))
             .write(&mut buffer, input.clone().to_array_stream())
             .await?;
 
@@ -2291,6 +2316,90 @@ mod tests {
                 .is_absent(),
             "FixedSizeList<I32> data writes should avoid the compression path that computes all stats"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn single_utf8_value_compresses_and_roundtrips() -> VortexResult<()> {
+        let mut ctx = vortex::array::array_session().create_execution_ctx();
+        let text = "kernel: connection reset by peer\n".repeat(32768);
+        let input = VarBinViewArray::from_iter_str([&text]).into_array();
+        let encoded = scan_optimized_compressor(true).compress(&input, &mut ctx)?;
+        assert!(encoded.is::<Zstd>());
+        assert!(encoded.nbytes() < input.nbytes() / 4);
+        let decoded = encoded.execute::<VarBinViewArray>(&mut ctx)?;
+        assert_eq!(decoded.bytes_at(0).as_ref(), text.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn multi_row_utf8_compresses_and_roundtrips() -> VortexResult<()> {
+        let mut ctx = vortex::array::array_session().create_execution_ctx();
+        let rows: Vec<String> = (0..4)
+            .map(|i| {
+                format!("2005-11-10 host kernel: diagnostic payload for row {i}\n").repeat(2048)
+            })
+            .collect();
+        let input = VarBinViewArray::from_iter_str(rows.iter().map(String::as_str)).into_array();
+        let encoded = scan_optimized_compressor(true).compress(&input, &mut ctx)?;
+        assert!(encoded.is::<Zstd>());
+        assert!(encoded.nbytes() < input.nbytes() / 4);
+        let decoded = encoded.clone().execute::<VarBinViewArray>(&mut ctx)?;
+        assert_eq!(decoded.len(), rows.len());
+        for (i, expected) in rows.iter().enumerate() {
+            assert_eq!(decoded.bytes_at(i).as_ref(), expected.as_bytes());
+        }
+        // Verify single-row slice decompresses cleanly with values_per_frame = 1.
+        let sliced = encoded.slice(2..3)?.execute::<VarBinViewArray>(&mut ctx)?;
+        assert_eq!(sliced.len(), 1);
+        assert_eq!(sliced.bytes_at(0).as_ref(), rows[2].as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_utf8_values_compress_with_zstd() -> VortexResult<()> {
+        let mut ctx = vortex::array::array_session().create_execution_ctx();
+        let text = "repeated log\n".repeat(8192);
+        let input = VarBinViewArray::from_iter_str([&text, &text]).into_array();
+        let encoded = scan_optimized_compressor(true).compress(&input, &mut ctx)?;
+        assert!(encoded.is::<Zstd>());
+        assert!(encoded.nbytes() < input.nbytes() / 4);
+        let decoded = encoded.execute::<VarBinViewArray>(&mut ctx)?;
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded.bytes_at(0).as_ref(), text.as_bytes());
+        assert_eq!(decoded.bytes_at(1).as_ref(), text.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn utf8_keeps_input_when_zstd_would_expand() -> VortexResult<()> {
+        let mut ctx = vortex::array::array_session().create_execution_ctx();
+        for values in [vec!["aZ3pQ8rT1uV6"], vec!["aZ3pQ8rT1uV6", "bY4oP9sU2vW7"]] {
+            let input = VarBinViewArray::from_iter_str(values.iter().copied()).into_array();
+            let encoded = scan_optimized_compressor(true).compress(&input, &mut ctx)?;
+            assert!(!encoded.is::<Zstd>());
+            assert!(encoded.nbytes() <= input.nbytes());
+            let decoded = encoded.execute::<VarBinViewArray>(&mut ctx)?;
+            assert_eq!(decoded.len(), values.len());
+            for (i, expected) in values.iter().enumerate() {
+                assert_eq!(decoded.bytes_at(i).as_ref(), expected.as_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn default_utf8_and_binary_keep_constant_encoding() -> VortexResult<()> {
+        let mut ctx = vortex::array::array_session().create_execution_ctx();
+        let text = "unchanged payload\n".repeat(8192);
+        let plain = VarBinViewArray::from_iter_str([&text]).into_array();
+        let encoded = scan_optimized_compressor(false).compress(&plain, &mut ctx)?;
+        assert!(encoded.is::<Constant>());
+        let binary = VarBinViewArray::from_iter_bin([text.as_bytes()]).into_array();
+        let encoded = scan_optimized_compressor(true).compress(&binary, &mut ctx)?;
+        assert!(encoded.is::<Constant>());
+        let decoded = encoded.execute::<VarBinViewArray>(&mut ctx)?;
+        assert_eq!(decoded.bytes_at(0).as_ref(), text.as_bytes());
         Ok(())
     }
 }

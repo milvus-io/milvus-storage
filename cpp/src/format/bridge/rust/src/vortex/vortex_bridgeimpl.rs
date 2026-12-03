@@ -19,13 +19,13 @@ use arrow::array::ArrayData;
 use arrow::ffi::FFI_ArrowArray;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 
-use vortex::array::ArrayRef;
-use vortex::array::VortexSessionExecute;
 use vortex::array::arrow::{ArrowSessionExt, FromArrowArray};
+use vortex::array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex::buffer::Buffer;
 use vortex::dtype::arrow::FromArrowType;
 use vortex::dtype::{DType as RustDType, DecimalDType, FieldName, Nullability, PType as RustPType};
-use vortex::error::VortexError;
+use vortex::encodings::zstd::Zstd;
+use vortex::error::{VortexError, VortexResult};
 use vortex::expr::Expression;
 use vortex::expr::stats::Stat;
 use vortex::file::{OpenOptionsSessionExt, SegmentSpec, Writer};
@@ -34,6 +34,8 @@ use vortex::layout::layouts::row_idx::row_idx;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::{LayoutChildType, LayoutRef};
 use vortex::scan::selection::Selection;
+use vortex_btrblocks::{ArrayAndStats, CascadingCompressor, CompressorContext, Scheme};
+use vortex_compressor::estimate::{CompressionEstimate, EstimateVerdict};
 
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteStrategyBuilder;
@@ -938,6 +940,48 @@ pub const VORTEX_NON_STATS: &[Stat] = &[Stat::UncompressedSizeInBytes];
 const VORTEX_FORMAT_V1: u32 = 1;
 const VORTEX_FORMAT_V2: u32 = 2;
 
+/// Per-value Zstd level 3 compression scheme for UTF-8 columns.
+///
+/// Keeps each value in its own Zstd frame (`values_per_frame = 1`, no dict) so
+/// sparse row takes decompress only the requested rows instead of an entire
+/// 8192-value frame. This is purely a writer selection policy; it emits the
+/// standard Vortex Zstd encoding and requires no custom decoder.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct StringZstdScheme;
+
+impl Scheme for StringZstdScheme {
+    fn scheme_name(&self) -> &'static str {
+        "milvus.string.zstd"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        canonical.dtype().is_utf8()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        // Registered as the sole UTF-8 scheme when Zstd is enabled. Always run a
+        // single ZSTD pass directly without sampling; CascadingCompressor still
+        // keeps the uncompressed input if compression would expand it.
+        CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let compacted = data.array_as_varbinview().into_owned().compact_buffers()?;
+        Ok(Zstd::from_var_bin_view_without_dict(&compacted, 3, 1, exec_ctx)?.into_array())
+    }
+}
+
 pub(crate) struct VortexWriter {
     pub fswrapper_ptr: *mut u8,
     pub path: String,
@@ -946,6 +990,7 @@ pub(crate) struct VortexWriter {
     pub enable_stats: bool,
     pub format_version: u32,
     pub row_group_max_size: u64,
+    pub enable_zstd: bool,
 }
 
 pub(crate) unsafe fn open_writer(
@@ -954,6 +999,7 @@ pub(crate) unsafe fn open_writer(
     enable_stats: bool,
     format_version: u32,
     row_group_max_size: u64,
+    enable_zstd: bool,
 ) -> Result<Box<VortexWriter>, Box<dyn std::error::Error>> {
     if format_version == VORTEX_FORMAT_V2 && row_group_max_size == 0 {
         return Err("format_version=V2 requires row_group_max_size > 0".into());
@@ -966,6 +1012,7 @@ pub(crate) unsafe fn open_writer(
         enable_stats,
         format_version,
         row_group_max_size,
+        enable_zstd,
     }))
 }
 
@@ -1012,8 +1059,10 @@ impl VortexWriter {
                     self.row_group_max_size,
                     self.enable_stats,
                     Arc::<[Stat]>::from(stats_options.clone()),
+                    self.enable_zstd,
                 )
             } else {
+                // Preserve the original V1 layout strategy.
                 WriteStrategyBuilder::default()
                     .with_inline_array_node(true)
                     .build()

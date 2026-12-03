@@ -192,11 +192,15 @@ arrow::Result<Scalar> cast(Scalar scalar, DType dtype) {
 
 }  // namespace scalar
 
-arrow::Result<VortexWriter> VortexWriter::Open(
-    uint8_t* fs_rawptr, const std::string& path, bool enable_stats, uint32_t format_version, uint64_t row_group_size) {
+arrow::Result<VortexWriter> VortexWriter::Open(uint8_t* fs_rawptr,
+                                               const std::string& path,
+                                               bool enable_stats,
+                                               uint32_t format_version,
+                                               uint64_t row_group_size,
+                                               bool enable_zstd) {
   return CatchRustResult<VortexWriter>([&]() {
     return VortexWriter(ffi::open_writer(fs_rawptr, rust::Str(path.data(), path.length()), enable_stats, format_version,
-                                         row_group_size));
+                                         row_group_size, enable_zstd));
   });
 }
 
