@@ -185,6 +185,7 @@ static std::shared_ptr<arrow::Buffer> try_read_footer_buffer(const std::shared_p
 
   const auto offset = static_cast<int64_t>(file_size - footer_size);
   const auto size = static_cast<int64_t>(footer_size);
+  auto* const talon_file = dynamic_cast<talon::internal::TalonInputFile*>(file.get());
   std::shared_ptr<arrow::Buffer> suffix;
 #ifdef WITH_CRT
   if (auto* async_file = dynamic_cast<milvus_storage::NonBlockingReadAtFile*>(file.get())) {
@@ -193,7 +194,9 @@ static std::shared_ptr<arrow::Buffer> try_read_footer_buffer(const std::shared_p
       return nullptr;
     }
     auto buf = std::move(maybe_buf).ValueOrDie();
-    auto read_result = async_file->ReadAtAsyncInto(offset, size, buf->mutable_data()).result();
+    auto read_future = talon_file ? talon_file->ReadExactAtAsync(offset, size, buf->mutable_data())
+                                  : async_file->ReadAtAsyncInto(offset, size, buf->mutable_data());
+    const auto& read_result = read_future.result();
     if (!read_result.ok()) {
       return nullptr;
     }
@@ -205,7 +208,7 @@ static std::shared_ptr<arrow::Buffer> try_read_footer_buffer(const std::shared_p
   } else
 #endif
   {
-    auto suffix_result = file->ReadAt(offset, size);
+    auto suffix_result = talon_file ? talon_file->ReadExact(offset, size) : file->ReadAt(offset, size);
     if (!suffix_result.ok()) {
       return nullptr;
     }
@@ -260,6 +263,53 @@ static std::shared_ptr<::parquet::FileMetaData> try_parse_footer_metadata(
 
 #undef PARQUET_FOOTER_TRAILER_SIZE
 }
+
+// Mark Arrow's footer reads during open, including reads of encrypted footers.
+class ParquetOpenFile final : public arrow::io::RandomAccessFile {
+  public:
+  explicit ParquetOpenFile(std::shared_ptr<talon::internal::TalonInputFile> file) : file_(std::move(file)) {}
+
+  void FinishOpen() { reading_footer_ = false; }
+
+  arrow::Status Close() override { return file_->Close(); }
+  arrow::Status Abort() override { return file_->Abort(); }
+  arrow::Result<int64_t> Tell() const override { return file_->Tell(); }
+  bool closed() const override { return file_->closed(); }
+  arrow::Result<int64_t> Read(int64_t nbytes, void* out) override { return file_->Read(nbytes, out); }
+  arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t nbytes) override { return file_->Read(nbytes); }
+  const arrow::io::IOContext& io_context() const override { return file_->io_context(); }
+  arrow::Result<std::string_view> Peek(int64_t nbytes) override { return file_->Peek(nbytes); }
+  bool supports_zero_copy() const override { return file_->supports_zero_copy(); }
+  arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>> ReadMetadata() override {
+    return file_->ReadMetadata();
+  }
+  arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>> ReadMetadataAsync(
+      const arrow::io::IOContext& io_context) override {
+    return file_->ReadMetadataAsync(io_context);
+  }
+  arrow::Status Seek(int64_t position) override { return file_->Seek(position); }
+  arrow::Result<int64_t> GetSize() override { return file_->GetSize(); }
+  arrow::Result<int64_t> ReadAt(int64_t position, int64_t nbytes, void* out) override {
+    return file_->ReadAt(position, nbytes, out);
+  }
+  arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t nbytes) override {
+    return reading_footer_ ? file_->ReadExact(position, nbytes) : file_->ReadAt(position, nbytes);
+  }
+  arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsync(const arrow::io::IOContext& io_context,
+                                                          int64_t position,
+                                                          int64_t nbytes) override {
+    return file_->ReadAsync(io_context, position, nbytes);
+  }
+  std::vector<arrow::Future<std::shared_ptr<arrow::Buffer>>> ReadManyAsync(
+      const arrow::io::IOContext& io_context, const std::vector<arrow::io::ReadRange>& ranges) override {
+    return file_->ReadManyAsync(io_context, ranges);
+  }
+  arrow::Status WillNeed(const std::vector<arrow::io::ReadRange>& ranges) override { return file_->WillNeed(ranges); }
+
+  private:
+  const std::shared_ptr<talon::internal::TalonInputFile> file_;
+  bool reading_footer_ = true;
+};
 
 static arrow::Result<std::shared_ptr<::parquet::arrow::FileReader>> create_parquet_file_reader(
     const std::shared_ptr<arrow::fs::FileSystem>& fs,
@@ -317,7 +367,14 @@ static arrow::Result<std::shared_ptr<::parquet::arrow::FileReader>> create_parqu
     metadata = try_parse_footer_metadata(footer_buffer, reader_props);
   }
 
-  ARROW_RETURN_NOT_OK(builder.Open(parquet_file, reader_props, metadata));
+  auto talon_file = metadata ? nullptr : std::dynamic_pointer_cast<talon::internal::TalonInputFile>(parquet_file);
+  if (talon_file) {
+    auto footer_file = std::make_shared<ParquetOpenFile>(std::move(talon_file));
+    ARROW_RETURN_NOT_OK(builder.Open(footer_file, reader_props));
+    footer_file->FinishOpen();
+  } else {
+    ARROW_RETURN_NOT_OK(builder.Open(parquet_file, reader_props, metadata));
+  }
   ARROW_RETURN_NOT_OK(
       builder.memory_pool(arrow::default_memory_pool())->properties(arrow_reader_props)->Build(&result));
   // Also applies on cache hits, where metadata was injected and no footer was read.

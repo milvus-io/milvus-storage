@@ -4,7 +4,7 @@ use std::ffi::{CString, c_void};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "io-trace")]
 use std::time::Instant;
@@ -329,6 +329,7 @@ unsafe extern "C" {
         offset: u64,
         nbytes: u64,
         out_data: *mut u8,
+        should_exact_read: bool,
         callback: LoonFileSystemReadAsyncCallback,
         user_data: *mut std::ffi::c_void,
     ) -> LoonFFIResult;
@@ -461,6 +462,7 @@ async fn read_async_via_ffi(
     start: u64,
     len: u64,
     alignment: Alignment,
+    is_footer_read: bool,
 ) -> VortexResult<ByteBuffer> {
     if len == 0 {
         return Ok(ByteBufferMut::with_capacity_aligned(0, alignment).freeze());
@@ -486,6 +488,7 @@ async fn read_async_via_ffi(
                 start,
                 len,
                 out_data,
+                is_footer_read,
                 async_read_callback,
                 state_ptr.cast::<c_void>(),
             )
@@ -837,7 +840,7 @@ impl Drop for ReaderHandle {
 }
 
 pub struct ObjectStoreReadSourceCpp {
-    supports_async: AtomicBool,
+    data_read_supports_async: OnceLock<bool>,
     inner: ThreadSafePtr<std::ffi::c_void>,
     reader: Arc<ReaderHandle>,
     path: String,
@@ -885,7 +888,7 @@ impl ObjectStoreReadSourceCpp {
         };
 
         Ok(Self {
-            supports_async: AtomicBool::new(supports_async),
+            data_read_supports_async: OnceLock::new(),
             inner: ThreadSafePtr::new(fs_rawptr),
             reader: Arc::new(ReaderHandle {
                 ptr: reader_raw,
@@ -898,10 +901,10 @@ impl ObjectStoreReadSourceCpp {
         })
     }
 
-    pub(crate) fn disable_talon(&self) {
-        let supports_async =
-            unsafe { loon_filesystem_reader_control_talon(self.reader.as_ptr(), false) };
-        self.supports_async.store(supports_async, Ordering::Relaxed);
+    pub(crate) fn start_data_reads(&self) {
+        self.data_read_supports_async.get_or_init(|| unsafe {
+            loon_filesystem_reader_control_talon(self.reader.as_ptr(), false)
+        });
     }
 }
 
@@ -957,10 +960,15 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
         length: usize,
         alignment: vortex::buffer::Alignment,
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
-        #[cfg(feature = "s3-crt-async")]
-        let supports_async = self.supports_async.load(Ordering::Relaxed);
         let reader = self.reader.clone();
         let handle = self.handle.clone();
+        // Vortex reads only the footer during open. The segment source retains
+        // this reader and starts issuing data reads after open returns.
+        #[cfg(feature = "s3-crt-async")]
+        let (supports_async, is_footer_read) = match self.data_read_supports_async.get() {
+            Some(&supports_async) => (supports_async, false),
+            None => (reader.supports_async, true),
+        };
 
         async move {
             let len = u64::try_from(length)
@@ -968,7 +976,8 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
 
             #[cfg(feature = "s3-crt-async")]
             if supports_async {
-                let buffer = read_async_via_ffi(reader, offset, len, alignment).await?;
+                let buffer =
+                    read_async_via_ffi(reader, offset, len, alignment, is_footer_read).await?;
                 return Ok(BufferHandle::new_host(buffer));
             }
 
