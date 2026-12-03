@@ -9,7 +9,7 @@ inputs:
   conan-version:
     description: Conan version used to build the native library
     required: false
-    default: '2.25.1'
+    default: '2.33.0'
   with-tools:
     description: Build loon for external-table fixtures
     required: false

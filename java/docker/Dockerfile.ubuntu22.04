@@ -29,8 +29,8 @@ RUN apt-get update && \
 RUN wget -qO- "https://cmake.org/files/v3.27/cmake-3.27.5-linux-$(uname -m).tar.gz" | \
     tar --strip-components=1 -xz -C /usr/local
 
-# Install Conan 2.25.1
-RUN pip3 install --no-cache-dir conan==2.25.1
+# Install Conan 2.33.0
+RUN pip3 install --no-cache-dir conan==2.33.0
 
 # Set JAVA_HOME for JNI support
 ENV JAVA_HOME=/usr/lib/jvm/default-java
