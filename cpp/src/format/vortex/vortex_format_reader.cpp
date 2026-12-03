@@ -684,9 +684,8 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
   // before crossing the FFI boundary.
   auto* raw_ctx = ctx.release();
 
-  vortex_open_file_async_with_options(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_.data(), path_.size(),
-                                      file_size_, footer_size_, cache_initial_read, vortex_open_async_callback,
-                                      raw_ctx);
+  vortex_open_file_async(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_.data(), path_.size(), file_size_,
+                         footer_size_, cache_initial_read, vortex_open_async_callback, raw_ctx);
   return semi_future;
 }
 

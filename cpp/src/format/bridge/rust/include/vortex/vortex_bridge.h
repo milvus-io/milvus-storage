@@ -370,16 +370,9 @@ void vortex_open_file_async(uint8_t* fs_rawptr,
                             size_t path_len,
                             uint64_t file_size,
                             uint64_t footer_size,
+                            bool cache_initial_read,
                             VortexOpenAsyncCallback callback,
                             void* ctx);
-void vortex_open_file_async_with_options(uint8_t* fs_rawptr,
-                                         const char* path,
-                                         size_t path_len,
-                                         uint64_t file_size,
-                                         uint64_t footer_size,
-                                         bool cache_initial_read,
-                                         VortexOpenAsyncCallback callback,
-                                         void* ctx);
 
 /// Consume a handle from ScanBuilder::IntoRawHandle(), collect all batches on
 /// Tokio, write out_stream on success, and invoke callback exactly once. The

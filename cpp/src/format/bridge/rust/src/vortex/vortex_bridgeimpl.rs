@@ -1690,8 +1690,8 @@ fn open_callback_error(
     unsafe { callback(ctx, 0, c_message.into_raw()) };
 }
 
-/// Keep the original C ABI and its default initial-read cache. The callback
-/// runs exactly once with either an owned raw VortexFile handle or an error.
+/// Asynchronously open a Vortex file on the shared Tokio runtime and invoke
+/// callback exactly once with either an owned raw VortexFile handle or an error.
 ///
 /// # Safety
 /// * fswrapper_ptr must remain valid until callback is invoked.
@@ -1699,34 +1699,6 @@ fn open_callback_error(
 /// * callback and ctx must remain valid until callback is invoked.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vortex_open_file_async(
-    fswrapper_ptr: *mut u8,
-    path: *const u8,
-    path_len: usize,
-    file_size: u64,
-    footer_size: u64,
-    callback: VortexOpenAsyncCallback,
-    ctx: *mut c_void,
-) {
-    unsafe {
-        vortex_open_file_async_with_options(
-            fswrapper_ptr,
-            path,
-            path_len,
-            file_size,
-            footer_size,
-            true,
-            callback,
-            ctx,
-        )
-    }
-}
-
-/// Open with an explicit initial-read cache policy.
-///
-/// # Safety
-/// The same pointer and callback requirements as [`vortex_open_file_async`] apply.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vortex_open_file_async_with_options(
     fswrapper_ptr: *mut u8,
     path: *const u8,
     path_len: usize,
