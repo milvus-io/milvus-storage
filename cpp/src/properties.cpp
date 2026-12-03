@@ -382,7 +382,8 @@ static std::unordered_map<std::string, PropertyInfo> property_infos = {
                       ValidatePropertyType()),
     REGISTER_PROPERTY(PROPERTY_FS_REQUEST_TIMEOUT_MS,
                       PropertyType::INT64,
-                      "The request timeout in milliseconds for object storage I/O.",
+                      "The request timeout in milliseconds for object storage I/O. For Azure data operations, "
+                      "a non-positive value disables the configured deadline.",
                       int64_t(3000),
                       ValidatePropertyType()),
     REGISTER_PROPERTY(PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS,
@@ -677,6 +678,11 @@ static std::unordered_map<std::string, PropertyInfo> property_infos = {
                       "Max uncompressed size in bytes per row group for Vortex V2 layout.",
                       uint64_t(DEFAULT_MAX_ROW_GROUP_SIZE),
                       ValidatePropertyType() + ValidatePropertyRange<uint64_t>(128 * 1024, UINT64_MAX)),
+    REGISTER_PROPERTY(PROPERTY_WRITER_VORTEX_ENABLE_ZSTD,
+                      PropertyType::BOOL,
+                      "Whether to enable per-value Zstd compression for UTF-8 columns in Vortex V2 writer.",
+                      false,
+                      ValidatePropertyType()),
 
     // --- reader properties define ---
     REGISTER_PROPERTY(PROPERTY_READER_RECORD_BATCH_MAX_ROWS,

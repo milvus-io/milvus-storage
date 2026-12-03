@@ -17,11 +17,16 @@
 // requiring a running Azure/Azurite instance.
 
 #include <gtest/gtest.h>
+#include <atomic>
+#include <chrono>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
+#include <boost/asio.hpp>
 #include <arrow/result.h>
 #include <arrow/util/future.h>
 #include <arrow/util/io_util.h>
@@ -30,6 +35,7 @@
 #include <azure/storage/files/datalake.hpp>
 
 #include "milvus-storage/common/extend_status.h"
+#include "milvus-storage/ffi_internal/result.h"
 #include "milvus-storage/filesystem/azure/azurefs.h"
 #include "milvus-storage/filesystem/azure/azurefs_internal.h"
 
@@ -246,6 +252,94 @@ class TestAzureOptions : public ::testing::Test {
 };
 
 namespace {
+// Send the response in two pieces so tests can delay either the headers or the body.
+class DelayedAzureServer {
+  using Tcp = boost::asio::ip::tcp;
+  using Response = std::pair<std::string, std::string>;
+
+  public:
+  explicit DelayedAzureServer(std::function<Response(const std::string&)> respond)
+      : respond_(std::move(respond)), thread_([this] {
+          Accept();
+          io_.run();
+        }) {}
+
+  ~DelayedAzureServer() {
+    io_.stop();
+    thread_.join();
+  }
+
+  std::string address() const { return "127.0.0.1:" + std::to_string(port_); }
+
+  private:
+  struct Connection {
+    explicit Connection(boost::asio::io_context& io) : socket(io), timer(io) {}
+    Tcp::socket socket;
+    boost::asio::steady_timer timer;
+    boost::asio::streambuf request;
+    Response response;
+  };
+
+  void Accept() {
+    auto conn = std::make_shared<Connection>(io_);
+    acceptor_.async_accept(conn->socket, [this, conn](auto error) {
+      if (error) {
+        return;
+      }
+      Accept();
+      boost::asio::async_read_until(conn->socket, conn->request, "\r\n\r\n", [this, conn](auto read_error, size_t) {
+        if (read_error) {
+          return;
+        }
+        std::string line;
+        std::getline(std::istream(&conn->request), line);
+        conn->response = respond_(line);
+        boost::asio::async_write(
+            conn->socket, boost::asio::buffer(conn->response.first), [conn](auto write_error, size_t) {
+              if (write_error || conn->response.second.empty()) {
+                return;
+              }
+              conn->timer.expires_after(std::chrono::milliseconds(1500));
+              conn->timer.async_wait([conn](auto timer_error) {
+                if (!timer_error) {
+                  boost::asio::async_write(conn->socket, boost::asio::buffer(conn->response.second),
+                                           [conn](auto, size_t) {});
+                }
+              });
+            });
+      });
+    });
+  }
+
+  boost::asio::io_context io_;
+  Tcp::acceptor acceptor_{io_, {boost::asio::ip::address_v4::loopback(), 0}};
+  unsigned short port_ = acceptor_.local_endpoint().port();
+  std::function<Response(const std::string&)> respond_;
+  std::thread thread_;
+};
+
+AzureOptions LoopbackOptions(const DelayedAzureServer& server, int64_t timeout_ms) {
+  AzureOptions options;
+  options.account_name = "account";
+  options.blob_storage_scheme = "http";
+  options.blob_storage_authority = server.address();
+  options.dfs_storage_scheme = "http";
+  options.dfs_storage_authority = server.address();
+  options.request_timeout_ms = timeout_ms;
+  return options;
+}
+
+void CheckDataDeadline(const arrow::Status& status) {
+  const auto detail = ExtendStatusDetail::UnwrapStatus(status);
+  ASSERT_NE(detail, nullptr) << status;
+  EXPECT_EQ(detail->code(), ExtendStatusCode::StorageTransientTimeout);
+  EXPECT_TRUE(detail->retryable());
+}
+
+std::pair<std::string, std::string> DelayEmptyResponse(const std::string&) {
+  return {{}, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"};
+}
+
 class FailingTokenCredential final : public Azure::Core::Credentials::TokenCredential {
   public:
   FailingTokenCredential() : TokenCredential("synthetic") {}
@@ -263,6 +357,179 @@ void CheckAuthenticationFailure(const arrow::Status& status) {
   EXPECT_EQ(ExtendStatusDetail::UnwrapStatus(status), nullptr);
 }
 }  // namespace
+
+TEST(AzureFileSystem, DataDeadlineCanBeDisabledForSlowMetadata) {
+  const std::string head =
+      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n"
+      "ETag: \"test\"\r\nLast-Modified: Wed, 01 Jan 2025 00:00:00 GMT\r\n"
+      "x-ms-creation-time: Wed, 01 Jan 2025 00:00:00 GMT\r\nx-ms-server-encrypted: true\r\n\r\n";
+  DelayedAzureServer server([&](const auto&) { return std::make_pair(std::string(), head); });
+  for (const int64_t timeout_ms : {300, 0}) {
+    auto options = LoopbackOptions(server, timeout_ms);
+    ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+    const auto fs = AzureFileSystem::Make(options);
+    ASSERT_TRUE(fs.ok()) << fs.status();
+    const auto file = (*fs)->OpenInputFile("container/blob");
+    ASSERT_TRUE(file.ok()) << file.status();
+    const auto size = (*file)->GetSize();
+    if (timeout_ms > 0) {
+      CheckDataDeadline(size.status());
+    } else {
+      ASSERT_TRUE(size.ok()) << size.status();
+      EXPECT_EQ(*size, 2);
+    }
+  }
+}
+
+TEST(AzureFileSystem, DataDeadlineDuringServerBusyRetryReachesFfiAsTimeout) {
+  DelayedAzureServer server([](const auto&) {
+    return std::pair<std::string, std::string>{
+        "HTTP/1.1 503 Server Busy\r\nx-ms-error-code: ServerBusy\r\nx-ms-retry-after-ms: 450\r\n"
+        "Content-Length: 0\r\nConnection: close\r\n\r\n",
+        {}};
+  });
+  for (const int64_t timeout_ms : {300, 0}) {
+    SCOPED_TRACE(timeout_ms);
+    auto options = LoopbackOptions(server, timeout_ms);
+    ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+    const auto fs = AzureFileSystem::Make(options);
+    ASSERT_TRUE(fs.ok()) << fs.status();
+    const auto status = (*fs)->GetFileInfo("container").status();
+    EXPECT_EQ(FFIErrorCodeFromExtendStatus(status, LOON_ARROW_ERROR),
+              timeout_ms > 0 ? LOON_TRANSIENT_TIMEOUT : LOON_TRANSIENT_THROTTLING)
+        << status;
+  }
+}
+
+TEST(AzureFileSystem, DataDeadlineCoversContainerMetadataAndMutations) {
+  DelayedAzureServer server(DelayEmptyResponse);
+  auto options = LoopbackOptions(server, 300);
+  ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+  const auto fs = AzureFileSystem::Make(options);
+  ASSERT_TRUE(fs.ok()) << fs.status();
+
+  CheckDataDeadline((*fs)->GetFileInfo("container").status());
+  CheckDataDeadline((*fs)->CreateDir("container", false));
+  CheckDataDeadline((*fs)->DeleteDir("container"));
+}
+
+TEST(AzureFileSystem, DataDeadlineCoversPathMetadataInBothNamespaces) {
+  DelayedAzureServer server(DelayEmptyResponse);
+  auto options = LoopbackOptions(server, 300);
+  ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+  const auto fs = AzureFileSystem::Make(options);
+  ASSERT_TRUE(fs.ok()) << fs.status();
+
+  // Exercise the namespace probe, then the separate Blob and Data Lake metadata paths.
+  using Namespace = internal::HierarchicalNamespaceSupport;
+  for (const auto support : {Namespace::kUnknown, Namespace::kDisabled, Namespace::kEnabled}) {
+    SCOPED_TRACE(static_cast<int>(support));
+    TestAzureFileSystem::SetHierarchicalNamespaceSupport(**fs, static_cast<int>(support));
+    CheckDataDeadline((*fs)->GetFileInfo("container/blob").status());
+  }
+}
+
+TEST(AzureFileSystem, DataDeadlineCoversDirectoryOperationsInBothNamespaces) {
+  DelayedAzureServer server(DelayEmptyResponse);
+  auto options = LoopbackOptions(server, 300);
+  ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+  const auto fs = AzureFileSystem::Make(options);
+  ASSERT_TRUE(fs.ok()) << fs.status();
+
+  using Namespace = internal::HierarchicalNamespaceSupport;
+  for (const auto support : {Namespace::kDisabled, Namespace::kEnabled}) {
+    SCOPED_TRACE(static_cast<int>(support));
+    TestAzureFileSystem::SetHierarchicalNamespaceSupport(**fs, static_cast<int>(support));
+    FileSelector select;
+    select.base_dir = "container/dir";
+    CheckDataDeadline((*fs)->GetFileInfo(select).status());
+    CheckDataDeadline((*fs)->CreateDir(select.base_dir, false));
+    CheckDataDeadline((*fs)->DeleteDirContents(select.base_dir, false));
+  }
+}
+
+TEST(AzureFileSystem, DataDeadlineCoversListingContinuation) {
+  const auto response = [](const std::string& marker) {
+    const std::string body =
+        "<EnumerationResults><Containers/><NextMarker>" + marker + "</NextMarker></EnumerationResults>";
+    return "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/xml\r\nContent-Length: " +
+           std::to_string(body.size()) + "\r\n\r\n" + body;
+  };
+  std::atomic<bool> requested_continuation{false};
+  DelayedAzureServer server([&](const std::string& request) {
+    if (request.find("marker=next") != std::string::npos) {
+      requested_continuation = true;
+      return std::make_pair(std::string(), response(""));
+    }
+    return std::make_pair(response("next"), std::string());
+  });
+  auto options = LoopbackOptions(server, 300);
+  ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+  const auto fs = AzureFileSystem::Make(options);
+  ASSERT_TRUE(fs.ok()) << fs.status();
+
+  CheckDataDeadline((*fs)->GetFileInfo(FileSelector{}).status());
+  EXPECT_TRUE(requested_continuation);
+}
+
+TEST(AzureFileSystem, DataDeadlineCoversAsyncDownloadBody) {
+  const std::string headers =
+      "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nConnection: close\r\n"
+      "Content-Range: bytes 0-1/2\r\nETag: \"test\"\r\n"
+      "Last-Modified: Wed, 01 Jan 2025 00:00:00 GMT\r\nx-ms-blob-type: BlockBlob\r\n"
+      "x-ms-creation-time: Wed, 01 Jan 2025 00:00:00 GMT\r\nx-ms-server-encrypted: true\r\n\r\nx";
+  DelayedAzureServer server([&](const auto&) { return std::make_pair(headers, std::string("y")); });
+  auto options = LoopbackOptions(server, 300);
+  ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+  const auto fs = AzureFileSystem::Make(options);
+  ASSERT_TRUE(fs.ok()) << fs.status();
+  FileInfo info("container/blob", FileType::File);
+  info.set_size(2);
+  const auto file = (*fs)->OpenInputFile(info);
+  ASSERT_TRUE(file.ok()) << file.status();
+  CheckDataDeadline((*file)->ReadAsync(0, 2).status());
+}
+
+TEST(AzureFileSystem, DataDeadlineCoversConditionalUploadInitialization) {
+  DelayedAzureServer server(DelayEmptyResponse);
+  auto options = LoopbackOptions(server, 300);
+  ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+  const auto fs = AzureFileSystem::Make(options);
+  ASSERT_TRUE(fs.ok()) << fs.status();
+  TestAzureFileSystem::SetHierarchicalNamespaceSupport(
+      **fs, static_cast<int>(internal::HierarchicalNamespaceSupport::kEnabled));
+
+  CheckDataDeadline((*fs)->OpenConditionalOutputStream("container/blob", nullptr).status());
+}
+
+TEST(AzureFileSystem, DataDeadlineCompletesBackgroundUploadWithError) {
+  const std::string created =
+      "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n"
+      "ETag: \"test\"\r\nLast-Modified: Wed, 01 Jan 2025 00:00:00 GMT\r\n"
+      "x-ms-request-server-encrypted: true\r\n\r\n";
+  for (const std::string operation : {"block", "blocklist"}) {
+    SCOPED_TRACE(operation);
+    DelayedAzureServer server([&](const auto& request) {
+      const auto query = "comp=" + operation;
+      if (request.find(query + "&") != std::string::npos || request.find(query + " ") != std::string::npos) {
+        return std::make_pair(std::string(), created);
+      }
+      return std::make_pair(created, std::string());
+    });
+    auto options = LoopbackOptions(server, 300);
+    ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+    const auto fs = AzureFileSystem::Make(options);
+    ASSERT_TRUE(fs.ok()) << fs.status();
+    TestAzureFileSystem::SetHierarchicalNamespaceSupport(
+        **fs, static_cast<int>(internal::HierarchicalNamespaceSupport::kEnabled));
+    const auto stream = (*fs)->OpenOutputStream("container/blob", nullptr);
+    ASSERT_TRUE(stream.ok()) << stream.status();
+    ASSERT_TRUE((*stream)->Write("xy", 2).ok());
+    const auto result = (*stream)->CloseAsync().status();
+    EXPECT_TRUE((*stream)->Abort().ok());
+    CheckDataDeadline(result);
+  }
+}
 
 TEST_F(TestAzureOptions, CredentialFailureReturnsStatusForReadsAndFilesystemOperations) {
   AzureOptions options;
@@ -315,6 +582,31 @@ TEST_F(TestAzureOptions, CredentialFailureCompletesAsyncReadWithStatus) {
   // escaped auth exception terminates the worker instead of completing this Future.
   EXPECT_NO_THROW(CheckAuthenticationFailure(file->ReadAsync(0, 1).result().status()));
   ASSERT_TRUE(file->Close().ok());
+}
+
+TEST_F(TestAzureOptions, ExplicitCancellationBeforeDataDeadlineStaysCancelled) {
+  class CancelledCredential final : public Azure::Core::Credentials::TokenCredential {
+ public:
+    CancelledCredential() : TokenCredential("cancelled") {}
+
+    Azure::Core::Credentials::AccessToken GetToken(const Azure::Core::Credentials::TokenRequestContext&,
+                                                   const Azure::Core::Context& context) const override {
+      auto cancelled = context;
+      cancelled.Cancel();
+      cancelled.ThrowIfCancelled();
+      return {};
+    }
+  };
+
+  AzureOptions options;
+  options.account_name = "synthetic-account";
+  options.request_timeout_ms = 60000;
+  ConfigureToken(options, std::make_shared<CancelledCredential>());
+  const auto fs = AzureFileSystem::Make(options);
+  ASSERT_TRUE(fs.ok()) << fs.status();
+  const auto status = (*fs)->GetFileInfo("container").status();
+  EXPECT_TRUE(status.IsCancelled()) << status;
+  EXPECT_EQ(ExtendStatusDetail::UnwrapStatus(status), nullptr);
 }
 
 TEST_F(TestAzureOptions, FromUriBlobStorage) {

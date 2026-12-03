@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "milvus-storage/lob_column/lob_reference.h"
@@ -35,6 +37,23 @@ namespace milvus_storage::lob_column {
 struct EncodedRef {
   const uint8_t* data;
   size_t size;
+};
+
+// Views remain valid while this batch (or a copy) retains its owners. Inline
+// bytes are copied once; LOB values borrow immutable Arrow buffers. Moving the
+// batch never moves the underlying strings/buffers, including short strings.
+struct LobBatchViews {
+  std::vector<std::shared_ptr<const void>> owners;
+  std::vector<std::string_view> values;
+
+  static LobBatchViews FromStrings(std::vector<std::string> strings) {
+    auto owner = std::make_shared<const std::vector<std::string>>(std::move(strings));
+    LobBatchViews result;
+    result.owners.push_back(owner);
+    result.values.reserve(owner->size());
+    for (const auto& value : *owner) result.values.emplace_back(value);
+    return result;
+  }
 };
 
 // reader for a single LOB column (TEXT or BINARY)
@@ -128,6 +147,16 @@ class LobColumnReader {
   // Detach the current cache without interrupting admitted reads. New reads use
   // a fresh cache; old in-flight opens cannot repopulate it. No-op after Close.
   virtual void ClearCache() = 0;
+
+  // Same order, error and lifetime contract as ReadBatchAsync. Native readers
+  // borrow LOB payloads; the default preserves custom reader implementations.
+  virtual folly::SemiFuture<arrow::Result<LobBatchViews>> ReadBatchViewsAsync(
+      const std::vector<EncodedRef>& encoded_refs) {
+    return ReadBatchAsync(encoded_refs).deferValue([](auto&& result) -> arrow::Result<LobBatchViews> {
+      ARROW_ASSIGN_OR_RAISE(auto strings, std::move(result));
+      return LobBatchViews::FromStrings(std::move(strings));
+    });
+  }
 
   protected:
   LobColumnReader() = default;

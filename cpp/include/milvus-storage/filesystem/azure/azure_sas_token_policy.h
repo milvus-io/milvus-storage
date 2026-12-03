@@ -66,7 +66,7 @@ class AzureSasTokenPolicy final : public Azure::Core::Http::Policies::HttpPolicy
   struct SharedState;
 
   arrow::Result<std::string> FetchSasToken(TimePoint now, TimePoint* expires_at) const;
-  arrow::Result<std::string> GetSasToken() const;
+  arrow::Result<std::string> GetSasToken(const Azure::Core::Context& context) const;
   [[nodiscard]] static bool IsFresh(TimePoint expires_at, TimePoint now);
 
   std::shared_ptr<SharedState> state_;

@@ -42,6 +42,7 @@ z85 = "3"
 # Vortex Ecosystem
 vortex = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a", features = ["tokio"] }
 vortex-btrblocks = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a" }
+vortex-compressor = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a" }
 
 # Lance Ecosystem
 # Cloud features remain enabled for native Lance writers. Lance reads use the

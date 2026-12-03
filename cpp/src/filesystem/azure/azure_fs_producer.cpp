@@ -120,6 +120,7 @@ arrow::Result<ArrowFileSystemPtr> AzureFileSystemProducer::Make() {
     options.dfs_storage_scheme = "http";
   }
   options.background_writes = config_.background_writes;
+  options.request_timeout_ms = config_.request_timeout_ms;
 
   if (config_.IsAzureCredentialBrokerEnabled()) {
     fs::AzureSasBrokerConfig broker_config{
