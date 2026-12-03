@@ -139,8 +139,10 @@ TEST_F(CloudFsTest, ConditionalWriteAzure) {
   ASSERT_STATUS_OK(first->Write(content1.data() + split, content1.size() - split));
   ASSERT_STATUS_OK(second->Write(content2.data(), content2.size()));
 
-  ASSERT_STATUS_OK(first->Close());
-  const auto conflict = second->CloseAsync().status();
+  ASSERT_STATUS_OK(first->CloseAsync().status());
+  // Parse the conflict response on the test thread because the Azure SDK can
+  // clean up libxml2 before Arrow's global I/O pool shuts down.
+  const auto conflict = second->Close();
   ASSERT_FALSE(conflict.ok());
   const auto detail = ExtendStatusDetail::UnwrapStatus(conflict);
   ASSERT_NE(detail, nullptr);
