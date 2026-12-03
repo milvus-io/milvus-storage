@@ -262,6 +262,8 @@ FFI_EXPORT LoonFFIResult loon_filesystem_reader_supports_async(FileSystemReaderH
  * @param offset The start position of the file.
  * @param nbytes The number of bytes to read.
  * @param out_data The buffer to read bytes into.
+ * @param should_exact_read Request Talon's exact-range policy for this call. The reader
+ *                          applies its configured routing policy. Other readers use ordinary async reads.
  * @param callback Completion callback.
  * @param user_data Opaque caller data passed to callback.
  * @return result of FFI
@@ -270,6 +272,7 @@ FFI_EXPORT LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHan
                                                              uint64_t offset,
                                                              uint64_t nbytes,
                                                              uint8_t* out_data,
+                                                             bool should_exact_read,
                                                              LoonFileSystemReadAsyncCallback callback,
                                                              void* user_data);
 

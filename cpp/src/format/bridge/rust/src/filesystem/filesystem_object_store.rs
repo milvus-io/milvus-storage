@@ -116,6 +116,7 @@ async fn read_object_store_async_via_ffi(
     reader: Arc<ReaderHandle>,
     location: ObjectPath,
     range: Range<u64>,
+    is_footer_read: bool,
 ) -> object_store::Result<Bytes> {
     let length = range.end - range.start;
     let expected_len = usize::try_from(length).map_err(|source| object_store::Error::Generic {
@@ -144,6 +145,7 @@ async fn read_object_store_async_via_ffi(
                 range.start,
                 length,
                 out_data,
+                is_footer_read,
                 object_store_async_read_callback,
                 state_ptr.cast::<c_void>(),
             )
@@ -717,7 +719,13 @@ impl FilesystemObjectStore {
         if let Some(reader) = &cached
             && reader.supports_async
         {
-            return read_object_store_async_via_ffi(reader.clone(), location.clone(), range).await;
+            return read_object_store_async_via_ffi(
+                reader.clone(),
+                location.clone(),
+                range,
+                is_footer_read,
+            )
+            .await;
         }
 
         enum ReadOutcome {
@@ -803,7 +811,8 @@ impl FilesystemObjectStore {
 
         match outcome {
             ReadOutcome::Async(reader) => {
-                read_object_store_async_via_ffi(reader, location.clone(), range).await
+                read_object_store_async_via_ffi(reader, location.clone(), range, is_footer_read)
+                    .await
             }
             ReadOutcome::Complete(bytes) => Ok(bytes),
         }

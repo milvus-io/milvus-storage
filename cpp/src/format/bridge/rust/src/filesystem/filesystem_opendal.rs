@@ -35,12 +35,12 @@ use opendal::{Capability, Operator, OperatorBuilder};
 
 use crate::TOKIO_RT;
 use crate::filesystem_c::{
-    LoonFFIError, LoonFileInfoList, ReaderHandle, check_loon_ffi_result,
-    loon_errcode_arrow, loon_errcode_aws_access_denied, loon_errcode_aws_not_found,
-    loon_errcode_aws_precondition_failed, loon_errcode_file_not_found,
-    loon_errcode_not_support, loon_errcode_permission_denied, loon_errcode_transient_throttling,
-    loon_filesystem_free_file_info_list, loon_filesystem_get_object_info,
-    loon_filesystem_list_dir, loon_filesystem_open_reader, loon_filesystem_reader_close,
+    LoonFFIError, LoonFileInfoList, ReaderHandle, check_loon_ffi_result, loon_errcode_arrow,
+    loon_errcode_aws_access_denied, loon_errcode_aws_not_found,
+    loon_errcode_aws_precondition_failed, loon_errcode_file_not_found, loon_errcode_not_support,
+    loon_errcode_permission_denied, loon_errcode_transient_throttling,
+    loon_filesystem_free_file_info_list, loon_filesystem_get_object_info, loon_filesystem_list_dir,
+    loon_filesystem_open_reader, loon_filesystem_reader_close,
     loon_filesystem_reader_control_talon, loon_filesystem_reader_destroy,
     loon_filesystem_reader_readat, reader_supports_async,
 };
@@ -67,11 +67,7 @@ fn is_not_found_error_code(code: i32) -> bool {
 /// In particular, throttling stays both `RateLimited` and temporary. Consumers
 /// above OpenDAL can therefore retain retry/AIMD behavior instead of seeing an
 /// undifferentiated bridge failure.
-fn into_opendal_error(
-    error: LoonFFIError,
-    operation: &'static str,
-    path: &str,
-) -> opendal::Error {
+fn into_opendal_error(error: LoonFFIError, operation: &'static str, path: &str) -> opendal::Error {
     let code = error.err_code;
     let kind = if is_not_found_error_code(code) {
         opendal::ErrorKind::NotFound
@@ -286,6 +282,7 @@ async fn read_async_via_ffi(
                 range.start,
                 length,
                 out_data,
+                false,
                 filesystem_async_read_callback,
                 state_ptr.cast::<c_void>(),
             )
@@ -382,9 +379,7 @@ impl FilesystemAccess {
         Ok(Self::from_filesystem(filesystem))
     }
 
-    fn from_filesystem(
-        filesystem: cxx::SharedPtr<crate::lance_ffi::FileSystemWrapper>,
-    ) -> Self {
+    fn from_filesystem(filesystem: cxx::SharedPtr<crate::lance_ffi::FileSystemWrapper>) -> Self {
         let info = AccessorInfo::default();
         // Advertise only operations implemented below. OpenDAL rejects all
         // mutation methods before they can reach the filesystem ABI.
@@ -583,12 +578,7 @@ impl FilesystemAccess {
     ///
     /// Ordinary operators open per request; scoped readers retain the handle.
     /// In-flight reads hold their own Arc until ReadAt or its callback completes.
-    async fn read_range(
-        &self,
-        path: &str,
-        range: Range<u64>,
-        size: u64,
-    ) -> opendal::Result<Bytes> {
+    async fn read_range(&self, path: &str, range: Range<u64>, size: u64) -> opendal::Result<Bytes> {
         if range.start > range.end || range.end > size {
             return Err(opendal::Error::new(
                 opendal::ErrorKind::RangeNotSatisfied,
@@ -660,9 +650,7 @@ impl FilesystemAccess {
             })??;
 
         match outcome {
-            ReadOutcome::Async(reader) => {
-                read_async_via_ffi(reader, path.to_string(), range).await
-            }
+            ReadOutcome::Async(reader) => read_async_via_ffi(reader, path.to_string(), range).await,
             ReadOutcome::Complete(bytes) => Ok(bytes),
         }
     }
@@ -761,9 +749,7 @@ impl FilesystemAccess {
                 } else {
                     // SAFETY: a nonzero count was validated to have a non-null
                     // pointer, and FileInfoListGuard keeps the allocation alive.
-                    unsafe {
-                        std::slice::from_raw_parts(list.0.entries, list.0.count as usize)
-                    }
+                    unsafe { std::slice::from_raw_parts(list.0.entries, list.0.count as usize) }
                 };
                 let mut entries = Vec::with_capacity(infos.len());
                 for info in infos {
@@ -778,10 +764,7 @@ impl FilesystemAccess {
                     // SAFETY: each path allocation remains owned by `list` and
                     // is valid for `path_len` bytes until the guard is dropped.
                     let bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            info.path.cast::<u8>(),
-                            info.path_len as usize,
-                        )
+                        std::slice::from_raw_parts(info.path.cast::<u8>(), info.path_len as usize)
                     };
                     let mut entry_path = std::str::from_utf8(bytes)
                         .map_err(|source| {
@@ -1027,11 +1010,7 @@ pub(crate) mod tests {
         drop(receiver);
         let (drop_sender, drop_receiver) = std::sync::mpsc::channel();
 
-        send_async_read_completion(
-            Some(sender),
-            Ok(Bytes::new()),
-            DropThreadProbe(drop_sender),
-        );
+        send_async_read_completion(Some(sender), Ok(Bytes::new()), DropThreadProbe(drop_sender));
 
         let drop_thread = drop_receiver
             .recv_timeout(std::time::Duration::from_secs(5))

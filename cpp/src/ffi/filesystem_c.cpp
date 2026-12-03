@@ -454,6 +454,7 @@ LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
                                                   uint64_t offset,
                                                   uint64_t nbytes,
                                                   uint8_t* out_data,
+                                                  bool should_exact_read,
                                                   LoonFileSystemReadAsyncCallback callback,
                                                   void* user_data) {
   try {
@@ -468,7 +469,9 @@ LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
       RETURN_ERROR(LOON_NOT_SUPPORT, "Reader does not support async read-at");
     }
 
-    auto future = async_file->ReadAtAsyncInto(offset, nbytes, out_data);
+    auto* talon_file = should_exact_read ? dynamic_cast<talon::internal::TalonInputFile*>(async_file) : nullptr;
+    auto future = talon_file ? talon_file->ReadExactAtAsync(offset, nbytes, out_data)
+                             : async_file->ReadAtAsyncInto(offset, nbytes, out_data);
     future.AddCallback(
         [input_file, callback, user_data, nbytes, offset](const arrow::Result<int64_t>& read_result) mutable {
           (void)input_file;
