@@ -1038,16 +1038,16 @@ static void test_filesystem_conditional_write(void) {
     loon_filesystem_writer_destroy(writer);
   }
 
-  // Second conditional write to same path should fail (at open for Azure, at close for S3/GCP)
+  // Second conditional write to the same path should fail.
   {
     FileSystemWriterHandle writer;
     rc = loon_filesystem_open_writer(fs_handle, CONDITIONAL_WRITE_FILE, strlen(CONDITIONAL_WRITE_FILE), NULL, 0, true,
                                      &writer);
     if (!loon_ffi_is_success(&rc)) {
-      // Azure fails at open time - this is expected
+      // The backend reported the conflict at open.
       loon_ffi_free_result(&rc);
     } else {
-      // S3/GCP: open succeeds but close should fail
+      // If open succeeds, close must report the conflict.
       rc = loon_filesystem_writer_write(writer, buffer, buffer_len);
       ck_assert_msg(loon_ffi_is_success(&rc), "second conditional write failed unexpectedly: %s",
                     loon_ffi_get_errmsg(&rc));

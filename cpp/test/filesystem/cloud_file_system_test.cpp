@@ -53,8 +53,7 @@ class CloudFsTest : public ::testing::Test {
 TEST_F(CloudFsTest, ConditionalWrite) {
   auto provider = GetEnvVar(ENV_VAR_CLOUD_PROVIDER);
   if (provider.ok() && provider.ValueOrDie() == "azure") {
-    GTEST_SKIP()
-        << "Azure conditional write has different semantics (fail on open, not close), see ConditionalWriteAzure";
+    GTEST_SKIP() << "Azure conditional writes are covered by ConditionalWriteAzure";
   }
   std::string file_to = "/test_conditional_write.txt";
 
@@ -113,49 +112,50 @@ TEST_F(CloudFsTest, ConditionalWrite) {
   }
 }
 
-// Azure conditional write fails at open time (Init creates blob with IfNoneMatch),
-// unlike S3 which fails at close time.
 TEST_F(CloudFsTest, ConditionalWriteAzure) {
   auto provider = GetEnvVar(ENV_VAR_CLOUD_PROVIDER);
   if (!provider.ok() || provider.ValueOrDie() != "azure") {
     GTEST_SKIP() << "Azure-specific conditional write test";
   }
-  std::string file_to = "/test_conditional_write_azure.txt";
+  const std::string file_to = "/test_conditional_write_azure.txt";
 
   (void)fs_->DeleteFile(file_to);
 
-  std::string content1 = "This is a test file for conditional write.";
-  std::string content2 = "This is a test file for conditional write 2.";
+  const std::string content1 = "This is a test file for conditional write.";
+  const std::string content2 = "This is a test file for conditional write 2.";
+  auto metadata = arrow::KeyValueMetadata::Make({"Content-Type", "writer"}, {"application/octet-stream", "first"});
+  const auto conditional_fs = std::dynamic_pointer_cast<UploadConditional>(fs_);
+  ASSERT_NE(conditional_fs, nullptr);
+  ASSERT_AND_ASSIGN(auto first, conditional_fs->OpenConditionalOutputStream(file_to, metadata));
+  ASSERT_AND_ASSIGN(auto second, conditional_fs->OpenConditionalOutputStream(file_to, nullptr));
+  ASSERT_AND_ASSIGN(auto after_open, fs_->GetFileInfo(file_to));
+  ASSERT_EQ(after_open.type(), arrow::fs::FileType::NotFound);
 
-  // First conditional write should succeed
-  {
-    auto buf = std::make_shared<arrow::Buffer>(reinterpret_cast<const uint8_t*>(content1.data()), content1.size());
-    auto conditional_fs = std::dynamic_pointer_cast<UploadConditional>(fs_);
-    ASSERT_NE(conditional_fs, nullptr);
-    ASSERT_AND_ASSIGN(auto out, conditional_fs->OpenConditionalOutputStream(file_to, nullptr));
-    ASSERT_STATUS_OK(out->Write(buf));
-    ASSERT_STATUS_OK(out->Close());
+  const auto split = content1.size() / 2;
+  ASSERT_STATUS_OK(first->Write(content1.data(), split));
+  ASSERT_STATUS_OK(first->Flush());
+  ASSERT_AND_ASSIGN(auto after_flush, fs_->GetFileInfo(file_to));
+  ASSERT_EQ(after_flush.type(), arrow::fs::FileType::NotFound);
+  ASSERT_STATUS_OK(first->Write(content1.data() + split, content1.size() - split));
+  ASSERT_STATUS_OK(second->Write(content2.data(), content2.size()));
 
-    ASSERT_AND_ASSIGN(auto info, fs_->GetFileInfo(file_to));
-    ASSERT_EQ(info.type(), arrow::fs::FileType::File);
-  }
-
-  // Second conditional write should fail at open (blob already exists)
-  {
-    auto conditional_fs = std::dynamic_pointer_cast<UploadConditional>(fs_);
-    ASSERT_NE(conditional_fs, nullptr);
-    auto result = conditional_fs->OpenConditionalOutputStream(file_to, nullptr);
-    ASSERT_FALSE(result.ok());
-    auto detail = ExtendStatusDetail::UnwrapStatus(result.status());
-    ASSERT_NE(detail, nullptr);
-    ASSERT_EQ(detail->code(), ExtendStatusCode::AwsErrorPreConditionFailed);
-  }
+  ASSERT_STATUS_OK(first->CloseAsync().status());
+  // Parse the conflict response on the test thread because the Azure SDK can
+  // clean up libxml2 before Arrow's global I/O pool shuts down.
+  const auto conflict = second->Close();
+  ASSERT_FALSE(conflict.ok());
+  const auto detail = ExtendStatusDetail::UnwrapStatus(conflict);
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->code(), ExtendStatusCode::AwsErrorPreConditionFailed);
 
   // Original content should be preserved
   {
     ASSERT_AND_ASSIGN(auto in, fs_->OpenInputStream(file_to));
     ASSERT_AND_ASSIGN(auto read_buf, in->Read(1024));
     EXPECT_EQ(read_buf->ToString(), content1);
+    ASSERT_AND_ASSIGN(auto stored_metadata, in->ReadMetadata());
+    ASSERT_AND_ASSIGN(auto writer, stored_metadata->Get("writer"));
+    EXPECT_EQ(writer, "first");
   }
 
   (void)fs_->DeleteFile(file_to);
