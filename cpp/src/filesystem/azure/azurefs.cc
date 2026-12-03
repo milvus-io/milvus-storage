@@ -42,6 +42,7 @@
 #include <azure/storage/files/datalake.hpp>
 
 #include <arrow/buffer.h>
+#include <arrow/buffer_builder.h>
 #include <arrow/filesystem/path_util.h>
 
 #include <arrow/result.h>
@@ -962,25 +963,30 @@ std::shared_ptr<const KeyValueMetadata> PropertiesToMetadata(
   return metadata;
 }
 
-void ArrowMetadataToCommitBlockListOptions(
-    const std::shared_ptr<const KeyValueMetadata>& arrow_metadata,
-    Blobs::CommitBlockListOptions& options) {
+void SetBlobMetadata(const std::shared_ptr<const KeyValueMetadata>& metadata,
+                     const std::shared_ptr<const KeyValueMetadata>& default_metadata,
+                     Blobs::Models::BlobHttpHeaders& headers,
+                     Storage::Metadata& blob_metadata) {
   using ::arrow::internal::AsciiEqualsCaseInsensitive;
+  const auto& arrow_metadata = metadata && metadata->size() != 0 ? metadata : default_metadata;
+  if (!arrow_metadata) {
+    return;
+  }
   for (auto& [key, value] : arrow_metadata->sorted_pairs()) {
     if (AsciiEqualsCaseInsensitive(key, "Content-Type")) {
-      options.HttpHeaders.ContentType = value;
+      headers.ContentType = value;
     } else if (AsciiEqualsCaseInsensitive(key, "Content-Encoding")) {
-      options.HttpHeaders.ContentEncoding = value;
+      headers.ContentEncoding = value;
     } else if (AsciiEqualsCaseInsensitive(key, "Content-Language")) {
-      options.HttpHeaders.ContentLanguage = value;
+      headers.ContentLanguage = value;
     } else if (AsciiEqualsCaseInsensitive(key, "Content-Hash")) {
       // Ignore: auto-generated value
     } else if (AsciiEqualsCaseInsensitive(key, "Content-Disposition")) {
-      options.HttpHeaders.ContentDisposition = value;
+      headers.ContentDisposition = value;
     } else if (AsciiEqualsCaseInsensitive(key, "Cache-Control")) {
-      options.HttpHeaders.CacheControl = value;
+      headers.CacheControl = value;
     } else {
-      options.Metadata[key] = value;
+      blob_metadata[key] = value;
     }
   }
 }
@@ -1253,39 +1259,6 @@ Status CreateEmptyBlockBlob(const Blobs::BlockBlobClient& block_blob_client,
   return Status::OK();
 }
 
-Status CreateEmptyBlockBlobConditional(Blobs::BlockBlobClient& block_blob_client,
-                                       int64_t request_timeout_ms,
-                                       const std::shared_ptr<milvus_storage::FilesystemMetrics>& metrics) {
-  if (metrics) {
-    metrics->IncrementMultiPartUploadCreated();
-  }
-  DataRequestDeadline deadline(request_timeout_ms);
-  try {
-    Blobs::UploadBlockBlobOptions options;
-    options.AccessConditions.IfNoneMatch = Azure::ETag::Any();
-    auto body = Core::IO::MemoryBodyStream(nullptr, 0);
-    block_blob_client.Upload(body, options, deadline.NewContext());
-  } catch (const OperationCancelledException& exception) {
-    if (metrics) {
-      metrics->IncrementFailedCount();
-    }
-    return deadline.Cancelled(exception);
-  } catch (const AuthenticationException&) {
-    if (metrics) {
-      metrics->IncrementFailedCount();
-    }
-    return AuthenticationError();
-  } catch (const Storage::StorageException& exception) {
-    if (metrics) {
-      metrics->IncrementFailedCount();
-    }
-    return ExceptionToStatus(
-        exception, "Conditional upload failed for '", block_blob_client.GetUrl(),
-        "'. The blob may already exist.");
-  }
-  return Status::OK();
-}
-
 Result<Blobs::Models::GetBlockListResult> GetBlockList(
     std::shared_ptr<Blobs::BlockBlobClient> block_blob_client, int64_t request_timeout_ms) {
   DataRequestDeadline deadline(request_timeout_ms);
@@ -1372,6 +1345,126 @@ Status StageBlock(Blobs::BlockBlobClient* block_blob_client, const std::string& 
   return Status::OK();
 }
 
+/// The Put Blob limit in Azure Storage service version 2019-12-12 and later.
+static constexpr int64_t kMaxSinglePutBytes = 5000LL * 1024 * 1024;
+
+enum class BlobWriteMode { kAppend, kOverwrite, kCreateIfAbsent };
+
+/// Buffers the full payload for one conditional Put Blob at close.
+class ConditionalBlobOutputStream final : public io::OutputStream {
+  public:
+  ConditionalBlobOutputStream(std::shared_ptr<Blobs::BlockBlobClient> block_blob_client,
+                              const io::IOContext& io_context,
+                              const std::shared_ptr<const KeyValueMetadata>& metadata,
+                              const AzureOptions& options,
+                              std::shared_ptr<milvus_storage::FilesystemMetrics> metrics)
+      : block_blob_client_(std::move(block_blob_client)),
+        io_context_(io_context),
+        request_timeout_ms_(options.request_timeout_ms),
+        metrics_(std::move(metrics)),
+        buffer_(io_context_.pool()) {
+    upload_options_.AccessConditions.IfNoneMatch = Azure::ETag::Any();
+    SetBlobMetadata(metadata, options.default_metadata, upload_options_.HttpHeaders, upload_options_.Metadata);
+  }
+
+  bool closed() const override { return !block_blob_client_; }
+
+  Status Abort() override {
+    Clear();
+    return Status::OK();
+  }
+
+  Result<int64_t> Tell() const override {
+    RETURN_NOT_OK(CheckClosed("tell"));
+    return buffer_.length();
+  }
+
+  Status Flush() override { return CheckClosed("flush"); }
+
+  using io::OutputStream::Write;
+
+  Status Write(const void* data, int64_t nbytes) override {
+    RETURN_NOT_OK(CheckClosed("write"));
+    if (nbytes == 0) {
+      return Status::OK();
+    }
+    if (nbytes < 0 || nbytes > kMaxSinglePutBytes - buffer_.length()) {
+      Clear();
+      return Status::CapacityError("Azure conditional Put Blob requires a total size of at most 5000 MiB");
+    }
+    const auto status = buffer_.Append(data, nbytes);
+    if (!status.ok()) {
+      Clear();
+    }
+    return status;
+  }
+
+  Status Close() override {
+    if (closed()) {
+      return Status::OK();
+    }
+
+    const auto size = buffer_.length();
+    Core::IO::MemoryBodyStream body(size > 0 ? buffer_.data() : nullptr, size);
+    if (metrics_) {
+      metrics_->IncrementWriteCount();
+    }
+    DataRequestDeadline deadline(request_timeout_ms_);
+    try {
+      block_blob_client_->Upload(body, upload_options_, deadline.NewContext());
+    } catch (const OperationCancelledException& exception) {
+      if (metrics_) {
+        metrics_->IncrementFailedCount();
+      }
+      return deadline.Cancelled(exception);
+    } catch (const AuthenticationException&) {
+      if (metrics_) {
+        metrics_->IncrementFailedCount();
+      }
+      return AuthenticationError();
+    } catch (const Storage::StorageException& exception) {
+      if (metrics_) {
+        metrics_->IncrementFailedCount();
+      }
+      return ExceptionToStatus(exception, "Conditional upload failed for '", block_blob_client_->GetUrl(), "'");
+    }
+    if (metrics_) {
+      metrics_->IncrementWriteBytes(size);
+    }
+    Clear();
+    return Status::OK();
+  }
+
+  Future<> CloseAsync() override {
+    if (closed()) {
+      return Status::OK();
+    }
+    ARROW_ASSIGN_OR_RAISE(auto future,
+                          io::internal::SubmitIO(io_context_, [self = shared_from_this()] { return self->Close(); }));
+    return future;
+  }
+
+  private:
+  Status CheckClosed(const char* action) const {
+    if (closed()) {
+      return Status::Invalid("Cannot ", action, " on closed stream.");
+    }
+    return Status::OK();
+  }
+
+  void Clear() {
+    buffer_.Reset();
+    block_blob_client_.reset();
+  }
+
+  std::shared_ptr<Blobs::BlockBlobClient> block_blob_client_;
+  const io::IOContext io_context_;
+  const int64_t request_timeout_ms_;
+  const std::shared_ptr<milvus_storage::FilesystemMetrics> metrics_;
+  arrow::BufferBuilder buffer_;
+  Blobs::UploadBlockBlobOptions upload_options_;
+};
+
 /// Writes will be buffered up to this size (in bytes) before actually uploading them.
 static constexpr int64_t kBlockUploadSizeBytes = 10 * 1024 * 1024;
 /// The maximum size of a block in Azure Blob (as per docs).
@@ -1386,28 +1479,23 @@ class ObjectAppendStream final : public io::OutputStream {
     return std::dynamic_pointer_cast<ObjectAppendStream>(shared_from_this());
   }
 
- public:
+  public:
   ObjectAppendStream(std::shared_ptr<Blobs::BlockBlobClient> block_blob_client,
-                     const io::IOContext& io_context, const AzureLocation& location,
+                     const io::IOContext& io_context,
+                     const AzureLocation& location,
                      const std::shared_ptr<const KeyValueMetadata>& metadata,
                      const AzureOptions& options,
                      std::shared_ptr<milvus_storage::FilesystemMetrics> metrics,
-                     int64_t block_upload_size = kBlockUploadSizeBytes,
-                     bool conditional_write = false)
+                     int64_t block_upload_size = kBlockUploadSizeBytes)
       : block_blob_client_(std::move(block_blob_client)),
         io_context_(io_context),
         location_(location),
         request_timeout_ms_(options.request_timeout_ms),
         background_writes_(options.background_writes),
         block_upload_size_(block_upload_size),
-        conditional_write_(conditional_write),
         metrics_(std::move(metrics)) {
-    if (metadata && metadata->size() != 0) {
-      ArrowMetadataToCommitBlockListOptions(metadata, commit_block_list_options_);
-    } else if (options.default_metadata && options.default_metadata->size() != 0) {
-      ArrowMetadataToCommitBlockListOptions(options.default_metadata,
-                                            commit_block_list_options_);
-    }
+    SetBlobMetadata(metadata, options.default_metadata, commit_block_list_options_.HttpHeaders,
+                    commit_block_list_options_.Metadata);
   }
 
   Status Init(const bool truncate,
@@ -1420,11 +1508,7 @@ class ObjectAppendStream final : public io::OutputStream {
       RETURN_NOT_OK(ensure_not_flat_namespace_directory());
       // On hierarchical namespace CreateEmptyBlockBlob will fail if there is an existing
       // directory so we don't need to check like we do on flat namespace.
-      if (conditional_write_) {
-        RETURN_NOT_OK(CreateEmptyBlockBlobConditional(*block_blob_client_, request_timeout_ms_, metrics_));
-      } else {
-        RETURN_NOT_OK(CreateEmptyBlockBlob(*block_blob_client_, request_timeout_ms_, metrics_));
-      }
+      RETURN_NOT_OK(CreateEmptyBlockBlob(*block_blob_client_, request_timeout_ms_, metrics_));
     } else {
       DataRequestDeadline deadline(request_timeout_ms_);
       try {
@@ -1739,7 +1823,6 @@ class ObjectAppendStream final : public io::OutputStream {
   const int64_t request_timeout_ms_;
   const bool background_writes_;
   const int64_t block_upload_size_;
-  const bool conditional_write_;
   std::shared_ptr<milvus_storage::FilesystemMetrics> metrics_;
   int64_t content_length_ = kNoSize;
 
@@ -2801,12 +2884,11 @@ class AzureFileSystem::Impl {
         location, recursive);
   }
 
-  Result<std::shared_ptr<ObjectAppendStream>> OpenAppendStream(
-      const AzureLocation& location,
-      const std::shared_ptr<const KeyValueMetadata>& metadata, const bool truncate,
-      AzureFileSystem* fs,
-      int64_t block_upload_size = kBlockUploadSizeBytes,
-      bool conditional_write = false) {
+  Result<std::shared_ptr<io::OutputStream>> OpenOutputStream(const AzureLocation& location,
+                                                             const std::shared_ptr<const KeyValueMetadata>& metadata,
+                                                             BlobWriteMode mode,
+                                                             AzureFileSystem* fs,
+                                                             int64_t block_upload_size = kBlockUploadSizeBytes) {
     RETURN_NOT_OK(ValidateFileLocation(location));
 
     const auto blob_container_client = GetBlobContainerClient(location.container);
@@ -2831,12 +2913,14 @@ class AzureFileSystem::Impl {
       return Status::OK();
     };
 
-    std::shared_ptr<ObjectAppendStream> stream;
-    stream = std::make_shared<ObjectAppendStream>(block_blob_client, fs->io_context(),
-                                                  location, metadata, options_,
-                                                  metrics_,
-                                                  block_upload_size, conditional_write);
-    RETURN_NOT_OK(stream->Init(truncate, ensure_not_flat_namespace_directory));
+    if (mode == BlobWriteMode::kCreateIfAbsent) {
+      RETURN_NOT_OK(ensure_not_flat_namespace_directory());
+      return std::make_shared<ConditionalBlobOutputStream>(std::move(block_blob_client), fs->io_context(), metadata,
+                                                           options_, metrics_);
+    }
+    auto stream = std::make_shared<ObjectAppendStream>(std::move(block_blob_client), fs->io_context(), location,
+                                                       metadata, options_, metrics_, block_upload_size);
+    RETURN_NOT_OK(stream->Init(mode == BlobWriteMode::kOverwrite, ensure_not_flat_namespace_directory));
     return stream;
   }
 
@@ -4055,17 +4139,13 @@ Result<std::shared_ptr<io::RandomAccessFile>> AzureFileSystem::OpenInputFile(
 Result<std::shared_ptr<io::OutputStream>> AzureFileSystem::OpenOutputStream(
     const std::string& path, const std::shared_ptr<const KeyValueMetadata>& metadata) {
   ARROW_ASSIGN_OR_RAISE(auto location, AzureLocation::FromString(path));
-  ARROW_ASSIGN_OR_RAISE(auto stream,
-                        impl_->OpenAppendStream(location, metadata, true, this));
-  return stream;
+  return impl_->OpenOutputStream(location, metadata, BlobWriteMode::kOverwrite, this);
 }
 
 Result<std::shared_ptr<io::OutputStream>> AzureFileSystem::OpenAppendStream(
     const std::string& path, const std::shared_ptr<const KeyValueMetadata>& metadata) {
   ARROW_ASSIGN_OR_RAISE(auto location, AzureLocation::FromString(path));
-  ARROW_ASSIGN_OR_RAISE(auto stream,
-                        impl_->OpenAppendStream(location, metadata, false, this));
-  return stream;
+  return impl_->OpenOutputStream(location, metadata, BlobWriteMode::kAppend, this);
 }
 
 Result<std::string> AzureFileSystem::PathFromUri(const std::string& uri_string) const {
@@ -4099,11 +4179,7 @@ arrow::Result<std::shared_ptr<arrow::io::OutputStream>>
 AzureFileSystem::OpenConditionalOutputStream(
     const std::string& path, std::shared_ptr<arrow::KeyValueMetadata> metadata) {
   ARROW_ASSIGN_OR_RAISE(auto location, AzureLocation::FromString(path));
-  ARROW_ASSIGN_OR_RAISE(
-      auto stream,
-      impl_->OpenAppendStream(location, metadata, true, this, kBlockUploadSizeBytes,
-                              true));
-  return stream;
+  return impl_->OpenOutputStream(location, metadata, BlobWriteMode::kCreateIfAbsent, this);
 }
 
 arrow::Result<std::unordered_map<std::string, std::shared_ptr<milvus_storage::FilesystemMetrics>>>
@@ -4118,9 +4194,7 @@ AzureFileSystem::OpenOutputStreamWithUploadSize(
     const std::shared_ptr<const arrow::KeyValueMetadata>& metadata,
     int64_t upload_size) {
   ARROW_ASSIGN_OR_RAISE(auto location, AzureLocation::FromString(path));
-  ARROW_ASSIGN_OR_RAISE(auto stream,
-                        impl_->OpenAppendStream(location, metadata, true, this, upload_size));
-  return stream;
+  return impl_->OpenOutputStream(location, metadata, BlobWriteMode::kOverwrite, this, upload_size);
 }
 
 }  // namespace milvus_storage::fs

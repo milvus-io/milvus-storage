@@ -490,8 +490,14 @@ TEST(AzureFileSystem, DataDeadlineCoversAsyncDownloadBody) {
   CheckDataDeadline((*file)->ReadAsync(0, 2).status());
 }
 
-TEST(AzureFileSystem, DataDeadlineCoversConditionalUploadInitialization) {
-  DelayedAzureServer server(DelayEmptyResponse);
+TEST(AzureFileSystem, DataDeadlineCoversConditionalPut) {
+  std::atomic<int> put_requests{0};
+  DelayedAzureServer server([&](const auto& request) {
+    if (request.starts_with("PUT ") && request.find("comp=") == std::string::npos) {
+      ++put_requests;
+    }
+    return DelayEmptyResponse(request);
+  });
   auto options = LoopbackOptions(server, 300);
   ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
   const auto fs = AzureFileSystem::Make(options);
@@ -499,7 +505,13 @@ TEST(AzureFileSystem, DataDeadlineCoversConditionalUploadInitialization) {
   TestAzureFileSystem::SetHierarchicalNamespaceSupport(
       **fs, static_cast<int>(internal::HierarchicalNamespaceSupport::kEnabled));
 
-  CheckDataDeadline((*fs)->OpenConditionalOutputStream("container/blob", nullptr).status());
+  const auto stream = (*fs)->OpenConditionalOutputStream("container/manifest-1.avro", nullptr);
+  ASSERT_TRUE(stream.ok()) << stream.status();
+  ASSERT_TRUE((*stream)->Write("avro", 4).ok());
+  ASSERT_TRUE((*stream)->Flush().ok());
+  EXPECT_EQ(put_requests.load(), 0);
+  CheckDataDeadline((*stream)->Close());
+  EXPECT_EQ(put_requests.load(), 1);
 }
 
 TEST(AzureFileSystem, DataDeadlineCompletesBackgroundUploadWithError) {
@@ -563,7 +575,8 @@ TEST_F(TestAzureOptions, CredentialFailureReturnsStatusForReadsAndFilesystemOper
       CheckAuthenticationFailure(fs->CopyFile("container/a", "container/b"));
       CheckAuthenticationFailure(fs->OpenOutputStream("container/blob", nullptr).status());
       CheckAuthenticationFailure(fs->OpenAppendStream("container/blob", nullptr).status());
-      CheckAuthenticationFailure(fs->OpenConditionalOutputStream("container/blob", nullptr).status());
+      const auto conditional = fs->OpenConditionalOutputStream("container/blob", nullptr);
+      CheckAuthenticationFailure(conditional.ok() ? (*conditional)->Close() : conditional.status());
     }
   });
   ASSERT_TRUE(file->Close().ok());
