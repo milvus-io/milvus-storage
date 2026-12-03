@@ -99,10 +99,6 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
   // Open the Vortex file on the shared Tokio runtime and retain this reader until callback.
   [[nodiscard]] folly::SemiFuture<arrow::Status> open_async() override;
 
-  // Disable caching data bytes read alongside the footer when a sparse source fills them after open.
-  [[nodiscard]] arrow::Status open(bool cache_initial_read);
-  [[nodiscard]] folly::SemiFuture<arrow::Status> open_async(bool cache_initial_read);
-
   // get the row group infos
   [[nodiscard]] arrow::Result<std::vector<RowGroupInfo>> get_row_group_infos() override;
 

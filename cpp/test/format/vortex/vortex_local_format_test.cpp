@@ -738,7 +738,11 @@ TEST_F(VortexLocalFormatTest, ReuseReaderOpenedBeforeSparseCellIsLoaded) {
   constexpr int64_t kRows = 1024;
   constexpr const char* kSparsePath = "test-file.vx.sparse";
   const auto schema = arrow::schema({arrow::field("id", arrow::int64())});
-  const auto properties = std::make_shared<const api::Properties>(properties_);
+  auto properties = std::make_shared<api::Properties>(properties_);
+  ASSERT_AND_ASSIGN(auto cache_initial_read,
+                    api::GetValue<bool>(properties, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
+  ASSERT_TRUE(cache_initial_read);
+  ASSERT_EQ(api::SetValue(*properties, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ, "false"), std::nullopt);
   arrow::Int64Builder builder;
   std::mt19937 rng(42);
   for (int64_t i = 0; i < kRows; ++i) {
@@ -771,8 +775,7 @@ TEST_F(VortexLocalFormatTest, ReuseReaderOpenedBeforeSparseCellIsLoaded) {
     auto reader =
         std::make_shared<VortexFormatReader>(sparse_fs, schema, kSparsePath, properties, std::vector<std::string>{"id"},
                                              file_size, file.Get<uint64_t>(api::kPropertyFooterSize));
-    ASSERT_STATUS_OK(async_open ? reader->open_async(/*cache_initial_read=*/false).get()
-                                : reader->open(/*cache_initial_read=*/false));
+    ASSERT_STATUS_OK(async_open ? reader->open_async().get() : reader->open());
 
     for (int load = 0; load < 2; ++load) {
       SCOPED_TRACE(load);

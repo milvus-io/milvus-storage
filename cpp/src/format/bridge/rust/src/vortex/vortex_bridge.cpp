@@ -222,22 +222,16 @@ arrow::Result<VortexFile> VortexFile::Open(uint8_t* fs_rawptr,
                                            uint64_t file_size,
                                            uint64_t footer_size) {
   return CatchRustResult<VortexFile>([&]() {
-    return VortexFile(ffi::open_file(fs_rawptr, rust::Str(path.data(), path.length()), file_size, footer_size));
+    return VortexFile(ffi::open_file(fs_rawptr, rust::Str(path.data(), path.length()), file_size, footer_size,
+                                     /*cache_initial_read=*/true));
   });
-}
-
-arrow::Result<std::unique_ptr<VortexFile>> VortexFile::OpenUnique(uint8_t* fs_rawptr,
-                                                                  const std::string& path,
-                                                                  uint64_t file_size,
-                                                                  uint64_t footer_size) {
-  return OpenUnique(fs_rawptr, path, file_size, footer_size, /*cache_initial_read=*/true);
 }
 
 arrow::Result<std::unique_ptr<VortexFile>> VortexFile::OpenUnique(
     uint8_t* fs_rawptr, const std::string& path, uint64_t file_size, uint64_t footer_size, bool cache_initial_read) {
   return CatchRustResult<std::unique_ptr<VortexFile>>([&]() {
-    return std::unique_ptr<VortexFile>(new VortexFile(ffi::open_file_with_options(
-        fs_rawptr, rust::Str(path.data(), path.length()), file_size, footer_size, cache_initial_read)));
+    return std::unique_ptr<VortexFile>(new VortexFile(
+        ffi::open_file(fs_rawptr, rust::Str(path.data(), path.length()), file_size, footer_size, cache_initial_read)));
   });
 }
 

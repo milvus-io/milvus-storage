@@ -1665,15 +1665,6 @@ pub(crate) unsafe fn open_file(
     path: &str,
     file_size: u64,
     footer_size: u64,
-) -> Result<Box<VortexFile>> {
-    unsafe { open_file_with_options(fswrapper_ptr, path, file_size, footer_size, true) }
-}
-
-pub(crate) unsafe fn open_file_with_options(
-    fswrapper_ptr: *mut u8,
-    path: &str,
-    file_size: u64,
-    footer_size: u64,
     cache_initial_read: bool,
 ) -> Result<Box<VortexFile>> {
     VORTEX_RT.block_on(open_file_impl(
@@ -1699,8 +1690,8 @@ fn open_callback_error(
     unsafe { callback(ctx, 0, c_message.into_raw()) };
 }
 
-/// Asynchronously open a Vortex file on the shared Tokio runtime and invoke
-/// callback exactly once with either an owned raw VortexFile handle or an error.
+/// Keep the original C ABI and its default initial-read cache. The callback
+/// runs exactly once with either an owned raw VortexFile handle or an error.
 ///
 /// # Safety
 /// * fswrapper_ptr must remain valid until callback is invoked.

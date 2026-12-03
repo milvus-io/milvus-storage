@@ -589,9 +589,7 @@ VortexFormatReader::VortexFormatReader(MetaTrait::MetadataPtr metadata,
   }
 }
 
-arrow::Status VortexFormatReader::open() { return open(/*cache_initial_read=*/true); }
-
-arrow::Status VortexFormatReader::open(bool cache_initial_read) {
+arrow::Status VortexFormatReader::open() {
   assert(!vxfile_);
 
   ARROW_ASSIGN_OR_RAISE(logical_chunk_rows_, api::GetValue<uint64_t>(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS));
@@ -601,6 +599,8 @@ arrow::Status VortexFormatReader::open(bool cache_initial_read) {
   if (read_schema_ && read_schema_->num_fields() == 0) {
     read_schema_ = nullptr;
   }
+  ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
+                        api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
   auto vxfile = VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_, file_size_, footer_size_,
                                        cache_initial_read);
   if (!vxfile.ok()) {
@@ -624,9 +624,7 @@ arrow::Status VortexFormatReader::open(bool cache_initial_read) {
   return arrow::Status::OK();
 }
 
-folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() { return open_async(/*cache_initial_read=*/true); }
-
-folly::SemiFuture<arrow::Status> VortexFormatReader::open_async(bool cache_initial_read) {
+folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
   assert(!vxfile_);
 
   // Keep the reader alive until the asynchronous open finishes.
@@ -655,6 +653,8 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async(bool cache_initi
     read_schema_ = nullptr;
   }
 
+  FOLLY_ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
+                              api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
   auto ctx = std::make_unique<VortexOpenAsyncContext>();
   auto semi_future = ctx->promise.getSemiFuture();
   // The callback imports the owned Rust handle and publishes reader state only

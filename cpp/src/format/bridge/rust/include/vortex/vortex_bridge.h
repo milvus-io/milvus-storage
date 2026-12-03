@@ -218,9 +218,8 @@ class VortexFile {
   static arrow::Result<std::unique_ptr<VortexFile>> OpenUnique(uint8_t* fs_rawptr,
                                                                const std::string& path,
                                                                uint64_t file_size = 0,
-                                                               uint64_t footer_size = 0);
-  static arrow::Result<std::unique_ptr<VortexFile>> OpenUnique(
-      uint8_t* fs_rawptr, const std::string& path, uint64_t file_size, uint64_t footer_size, bool cache_initial_read);
+                                                               uint64_t footer_size = 0,
+                                                               bool cache_initial_read = true);
   /// Adopt the owned raw handle returned by vortex_open_file_async().
   /// On success the returned VortexFile becomes responsible for destroying it.
   static arrow::Result<std::unique_ptr<VortexFile>> FromRawHandle(uintptr_t handle);
