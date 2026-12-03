@@ -16,7 +16,30 @@ env:
   CONAN_VERSION: "2.25.1"
 
 jobs:
+  # The workflow-level paths already restrict Java CI to cpp/java changes, but
+  # the JNI library and Scala sources are unaffected by test/benchmark-only C++
+  # edits. Gate the expensive build on the relevant sources instead of running
+  # it for every cpp/** change.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            run:
+              - 'java/**'
+              - 'cpp/**'
+              - '!cpp/test/**'
+              - '!cpp/benchmark/**'
+              - '.github/workflows/java-ci.yml'
+
   build:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     steps:
