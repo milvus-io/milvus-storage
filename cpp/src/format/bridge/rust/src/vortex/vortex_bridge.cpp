@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 
+#include <arrow/c/bridge.h>
 #include <arrow/record_batch.h>
 
 #include "runtime/bridge_util.h"
@@ -247,6 +248,15 @@ arrow::Result<std::unique_ptr<VortexFile>> VortexFile::FromRawHandle(uintptr_t h
 }
 
 uint64_t VortexFile::RowCount() const { return impl_->row_count(); }
+
+arrow::Status VortexFile::ReadRowGroupZoneMapsAsync(ArrowArrayStream& stream,
+                                                    VortexAsyncCallback callback,
+                                                    void* context) const {
+  return CatchRustStatus("Failed to read Vortex ZoneMap", [&]() {
+    impl_->read_row_group_zone_maps_async(reinterpret_cast<uint8_t*>(&stream), reinterpret_cast<size_t>(callback),
+                                          reinterpret_cast<size_t>(context));
+  });
+}
 
 arrow::Status VortexFile::GetFileSchema(ArrowSchema& out_schema) const {
   return CatchRustStatus([&]() { impl_->get_schema(reinterpret_cast<uint8_t*>(&out_schema)); });

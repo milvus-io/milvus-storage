@@ -65,7 +65,7 @@ class IcebergFormatReader final : public FormatReader {
                       const std::function<std::string(const std::string&)>& key_retriever);
 
   [[nodiscard]] arrow::Status open() override;
-  [[nodiscard]] arrow::Result<std::vector<RowGroupInfo>> get_row_group_infos() override;
+  [[nodiscard]] arrow::Result<std::vector<ChunkMetadata>> get_chunk_metadatas() override;
   [[nodiscard]] arrow::Result<std::vector<uint64_t>> get_rg_column_memsz(int64_t row_group_index) const override;
   [[nodiscard]] arrow::Result<std::shared_ptr<arrow::RecordBatch>> get_chunk(const int& row_group_index) override;
   [[nodiscard]] arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> get_chunks(
@@ -99,13 +99,13 @@ class IcebergFormatReader final : public FormatReader {
                       std::vector<uint8_t> delete_metadata,
                       std::shared_ptr<const std::unordered_set<int64_t>> deleted_positions,
                       std::shared_ptr<const std::vector<int64_t>> sorted_deletions,
-                      std::vector<RowGroupInfo> logical_row_group_infos,
+                      std::vector<ChunkMetadata> logical_row_group_infos,
                       std::vector<std::string> needed_columns,
                       std::shared_ptr<arrow::Schema> projected_schema);
 
   /// Build logical row group infos from physical row groups + deletion set.
-  [[nodiscard]] static arrow::Result<std::vector<RowGroupInfo>> build_logical_row_group_infos(
-      const std::vector<RowGroupInfo>& physical_row_group_infos, const std::vector<int64_t>& sorted_deletions);
+  [[nodiscard]] static arrow::Result<std::vector<ChunkMetadata>> build_logical_row_group_infos(
+      const std::vector<ChunkMetadata>& physical_row_group_infos, const std::vector<int64_t>& sorted_deletions);
 
   /// Map a logical row offset to a physical row offset, accounting for deletions.
   int64_t logical_to_physical(int64_t logical_offset) const;
@@ -123,8 +123,8 @@ class IcebergFormatReader final : public FormatReader {
   // Sorted deletion positions for efficient logical→physical mapping.
   std::shared_ptr<const std::vector<int64_t>> sorted_deletions_;
 
-  // Logical row group infos (post-deletion offsets) returned by get_row_group_infos().
-  std::vector<RowGroupInfo> logical_row_group_infos_;
+  // Logical row group infos (post-deletion offsets) returned by get_chunk_metadatas().
+  std::vector<ChunkMetadata> logical_row_group_infos_;
 };
 
 }  // namespace milvus_storage::iceberg

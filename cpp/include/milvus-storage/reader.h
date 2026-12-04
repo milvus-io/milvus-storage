@@ -23,6 +23,7 @@
 
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/common/row_offset_heap.h"
+#include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/thread_pool.h"
@@ -149,6 +150,18 @@ class ChunkReader {
    * @return One exact row count per chunk, or an error status.
    */
   [[nodiscard]] virtual arrow::Result<std::vector<uint64_t>> get_chunk_rows() = 0;
+
+  /**
+   * @brief Return the ChunkInfo for a zero-based logical chunk index.
+   *
+   * Each entry's global_row_end is the exclusive end after manifest slicing
+   * and snapshot deletions, before query filtering. The logical start is
+   * global_row_end - number_of_rows. Column statistics are optional and may
+   * include columns outside the read projection. They are loaded at open when
+   * reader.enable_open_with_statistic is enabled.
+   * This call performs no I/O and returns Invalid for an out-of-range index.
+   */
+  [[nodiscard]] virtual arrow::Result<ChunkInfo> get_chunk_info(int64_t chunk_index) const;
 };
 
 /**

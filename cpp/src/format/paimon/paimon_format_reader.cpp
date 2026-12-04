@@ -30,6 +30,7 @@
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/log.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/format/format_statistics.h"
 #include "milvus-storage/format/iceberg/iceberg_common.h"
 #include "milvus-storage/format/paimon/paimon_common.h"
 #include "paimon/paimon_bridge.h"
@@ -83,25 +84,25 @@ arrow::Result<ParsedMetadata> ParseMetadata(const std::string& json) {
   };
 }
 
-arrow::Result<std::vector<RowGroupInfo>> MakeLogicalRowGroups(uint64_t row_count, uint64_t chunk_rows) {
-  std::vector<RowGroupInfo> groups;
+arrow::Result<std::vector<ChunkMetadata>> MakeLogicalRowGroups(uint64_t row_count, uint64_t chunk_rows) {
+  std::vector<ChunkMetadata> groups;
   for (uint64_t start = 0; start < row_count;) {
     auto end = start + std::min(chunk_rows, row_count - start);
-    groups.push_back(RowGroupInfo{.start_offset = static_cast<size_t>(start),
-                                  .end_offset = static_cast<size_t>(end),
-                                  .memory_size = 0,
-                                  .memory_size_available = false});
+    groups.push_back(ChunkMetadata{.start_offset = static_cast<size_t>(start),
+                                   .end_offset = static_cast<size_t>(end),
+                                   .memory_size = 0,
+                                   .memory_size_available = false});
     start = end;
   }
   return groups;
 }
 
-arrow::Result<std::vector<RowGroupInfo>> MakeDirectLogicalRowGroups(const std::vector<RowGroupInfo>& physical,
-                                                                    const std::vector<uint64_t>& deletions) {
+arrow::Result<std::vector<ChunkMetadata>> MakeDirectLogicalRowGroups(const std::vector<ChunkMetadata>& physical,
+                                                                     const std::vector<uint64_t>& deletions) {
   if (deletions.empty()) {
     return physical;
   }
-  std::vector<RowGroupInfo> result;
+  std::vector<ChunkMetadata> result;
   result.reserve(physical.size());
   uint64_t logical_start = 0;
   for (const auto& group : physical) {
@@ -121,10 +122,11 @@ arrow::Result<std::vector<RowGroupInfo>> MakeDirectLogicalRowGroups(const std::v
       logical_memory_size =
           static_cast<uint64_t>(static_cast<unsigned __int128>(group.memory_size) * logical_rows / physical_rows);
     }
-    result.push_back(RowGroupInfo{.start_offset = static_cast<size_t>(logical_start),
-                                  .end_offset = static_cast<size_t>(logical_start + logical_rows),
-                                  .memory_size = logical_memory_size,
-                                  .memory_size_available = group.memory_size_available});
+    result.push_back(ChunkMetadata{.start_offset = static_cast<size_t>(logical_start),
+                                   .end_offset = static_cast<size_t>(logical_start + logical_rows),
+                                   .memory_size = logical_memory_size,
+                                   .memory_size_available = group.memory_size_available,
+                                   .column_statistics = ApplyLogicalChunkStatistics(group, logical_rows)});
     logical_start += logical_rows;
   }
   return result;
@@ -515,7 +517,7 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
                                     ", reader=", logical_rows);
     }
     metadata->cache_size = direct_cache_size + deletions->size() * sizeof(uint64_t) + metadata_json.size() +
-                           physical_groups.size() * sizeof(RowGroupInfo);
+                           physical_groups.size() * sizeof(ChunkMetadata);
   } else {
     ARROW_ASSIGN_OR_RAISE(auto logical_chunk_rows,
                           api::GetValue<uint64_t>(properties, PROPERTY_READER_LOGICAL_CHUNK_ROWS));
@@ -529,7 +531,7 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
     metadata->payload.split_reader_handle = std::move(reader);
     ARROW_ASSIGN_OR_RAISE(metadata->row_group_infos, MakeLogicalRowGroups(parsed.record_count, logical_chunk_rows));
     metadata->cache_size =
-        sizeof(Metadata) + metadata_json.size() + metadata->row_group_infos.size() * sizeof(RowGroupInfo);
+        sizeof(Metadata) + metadata_json.size() + metadata->row_group_infos.size() * sizeof(ChunkMetadata);
     MetadataPtr result = metadata;
     return result;
   }
@@ -629,7 +631,7 @@ arrow::Result<std::unique_ptr<DataSplitStreamCursor>> PaimonFormatReader::make_d
       internal::WrapPaimonRecordBatchReader(std::move(reader), output_schema_), metadata_->payload.record_count);
 }
 
-arrow::Result<std::vector<RowGroupInfo>> PaimonFormatReader::get_row_group_infos() {
+arrow::Result<std::vector<ChunkMetadata>> PaimonFormatReader::get_chunk_metadatas() {
   return metadata_->row_group_infos;
 }
 

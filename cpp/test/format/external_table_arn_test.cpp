@@ -73,7 +73,7 @@
 
 namespace milvus_storage {
 
-static void ValidateRowGroupInfos(const std::vector<RowGroupInfo>& rg_infos, uint64_t expected_logical_rows) {
+static void ValidateRowGroupInfos(const std::vector<ChunkMetadata>& rg_infos, uint64_t expected_logical_rows) {
   ASSERT_FALSE(rg_infos.empty());
   ASSERT_EQ(rg_infos.front().start_offset, 0u);
   for (size_t i = 1; i < rg_infos.size(); ++i) {
@@ -280,7 +280,7 @@ class ExternalTableReadScenario {
       SCOPED_TRACE(file.path);
       ASSERT_AND_ASSIGN(auto reader,
                         FormatReader::create(schema, format_, file, read_props, {"id", "name", "value"}, nullptr));
-      ASSERT_AND_ASSIGN(auto row_groups, reader->get_row_group_infos());
+      ASSERT_AND_ASSIGN(auto row_groups, reader->get_chunk_metadatas());
       for (size_t i = 0; i < row_groups.size(); ++i) {
         ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(i));
         total_rows += batch->num_rows();
@@ -477,7 +477,7 @@ TEST_F(ExternalTableArnTest, LanceCredentialRefresh) {
     ASSERT_AND_ASSIGN(auto reader,
                       FormatReader::create(result.schema, LOON_FORMAT_LANCE_TABLE, result.cgfile,
                                            std::make_shared<const api::Properties>(props), columns, nullptr));
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
 
     int64_t total = 0;
     for (size_t i = 0; i < rg_infos.size(); ++i) {
@@ -498,7 +498,7 @@ TEST_F(ExternalTableArnTest, LanceCredentialRefresh) {
     ASSERT_AND_ASSIGN(auto reader,
                       FormatReader::create(result.schema, LOON_FORMAT_LANCE_TABLE, result.cgfile,
                                            std::make_shared<const api::Properties>(props), columns, nullptr));
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
 
     int64_t total = 0;
     for (size_t i = 0; i < rg_infos.size(); ++i) {
@@ -1028,7 +1028,7 @@ TEST_P(ExternalTableAzureArnTest, CachedReadsFetchBrokeredSasOnce) {
                                        std::make_shared<const api::Properties>(cache_read_props), columns, nullptr));
     }
 
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
     ValidateRowGroupInfos(rg_infos, num_rows);
     int64_t total_rows = 0;
     for (size_t i = 0; i < rg_infos.size(); ++i) {
@@ -1826,7 +1826,7 @@ TEST_F(ExternalTableAliyunOIDCArnTest, LanceFilesystemCacheHitDoesNotReloadOidcT
     std::cout << "[Aliyun OIDC Cache Test] Lance: completed " << cache_hit_iterations << " cache-hit opens"
               << std::endl;
 
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
     ValidateRowGroupInfos(rg_infos, num_rows);
 
     int64_t total_rows = 0;

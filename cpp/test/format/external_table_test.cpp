@@ -55,7 +55,7 @@
 namespace milvus_storage {
 
 // Validate row group infos: offsets are contiguous and sum to expected_logical_rows.
-static void ValidateRowGroupInfos(const std::vector<RowGroupInfo>& rg_infos, uint64_t expected_logical_rows) {
+static void ValidateRowGroupInfos(const std::vector<ChunkMetadata>& rg_infos, uint64_t expected_logical_rows) {
   ASSERT_FALSE(rg_infos.empty());
   ASSERT_EQ(rg_infos.front().start_offset, 0u);
   for (size_t i = 1; i < rg_infos.size(); ++i) {
@@ -775,7 +775,7 @@ TEST_P(ExternalTableTest, WriteAndRead) {
                                          std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   // Read all row groups and count total rows
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, num_rows);
 
   int64_t total_rows = 0;
@@ -825,7 +825,7 @@ TEST_P(ExternalTableTest, WriteAndReadWithDeletes) {
 
   const auto expected_rows = static_cast<int64_t>(num_rows - deleted_ids.size());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, static_cast<uint64_t>(expected_rows));
 
   int64_t total_rows = 0;
@@ -930,7 +930,7 @@ TEST_P(ExternalTableTest, LargeTableWithDeletesAcrossRowGroups) {
 
   const auto expected_rows = static_cast<int64_t>(num_rows - deleted_ids.size());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, static_cast<uint64_t>(expected_rows));
 
   // Read all chunks, collect all ids
@@ -1022,7 +1022,7 @@ TEST_P(ExternalTableTest, DeleteEntireFirstRowGroup) {
 
   const auto expected_rows = static_cast<int64_t>(num_rows - deleted_ids.size());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, static_cast<uint64_t>(expected_rows));
 
   int64_t total_rows = 0;
@@ -1076,7 +1076,7 @@ TEST_P(ExternalTableTest, DeleteAllRows) {
                                          std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   // Row group infos should sum to 0 logical rows
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   uint64_t total_logical = 0;
   for (const auto& rg : rg_infos) {
     total_logical += rg.end_offset - rg.start_offset;
@@ -1116,7 +1116,7 @@ TEST_P(ExternalTableTest, ReadWithRangeAcrossRowGroups) {
 
   const auto expected_total = static_cast<int64_t>(num_rows - deleted_ids.size());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, static_cast<uint64_t>(expected_total));
 
   // read_with_range [0, 20000): spans ~3 row groups (8192 each), crosses deletion boundaries
@@ -1163,7 +1163,7 @@ TEST_P(ExternalTableTest, TakeAcrossRowGroupBoundary) {
 
   const auto expected_total = static_cast<int64_t>(num_rows - deleted_ids.size());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, static_cast<uint64_t>(expected_total));
 
   // Physical ids near boundary: ..., 8188, 8189, [8190 del], [8191 del], 8192, [8193 del], 8194, ...
@@ -1257,8 +1257,8 @@ TEST_P(ExternalTableTest, IcebergAzureUriFlow) {
                     FormatReader::create(result.schema, format, result.cgfile,
                                          std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
-  // 1. get_row_group_infos: verify logical row counts
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  // 1. get_chunk_metadatas: verify logical row counts
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, static_cast<uint64_t>(expected_rows));
 
   // 2. get_chunk: read each row group, verify no deleted rows appear
@@ -1321,7 +1321,7 @@ TEST_P(ExternalTableTest, IcebergAzureUriFlow) {
   // 6. clone_reader: cloned reader inherits delete positions and URI info
   {
     ASSERT_AND_ASSIGN(auto cloned, reader->clone_reader());
-    ASSERT_AND_ASSIGN(auto cloned_rg_infos, cloned->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto cloned_rg_infos, cloned->get_chunk_metadatas());
     ASSERT_EQ(cloned_rg_infos.size(), rg_infos.size());
     for (size_t i = 0; i < rg_infos.size(); ++i) {
       ASSERT_EQ(cloned_rg_infos[i].start_offset, rg_infos[i].start_offset);
@@ -1418,7 +1418,7 @@ TEST_F(GcpS3CompatWriteTest, LanceWriteAndRead) {
   ASSERT_AND_ASSIGN(auto reader,
                     FormatReader::create(schema, LOON_FORMAT_LANCE_TABLE, cgfile,
                                          std::make_shared<const api::Properties>(props_), columns, nullptr));
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
 
   int64_t total = 0;
   for (size_t i = 0; i < rg_infos.size(); ++i) {

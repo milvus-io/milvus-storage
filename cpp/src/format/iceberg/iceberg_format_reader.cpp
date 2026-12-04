@@ -32,6 +32,7 @@
 
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/format/format_statistics.h"
 #include "milvus-storage/format/iceberg/iceberg_common.h"
 
 namespace milvus_storage::iceberg {
@@ -64,9 +65,9 @@ std::shared_ptr<const std::vector<int64_t>> EmptySortedDeletions() { return std:
 uint64_t EstimateDeleteChargeBytes(const std::vector<uint8_t>& delete_metadata,
                                    const std::unordered_set<int64_t>& deleted_positions,
                                    const std::vector<int64_t>& sorted_deletions,
-                                   const std::vector<RowGroupInfo>& logical_row_group_infos) {
+                                   const std::vector<ChunkMetadata>& logical_row_group_infos) {
   return delete_metadata.size() + deleted_positions.size() * (sizeof(int64_t) + sizeof(void*)) +
-         sorted_deletions.size() * sizeof(int64_t) + logical_row_group_infos.size() * sizeof(RowGroupInfo);
+         sorted_deletions.size() * sizeof(int64_t) + logical_row_group_infos.size() * sizeof(ChunkMetadata);
 }
 
 arrow::Status ReadPositionalDeleteFile(const std::string& delete_file_path,
@@ -282,7 +283,7 @@ IcebergFormatReader::IcebergFormatReader(std::shared_ptr<parquet::ParquetFormatR
                                          std::vector<uint8_t> delete_metadata,
                                          std::shared_ptr<const std::unordered_set<int64_t>> deleted_positions,
                                          std::shared_ptr<const std::vector<int64_t>> sorted_deletions,
-                                         std::vector<RowGroupInfo> logical_row_group_infos,
+                                         std::vector<ChunkMetadata> logical_row_group_infos,
                                          std::vector<std::string> needed_columns,
                                          std::shared_ptr<arrow::Schema> projected_schema)
     : inner_reader_(std::move(inner)),
@@ -301,7 +302,7 @@ arrow::Status IcebergFormatReader::open() {
   ARROW_ASSIGN_OR_RAISE(deleted_positions_, load_positional_deletes());
   sorted_deletions_ = MakeSortedDeletions(deleted_positions_);
 
-  ARROW_ASSIGN_OR_RAISE(auto physical_row_group_infos, inner_reader_->get_row_group_infos());
+  ARROW_ASSIGN_OR_RAISE(auto physical_row_group_infos, inner_reader_->get_chunk_metadatas());
   ARROW_ASSIGN_OR_RAISE(logical_row_group_infos_,
                         build_logical_row_group_infos(physical_row_group_infos, *sorted_deletions_));
   return arrow::Status::OK();
@@ -366,13 +367,13 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> IcebergFormatReader::filter_b
   return result.record_batch();
 }
 
-arrow::Result<std::vector<RowGroupInfo>> IcebergFormatReader::build_logical_row_group_infos(
-    const std::vector<RowGroupInfo>& physical_row_group_infos, const std::vector<int64_t>& sorted_deletions) {
+arrow::Result<std::vector<ChunkMetadata>> IcebergFormatReader::build_logical_row_group_infos(
+    const std::vector<ChunkMetadata>& physical_row_group_infos, const std::vector<int64_t>& sorted_deletions) {
   if (sorted_deletions.empty()) {
     return physical_row_group_infos;
   }
 
-  std::vector<RowGroupInfo> logical_row_group_infos;
+  std::vector<ChunkMetadata> logical_row_group_infos;
   logical_row_group_infos.reserve(physical_row_group_infos.size());
 
   uint64_t logical_offset = 0;
@@ -403,7 +404,7 @@ arrow::Result<std::vector<RowGroupInfo>> IcebergFormatReader::build_logical_row_
           static_cast<uint64_t>(static_cast<unsigned __int128>(prg.memory_size) * logical_rows / physical_rows);
     }
 
-    logical_row_group_infos.emplace_back(RowGroupInfo{
+    logical_row_group_infos.emplace_back(ChunkMetadata{
         .start_offset = logical_offset,
         .end_offset = logical_offset + logical_rows,
         .memory_size = logical_memory_size,
@@ -432,7 +433,9 @@ int64_t IcebergFormatReader::logical_to_physical(int64_t logical_offset) const {
   return physical;
 }
 
-arrow::Result<std::vector<RowGroupInfo>> IcebergFormatReader::get_row_group_infos() { return logical_row_group_infos_; }
+arrow::Result<std::vector<ChunkMetadata>> IcebergFormatReader::get_chunk_metadatas() {
+  return logical_row_group_infos_;
+}
 
 arrow::Result<std::vector<uint64_t>> IcebergFormatReader::get_rg_column_memsz(int64_t row_group_index) const {
   if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= logical_row_group_infos_.size()) {
@@ -461,7 +464,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> IcebergFormatReader::get_chun
   }
 
   // Determine the global physical offset for this row group
-  ARROW_ASSIGN_OR_RAISE(auto rg_infos, inner_reader_->get_row_group_infos());
+  ARROW_ASSIGN_OR_RAISE(auto rg_infos, inner_reader_->get_chunk_metadatas());
   if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= rg_infos.size()) {
     return arrow::Status::Invalid(fmt::format("Row group index out of range: {}", row_group_index));
   }
@@ -477,7 +480,7 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> IcebergFormatRea
     return batches;
   }
 
-  ARROW_ASSIGN_OR_RAISE(auto rg_infos, inner_reader_->get_row_group_infos());
+  ARROW_ASSIGN_OR_RAISE(auto rg_infos, inner_reader_->get_chunk_metadatas());
 
   std::vector<std::shared_ptr<arrow::RecordBatch>> filtered;
   filtered.reserve(batches.size());

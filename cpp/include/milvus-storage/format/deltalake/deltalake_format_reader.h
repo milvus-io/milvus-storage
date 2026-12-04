@@ -40,7 +40,7 @@ class DeltaLakeFormatReader final : public FormatReader, public std::enable_shar
   };
 
   arrow::Status open() override;
-  arrow::Result<std::vector<RowGroupInfo>> get_row_group_infos() override;
+  arrow::Result<std::vector<ChunkMetadata>> get_chunk_metadatas() override;
   arrow::Result<std::vector<uint64_t>> get_rg_column_memsz(int64_t index) const override;
   arrow::Result<std::shared_ptr<arrow::RecordBatch>> get_chunk(const int& index) override;
   arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> get_chunks(const std::vector<int>& indices) override;

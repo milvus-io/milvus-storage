@@ -25,9 +25,12 @@
 #include <utility>
 
 #include <arrow/chunked_array.h>  // keep this line before other arrow header
+#include <arrow/array/array_nested.h>
+#include <arrow/array/array_primitive.h>
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
 #include <arrow/record_batch.h>
+#include <arrow/scalar.h>
 #include <arrow/table.h>
 #include <arrow/type.h>
 #include <arrow/status.h>
@@ -43,6 +46,7 @@
 #include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/common/log.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/format/format_statistics.h"
 #include "milvus-storage/format/lance/lance_common.h"
 #include "runtime/bridge_util.h"
 
@@ -129,7 +133,7 @@ static folly::SemiFuture<arrow::Result<T>> submit_lance_async(const char* operat
 // their Arc-backed ObjectStore, Session, caches, and Manifest remain shared.
 struct LanceTableReader::MetaTrait::FragmentMetadata {
   std::shared_ptr<arrow::Schema> file_schema;
-  std::vector<RowGroupInfo> row_group_infos;
+  std::vector<ChunkMetadata> row_group_infos;
   uint64_t num_deletions = 0;
   uint64_t logical_chunk_rows = 0;
   std::shared_ptr<const std::vector<uint64_t>> column_memory_weights;
@@ -383,13 +387,13 @@ LanceTableReader::LanceTableReader(const std::shared_ptr<arrow::fs::FileSystem>&
       needed_columns_(needed_columns),
       fragment_reader_(nullptr) {}
 
-static arrow::Result<std::vector<RowGroupInfo>> create_row_group_infos(
+static arrow::Result<std::vector<ChunkMetadata>> create_row_group_infos(
     uint64_t rows_in_file,
     uint64_t logical_chunk_rows,
     const std::vector<uint64_t>& fragment_column_memory_sizes,
     bool memory_size_available) {
   if (rows_in_file == 0) {
-    return std::vector<RowGroupInfo>{};
+    return std::vector<ChunkMetadata>{};
   }
   assert(logical_chunk_rows > 0);
 
@@ -400,7 +404,7 @@ static arrow::Result<std::vector<RowGroupInfo>> create_row_group_infos(
     }
   }
 
-  std::vector<RowGroupInfo> result;
+  std::vector<ChunkMetadata> result;
   uint64_t last_offset = 0;
   uint64_t last_memory_offset = 0;
 
@@ -410,7 +414,7 @@ static arrow::Result<std::vector<RowGroupInfo>> create_row_group_infos(
     auto memory_offset =
         static_cast<uint64_t>((static_cast<unsigned __int128>(fragment_memory_size) * end_offset) / rows_in_file);
     auto memory_size = memory_offset - last_memory_offset;
-    result.emplace_back(RowGroupInfo{
+    result.emplace_back(ChunkMetadata{
         .start_offset = last_offset,
         .end_offset = end_offset,
         .memory_size = memory_size,
@@ -461,10 +465,64 @@ std::string LanceTableReader::MetaTrait::cache_key(const milvus_storage::api::Co
   return fmt::format("lance-table|base-uri:{}", parsed_uri->first);
 }
 
-static folly::SemiFuture<arrow::Result<std::shared_ptr<const LanceTableReader::MetaTrait::FragmentMetadata>>>
-load_fragment_metadata_async(uint64_t fragment_id,
-                             const std::shared_ptr<const milvus_storage::api::Properties>& properties,
-                             const std::shared_ptr<BlockingDataset>& dataset) {
+using FragmentMetadataResult = arrow::Result<std::shared_ptr<const LanceTableReader::MetaTrait::FragmentMetadata>>;
+
+static folly::SemiFuture<FragmentMetadataResult> load_fragment_statistics_async(
+    const BlockingDataset& dataset,
+    const BlockingFragmentReader& reader,
+    std::shared_ptr<LanceTableReader::MetaTrait::FragmentMetadata> metadata) {
+  std::vector<uint64_t> chunk_ends;
+  chunk_ends.reserve(metadata->row_group_infos.size());
+  for (const auto& chunk : metadata->row_group_infos) {
+    chunk_ends.push_back(chunk.end_offset);
+  }
+  return submit_lance_async<std::shared_ptr<arrow::RecordBatch>>(
+             "Failed to read Lance fragment ZoneMaps",
+             [](uint64_t handle, ArrowArrayStream& stream) -> arrow::Result<std::shared_ptr<arrow::RecordBatch>> {
+               if (handle == 0) {
+                 return std::shared_ptr<arrow::RecordBatch>{};
+               }
+               BlockingFragmentReader::TakeRecordBatchStream(handle, stream);
+               ARROW_ASSIGN_OR_RAISE(auto reader, arrow::ImportRecordBatchReader(&stream));
+               return reader->Next();
+             },
+             [&](LanceAsyncCallback callback, void* context) {
+               return reader.ReadFragmentZoneMapsAsync(dataset, chunk_ends, callback, context);
+             })
+      .deferValue([metadata = std::move(metadata)](
+                      arrow::Result<std::shared_ptr<arrow::RecordBatch>> result) -> FragmentMetadataResult {
+        ARROW_ASSIGN_OR_RAISE(auto zones, std::move(result));
+        if (zones) {
+          auto& chunks = metadata->row_group_infos;
+          if (static_cast<size_t>(zones->num_rows()) != chunks.size()) {
+            return arrow::Status::Invalid("Lance ZoneMap row count does not match the logical chunk count");
+          }
+          // Each batch row already matches one logical chunk in order.
+          std::vector<std::shared_ptr<ChunkMetadata::ColumnStatistics>> statistics(chunks.size());
+          for (int column_index = 0; column_index < zones->num_columns(); ++column_index) {
+            const auto& column = static_cast<const arrow::StructArray&>(*zones->column(column_index));
+            const auto min_values = column.field(0);
+            const auto max_values = column.field(1);
+            const auto null_counts = std::static_pointer_cast<const arrow::UInt64Array>(column.field(2));
+            for (size_t index = 0; index < chunks.size(); ++index) {
+              const auto& chunk = chunks[index];
+              ARROW_RETURN_NOT_OK(ApplyZoneMapStatistics(
+                  statistics[index], zones->column_name(column_index), min_values.get(), max_values.get(),
+                  null_counts.get(), static_cast<int64_t>(index), chunk.end_offset - chunk.start_offset));
+            }
+          }
+          for (size_t index = 0; index < chunks.size(); ++index) {
+            chunks[index].column_statistics = std::move(statistics[index]);
+          }
+        }
+        return std::shared_ptr<const LanceTableReader::MetaTrait::FragmentMetadata>(std::move(metadata));
+      });
+}
+
+static folly::SemiFuture<FragmentMetadataResult> load_fragment_metadata_async(
+    uint64_t fragment_id,
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+    const std::shared_ptr<BlockingDataset>& dataset) {
   // These getters inspect the loaded manifest. Footer and deletion loading run
   // asynchronously on the shared Rust runtime below.
   std::shared_ptr<arrow::Schema> file_schema;
@@ -476,6 +534,8 @@ load_fragment_metadata_async(uint64_t fragment_id,
   FOLLY_ARROW_ASSIGN_OR_RAISE(auto physical_rows, dataset->GetFragmentPhysicalRowCount(fragment_id));
   FOLLY_ARROW_ASSIGN_OR_RAISE(auto logical_chunk_rows,
                               milvus_storage::api::GetValue<uint64_t>(properties, PROPERTY_READER_LOGICAL_CHUNK_ROWS));
+  FOLLY_ARROW_ASSIGN_OR_RAISE(const auto enable_statistics,
+                              api::GetValue<bool>(properties, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC));
   auto metadata = std::make_shared<LanceTableReader::MetaTrait::FragmentMetadata>();
   metadata->file_schema = std::move(file_schema);
   metadata->logical_chunk_rows = logical_chunk_rows;
@@ -492,7 +552,7 @@ load_fragment_metadata_async(uint64_t fragment_id,
              [&](LanceAsyncCallback callback, void* context) {
                return BlockingFragmentReader::OpenAsync(*dataset, fragment_id, c_schema, callback, context);
              })
-      .deferValue([dataset, fragment_id, physical_rows,
+      .deferValue([dataset, fragment_id, physical_rows, enable_statistics,
                    metadata = std::move(metadata)](arrow::Result<std::unique_ptr<BlockingFragmentReader>> opened)
                       -> folly::SemiFuture<
                           arrow::Result<std::shared_ptr<const LanceTableReader::MetaTrait::FragmentMetadata>>> {
@@ -522,9 +582,9 @@ load_fragment_metadata_async(uint64_t fragment_id,
               });
         }();
         return std::move(estimates).deferValue(
-            [dataset, fragment_id, logical_rows, metadata = std::move(metadata),
-             reader = std::move(reader)](arrow::Result<std::vector<uint64_t>> result)
-                -> arrow::Result<std::shared_ptr<const LanceTableReader::MetaTrait::FragmentMetadata>> {
+            [dataset, fragment_id, logical_rows, enable_statistics, metadata = std::move(metadata),
+             reader = std::move(reader)](
+                arrow::Result<std::vector<uint64_t>> result) -> folly::SemiFuture<FragmentMetadataResult> {
               if (result.ok()) {
                 const auto& sizes = *result;
                 if (sizes.size() != static_cast<size_t>(metadata->file_schema->num_fields())) {
@@ -549,14 +609,17 @@ load_fragment_metadata_async(uint64_t fragment_id,
                 LOG_STORAGE_DEBUG_ << "Lance column memory estimation is unavailable while loading metadata"
                                    << ", fragment_id=" << fragment_id << ", status=" << result.status().ToString();
               }
-              ARROW_ASSIGN_OR_RAISE(
+              FOLLY_ARROW_ASSIGN_OR_RAISE(
                   metadata->row_group_infos,
                   create_row_group_infos(logical_rows, metadata->logical_chunk_rows, sizes, memory_size_available));
               if (memory_size_available) {
                 metadata->column_memory_weights = std::make_shared<const std::vector<uint64_t>>(std::move(sizes));
               }
+              if (enable_statistics && !metadata->row_group_infos.empty()) {
+                return load_fragment_statistics_async(*dataset, *reader, std::move(metadata));
+              }
               std::shared_ptr<const LanceTableReader::MetaTrait::FragmentMetadata> immutable = std::move(metadata);
-              return immutable;
+              return folly::makeSemiFuture(FragmentMetadataResult(std::move(immutable)));
             });
       });
 }
@@ -884,7 +947,7 @@ arrow::Status LanceTableReader::open() {
 
 std::shared_ptr<arrow::Schema> LanceTableReader::get_schema() const { return file_schema_; }
 
-arrow::Result<std::vector<RowGroupInfo>> LanceTableReader::get_row_group_infos() {
+arrow::Result<std::vector<ChunkMetadata>> LanceTableReader::get_chunk_metadatas() {
   assert(fragment_reader_);
   return row_group_infos_;
 }

@@ -183,6 +183,9 @@ class VortexFile;
 
 uint64_t VortexEofSize();
 
+using VortexOpenAsyncCallback = void (*)(void* ctx, uintptr_t handle, const char* error_msg);
+using VortexAsyncCallback = void (*)(void* ctx, ArrowArrayStream* out_stream, const char* error_msg);
+
 class VortexWriter {
   public:
   static arrow::Result<VortexWriter> Open(uint8_t* fs_rawptr,
@@ -254,13 +257,16 @@ class VortexFile {
 
   std::string RootLayoutEncoding() const;
   arrow::Result<uint64_t> RowGroupZoneMapCount() const;
+  // Return all ZoneMap columns and physical row-group boundaries in an Arrow stream.
+  // The stream and context must remain valid until the callback is invoked.
+  arrow::Status ReadRowGroupZoneMapsAsync(ArrowArrayStream& stream, VortexAsyncCallback callback, void* context) const;
   arrow::Result<bool> RowGroupZoneMapDataBeforeZones() const;
 
   /// Get flat segment IDs for all known Vortex zonemap layouts. This covers
   /// upstream V1 zoned layout and Milvus V2 row-group zonemap layout.
   arrow::Result<std::vector<uint64_t>> ZoneMapSegmentIds() const;
 
-  /// Get [offset, length] for the complete footer/tail region.
+  /// Get [offset, length] for the physical footer and EOF marker.
   arrow::Result<std::vector<uint64_t>> FooterByteRange(uint64_t file_size) const;
 
   /// Get [offset, length] for a given flat segment ID.
@@ -353,10 +359,6 @@ class ScanBuilder {
 
   rust::Box<ffi::VortexScanBuilder> impl_;
 };
-
-// Success supplies a stream/handle with null error_msg; failure supplies only error_msg.
-using VortexAsyncCallback = void (*)(void* ctx, ArrowArrayStream* out_stream, const char* error_msg);
-using VortexOpenAsyncCallback = void (*)(void* ctx, uintptr_t handle, const char* error_msg);
 
 extern "C" {
 

@@ -51,6 +51,10 @@
 
 namespace milvus_storage::api {
 
+arrow::Result<ChunkInfo> ChunkReader::get_chunk_info(int64_t /*chunk_index*/) const {
+  return arrow::Status::NotImplemented("Chunk info is not supported by this reader");
+}
+
 folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>> ChunkReader::get_chunks_async(
     const std::vector<int64_t>& chunk_indices, size_t parallelism, folly::CancellationToken cancellation) {
   FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
@@ -576,6 +580,7 @@ class ChunkReaderImpl : public ChunkReader {
   [[nodiscard]] arrow::Result<std::vector<uint64_t>> get_chunk_estimated_size() override;
   [[nodiscard]] arrow::Result<std::vector<std::vector<uint64_t>>> get_chunk_column_estimated_size() override;
   [[nodiscard]] arrow::Result<std::vector<uint64_t>> get_chunk_rows() override;
+  [[nodiscard]] arrow::Result<ChunkInfo> get_chunk_info(int64_t chunk_index) const override;
 
   private:
   [[nodiscard]] arrow::Status validate_needed_columns() const;
@@ -666,6 +671,14 @@ arrow::Result<std::vector<int64_t>> ChunkReaderImpl::get_chunk_indices(const std
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> ChunkReaderImpl::get_chunk(int64_t chunk_index) {
   return chunk_reader_->get_chunk(chunk_index);
+}
+
+arrow::Result<ChunkInfo> ChunkReaderImpl::get_chunk_info(int64_t chunk_index) const {
+  const auto total_chunks = total_number_of_chunks();
+  if (chunk_index < 0 || static_cast<size_t>(chunk_index) >= total_chunks) {
+    return arrow::Status::Invalid("Chunk index out of range: ", chunk_index, " out of ", total_chunks);
+  }
+  return chunk_reader_->get_chunk_info(chunk_index);
 }
 
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ChunkReaderImpl::get_chunks(
