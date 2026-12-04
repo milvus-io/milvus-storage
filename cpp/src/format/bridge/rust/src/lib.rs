@@ -664,6 +664,7 @@ pub mod vortex_ffi {
             path: &str,
             file_size: u64,
             footer_size: u64,
+            cache_initial_read: bool,
         ) -> Result<Box<VortexFile>>;
 
         type VortexScanBuilder;

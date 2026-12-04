@@ -21,6 +21,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include <arrow/array.h>
+#include <arrow/array/builder_primitive.h>
 #include <arrow/array/concatenate.h>
 #include <arrow/buffer.h>
 #include <arrow/c/bridge.h>
@@ -833,6 +835,65 @@ TEST_F(VortexLocalFormatTest, TestReadByPlanEmptyRangeReturnsEmptyStream) {
                                        }));
   ASSERT_AND_ASSIGN(auto chunked_array, arrow::ImportChunkedArray(&array_stream));
   ASSERT_EQ(chunked_array->length(), 0);
+}
+
+TEST_F(VortexLocalFormatTest, ReuseReaderOpenedBeforeSparseCellIsLoaded) {
+  constexpr int64_t kRows = 1024;
+  constexpr const char* kSparsePath = "test-file.vx.sparse";
+  const auto schema = arrow::schema({arrow::field("id", arrow::int64())});
+  auto properties = std::make_shared<api::Properties>(properties_);
+  ASSERT_AND_ASSIGN(auto cache_initial_read,
+                    api::GetValue<bool>(properties, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
+  ASSERT_TRUE(cache_initial_read);
+  ASSERT_EQ(api::SetValue(*properties, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ, "false"), std::nullopt);
+  arrow::Int64Builder builder;
+  std::mt19937 rng(42);
+  for (int64_t i = 0; i < kRows; ++i) {
+    ASSERT_STATUS_OK(builder.Append(1LL + rng()));
+  }
+  ASSERT_AND_ASSIGN(auto expected, builder.Finish());
+  ASSERT_AND_ASSIGN(auto writer, VortexFileWriter::Open(file_system_, schema, test_file_name_, properties));
+  ASSERT_STATUS_OK(writer->Write(arrow::RecordBatch::Make(schema, kRows, {expected})));
+  ASSERT_STATUS_OK(writer->Flush());
+  ASSERT_AND_ASSIGN(auto file, writer->Close());
+  const auto file_size = file.Get<uint64_t>(api::kPropertyFileSize);
+  // The initial footer read must cover the complete data segment for this regression.
+  ASSERT_LT(file_size, std::numeric_limits<uint16_t>::max());
+
+  for (const bool async_open : {false, true}) {
+    SCOPED_TRACE(async_open);
+    auto sparse_fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+    auto footer = MakeFooterReader(file, sparse_fs);
+    ASSERT_STATUS_OK(footer->Open(file_system_, /*load_zonemap=*/false));
+    ASSERT_AND_ASSIGN(auto metas, BuildVortexCellMetas(footer, "id"));
+    ASSERT_EQ(metas->size(), 1u);
+    ASSERT_FALSE(metas->front().flat_segment_ranges.empty());
+    const auto& range = metas->front().flat_segment_ranges.front();
+    ASSERT_GT(range.length, 0u);
+    ASSERT_AND_ASSIGN(auto planner, VortexPlanner::Make(footer, "id", metas));
+    ASSERT_AND_ASSIGN(auto plan, planner->PlanForRowRange(0, kRows));
+    ASSERT_AND_ASSIGN(auto translater,
+                      VortexTranslater::Make(metas, file_system_, test_file_name_, sparse_fs, kSparsePath));
+    ASSERT_AND_ASSIGN(auto sparse_file, sparse_fs->GetInMemoryFile(kSparsePath));
+    auto reader =
+        std::make_shared<VortexFormatReader>(sparse_fs, schema, kSparsePath, properties, std::vector<std::string>{"id"},
+                                             file_size, file.Get<uint64_t>(api::kPropertyFooterSize));
+    ASSERT_STATUS_OK(async_open ? reader->open_async().get() : reader->open());
+
+    for (int load = 0; load < 2; ++load) {
+      SCOPED_TRACE(load);
+      ASSERT_AND_ASSIGN(auto hole, sparse_file->ReadAt(range.offset, range.length));
+      ASSERT_TRUE(std::all_of(hole->data(), hole->data() + hole->size(), [](uint8_t b) { return b == 0; }));
+      auto cells = translater->get_cells(nullptr, {0});
+      ASSERT_EQ(cells.size(), 1u);
+      ASSERT_AND_ASSIGN(auto stream, reader->read_with_plan(plan.read_plan));
+      ASSERT_AND_ASSIGN(auto array, arrow::ImportChunkedArray(&stream));
+      ASSERT_AND_ASSIGN(auto batch, ChunkedArrayToRecordBatch(array));
+      EXPECT_TRUE(batch->column(0)->Equals(expected));
+      ASSERT_AND_ASSIGN(auto taken, reader->take({kRows - 1}));
+      EXPECT_TRUE(taken->column(0)->Equals(arrow::ChunkedArray(expected->Slice(kRows - 1, 1))));
+    }
+  }
 }
 
 TEST_F(VortexLocalFormatTest, TestTranslaterLoadsAndReleasesCellRanges) {

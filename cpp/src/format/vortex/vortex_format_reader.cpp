@@ -218,18 +218,6 @@ static arrow::Result<ArrowSchema> export_c_arrow_schema(const std::shared_ptr<ar
   return c_arrow_schema;
 }
 
-static arrow::Result<std::shared_ptr<VortexFile>> open_shared_vortex_file(
-    const std::shared_ptr<FileSystemWrapper>& fs_holder,
-    const std::string& path,
-    uint64_t file_size,
-    uint64_t footer_size) {
-  auto vxfile = VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder.get()), path, file_size, footer_size);
-  if (!vxfile.ok()) {
-    return MakeBridgeErrorStatus("Failed to open vortex file", vxfile.status());
-  }
-  return std::shared_ptr<VortexFile>(std::move(vxfile).ValueOrDie());
-}
-
 static arrow::Result<std::shared_ptr<arrow::Schema>> import_vortex_file_schema(const VortexFile& vxfile) {
   ArrowSchema c_schema;
   ARROW_RETURN_NOT_OK(MakeBridgeErrorStatus("Failed to get vortex file schema", vxfile.GetFileSchema(c_schema)));
@@ -611,7 +599,14 @@ arrow::Status VortexFormatReader::open() {
   if (read_schema_ && read_schema_->num_fields() == 0) {
     read_schema_ = nullptr;
   }
-  ARROW_ASSIGN_OR_RAISE(vxfile_, open_shared_vortex_file(fs_holder_, path_, file_size_, footer_size_));
+  ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
+                        api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
+  auto vxfile = VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_, file_size_, footer_size_,
+                                       cache_initial_read);
+  if (!vxfile.ok()) {
+    return MakeBridgeErrorStatus("Failed to open vortex file", vxfile.status());
+  }
+  vxfile_ = std::move(vxfile).ValueUnsafe();
 
   // Always derive full file schema from file metadata
   ARROW_ASSIGN_OR_RAISE(file_schema_, import_vortex_file_schema(*vxfile_));
@@ -658,6 +653,8 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
     read_schema_ = nullptr;
   }
 
+  FOLLY_ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
+                              api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
   auto ctx = std::make_unique<VortexOpenAsyncContext>();
   auto semi_future = ctx->promise.getSemiFuture();
   // The callback imports the owned Rust handle and publishes reader state only
@@ -688,7 +685,7 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
   auto* raw_ctx = ctx.release();
 
   vortex_open_file_async(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_.data(), path_.size(), file_size_,
-                         footer_size_, vortex_open_async_callback, static_cast<void*>(raw_ctx));
+                         footer_size_, cache_initial_read, vortex_open_async_callback, raw_ctx);
   return semi_future;
 }
 
