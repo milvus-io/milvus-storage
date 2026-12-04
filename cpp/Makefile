@@ -147,7 +147,7 @@ update-error-ratchet:
 	@bash scripts/error_handling_ratchet.sh update
 
 check-tidy:
-	python3 ./scripts/run-clang-tidy.py -p build/${build_type}
+	python3 ./scripts/run-clang-tidy.py -p build/${build_type} ${TIDY_FILES}
 
 fix-tidy:
 	python3 ./scripts/run-clang-tidy.py -fix -p build/${build_type}
