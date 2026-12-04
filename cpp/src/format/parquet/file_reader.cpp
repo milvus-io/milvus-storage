@@ -261,12 +261,22 @@ arrow::Status MatchSchemaAndFillNullColumns(const std::shared_ptr<arrow::Table>&
                                             const std::map<FieldID, ColumnOffset>& field_id_mapping,
                                             std::shared_ptr<arrow::Table>* out) {
   std::vector<std::shared_ptr<arrow::ChunkedArray>> columns;
+  columns.reserve(field_id_list.size());
 
+  // `table` was read with `needed_columns_` collected in `field_id_list` order
+  // (one entry per field present in `field_id_mapping`), so columns in `table`
+  // are indexed sequentially rather than by the Parquet file's column index.
+  int table_col_idx = 0;
   for (size_t i = 0; i < field_id_list.size(); ++i) {
     FieldID field_id = field_id_list.Get(i);
     if (field_id_mapping.find(field_id) != field_id_mapping.end()) {
-      int col = field_id_mapping.at(field_id).col_index;
-      columns.emplace_back(table->column(col));
+      if (table_col_idx >= table->num_columns()) {
+        return arrow::Status::Invalid(
+            fmt::format("Column index {} out of range for table with {} columns", table_col_idx, table->num_columns()));
+      }
+      ARROW_ASSIGN_OR_RAISE(auto aligned,
+                            AlignChunkedArrayToType(table->column(table_col_idx++), schema->field(i)->type()));
+      columns.emplace_back(std::move(aligned));
     } else {
       // MakeArrayOfNull allocates; ValueOrDie here aborted the whole process
       // on failure instead of reporting a status.

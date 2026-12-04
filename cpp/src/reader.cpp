@@ -354,13 +354,15 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
             fmt::format("Column index out of range: {} >= {}", idx_in_columns, rb->num_columns()));
       }
 
+      std::shared_ptr<arrow::Array> array;
       if (rb->num_rows() == min_rows) {
         // use the whole record batch
-        out_arrays[i] = rb->column(idx_in_columns);
+        array = rb->column(idx_in_columns);
       } else {
         // need to slice the record batch
-        out_arrays[i] = rb->column(idx_in_columns)->Slice(0, min_rows);
+        array = rb->column(idx_in_columns)->Slice(0, min_rows);
       }
+      ARROW_ASSIGN_OR_RAISE(out_arrays[i], AlignArrayToType(array, out_schema_->field(i)->type()));
     }
 
     // update the state
@@ -1357,6 +1359,7 @@ arrow::Result<std::shared_ptr<arrow::Table>> ReaderImpl::build_take_table(
 
   // Rebuild the caller's logical projection order. Columns absent from storage
   // are synthesized as nulls only when their type is available from schema.
+  out_fields.reserve(resolved_columns.size());
   out_arrays.reserve(resolved_columns.size());
   for (const auto& colname : resolved_columns) {
     auto it = colname_to_index.find(colname);
@@ -1371,6 +1374,14 @@ arrow::Result<std::shared_ptr<arrow::Table>> ReaderImpl::build_take_table(
       out_fields.emplace_back(missing_field);
       out_arrays.emplace_back(
           std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{std::move(null_array)}, missing_field->type()));
+    } else if (schema) {
+      auto target_field = schema->GetFieldByName(colname);
+      if (!target_field) {
+        return arrow::Status::Invalid("Column [name=", colname, "] not found in schema");
+      }
+      ARROW_ASSIGN_OR_RAISE(auto aligned_column, AlignChunkedArrayToType(columns[it->second], target_field->type()));
+      out_fields.emplace_back(std::move(target_field));
+      out_arrays.emplace_back(std::move(aligned_column));
     } else {
       out_fields.emplace_back(fields[it->second]);
       out_arrays.emplace_back(columns[it->second]);
