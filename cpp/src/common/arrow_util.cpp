@@ -22,7 +22,10 @@
 #include <arrow/array/builder_base.h>
 #include <arrow/array/concatenate.h>
 #include <arrow/array/data.h>
+#include <arrow/array/util.h>
 #include <arrow/chunk_resolver.h>
+#include <arrow/compute/cast.h>
+#include <arrow/extension_type.h>
 #include <arrow/type.h>
 #include <arrow/table.h>
 #include <arrow/util/key_value_metadata.h>
@@ -203,6 +206,164 @@ arrow::Result<std::shared_ptr<arrow::Table>> CopySelectedRows(const std::shared_
   auto result = arrow::Table::Make(table->schema(), std::move(new_columns), output_length);
   ARROW_RETURN_NOT_OK(result->Validate());
   return result;
+}
+
+arrow::Result<std::shared_ptr<arrow::Array>> AlignArrayToType(const std::shared_ptr<arrow::Array>& array,
+                                                              const std::shared_ptr<arrow::DataType>& target_type) {
+  if (!array || !target_type) {
+    return arrow::Status::Invalid("Cannot align null array or null target type");
+  }
+
+  // Zero-copy fast path when source and target types already match.
+  if (array->type()->Equals(*target_type)) {
+    return array;
+  }
+
+  // ExtensionType: align the underlying storage array, then re-wrap with target_type.
+  if (target_type->id() == arrow::Type::EXTENSION) {
+    const auto& target_ext = static_cast<const arrow::ExtensionType&>(*target_type);
+    auto storage = array->type_id() == arrow::Type::EXTENSION
+                       ? static_cast<const arrow::ExtensionArray&>(*array).storage()
+                       : array;
+    ARROW_ASSIGN_OR_RAISE(auto aligned_storage, AlignArrayToType(storage, target_ext.storage_type()));
+    return arrow::ExtensionType::WrapArray(target_type, std::move(aligned_storage));
+  }
+  if (array->type_id() == arrow::Type::EXTENSION) {
+    auto storage = static_cast<const arrow::ExtensionArray&>(*array).storage();
+    return AlignArrayToType(storage, target_type);
+  }
+
+  // Nested types: recursively align child arrays while reusing existing buffers, offsets,
+  // and slice offsets. This avoids arrow::compute::Cast limitations on Struct/Map in Arrow 17.
+  switch (target_type->id()) {
+    case arrow::Type::LIST: {
+      if (array->type_id() == arrow::Type::LIST) {
+        const auto& target_list = static_cast<const arrow::ListType&>(*target_type);
+        const auto& data = array->data();
+        if (data->child_data.size() != 1) {
+          return arrow::Status::Invalid("Expected 1 child array in ListArray");
+        }
+        ARROW_ASSIGN_OR_RAISE(auto aligned_values,
+                              AlignArrayToType(arrow::MakeArray(data->child_data[0]), target_list.value_type()));
+        auto aligned_data = arrow::ArrayData::Make(target_type, data->length, data->buffers, {aligned_values->data()},
+                                                   data->null_count, data->offset);
+        return arrow::MakeArray(std::move(aligned_data));
+      }
+      break;
+    }
+    case arrow::Type::LARGE_LIST: {
+      if (array->type_id() == arrow::Type::LARGE_LIST) {
+        const auto& target_list = static_cast<const arrow::LargeListType&>(*target_type);
+        const auto& data = array->data();
+        if (data->child_data.size() != 1) {
+          return arrow::Status::Invalid("Expected 1 child array in LargeListArray");
+        }
+        ARROW_ASSIGN_OR_RAISE(auto aligned_values,
+                              AlignArrayToType(arrow::MakeArray(data->child_data[0]), target_list.value_type()));
+        auto aligned_data = arrow::ArrayData::Make(target_type, data->length, data->buffers, {aligned_values->data()},
+                                                   data->null_count, data->offset);
+        return arrow::MakeArray(std::move(aligned_data));
+      }
+      break;
+    }
+    case arrow::Type::FIXED_SIZE_LIST: {
+      if (array->type_id() == arrow::Type::FIXED_SIZE_LIST) {
+        const auto& src_list = static_cast<const arrow::FixedSizeListType&>(*array->type());
+        const auto& target_list = static_cast<const arrow::FixedSizeListType&>(*target_type);
+        if (src_list.list_size() == target_list.list_size()) {
+          const auto& data = array->data();
+          if (data->child_data.size() != 1) {
+            return arrow::Status::Invalid("Expected 1 child array in FixedSizeListArray");
+          }
+          ARROW_ASSIGN_OR_RAISE(auto aligned_values,
+                                AlignArrayToType(arrow::MakeArray(data->child_data[0]), target_list.value_type()));
+          auto aligned_data = arrow::ArrayData::Make(target_type, data->length, data->buffers, {aligned_values->data()},
+                                                     data->null_count, data->offset);
+          return arrow::MakeArray(std::move(aligned_data));
+        }
+      }
+      break;
+    }
+    case arrow::Type::MAP: {
+      if (array->type_id() == arrow::Type::MAP) {
+        const auto& target_map = static_cast<const arrow::MapType&>(*target_type);
+        const auto& data = array->data();
+        if (data->child_data.size() != 1) {
+          return arrow::Status::Invalid("Expected 1 child array in MapArray");
+        }
+        const auto& entries_data = data->child_data[0];
+        if (!entries_data || entries_data->child_data.size() != 2) {
+          return arrow::Status::Invalid("Expected 2 child arrays in MapArray entries struct");
+        }
+        ARROW_ASSIGN_OR_RAISE(auto aligned_keys,
+                              AlignArrayToType(arrow::MakeArray(entries_data->child_data[0]), target_map.key_type()));
+        ARROW_ASSIGN_OR_RAISE(auto aligned_items,
+                              AlignArrayToType(arrow::MakeArray(entries_data->child_data[1]), target_map.item_type()));
+        auto aligned_entries = arrow::ArrayData::Make(
+            target_map.value_type(), entries_data->length, entries_data->buffers,
+            {aligned_keys->data(), aligned_items->data()}, entries_data->null_count, entries_data->offset);
+        auto aligned_data = arrow::ArrayData::Make(target_type, data->length, data->buffers,
+                                                   {std::move(aligned_entries)}, data->null_count, data->offset);
+        return arrow::MakeArray(std::move(aligned_data));
+      }
+      break;
+    }
+    case arrow::Type::STRUCT: {
+      if (array->type_id() == arrow::Type::STRUCT) {
+        const auto& src_struct = static_cast<const arrow::StructType&>(*array->type());
+        const auto& target_struct = static_cast<const arrow::StructType&>(*target_type);
+        const auto& data = array->data();
+        if (src_struct.num_fields() != target_struct.num_fields() ||
+            static_cast<int>(data->child_data.size()) != target_struct.num_fields()) {
+          return arrow::Status::TypeError(fmt::format(
+              "Cannot align struct array from {} to {}: field count mismatch ({} vs {})", array->type()->ToString(),
+              target_type->ToString(), src_struct.num_fields(), target_struct.num_fields()));
+        }
+        std::vector<std::shared_ptr<arrow::ArrayData>> aligned_children;
+        aligned_children.reserve(target_struct.num_fields());
+        for (int i = 0; i < target_struct.num_fields(); ++i) {
+          if (src_struct.field(i)->name() != target_struct.field(i)->name()) {
+            return arrow::Status::TypeError(
+                fmt::format("Cannot align struct array from {} to {}: field name mismatch at index {} ('{}' vs '{}')",
+                            array->type()->ToString(), target_type->ToString(), i, src_struct.field(i)->name(),
+                            target_struct.field(i)->name()));
+          }
+          ARROW_ASSIGN_OR_RAISE(auto aligned_child, AlignArrayToType(arrow::MakeArray(data->child_data[i]),
+                                                                     target_struct.field(i)->type()));
+          aligned_children.emplace_back(aligned_child->data());
+        }
+        auto aligned_data = arrow::ArrayData::Make(target_type, data->length, data->buffers,
+                                                   std::move(aligned_children), data->null_count, data->offset);
+        return arrow::MakeArray(std::move(aligned_data));
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  // Scalar and dictionary types: safe cast (rejects silent precision truncation / overflow).
+  ARROW_ASSIGN_OR_RAISE(auto casted, arrow::compute::Cast(array, target_type, arrow::compute::CastOptions::Safe()));
+  return casted.make_array();
+}
+
+arrow::Result<std::shared_ptr<arrow::ChunkedArray>> AlignChunkedArrayToType(
+    const std::shared_ptr<arrow::ChunkedArray>& chunked_array, const std::shared_ptr<arrow::DataType>& target_type) {
+  if (!chunked_array || !target_type) {
+    return arrow::Status::Invalid("Cannot align null chunked array or null target type");
+  }
+
+  if (chunked_array->type()->Equals(*target_type)) {
+    return chunked_array;
+  }
+
+  arrow::ArrayVector aligned_chunks;
+  aligned_chunks.reserve(chunked_array->num_chunks());
+  for (int i = 0; i < chunked_array->num_chunks(); ++i) {
+    ARROW_ASSIGN_OR_RAISE(auto aligned_chunk, AlignArrayToType(chunked_array->chunk(i), target_type));
+    aligned_chunks.emplace_back(std::move(aligned_chunk));
+  }
+  return std::make_shared<arrow::ChunkedArray>(std::move(aligned_chunks), target_type);
 }
 
 arrow::Result<std::string> GetEnvVar(const char* name) {

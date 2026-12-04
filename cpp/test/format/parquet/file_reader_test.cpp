@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 #include <cstdint>
+#include <optional>
 #include <arrow/table.h>
 #include <parquet/encryption/encryption.h>
 
@@ -530,6 +531,73 @@ TEST_F(FileReaderTest, LegacyMakeOpensIndependently) {
   ASSERT_AND_ASSIGN(auto first, FileRowGroupReader::Make(fs_, one_file_path_, schema_, reader_memory_));
   ASSERT_AND_ASSIGN(auto second, FileRowGroupReader::Make(fs_, one_file_path_, schema_, reader_memory_));
   EXPECT_NE(first->file_metadata()->GetParquetMetadata(), second->file_metadata()->GetParquetMetadata());
+}
+
+TEST_F(FileReaderTest, CoercedTemporalTypesRoundTrip) {
+  auto ts_s_type = arrow::timestamp(arrow::TimeUnit::SECOND);
+  auto time32_s_type = arrow::time32(arrow::TimeUnit::SECOND);
+  auto date64_type = arrow::date64();
+  auto ts_struct_type = arrow::struct_({arrow::field("ts", ts_s_type, true)});
+
+  auto schema = arrow::schema({
+      arrow::field("ts_s", ts_s_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"1"})),
+      arrow::field("time32_s", time32_s_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"2"})),
+      arrow::field("date64", date64_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"3"})),
+      arrow::field("ts_struct", ts_struct_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"4"})),
+  });
+
+  auto make_ts = [&](const std::vector<std::optional<int64_t>>& vals) {
+    arrow::TimestampBuilder b(ts_s_type, arrow::default_memory_pool());
+    for (const auto& v : vals) {
+      EXPECT_TRUE((v.has_value() ? b.Append(*v) : b.AppendNull()).ok());
+    }
+    return b.Finish().ValueOrDie();
+  };
+  auto ts_s_arr = make_ts({1, -1, 0, std::nullopt});
+  auto time32_s_arr = [&]() {
+    arrow::Time32Builder b(time32_s_type, arrow::default_memory_pool());
+    for (const auto& v : std::vector<std::optional<int32_t>>{1, 3661, 0, std::nullopt}) {
+      EXPECT_TRUE((v.has_value() ? b.Append(*v) : b.AppendNull()).ok());
+    }
+    return b.Finish().ValueOrDie();
+  }();
+  auto date64_arr = [&]() {
+    arrow::Date64Builder b;
+    for (const auto& v : std::vector<std::optional<int64_t>>{0, 86400000, -86400000, std::nullopt}) {
+      EXPECT_TRUE((v.has_value() ? b.Append(*v) : b.AppendNull()).ok());
+    }
+    return b.Finish().ValueOrDie();
+  }();
+  auto ts_struct_arr = [&]() {
+    auto child = make_ts({1, -1, std::nullopt, std::nullopt});
+    arrow::BooleanBuilder vb;
+    EXPECT_TRUE(vb.AppendValues(std::vector<uint8_t>{1, 1, 0, 1}).ok());
+    auto valid = vb.Finish().ValueOrDie();
+    return std::static_pointer_cast<arrow::Array>(std::make_shared<arrow::StructArray>(
+        ts_struct_type, 4, arrow::ArrayVector{child}, valid->data()->buffers[1], /*null_count=*/1));
+  }();
+
+  auto expected_batch = arrow::RecordBatch::Make(schema, 4, {ts_s_arr, time32_s_arr, date64_arr, ts_struct_arr});
+  ASSERT_STATUS_OK(expected_batch->ValidateFull());
+
+  std::string file_path = path_ + "/temporal_types.parquet";
+  std::vector<std::string> paths = {file_path};
+  std::vector<std::vector<int>> column_groups = {{0, 1, 2, 3}};
+  StorageConfig config;
+  ASSERT_AND_ASSIGN(auto writer, PackedRecordBatchWriter::Make(fs_, paths, schema, config, column_groups));
+  ASSERT_STATUS_OK(writer->Write(expected_batch));
+  ASSERT_STATUS_OK(writer->Close());
+
+  ASSERT_AND_ASSIGN(auto fr, FileRowGroupReader::Make(fs_, file_path, schema, reader_memory_));
+  ASSERT_STATUS_OK(fr->SetRowGroupOffsetAndCount(0, 1));
+  std::shared_ptr<arrow::Table> table;
+  ASSERT_STATUS_OK(fr->ReadNextRowGroup(&table));
+  ASSERT_NE(table, nullptr);
+  ASSERT_STATUS_OK(table->ValidateFull());
+  EXPECT_TRUE(table->schema()->Equals(*schema, false));
+  ASSERT_AND_ASSIGN(auto actual_batch, table->CombineChunksToBatch());
+  EXPECT_TRUE(actual_batch->Equals(*expected_batch));
+  ASSERT_STATUS_OK(fr->Close());
 }
 
 }  // namespace milvus_storage::test

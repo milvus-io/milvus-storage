@@ -21,15 +21,18 @@
 #include <arrow/type.h>
 #include <arrow/type_fwd.h>
 #include <arrow/table.h>
+#include <arrow/api.h>
 #include <arrow/array/builder_binary.h>
 #include <arrow/array/builder_primitive.h>
 #include <arrow/util/key_value_metadata.h>
 #include <arrow/filesystem/localfs.h>
 #include <parquet/arrow/writer.h>
+#include <optional>
 
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/packed/reader.h"
+#include "milvus-storage/packed/writer.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/common/config.h"
 #include "test_env.h"
@@ -158,6 +161,140 @@ TEST_P(PackedProjectionRefillTest, PreservesValuesAcrossRefills) {
     EXPECT_EQ(batches, config.expected_batches);
   }
   ASSERT_STATUS_OK(reader->Close());
+}
+
+TEST_F(PackedRecordBatchReaderTest, CoercedTemporalTypesRoundTrip) {
+  auto fs = std::make_shared<arrow::fs::LocalFileSystem>();
+  auto dir = (std::filesystem::temp_directory_path() /
+              ("packed-temporal-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())))
+                 .string();
+  ASSERT_STATUS_OK(fs->CreateDir(dir));
+
+  auto ts_s_type = arrow::timestamp(arrow::TimeUnit::SECOND);
+  auto ts_s_utc_type = arrow::timestamp(arrow::TimeUnit::SECOND, "UTC");
+  auto time32_s_type = arrow::time32(arrow::TimeUnit::SECOND);
+  auto date64_type = arrow::date64();
+  auto ts_list_type = arrow::list(ts_s_type);
+  auto ts_struct_type = arrow::struct_({arrow::field("ts", ts_s_type, true)});
+  auto ts_map_type = arrow::map(arrow::utf8(), ts_s_type);
+
+  auto schema = arrow::schema({
+      arrow::field("ts_s", ts_s_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"1"})),
+      arrow::field("ts_s_utc", ts_s_utc_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"2"})),
+      arrow::field("time32_s", time32_s_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"3"})),
+      arrow::field("date64", date64_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"4"})),
+      arrow::field("ts_list", ts_list_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"5"})),
+      arrow::field("ts_struct", ts_struct_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"6"})),
+      arrow::field("ts_map", ts_map_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"7"})),
+  });
+
+  auto make_ts = [&](const std::shared_ptr<arrow::DataType>& type, const std::vector<std::optional<int64_t>>& vals) {
+    arrow::TimestampBuilder b(type, arrow::default_memory_pool());
+    for (const auto& v : vals) {
+      EXPECT_TRUE((v.has_value() ? b.Append(*v) : b.AppendNull()).ok());
+    }
+    return b.Finish().ValueOrDie();
+  };
+  auto ts_s_arr = make_ts(ts_s_type, {1, -1, 0, std::nullopt});
+  auto ts_s_utc_arr = make_ts(ts_s_utc_type, {1, -1, 0, std::nullopt});
+  auto time32_s_arr = [&]() {
+    arrow::Time32Builder b(time32_s_type, arrow::default_memory_pool());
+    for (const auto& v : std::vector<std::optional<int32_t>>{1, 3661, 0, std::nullopt}) {
+      EXPECT_TRUE((v.has_value() ? b.Append(*v) : b.AppendNull()).ok());
+    }
+    return b.Finish().ValueOrDie();
+  }();
+  auto date64_arr = [&]() {
+    arrow::Date64Builder b;
+    for (const auto& v : std::vector<std::optional<int64_t>>{0, 86400000, -86400000, std::nullopt}) {
+      EXPECT_TRUE((v.has_value() ? b.Append(*v) : b.AppendNull()).ok());
+    }
+    return b.Finish().ValueOrDie();
+  }();
+  auto ts_list_arr = [&]() {
+    auto val_b = std::make_shared<arrow::TimestampBuilder>(ts_s_type, arrow::default_memory_pool());
+    arrow::ListBuilder b(arrow::default_memory_pool(), val_b, ts_list_type);
+    std::vector<std::optional<std::vector<std::optional<int64_t>>>> rows = {
+        std::vector<std::optional<int64_t>>{1, -1},
+        std::vector<std::optional<int64_t>>{},
+        std::nullopt,
+        std::vector<std::optional<int64_t>>{42},
+    };
+    for (const auto& row : rows) {
+      if (!row.has_value()) {
+        EXPECT_TRUE(b.AppendNull().ok());
+        continue;
+      }
+      EXPECT_TRUE(b.Append().ok());
+      for (const auto& elem : *row) {
+        EXPECT_TRUE((elem.has_value() ? val_b->Append(*elem) : val_b->AppendNull()).ok());
+      }
+    }
+    return b.Finish().ValueOrDie();
+  }();
+  auto ts_struct_arr = [&]() {
+    auto child = make_ts(ts_s_type, {1, -1, std::nullopt, std::nullopt});
+    arrow::BooleanBuilder vb;
+    EXPECT_TRUE(vb.AppendValues(std::vector<uint8_t>{1, 1, 0, 1}).ok());
+    auto valid = vb.Finish().ValueOrDie();
+    return std::static_pointer_cast<arrow::Array>(std::make_shared<arrow::StructArray>(
+        ts_struct_type, 4, arrow::ArrayVector{child}, valid->data()->buffers[1], /*null_count=*/1));
+  }();
+  auto ts_map_arr = [&]() {
+    auto key_b = std::make_shared<arrow::StringBuilder>();
+    auto item_b = std::make_shared<arrow::TimestampBuilder>(ts_s_type, arrow::default_memory_pool());
+    arrow::MapBuilder b(arrow::default_memory_pool(), key_b, item_b, ts_map_type);
+    using MapRow = std::optional<std::vector<std::pair<std::string, std::optional<int64_t>>>>;
+    std::vector<MapRow> rows = {
+        std::vector<std::pair<std::string, std::optional<int64_t>>>{{"a", 1}},
+        std::vector<std::pair<std::string, std::optional<int64_t>>>{},
+        std::nullopt,
+        std::vector<std::pair<std::string, std::optional<int64_t>>>{{"b", -1}},
+    };
+    for (const auto& row : rows) {
+      if (!row.has_value()) {
+        EXPECT_TRUE(b.AppendNull().ok());
+        continue;
+      }
+      EXPECT_TRUE(b.Append().ok());
+      for (const auto& [k, v] : *row) {
+        EXPECT_TRUE(key_b->Append(k).ok());
+        EXPECT_TRUE((v.has_value() ? item_b->Append(*v) : item_b->AppendNull()).ok());
+      }
+    }
+    return b.Finish().ValueOrDie();
+  }();
+
+  auto expected_batch = arrow::RecordBatch::Make(
+      schema, 4, {ts_s_arr, ts_s_utc_arr, time32_s_arr, date64_arr, ts_list_arr, ts_struct_arr, ts_map_arr});
+  ASSERT_STATUS_OK(expected_batch->ValidateFull());
+
+  std::vector<std::string> paths = {dir + "/group0.parquet", dir + "/group1.parquet"};
+  std::vector<std::vector<int>> column_groups = {{0, 1, 2, 3}, {4, 5, 6}};
+  StorageConfig config;
+  ASSERT_AND_ASSIGN(auto writer, PackedRecordBatchWriter::Make(fs, paths, schema, config, column_groups));
+  ASSERT_STATUS_OK(writer->Write(expected_batch));
+  ASSERT_STATUS_OK(writer->Close());
+
+  ASSERT_AND_ASSIGN(auto reader, PackedRecordBatchReader::Make(fs, paths, schema));
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+  while (true) {
+    std::shared_ptr<arrow::RecordBatch> batch;
+    ASSERT_STATUS_OK(reader->ReadNext(&batch));
+    if (!batch) {
+      break;
+    }
+    ASSERT_STATUS_OK(batch->ValidateFull());
+    EXPECT_TRUE(batch->schema()->Equals(*schema, false));
+    batches.push_back(std::move(batch));
+  }
+  ASSERT_STATUS_OK(reader->Close());
+
+  ASSERT_AND_ASSIGN(auto table, arrow::Table::FromRecordBatches(schema, batches));
+  ASSERT_AND_ASSIGN(auto actual_batch, table->CombineChunksToBatch());
+  EXPECT_TRUE(actual_batch->Equals(*expected_batch));
+
+  ASSERT_STATUS_OK(fs->DeleteDir(dir));
 }
 
 INSTANTIATE_TEST_SUITE_P(PackedReader,

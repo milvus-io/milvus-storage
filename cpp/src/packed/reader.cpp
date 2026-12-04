@@ -355,16 +355,25 @@ arrow::Status PackedRecordBatchReader::ReadNext(std::shared_ptr<arrow::RecordBat
     }
     int64_t chunk_size = chunk_manager_->GetChunkSize();
     absolute_row_position_ += chunk_size;
-    std::shared_ptr<arrow::RecordBatch> batch =
-        arrow::RecordBatch::Make(needed_schema_, chunk_size, std::move(batch_data));
 
-    int batch_index = 0;
+    size_t batch_index = 0;
     std::vector<std::shared_ptr<arrow::Array>> arrays;
+    arrays.reserve(field_id_list_.size());
     for (size_t i = 0; i < field_id_list_.size(); ++i) {
       FieldID field_id = field_id_list_.Get(i);
       if (field_id_mapping_.find(field_id) != field_id_mapping_.end()) {
-        // RVO here, no need std::move
-        arrays.emplace_back(batch->column(batch_index++));
+        if (batch_index >= batch_data.size()) {
+          return MakeExtendError(ExtendStatusCode::PackedFileCorrupted,
+                                 fmt::format("Packed batch column index out of range. [batch_index={}, size={}]",
+                                             batch_index, batch_data.size()));
+        }
+        auto array = arrow::MakeArray(std::move(batch_data[batch_index++]));
+        auto aligned = AlignArrayToType(array, schema_->field(i)->type());
+        if (!aligned.ok()) {
+          return WrapExtendError(ExtendStatusCode::PackedArrowError,
+                                 fmt::format("Failed to align array type. [field_index={}]", i), aligned.status());
+        }
+        arrays.emplace_back(std::move(aligned).ValueOrDie());
       } else {
         auto null_array_result = arrow::MakeArrayOfNull(schema_->field(i)->type(), chunk_size);
         if (!null_array_result.ok()) {

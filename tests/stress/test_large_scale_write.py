@@ -232,11 +232,6 @@ class TestLargeScaleWrite:
         reader = _read_via_manifest(temp_case_path, schema, default_properties)
         _verify_read(reader, num_rows, schema, random.Random(42))
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="D14: Parquet fixed_size_list scan exports an invalid Arrow buffer layout",
-        raises=pa.ArrowInvalid,
-    )
     def test_large_vector_data(
         self,
         temp_case_path: str,

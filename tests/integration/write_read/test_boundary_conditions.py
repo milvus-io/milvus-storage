@@ -254,11 +254,6 @@ class TestBoundaryConditions:
         total_files = sum(len(cg.files) for cg in cg_list)
         assert total_files == 0
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="D14: Parquet fixed_size_list scan exports an invalid Arrow buffer layout",
-        raises=pa.ArrowInvalid,
-    )
     def test_vector_data_roundtrip(
         self,
         temp_case_path: str,
