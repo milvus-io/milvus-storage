@@ -53,6 +53,7 @@
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/fiu_local.h"
+#include "milvus-storage/common/metadata.h"
 #include "milvus-storage/reader.h"
 #include "milvus-storage/writer.h"
 #include "milvus-storage/filesystem/async_random_access_file.h"
@@ -737,6 +738,91 @@ TEST_P(FormatReaderTest, ReadParquetWithoutMeta) {
     total_size += rb->num_rows();
   }
   ASSERT_EQ(total_size, test_batch_->num_rows() * 10);
+}
+
+// milvus-io/milvus#55917: the private row-group metadata in the footer drives chunk
+// planning. If its row counts disagree with the real Parquet row groups, open must
+// fail instead of letting reads index past the decoded record batches (overstated)
+// or silently return wrong rows (understated).
+TEST_P(FormatReaderTest, ParquetOpenRejectsMismatchedRowGroupMetadataRowCounts) {
+  std::string format = GetParam();
+  if (format != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Test parquet only.";
+  }
+
+  constexpr size_t kNumRowGroups = 2;
+  constexpr size_t kForgedMemorySize = 1024;
+  const int64_t rows_per_group = test_batch_->num_rows();
+  ASSERT_GT(rows_per_group, 1);
+
+  // Writes kNumRowGroups real row groups of rows_per_group rows each, but records
+  // `claimed_rows[i]` in the private row-group metadata.
+  auto write_file = [&](const std::string& path, const std::vector<int64_t>& claimed_rows) {
+    RowGroupMetadataVector groups;
+    int64_t offset = 0;
+    for (int64_t rows : claimed_rows) {
+      groups.Add(RowGroupMetadata(kForgedMemorySize, rows, offset));
+      offset += rows;
+    }
+    auto kv = schema_->metadata() ? schema_->metadata()->Copy() : std::make_shared<arrow::KeyValueMetadata>();
+    kv->Append(ROW_GROUP_META_KEY, groups.Serialize());
+    auto schema = schema_->WithMetadata(kv);
+
+    ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(path));
+    // store_schema() is required: without it Arrow drops the schema key-value
+    // metadata, so ROW_GROUP_META_KEY would never reach the file.
+    ASSERT_AND_ASSIGN(auto writer,
+                      ::parquet::arrow::FileWriter::Open(
+                          *schema, arrow::default_memory_pool(), sink, ::parquet::default_writer_properties(),
+                          ::parquet::ArrowWriterProperties::Builder().store_schema()->build()));
+    for (size_t i = 0; i < kNumRowGroups; ++i) {
+      ASSERT_STATUS_OK(writer->NewBufferedRowGroup());
+      ASSERT_STATUS_OK(writer->WriteRecordBatch(*test_batch_));
+    }
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+  };
+
+  auto open_reader = [&](const std::string& path) {
+    auto reader = std::make_shared<parquet::ParquetFormatReader>(
+        fs_, path, std::make_shared<const api::Properties>(properties_), std::vector<std::string>{"id"}, nullptr);
+    return reader->open();
+  };
+
+  // Control: honest metadata opens, and the reader really uses the private
+  // metadata (the forged memory size proves the key reached the file; otherwise
+  // the reader would silently fall back to Parquet's own counts and every case
+  // below would pass or fail for the wrong reason).
+  {
+    const auto path = base_path_ + "/honest_row_counts.parquet";
+    write_file(path, {rows_per_group, rows_per_group});
+    auto reader = std::make_shared<parquet::ParquetFormatReader>(
+        fs_, path, std::make_shared<const api::Properties>(properties_), std::vector<std::string>{"id"}, nullptr);
+    ASSERT_STATUS_OK(reader->open());
+    ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_row_group_infos());
+    ASSERT_EQ(row_group_infos.size(), kNumRowGroups);
+    for (const auto& info : row_group_infos) {
+      EXPECT_EQ(info.memory_size, kForgedMemorySize);
+    }
+  }
+
+  // Overstated: footer claims more rows than exist (the reported crash).
+  {
+    const auto path = base_path_ + "/overstated_row_counts.parquet";
+    write_file(path, {rows_per_group, rows_per_group * 1000});
+    auto status = open_reader(path);
+    ASSERT_TRUE(status.IsInvalid()) << status.ToString();
+    EXPECT_NE(status.message().find("row count does not match"), std::string::npos) << status.ToString();
+  }
+
+  // Understated: footer claims fewer rows than exist (silent wrong/missing rows).
+  {
+    const auto path = base_path_ + "/understated_row_counts.parquet";
+    write_file(path, {rows_per_group / 2, rows_per_group / 2});
+    auto status = open_reader(path);
+    ASSERT_TRUE(status.IsInvalid()) << status.ToString();
+    EXPECT_NE(status.message().find("row count does not match"), std::string::npos) << status.ToString();
+  }
 }
 
 TEST_P(FormatReaderTest, ParquetOpenRejectsOverflowingFooterLength) {

@@ -599,9 +599,16 @@ ChunkRBMapResult ColumnGroupReaderImpl<ReaderT>::read_chunks_from_files(const st
     size_t rbs_offset = 0;
     for (long long chunk_idx : chunk_idxs) {
       const auto& chunk_info = chunk_infos_[chunk_idx];
+      // The chunk row counts come from file metadata; never trust them to match the
+      // record batches actually read, or a malformed file could index past the end.
+      if (UNLIKELY(rbs_idx >= rbs_in_file.size())) {
+        return arrow::Status::Invalid(
+            fmt::format("Invalid slice of record batches: ran out of record batches ({} read), [chunk info={}]",
+                        rbs_in_file.size(), chunk_info.ToString()));
+      }
       if (UNLIKELY(((rbs_in_file[rbs_idx]->num_rows() - rbs_offset) < chunk_info.number_of_rows))) {
         return arrow::Status::Invalid(
-            fmt::format("Invalid slice of record batchs: {} out of {}, [chunk info={}]", chunk_info.number_of_rows,
+            fmt::format("Invalid slice of record batches: {} out of {}, [chunk info={}]", chunk_info.number_of_rows,
                         rbs_in_file[rbs_idx]->num_rows() - rbs_offset, chunk_info.ToString()));
       }
 
