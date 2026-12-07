@@ -163,10 +163,6 @@ arrow::Result<S3Options> S3FileSystemProducer::CreateS3Options() {
   S3Options options;
   arrow::util::Uri uri_parser;
 
-  // Three cases:
-  // 1. no ssl, verifySSL=false
-  // 2. self-signed certificate, verifySSL=false
-  // 3. CA-signed certificate, verifySSL=true
   options.scheme = config_.use_ssl ? "https" : "http";
 
   if (config_.use_ssl && !config_.ssl_ca_cert.empty()) {
