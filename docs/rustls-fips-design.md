@@ -27,9 +27,11 @@ includes the TLS 1.2 Extended Master Secret requirement.
 - Lance dataset reads use the Storage filesystem supplied by the caller.
   Native writes and deletes construct a Lance store. In this dependency graph,
   Paimon enables reqwest 0.12's default TLS feature. On Linux, the default
-  object_store 0.13 HTTP client therefore uses native TLS/OpenSSL. Its effective
-  TLS policy depends on the host and client configuration. A successful Rustls
-  startup check cannot establish that policy.
+  object_store 0.13 HTTP client therefore uses native TLS/OpenSSL. In a Linux
+  loopback test, its S3 client accepted static-RSA-only and CBC-only TLS 1.2
+  peers with the Milvus OpenSSL FIPS configuration active. The client sets
+  its own cipher list. This path needs a transport change before a deployment
+  can require the Milvus ECDHE/AES-GCM TLS 1.2 policy across Storage.
 - An explicitly constructed connector selects its own provider. Cloud request
   signing, credential services and separate Talon server processes need
   verification on their respective paths. The lockfile can include Ring,
