@@ -1861,6 +1861,13 @@ namespace internal {
 Result<HNSSupport> CheckIfHierarchicalNamespaceIsEnabled(
     const DataLake::DataLakeFileSystemClient& adlfs_client, const AzureOptions& options) {
   DataRequestDeadline deadline(options.request_timeout_ms);
+  // adlfs_client.GetUrl() returns the Blob URL, but the check goes to the DFS endpoint.
+  // Name it, because accounts without Hierarchical Namespace need it here too.
+  const auto failed_message =
+      "' failed. The check uses the DFS endpoint '" + options.AccountDfsUrl(options.account_name) +
+      "', which must be reachable and authorized even for storage accounts without "
+      "Hierarchical Namespace; check the private endpoints and firewall rules for the dfs "
+      "sub-resource.";
   try {
     auto directory_client = adlfs_client.GetDirectoryClient("");
     // GetAccessControlList will fail on storage accounts
@@ -1907,11 +1914,11 @@ Result<HNSSupport> CheckIfHierarchicalNamespaceIsEnabled(
         }
         return ExceptionToStatus(exception,
                                  "Check for Hierarchical Namespace support on '",
-                                 adlfs_client.GetUrl(), "' failed.");
+                                 adlfs_client.GetUrl(), failed_message);
     }
   } catch (const Azure::Core::Http::TransportException& exception) {
     return ExceptionToStatus(exception, "Check for Hierarchical Namespace support on '",
-                             adlfs_client.GetUrl(), "' failed.");
+                             adlfs_client.GetUrl(), failed_message);
   } catch (const std::exception& exception) {
     return Status::UnknownError(
         "Check for Hierarchical Namespace support on '", adlfs_client.GetUrl(),

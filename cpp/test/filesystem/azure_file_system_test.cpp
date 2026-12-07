@@ -622,6 +622,28 @@ TEST_F(TestAzureOptions, ExplicitCancellationBeforeDataDeadlineStaysCancelled) {
   EXPECT_EQ(ExtendStatusDetail::UnwrapStatus(status), nullptr);
 }
 
+TEST(AzureFileSystem, HierarchicalNamespaceCheckFailureNamesDfsEndpoint) {
+  // A storage firewall that only admits the Blob endpoint rejects the DFS check like this.
+  DelayedAzureServer server([](const std::string&) -> std::pair<std::string, std::string> {
+    return {
+        "HTTP/1.1 403 This request is not authorized to perform this operation.\r\n"
+        "x-ms-error-code: AuthorizationFailure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        {}};
+  });
+  auto options = LoopbackOptions(server, 5000);
+  ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+  const auto fs = AzureFileSystem::Make(options);
+  ASSERT_TRUE(fs.ok()) << fs.status();
+
+  const auto status = (*fs)->GetFileInfo("container/blob").status();
+  ASSERT_FALSE(status.ok());
+  EXPECT_NE(status.message().find("DFS endpoint 'http://" + server.address() + "/account/'"), std::string::npos)
+      << status;
+  const auto detail = ExtendStatusDetail::UnwrapStatus(status);
+  ASSERT_NE(detail, nullptr) << status;
+  EXPECT_EQ(detail->code(), ExtendStatusCode::AwsErrorAccessDenied);
+}
+
 TEST_F(TestAzureOptions, FromUriBlobStorage) {
   AzureOptions default_options;
   std::string path;
