@@ -50,6 +50,3 @@ target_include_directories(prsbridge PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(prsbridge PUBLIC rust-bridge PRIVATE
     milvus-common nlohmann_json::nlohmann_json Folly::folly opentelemetry-cpp::opentelemetry_common
 )
-
-# Keep private tracing types ABI-compatible with the Storage shared library.
-target_compile_definitions(prsbridge PRIVATE OPENTELEMETRY_STL_VERSION=2017)

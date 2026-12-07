@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "tracing/runtime.h"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -54,6 +55,9 @@
 #include <nlohmann/json.hpp>
 #include <folly/ScopeGuard.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <opentelemetry/exporters/memory/in_memory_span_exporter.h>
+#include <opentelemetry/sdk/trace/simple_processor.h>
+#include <opentelemetry/sdk/trace/tracer_provider.h>
 
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/common/extend_status.h"
@@ -1103,6 +1107,8 @@ class AsyncOriginInputFile final : public arrow::io::RandomAccessFile, public No
 
   arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>> ReadMetadataAsync(
       const arrow::io::IOContext&) override {
+    if (pending_metadata.is_valid())
+      return pending_metadata;
     return arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>>::MakeFinished(ReadMetadata());
   }
 
@@ -1115,7 +1121,10 @@ class AsyncOriginInputFile final : public arrow::io::RandomAccessFile, public No
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
     const auto result = data_.ReadAt(position, nbytes, out);
     EXPECT_TRUE(result.ok()) << result.status();
-    started.MarkFinished();
+    if (on_read)
+      on_read(position);
+    if (reads.fetch_add(1) == 0)
+      started.MarkFinished();
     return completion;
   }
 
@@ -1136,6 +1145,9 @@ class AsyncOriginInputFile final : public arrow::io::RandomAccessFile, public No
         });
   }
 
+  std::function<void(int64_t)> on_read;
+  std::atomic<int> reads{0};
+  arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>> pending_metadata;
   arrow::Future<> started = arrow::Future<>::Make();
   arrow::Future<int64_t> completion = arrow::Future<int64_t>::Make();
   arrow::MemoryPool* async_pool = nullptr;
@@ -2012,6 +2024,55 @@ TEST_F(TalonFileSystemServiceFreeTest, LazyMetadataIsSharedByConcurrentSizeAndRe
   EXPECT_EQ(origin_file->metadata_read_calls, 0);
   EXPECT_EQ(origin_file->async_metadata_read_calls.load(), 1);
   ASSERT_STATUS_OK(file->Close());
+}
+
+TEST_F(TalonFileSystemServiceFreeTest, ColdReadSubscribersBindTheirOwnNativeOriginFallback) {
+  namespace ot = opentelemetry::trace;
+  namespace sdk = opentelemetry::sdk::trace;
+  auto exporter = std::make_unique<opentelemetry::exporter::memory::InMemorySpanExporter>();
+  auto processor = std::make_unique<sdk::SimpleSpanProcessor>(std::move(exporter));
+  ASSERT_STATUS_OK(tracing::SetTracerProvider(tracing::ProviderPtr(new sdk::TracerProvider(std::move(processor)))));
+  const auto reset_provider = folly::makeGuard([] { EXPECT_TRUE(tracing::SetTracerProvider(nullptr).ok()); });
+  auto queue = std::make_shared<tracing::TraceCompletionQueue>();
+  const auto drain = folly::makeGuard([&] { queue->Drain(); });
+  auto origin = std::make_shared<RecordingFileSystem>("origin");
+  auto raw = std::make_shared<AsyncOriginInputFile>();
+  raw->pending_metadata = arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>>::Make();
+  raw->completion = arrow::Future<int64_t>::MakeFinished(1);
+  origin->fallback_file = raw;
+  auto config = Config();
+  config.talon_coordinator = "127.0.0.1:1";
+  ASSERT_AND_ASSIGN(auto fs, Wrap(config, origin));
+  ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile("prefix/object"));
+  auto* native = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
+  ASSERT_NE(native, nullptr);
+  std::array<ot::TraceId, 2> expected;
+  raw->on_read = [&](int64_t position) {
+    ASSERT_LT(static_cast<size_t>(position), expected.size());
+    tracing::OperationTrace probe("storage.test.talon.origin");
+    EXPECT_EQ(probe.span_context().trace_id(), expected[position]);
+    probe.Finish(arrow::Status::OK());
+  };
+  std::array<uint8_t, 2> out{};
+  auto submit = [&](size_t index) {
+    tracing::TraceParent parent;
+    parent.trace_id[0] = parent.span_id[0] = static_cast<uint8_t>(index + 1);
+    expected[index] = ot::TraceId(opentelemetry::nostd::span<const uint8_t, 16>(parent.trace_id.data(), 16));
+    auto scope = tracing::AttachParent(parent, queue);
+    return native->ReadAtAsyncInto(index, 1, &out[index]);
+  };
+  auto leader = submit(0);
+  auto follower = submit(1);
+  EXPECT_FALSE(leader.is_finished());
+  EXPECT_FALSE(follower.is_finished());
+  raw->pending_metadata.MarkFinished(raw->ReadMetadata());
+  ASSERT_TRUE(leader.Wait(10));
+  ASSERT_TRUE(follower.Wait(10));
+  EXPECT_EQ(leader.result().ValueOrDie(), 1);
+  EXPECT_EQ(follower.result().ValueOrDie(), 1);
+  EXPECT_EQ(raw->reads.load(), 2);
+  EXPECT_EQ(out[0], 'p');
+  EXPECT_EQ(out[1], 'a');
 }
 
 TEST_F(TalonFileSystemServiceFreeTest, PendingLazyInitializationOutlivesClosedFileAndFilesystem) {

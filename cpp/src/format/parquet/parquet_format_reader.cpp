@@ -1139,6 +1139,7 @@ folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async() {
         return folly::makeSemiFuture().deferExValue(
             [self = std::move(self)](folly::Executor::KeepAlive<> executor,
                                      folly::Unit) mutable -> folly::SemiFuture<arrow::Status> {
+              tracing::StartCurrent();
               assert(self->file_reader_ == nullptr);
 
               if (self->file_size_ > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
@@ -1782,6 +1783,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> Parq
              projected_leaf_column_indices = projected_leaf_column_indices_, first_rg_slice_offset, total_rows,
              projected_schema = std::move(projected_schema)](folly::Executor::KeepAlive<> executor,
                                                              folly::Unit) mutable -> folly::SemiFuture<ResultType> {
+              tracing::StartCurrent();
               // The callback now receives a concrete KeepAlive token for the consumer's
               // executor. The Arrow adapter only retains that token and forwards work;
               // it does not create an executor or worker thread.
@@ -1853,6 +1855,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ParquetFormatRea
              projected_leaf_column_indices = projected_leaf_column_indices_, row_group_infos = row_group_infos_](
                 folly::Executor::KeepAlive<> executor,
                 folly::Unit) mutable -> folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> {
+              tracing::StartCurrent();
               // KeepAlive is now the concrete consumer executor token. This adapter
               // forwards Arrow work to it without creating a separate thread pool.
               FOLLY_ARROW_ASSIGN_OR_RAISE(auto arrow_executor, MakeFollyArrowExecutor(std::move(executor)));

@@ -616,19 +616,13 @@ PaimonFormatReader::PaimonFormatReader(MetaTrait::MetadataPtr metadata,
 bool PaimonFormatReader::is_data_split() const { return metadata_->payload.read_path == kDataSplitReadPath; }
 
 arrow::Status PaimonFormatReader::open() {
-  return tracing::Run(
-      "storage.metadata.load",
-      [&]() -> arrow::Status {
-        if (is_data_split()) {
-          if (!split_reader_) {
-            return arrow::Status::Invalid("Paimon data-split reader is unavailable");
-          }
-        } else if (!direct_file_reader_) {
-          return arrow::Status::Invalid("Paimon direct-file reader is unavailable");
-        }
-        return arrow::Status::OK();
-      },
-      false, "open", "paimon");
+  if (is_data_split()) {
+    if (!split_reader_)
+      return arrow::Status::Invalid("Paimon data-split reader is unavailable");
+  } else if (!direct_file_reader_) {
+    return arrow::Status::Invalid("Paimon direct-file reader is unavailable");
+  }
+  return arrow::Status::OK();
 }
 
 arrow::Result<std::unique_ptr<DataSplitStreamCursor>> PaimonFormatReader::make_data_split_cursor() const {
