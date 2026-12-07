@@ -106,16 +106,16 @@ Storage 当前不选择调用方 Folly executor；tracing 不创建调度 execut
 ### 埋点 helper 与完成责任
 
 - `Run`：同步返回 Status/Result；调用线程负责完成，异常原样传播。
-- `RunAsync`：Folly SemiFuture；消费方 executor 上的 continuation 负责完成，未消费的惰性任务不创建工作 span。
+- `RunAsync`：Folly `SemiFuture`；Folly 原生捕获并恢复注册 continuation 时的 `RequestContext`，消费方 executor 上的 continuation 负责完成，未消费的惰性任务不创建工作 span。
 - `RunNativeAsync`：原生 eager callback；回调调用 `Finish`，只把预分配的完成节点放入宿主队列。ready result 和提交异常也使用同一队列。
 - `Observe`：观察源 Arrow Future，Future 被丢弃也会观察完成；传入的 trace 必须按 native completion 创建，回调只负责入队。
-- `Bind`：在任务/continuation 提交点捕获 context，执行时恢复并启动惰性 span；用于跨线程、Folly continuation 和 Arrow callback，统一替代手写 Capture/ContextScope/StartCurrent。
+- `Bind`：用于 Arrow callback、Storage 线程池任务和 Rust FFI callback 等边界，在执行时恢复捕获的 context。
 
 `AttachParent(parent, completions)` 的队列由宿主拥有；调用 `Drain()` 的线程负责注释和 `Span::End()`，所以同步 exporter 也只阻塞该线程。队列不创建后台线程；native callback 的入队操作不调用 exporter，也不分配完成节点；完成时间在回调时记录，不包含 drain 延迟。正常完成、提交异常和 abandoned native span 都只入队一次。宿主必须定期 drain，并在所有生产者退出后做最终 drain，再关闭 provider。丢弃 Future 不等于取消已提交的 I/O；最终 drain 必须等待这些回调结束。积压节点会保留其 context/provider/queue，宿主不能把“不再 drain”当作关闭流程。
 
 没有传入队列时，native async span 被抑制并累计 `MissingCompletionQueue`；业务结果和同步/Folly instrumentation 保持原语义。即使当前业务入口是同步调用，它内部也可能使用 native I/O；需要完整 I/O tracing 时同样应传入队列。
 
-`GetTraceFailures()` 返回按阶段区分的单调累计计数：Create、Attach、Attributes、Complete、Metadata、RustCapture、RustAttach、MissingCompletionQueue。每个阶段同时保留 allocation_failures 和 standard_exceptions 分类计数，避免把内存不足与普通异常混为一谈。计数更新只使用原子加法，不写日志、不调用宿主代码；宿主可采集差值。Rust 中正常的空 parent 不计为失败。Attach 计数覆盖 ContextScope 和两个 TraceScope 构造入口；全局保守抑制期间的缺失可由该计数定位。配置和业务边界仍返回原异常诊断，`bad_alloc` 映射为 OutOfMemory；span 内仍只记录脱敏分类。
+`GetTraceFailures()` 返回按阶段区分的单调累计计数：Create、Attach、Attributes、Complete、Metadata、RustCapture、RustAttach、MissingCompletionQueue。每个阶段同时保留 allocation_failures 和 standard_exceptions 分类计数，避免把内存不足与普通异常混为一谈。计数更新只使用原子加法，不写日志、不调用宿主代码；宿主可采集差值。Rust 中正常的空 parent 不计为失败。Attach 计数覆盖 ContextScope 和两个 TraceScope 构造入口；挂载失败时暂时清空当前 `RequestContext`，使该 scope 内注册的 continuation 捕获空上下文；退出 scope 时恢复原上下文。配置和业务边界仍返回原异常诊断，`bad_alloc` 映射为 OutOfMemory；span 内仍只记录脱敏分类。
 
 ### RequestContext 与 fiber
 
@@ -136,7 +136,7 @@ Fiber A：恢复 RequestContext A → Storage 读取 A
 | 边界 | 捕获位置 | 恢复位置与限制 |
 |---|---|---|
 | ThreadPoolHolder / 自定义 executor | 提交前捕获操作 context | 闭包执行内建立新 context scope |
-| Folly continuation | 构建 continuation 时固定操作 context | continuation 执行时恢复；不依赖完成线程 TLS |
+| Folly `SemiFuture` | Folly 在注册每个 continuation 时保存 `RequestContext` | Folly 在执行 continuation 时恢复保存的上下文 |
 | Folly fiber | 入口 AttachParent 创建隔离 RequestContext | runtime 挂起/恢复切换；嵌套不可共享修改 |
 | Arrow executor | 操作专属 executor/任务适配器保存 context | SpawnReal 包装任务；不能只读取 CRT 提交线程 TLS |
 | Arrow/CRT callback | 提交请求时保存 context 和完成状态 | 回调内恢复；成功、失败、同步完成都处理 |
@@ -163,7 +163,7 @@ Rust `tracing-opentelemetry` 不是第一版依赖。后续若需要现有引擎
 
 | 范围 | 实现 |
 | --- | --- |
-| Reader | `storage.open`、`storage.read`、`storage.read_task`；同步线程池闭包和 Folly continuation 显式恢复上下文 |
+| Reader | `storage.open`、`storage.read`、`storage.read_task`；同步线程池闭包使用 `Bind`，Folly 链使用原生 `RequestContext` 传播 |
 | 结果组装 | `storage.assemble` 覆盖 take 的最终列投影、补空列和 Table 组装 |
 | metadata | `storage.metadata.lookup` 的 hit/miss/in_flight，leader 的 `storage.metadata.load`，follower 的 `storage.metadata.wait` 和 leader link；长期条目仅存 metadata |
 | 格式 | Parquet、Vortex、Iceberg、Paimon 的 `storage.format.read`；含 I/O 等待，不能当作 codec CPU 时间 |

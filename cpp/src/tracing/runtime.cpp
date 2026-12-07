@@ -53,8 +53,6 @@ const folly::RequestToken storage_key("milvus-storage.tracing.v1");
 // avoid touching Folly's request-context TLS on the default disabled path.
 // Never reset: old operations must retain context after provider replacement.
 std::atomic<bool> contexts_seen{false};
-// An attachment failure must not let unrelated flows inherit a foreign parent.
-std::atomic<uint32_t> failed_scopes{0};
 struct Budget {
   std::atomic<uint64_t> used{0};
   std::atomic<int64_t> dropped{0};
@@ -273,7 +271,27 @@ struct Data final : folly::RequestData {
   bool hasCallback() override { return false; }
   const ContextPtr context;
 };
+
+void SetRequestContext(std::shared_ptr<folly::RequestContext> request) noexcept {
+  try {
+    folly::RequestContext::setContext(std::move(request));
+  } catch (const std::exception& error) {
+    RecordFailure(TraceFailure::Attach, &error);
+  } catch (...) {
+    RecordFailure(TraceFailure::Attach);
+  }
+}
+
+std::shared_ptr<folly::RequestContext> SuppressRequestContext() noexcept {
+  // Folly saves this request when a continuation is registered. Clear it even
+  // when a shallow copy cannot be allocated, and keep it for scope teardown.
+  auto previous = folly::RequestContext::saveContext();
+  if (previous)
+    SetRequestContext(nullptr);
+  return previous;
+}
 }  // namespace
+
 void RecordFailure(TraceFailure failure, const std::exception* error) noexcept {
   const auto index = static_cast<size_t>(failure);
   failures[index].fetch_add(1, std::memory_order_relaxed);
@@ -294,14 +312,14 @@ TraceFailures GetTraceFailures() noexcept {
   return result;
 }
 ContextPtr Capture() noexcept {
-  if (!contexts_seen.load(std::memory_order_relaxed) || failed_scopes.load(std::memory_order_acquire))
+  if (!contexts_seen.load(std::memory_order_relaxed))
     return nullptr;
   const auto* request = folly::RequestContext::try_get();
   const auto* data = request ? static_cast<const Data*>(request->getContextData(storage_key)) : nullptr;
   return data ? data->context : nullptr;
 }
 bool HasContext() noexcept {
-  if (!contexts_seen.load(std::memory_order_relaxed) || failed_scopes.load(std::memory_order_acquire))
+  if (!contexts_seen.load(std::memory_order_relaxed))
     return false;
   const auto* request = folly::RequestContext::try_get();
   const auto* data = request ? static_cast<const Data*>(request->getContextData(storage_key)) : nullptr;
@@ -318,28 +336,24 @@ ContextScope::ContextScope(ContextPtr context) noexcept {
   try {
     FIU_DO_ON(FIUKEY_TRACING_CONTEXT_ATTACH_FAIL, {
       RecordFailure(TraceFailure::Attach);
-      failed_scopes.fetch_add(1, std::memory_order_acq_rel);
-      failed_ = true;
+      previous_request_ = SuppressRequestContext();
       return;
     });
     const auto* request = folly::RequestContext::try_get();
     const auto* data = request ? static_cast<const Data*>(request->getContextData(storage_key)) : nullptr;
     if (context || (data && data->context))
       scope_.emplace(storage_key, std::make_unique<Data>(std::move(context)));
+    return;
   } catch (const std::exception& error) {
     RecordFailure(TraceFailure::Attach, &error);
-    failed_scopes.fetch_add(1, std::memory_order_acq_rel);
-    failed_ = true;
   } catch (...) {
     RecordFailure(TraceFailure::Attach);
-    failed_scopes.fetch_add(1, std::memory_order_acq_rel);
-    failed_ = true;
   }
+  previous_request_ = SuppressRequestContext();
 }
 ContextScope::~ContextScope() {
-  scope_.reset();
-  if (failed_)
-    failed_scopes.fetch_sub(1, std::memory_order_acq_rel);
+  if (previous_request_)
+    SetRequestContext(std::move(previous_request_));
 }
 
 struct TraceScope::Impl {
@@ -366,15 +380,13 @@ TraceScope::TraceScope(const TraceParent& parent, std::shared_ptr<TraceCompletio
         ot::SpanContext(ot::TraceId(parent.trace_id), ot::SpanId(parent.span_id), ot::TraceFlags(parent.trace_flags),
                         parent.is_remote, ot::TraceState::FromHeader(parent.tracestate)),
         nullptr, false, std::move(completions)}));
+    return;
   } catch (const std::exception& error) {
     RecordFailure(TraceFailure::Attach, &error);
-    failed_scopes.fetch_add(1, std::memory_order_acq_rel);
-    failed_ = true;
   } catch (...) {
     RecordFailure(TraceFailure::Attach);
-    failed_scopes.fetch_add(1, std::memory_order_acq_rel);
-    failed_ = true;
   }
+  previous_request_ = SuppressRequestContext();
 }
 TraceScope::TraceScope(opentelemetry::nostd::string_view name,
                        Attributes attributes,
@@ -384,15 +396,13 @@ TraceScope::TraceScope(opentelemetry::nostd::string_view name,
     return;
   try {
     impl_ = std::make_unique<Impl>(name, attributes, links, kind);
+    return;
   } catch (const std::exception& error) {
     RecordFailure(TraceFailure::Attach, &error);
-    failed_scopes.fetch_add(1, std::memory_order_acq_rel);
-    failed_ = true;
   } catch (...) {
     RecordFailure(TraceFailure::Attach);
-    failed_scopes.fetch_add(1, std::memory_order_acq_rel);
-    failed_ = true;
   }
+  previous_request_ = SuppressRequestContext();
 }
 TraceScope::~TraceScope() noexcept {
   if (impl_) {
@@ -401,18 +411,15 @@ TraceScope::~TraceScope() noexcept {
     else
       impl_->trace.FinishScope();
   }
-  impl_.reset();
-  if (failed_)
-    failed_scopes.fetch_sub(1, std::memory_order_acq_rel);
+  if (previous_request_)
+    SetRequestContext(std::move(previous_request_));
 }
 void TraceScope::Finish(const arrow::Status& status) noexcept {
   if (impl_)
     impl_->trace.Finish(status);
   impl_.reset();
-  if (failed_) {
-    failed_ = false;
-    failed_scopes.fetch_sub(1, std::memory_order_acq_rel);
-  }
+  if (previous_request_)
+    SetRequestContext(std::move(previous_request_));
 }
 void TraceScope::SetAttribute(opentelemetry::nostd::string_view key,
                               const opentelemetry::common::AttributeValue& value) noexcept {
