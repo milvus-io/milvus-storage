@@ -30,6 +30,7 @@
 #include "milvus-storage/filesystem/azure/azure_sas_token_policy.h"
 #include "milvus-storage/filesystem/azure/azurefs.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/properties.h"
 
 namespace milvus_storage {
 
@@ -360,6 +361,37 @@ TEST_F(AzureFileSystemProducerTest, BrokerIamDoesNotRequireLocalIdentityOrTarget
   const auto status = Make(config);
   EXPECT_TRUE(status.IsInvalid()) << status;
   EXPECT_NE(status.message().find(kManagedIdentityCheck), std::string::npos);
+}
+
+TEST_F(AzureFileSystemProducerTest, ForceFlatNamespaceReachesAzureOptions) {
+  api::Properties properties;
+  // Local filesystems hash only their paths.
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_FS_STORAGE_TYPE, "remote"), std::nullopt);
+  ArrowFileSystemConfig config;
+  ASSERT_TRUE(
+      ArrowFileSystemConfig::create_file_system_config(std::make_shared<const api::Properties>(properties), config)
+          .ok());
+  EXPECT_FALSE(config.azure_force_flat_namespace);
+  const auto default_key = config.GetCacheKey();
+
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE, "true"), std::nullopt);
+  ASSERT_TRUE(
+      ArrowFileSystemConfig::create_file_system_config(std::make_shared<const api::Properties>(properties), config)
+          .ok());
+  EXPECT_TRUE(config.azure_force_flat_namespace);
+  EXPECT_NE(config.GetCacheKey(), default_key);
+
+  auto azure_config = BaseConfig();
+  azure_config.access_key_value = "c2VjcmV0";
+  for (const bool force_flat : {false, true}) {
+    SCOPED_TRACE(force_flat);
+    azure_config.azure_force_flat_namespace = force_flat;
+    const auto fs = AzureFileSystemProducer(azure_config).Make();
+    ASSERT_TRUE(fs.ok()) << fs.status();
+    const auto azure_fs = std::dynamic_pointer_cast<fs::AzureFileSystem>(*fs);
+    ASSERT_NE(azure_fs, nullptr);
+    EXPECT_EQ(azure_fs->options().force_flat_namespace, force_flat);
+  }
 }
 
 }  // namespace milvus_storage

@@ -469,6 +469,13 @@ static std::unordered_map<std::string, PropertyInfo> property_infos = {
                       "Only AWS S3 and MinIO support this.",
                       false,
                       ValidatePropertyType()),
+    REGISTER_PROPERTY(PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE,
+                      PropertyType::BOOL,
+                      "Azure only. Treat the storage account as a flat namespace account (Hierarchical Namespace "
+                      "disabled) without checking. The DFS endpoint is never called and only the Blob API is used. "
+                      "Set it only for storage accounts without Hierarchical Namespace.",
+                      false,
+                      ValidatePropertyType()),
     REGISTER_PROPERTY(PROPERTY_FS_S3_USE_CRT,
                       PropertyType::BOOL,
                       "Whether S3 reads and supported uploads should use AWS CRT. GCP uploads use the SDK path.",

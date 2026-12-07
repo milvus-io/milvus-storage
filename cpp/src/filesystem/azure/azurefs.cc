@@ -417,6 +417,7 @@ bool AzureOptions::Equals(const AzureOptions& other) const {
                       default_metadata == other.default_metadata &&
                       account_name == other.account_name &&
                       request_timeout_ms == other.request_timeout_ms &&
+                      force_flat_namespace == other.force_flat_namespace &&
                       credential_kind_ == other.credential_kind_;
   if (!equals) {
     return false;
@@ -2220,6 +2221,9 @@ class AzureFileSystem::Impl {
                           self->options_.MakeBlobServiceClient());
     ARROW_ASSIGN_OR_RAISE(self->datalake_service_client_,
                           self->options_.MakeDataLakeServiceClient());
+    if (self->options_.force_flat_namespace) {
+      self->cached_hns_support_ = HNSSupport::kDisabled;
+    }
     return self;
   }
 

@@ -121,6 +121,7 @@ arrow::Result<ArrowFileSystemPtr> AzureFileSystemProducer::Make() {
   }
   options.background_writes = config_.background_writes;
   options.request_timeout_ms = config_.request_timeout_ms;
+  options.force_flat_namespace = config_.azure_force_flat_namespace;
 
   if (config_.IsAzureCredentialBrokerEnabled()) {
     fs::AzureSasBrokerConfig broker_config{

@@ -108,6 +108,7 @@ std::string ArrowFileSystemConfig::GetCacheKey() const {
   hash_combine(background_writes);
   hash_combine(use_crc32c_checksum);
   hash_combine(s3_use_crt);
+  hash_combine(azure_force_flat_namespace);
   hash_combine(load_frequency);
   hash_combine(talon_mode);
   // Disabled Talon settings do not affect the origin filesystem's identity.
@@ -208,7 +209,8 @@ std::string ArrowFileSystemConfig::ToString() const {
      << ", crt_queue_sizes=" << crt_queue_sizes
      << ", tls_min_version=" << (tls_min_version.empty() ? "(default)" : tls_min_version)
      << ", use_crc32c_checksum=" << std::boolalpha << use_crc32c_checksum << ", s3_use_crt=" << std::boolalpha
-     << s3_use_crt << ", talon_mode=" << talon_mode_name << ", talon_open_only=" << talon_open_only
+     << s3_use_crt << ", azure_force_flat_namespace=" << std::boolalpha << azure_force_flat_namespace
+     << ", talon_mode=" << talon_mode_name << ", talon_open_only=" << talon_open_only
      << ", talon_small_read_threshold=" << talon_small_read_threshold << ", talon_coordinator=" << talon_coordinator
      << ", talon_block_size=" << talon_block_size << ", talon_max_idle_per_addr=" << talon_max_idle_per_addr;
   if (!alias.empty()) {
@@ -391,6 +393,8 @@ arrow::Status ArrowFileSystemConfig::create_file_system_config(
   ARROW_ASSIGN_OR_RAISE(result.use_crc32c_checksum,
                         api::GetValue<bool>(properties_map, PROPERTY_FS_USE_CRC32C_CHECKSUM));
   ARROW_ASSIGN_OR_RAISE(result.s3_use_crt, api::GetValue<bool>(properties_map, PROPERTY_FS_S3_USE_CRT));
+  ARROW_ASSIGN_OR_RAISE(result.azure_force_flat_namespace,
+                        api::GetValue<bool>(properties_map, PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE));
   ARROW_ASSIGN_OR_RAISE(const auto talon_mode, api::GetValue<uint32_t>(properties_map, PROPERTY_FS_TALON_MODE));
   // Typed Properties can bypass SetValue; validate before narrowing to the enum.
   if (talon_mode > static_cast<uint32_t>(TalonMode::SmallReads)) {

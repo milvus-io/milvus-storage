@@ -133,6 +133,11 @@ struct ARROW_EXPORT AzureOptions {
   /// Deadline in milliseconds for Azure SDK data operations. Non-positive values use SDK defaults.
   int64_t request_timeout_ms = 0;
 
+  /// Treat the storage account as a flat namespace account (Hierarchical Namespace
+  /// disabled) without checking. The DFS endpoint is never called and only the Blob API
+  /// is used. Set it only for storage accounts without Hierarchical Namespace.
+  bool force_flat_namespace = false;
+
   private:
   enum class CredentialKind {
     kDefault,

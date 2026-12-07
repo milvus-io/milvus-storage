@@ -622,6 +622,44 @@ TEST_F(TestAzureOptions, ExplicitCancellationBeforeDataDeadlineStaysCancelled) {
   EXPECT_EQ(ExtendStatusDetail::UnwrapStatus(status), nullptr);
 }
 
+TEST(AzureFileSystem, ForceFlatNamespaceNeverCallsDfsEndpoint) {
+  // A storage firewall that only admits the Blob endpoint rejects every DFS request.
+  std::atomic<int> dfs_requests{0};
+  DelayedAzureServer server([&dfs_requests](const std::string& line) -> std::pair<std::string, std::string> {
+    if (line.find("action=getAccessControl") != std::string::npos) {
+      ++dfs_requests;
+      return {
+          "HTTP/1.1 403 This request is not authorized to perform this operation.\r\n"
+          "x-ms-error-code: AuthorizationFailure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+          {}};
+    }
+    return {
+        "HTTP/1.1 404 The specified container does not exist.\r\n"
+        "x-ms-error-code: ContainerNotFound\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        {}};
+  });
+
+  for (const bool force_flat : {false, true}) {
+    SCOPED_TRACE(force_flat);
+    dfs_requests = 0;
+    auto options = LoopbackOptions(server, 5000);
+    options.force_flat_namespace = force_flat;
+    ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+    const auto fs = AzureFileSystem::Make(options);
+    ASSERT_TRUE(fs.ok()) << fs.status();
+
+    const auto info = (*fs)->GetFileInfo("container/blob");
+    if (force_flat) {
+      ASSERT_TRUE(info.ok()) << info.status();
+      EXPECT_EQ(info->type(), arrow::fs::FileType::NotFound);
+      EXPECT_EQ(dfs_requests.load(), 0);
+    } else {
+      EXPECT_FALSE(info.ok());
+      EXPECT_EQ(dfs_requests.load(), 1);
+    }
+  }
+}
+
 TEST_F(TestAzureOptions, FromUriBlobStorage) {
   AzureOptions default_options;
   std::string path;
