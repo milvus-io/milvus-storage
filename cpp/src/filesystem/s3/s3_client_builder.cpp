@@ -135,7 +135,6 @@ arrow::Status ClientBuilderBase::PrepareClientConfig(Aws::Client::ClientConfigur
   }
   if (!arrow::fs::internal::global_options.tls_ca_file_path.empty()) {
     client_config->caFile = ToAwsString(arrow::fs::internal::global_options.tls_ca_file_path);
-    client_config->verifySSL = false;
   }
   if (!arrow::fs::internal::global_options.tls_ca_dir_path.empty()) {
     client_config->caPath = ToAwsString(arrow::fs::internal::global_options.tls_ca_dir_path);

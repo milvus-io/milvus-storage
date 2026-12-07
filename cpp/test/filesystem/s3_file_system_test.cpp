@@ -17,6 +17,7 @@
 #include <arrow/buffer.h>
 #include <arrow/io/memory.h>
 #include <gtest/gtest.h>
+#include <folly/ScopeGuard.h>
 
 #include <algorithm>
 #include <array>
@@ -29,6 +30,7 @@
 #include <thread>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 
 #include <boost/filesystem/path.hpp>
 #include <boost/filesystem/operations.hpp>
@@ -54,6 +56,7 @@
 #include "milvus-storage/filesystem/s3/s3_options.h"
 #include "milvus-storage/filesystem/s3/s3_client.h"
 #include "milvus-storage/filesystem/s3/s3_client_builder.h"
+#include "milvus-storage/filesystem/s3/s3_crt_client.h"
 #include "milvus-storage/filesystem/s3/s3_auth_signer.h"
 #include "milvus-storage/filesystem/s3/s3_global.h"
 #include "milvus-storage/filesystem/s3/s3_filesystem_producer.h"
@@ -121,6 +124,33 @@ class S3UnitTest : public ::testing::Test {
     ASSERT_STATUS_OK(S3FileSystemProducer(ArrowFileSystemConfig{}).InitS3());
   }
 };
+
+TEST_F(S3UnitTest, KeepsHttpsVerificationWithCustomCa) {
+  auto previous_options = arrow::fs::internal::global_options;
+  const auto restore_options =
+      folly::makeGuard([&previous_options] { arrow::fs::internal::global_options = std::move(previous_options); });
+
+  ArrowFileSystemConfig config;
+  config.address = "127.0.0.1:1";
+  config.region = "us-east-1";
+  config.access_key_id = "test-key";
+  config.access_key_value = "test-secret";
+  config.use_ssl = true;
+  config.ssl_ca_cert = "custom-ca.pem";
+  ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config).CreateS3Options());
+
+  ClientBuilder<S3Client> sdk_builder(options);
+  ASSERT_STATUS_OK(sdk_builder.PrepareClientConfig(std::nullopt));
+  EXPECT_EQ(sdk_builder.config().caFile, config.ssl_ca_cert.c_str());
+  EXPECT_TRUE(sdk_builder.config().verifySSL);
+
+#ifdef WITH_CRT
+  ClientBuilder<Aws::S3Crt::S3CrtClient> crt_builder(std::move(options));
+  ASSERT_STATUS_OK(crt_builder.PrepareClientConfig(std::nullopt));
+  EXPECT_EQ(crt_builder.config().caFile, config.ssl_ca_cert.c_str());
+  EXPECT_TRUE(crt_builder.config().verifySSL);
+#endif
+}
 
 // Exercise the real SDK HTTP/error parser with controlled read and upload responses.
 // Async server operations let teardown stop a failed test.
