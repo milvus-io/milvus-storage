@@ -157,8 +157,8 @@ static void test_filesystem_write_and_read(void) {
     ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
     if (!supports_async) {
       int callback_count = 0;
-      rc = loon_filesystem_reader_readat_async(reader_handle, 0, TEST_BUFFER_SIZE, read_buffer, count_async_callback,
-                                               &callback_count);
+      rc = loon_filesystem_reader_readat_async(reader_handle, 0, TEST_BUFFER_SIZE, read_buffer, false,
+                                               count_async_callback, &callback_count);
       ck_assert_int_eq(rc.err_code, loon_errcode_not_support);
       loon_ffi_free_result(&rc);
       ck_assert_int_eq(callback_count, 0);
