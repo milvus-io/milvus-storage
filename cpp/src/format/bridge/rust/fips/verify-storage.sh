@@ -4,18 +4,23 @@ set -euo pipefail
 nm_tool=$1
 storage=$2
 
-"$nm_tool" --format=posix --defined-only "$storage" | awk '
-    $1 == "FIPS_mode" || $1 == "awslc_version_string" {
-        if ($2 == "t") {
-            local_symbols[$1] = 1
-        } else {
+"$nm_tool" --format=posix "$storage" | awk '
+    $1 ~ /^milvus_storage_fips_/ {
+        if ($2 !~ /^[bdrst]$/) {
             print "Expected private AWS-LC FIPS symbol: " $1
             bad = 1
         }
+        if ($2 == "t") {
+            local_symbols[$1] = 1
+        }
     }
-    $1 ~ /^(ring_core_|aws_lc_[0-9]+_)/ { print "Unexpected crypto symbol: " $1; bad = 1 }
+    $1 == "awslc_version_string" {
+        print "Found unprefixed AWS-LC version symbol: " $1
+        bad = 1
+    }
     END {
-        if (!local_symbols["FIPS_mode"] || !local_symbols["awslc_version_string"]) {
+        if (!local_symbols["milvus_storage_fips_FIPS_mode"] ||
+            !local_symbols["milvus_storage_fips_awslc_version_string"]) {
             print "Expected local AWS-LC FIPS symbols are missing"
             bad = 1
         }

@@ -10,16 +10,18 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(Corrosion)
 
-set(storage_cargo_manifest "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml")
 if (MILVUS_FIPS_ENABLED)
+    if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_CROSSCOMPILING OR
+        NOT _CORROSION_RUST_CARGO_TARGET MATCHES "^(x86_64|aarch64)-unknown-linux-gnu$")
+        message(FATAL_ERROR "The AWS-LC FIPS build requires native Linux GNU on x86-64 or arm64")
+    endif()
     include(fips/FipsRust.cmake)
-    prepare_storage_rust_fips(storage_cargo_manifest)
     list(APPEND CORROSION_FEATURES fips)
     set(storage_cargo_lock LOCKED)
 endif()
 
 corrosion_import_crate(
-    MANIFEST_PATH "${storage_cargo_manifest}"
+    MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
     FEATURES ${CORROSION_FEATURES}
     CRATES rust-bridge
     ${storage_cargo_lock}

@@ -1,26 +1,55 @@
-# Rust TLS in Milvus FIPS builds
+# Rustls in Milvus Storage FIPS builds
 
-Tracking issue [milvus-io/milvus#55083](https://github.com/milvus-io/milvus/issues/55083). The Rust Storage bridge uses the existing `MILVUS_FIPS_ENABLED=ON` build switch. Milvus passes the switch through the build environment. Standalone Storage builds can set the same environment variable for `make build` or configure CMake with `-DMILVUS_FIPS_ENABLED=ON`.
+`MILVUS_FIPS_ENABLED=ON` selects AWS-LC FIPS for clients using the bridge's
+default Rustls provider on native x86-64 or arm64 Linux GNU builds. Both build
+modes use the same Cargo manifest, lockfile and dependency sources, including
+the existing Lance and Vortex revisions. The flag preserves the existing
+format and Talon features.
 
-## TLS and signing
+For a standalone build, run `MILVUS_FIPS_ENABLED=ON make -C cpp build` in
+the Linux Storage build environment. In addition to the usual dependencies,
+the module build uses Go, libclang for bindgen, and GNU binutils.
 
-The FIPS build keeps Lance, Iceberg, Delta, Paimon, Vortex, and Talon available. Both versions of reqwest use a Rustls FIPS `CryptoProvider` and reject a client configuration that fails the Rustls FIPS check. Talon uses the same provider for its control-plane mutual TLS and the AWS SDK uses Smithy's `AwsLcFips` connector, including Lance's default credential chain. The bridge checks the actual module version and mode before starting its Rust runtime or opening a Talon client. [Rustls FIPS guide](https://docs.rs/rustls/0.23.46/rustls/manual/_06_fips/index.html)
+## Rustls initialization
 
-The FIPS-only lock and patches are applied in the build tree. The ordinary build uses the original dependency sources. The graph check rejects `ring`, ordinary `aws-lc-sys`, and the Rust native OpenSSL connectors. Cloud request signing in `object_store`, Reqsign, Talon, and the AWS SDK uses the same AWS-LC binding on the migrated paths. Approved use depends on the operation and key parameters. OSS HMAC-SHA1 request authentication requires a key that meets the module policy. Azure's SHA-1 `x5t` field identifies a certificate, and the JWT uses RS256.
+Before starting the shared Tokio runtime or constructing a Talon client, the
+bridge checks the linked AWS-LC module's version (4.0.0) and FIPS mode. It
+installs the upstream Rustls FIPS provider as the process default for that copy
+of Rustls. A previously installed default provider causes initialization to
+fail. The bridge also checks a default `ClientConfig` with `fips()`, which
+includes the TLS 1.2 Extended Master Secret requirement.
+[Rustls FIPS configuration](https://docs.rs/rustls/0.23.46/rustls/manual/_06_fips/index.html)
 
-## Module and link boundary
+## Which connections use this setting?
 
-The builder checks the checksum of the source committed under `1276fc7d9cd0f509000294e9657914c3a23e65d2` and builds the AWS-LC FIPS 4.0.0 static module with the options specified in section 11.1. The Rust `aws-lc-fips-sys` 0.14.2 binding uses that separately built archive and generates bindings from those headers. This build requires a native Linux GNU target, Python 3, Go, a C and C++ toolchain, GNU binutils, and libclang for bindgen. [CMVP certificate #5596 and security policy](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596)
+- A Rustls client that uses the installed default inherits the FIPS provider.
+  For example, the locked reqwest 0.13 Rustls client uses that default.
+- Lance dataset reads use the Storage filesystem supplied by the caller.
+  Native writes and deletes construct a Lance store. In this dependency graph,
+  Paimon enables reqwest 0.12's default TLS feature. On Linux, the default
+  object_store 0.13 HTTP client therefore uses native TLS/OpenSSL. Its effective
+  TLS policy depends on the host and client configuration. A successful Rustls
+  startup check cannot establish that policy.
+- An explicitly constructed connector selects its own provider. Cloud request
+  signing, credential services and separate Talon server processes need
+  verification on their respective paths. The lockfile can include Ring,
+  ordinary AWS-LC and native TLS. The TLS build flag does not establish which
+  backend a third-party client uses for a particular connection.
 
-AWS-LC and OpenSSL have overlapping C symbols. The build resolves the Rust archive's AWS-LC references and localizes its definitions before linking `libmilvus-storage.so`. C++ can then resolve its crypto calls against OpenSSL. The final link checks for private AWS-LC FIPS symbols and rejects ordinary AWS-LC and Ring symbols. The certified module's source build is separate from this consumer link step.
+## Native module and release verification
 
-## Release verification
+The builder verifies the source digest and builds the AWS-LC revision listed in
+section 11.1 of the security policy for CMVP certificate #5596. The upstream
+`aws-lc-fips-sys` binding uses its system-library interface. Storage retains
+the original module archive and gives the consumer archive private link names.
+This keeps Rust FIPS calls distinct from the OpenSSL calls in the same shared
+library. The post-link check verifies that symbol boundary.
+[AWS-LC security policy](https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp5596.pdf#page=85)
 
-1. Run the normal and FIPS builds for Linux arm64 and x86-64. Confirm the normal configuration keeps its existing provider and the FIPS artifact passes its symbol checks.
-2. Use the final Storage and Milvus binaries to exercise TLS 1.2, TLS 1.3, certificate rejection, Talon mTLS, and cloud requests with credential refresh. Verify both C++ OpenSSL and Rust AWS-LC within the same process.
-3. Review the final link procedure and the intended runtime OS and processor against the module security policy. The local Amazon Linux 2023 arm64 container verifies functionality. The policy lists the environments covered by the certificate.
-4. After the Storage change is available upstream, update Milvus's Storage revision and verify the FIPS image. Milvus's separately built Tantivy analyzer has its own remote TLS build setting and must be reviewed in that image.
-
-## Updating the lock
-
-Run `prepare.py --update-lock` with the Cargo toolchain used by the Storage build. Update each affected patch against its version in the ordinary lock, then run the locked graph check on both supported architectures. The program stops when a patch does not apply or when an unapproved TLS backend enters the resolved build graph.
+Section 11.1 illustrates the static linkage check with a global
+`T awslc_version_string` in the application. Storage instead verifies a local
+`t milvus_storage_fips_awslc_version_string` in its shared library. Confirm
+that this consumer link procedure and the deployment environment meet the
+module policy before making a validation claim. Exercise the deployed data
+and credential clients with both trusted and untrusted TLS peers and check
+native OpenSSL in the same process.

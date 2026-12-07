@@ -19,11 +19,11 @@ symbols="$workdir/awslc-symbols.txt"
 "$nm_tool" --just-symbols --extern-only --defined-only "$aws_archive" |
     awk 'NF == 1 && $1 !~ /:$/ { print $1 }' |
     LC_ALL=C sort -u > "$symbols"
-grep -qx FIPS_mode "$symbols"
-grep -qx awslc_version_string "$symbols"
+grep -qx milvus_storage_fips_FIPS_mode "$symbols"
+grep -qx milvus_storage_fips_awslc_version_string "$symbols"
 
-# The Rust staticlib already bundles libcrypto.a. Resolve its references before
-# localizing the definitions, so other Storage objects can resolve against OpenSSL.
+# The Rust staticlib bundles the namespaced AWS-LC archive. Resolve its
+# references before localizing them so the names stay private to the bridge.
 "$linker" -r -o "$workdir/rust-bridge.o" --whole-archive "$rust_archive" --no-whole-archive
 "$objcopy_tool" --localize-symbols="$symbols" \
     "$workdir/rust-bridge.o" "$workdir/rust-bridge-isolated.o"
