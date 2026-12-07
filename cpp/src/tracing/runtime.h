@@ -32,7 +32,7 @@ class ContextScope {
 
   private:
   std::optional<folly::ShallowCopyRequestContextScopeGuard> scope_;
-  bool failed_ = false;
+  std::shared_ptr<folly::RequestContext> previous_request_;
 };
 
 class OperationTrace {
@@ -150,6 +150,7 @@ auto RunAsync(const char* name, F&& fn, const char* operation = nullptr, const c
   OperationTrace trace(name, true, false, opentelemetry::trace::SpanContext::GetInvalid(), operation, format);
   ContextScope scope(trace.context());
   ExceptionObserver observer(trace);
+  // Folly captures the active RequestContext when a continuation is installed.
   auto future = fn();
   if (!trace.NeedsCompletion())
     return future;

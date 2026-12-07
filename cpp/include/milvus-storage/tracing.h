@@ -15,6 +15,10 @@
 #include <opentelemetry/trace/span_context.h>
 #include <opentelemetry/trace/span_startoptions.h>
 
+namespace folly {
+class RequestContext;
+}
+
 namespace milvus_storage::tracing {
 
 struct TraceParent {
@@ -103,7 +107,7 @@ class TraceScope {
   struct Impl;
   explicit TraceScope(const TraceParent& parent, std::shared_ptr<TraceCompletionQueue> completions) noexcept;
   std::unique_ptr<Impl> impl_;
-  bool failed_ = false;
+  std::shared_ptr<folly::RequestContext> previous_request_;
   friend TraceScope AttachParent(const TraceParent& parent, std::shared_ptr<TraceCompletionQueue> completions) noexcept;
 };
 
