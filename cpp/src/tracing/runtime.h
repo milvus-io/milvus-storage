@@ -4,6 +4,7 @@
 
 #include "milvus-storage/tracing.h"
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -24,6 +25,11 @@ ContextPtr Capture() noexcept;
 // Check the active flow without copying an owning context snapshot.
 bool HasContext() noexcept;
 void StartCurrent() noexcept;
+using TraceTime = std::chrono::steady_clock::time_point;
+struct MetadataTraceBatch;
+std::shared_ptr<MetadataTraceBatch> MakeMetadataTraceBatch() noexcept;
+void PublishMetadataTraces(const std::shared_ptr<MetadataTraceBatch>& batch,
+                           const class OperationTrace* load = nullptr) noexcept;
 
 class ContextScope {
   public:
@@ -31,7 +37,7 @@ class ContextScope {
   ~ContextScope();
 
   private:
-  std::optional<folly::ShallowCopyRequestContextScopeGuard> scope_;
+  bool installed_ = false;
   std::shared_ptr<folly::RequestContext> previous_request_;
 };
 
@@ -56,15 +62,20 @@ class OperationTrace {
   static OperationTrace WithAttributes(opentelemetry::nostd::string_view name,
                                        TraceScope::Attributes attributes,
                                        TraceScope::Links links = {},
-                                       opentelemetry::trace::SpanKind kind = opentelemetry::trace::SpanKind::kInternal,
-                                       bool lazy = false) noexcept;
+                                       opentelemetry::trace::SpanKind kind = opentelemetry::trace::SpanKind::kInternal) noexcept;
   ContextPtr context() const { return context_; }
   // A disabled snapshot still propagates, but needs no span completion or I/O accounting.
   bool IsEnabled() const;
   bool NeedsCompletion() const { return owns_state_; }
   void Start() const noexcept;
+  void StartAt(TraceTime time) const noexcept;
+  void DeferMetadata(const std::shared_ptr<MetadataTraceBatch>& batch) const noexcept;
+  void LinkTo(const OperationTrace& load) const noexcept;
   void AccountRead(int64_t requested, int64_t returned) const noexcept;
+  void BeginReadObservation() const noexcept;
+  void EndReadObservation(int64_t requested, int64_t returned, bool observed = true) const noexcept;
   void Finish(const arrow::Status& status) const noexcept;
+  void FinishAt(const arrow::Status& status, TraceTime time) const noexcept;
   void FinishCode(arrow::StatusCode code, std::shared_ptr<arrow::StatusDetail> detail = nullptr) const noexcept;
   void FinishScope() const noexcept;
   void FinishException() const noexcept;
@@ -75,11 +86,13 @@ class OperationTrace {
   opentelemetry::trace::SpanContext span_context() const noexcept;
 
   private:
+  friend void PublishMetadataTraces(const std::shared_ptr<MetadataTraceBatch>&, const OperationTrace*) noexcept;
   ContextPtr context_;
   bool owns_state_ = false;
   void FinishImpl(arrow::StatusCode code,
                   std::shared_ptr<arrow::StatusDetail> detail,
-                  bool exception = false) const noexcept;
+                  bool exception = false,
+                  TraceTime time = std::chrono::steady_clock::now()) const noexcept;
 };
 
 // Observe unwinding without intercepting or replacing the business exception.
@@ -154,12 +167,19 @@ auto RunAsync(const char* name, F&& fn, const char* operation = nullptr, const c
   auto future = fn();
   if (!trace.NeedsCompletion())
     return future;
-  return std::move(future).defer([trace](auto&& result) {
+  const auto complete = [trace](const auto& result) {
     if (result.hasException()) {
       trace.FinishException();
     } else {
       trace.Finish(StatusOf(result.value()));
     }
+  };
+  if (future.isReady()) {
+    complete(future.result());
+    return future;
+  }
+  return std::move(future).defer([complete](auto&& result) {
+    complete(result);
     return std::move(result);
   });
 }
@@ -189,11 +209,27 @@ auto RunNativeAsync(const char* name, F&& fn, const char* operation = nullptr, c
 // Observe the source Arrow future itself: completion does not depend on a
 // consumer running a continuation and remains observed after a future is dropped.
 // trace must be created with Native(); its host queue performs End/export.
+void CheckObservationSetup();
+
+template <typename T, typename F>
+bool TryObserve(arrow::Future<T>& future, F&& complete) noexcept {
+  try {
+    CheckObservationSetup();
+    future.AddCallback(std::forward<F>(complete));
+    return true;
+  } catch (const std::exception& error) {
+    RecordFailure(TraceFailure::Complete, &error);
+  } catch (...) {
+    RecordFailure(TraceFailure::Complete);
+  }
+  return false;
+}
+
 template <typename T>
 arrow::Future<T> Observe(arrow::Future<T> future, OperationTrace trace) {
   if (!trace.NeedsCompletion())
     return future;
-  future.AddCallback([trace](const arrow::Result<T>& result) { trace.Finish(result.status()); });
+  TryObserve(future, [trace](const arrow::Result<T>& result) { trace.Finish(result.status()); });
   return future;
 }
 }  // namespace milvus_storage::tracing

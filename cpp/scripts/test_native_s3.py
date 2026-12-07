@@ -310,10 +310,13 @@ def main():
     thread.start()
     env = dict(os.environ, NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost", AWS_EC2_METADATA_DISABLED="true", STORAGE_NATIVE_S3_ENDPOINT=f"127.0.0.1:{server.server_port}")
     try:
-        # The native shutdown suite finalizes AWS globally. Run parallel upload tests
-        # in their own process so upload tests cannot follow shutdown.
+        # The native shutdown suite finalizes AWS globally. Run the upload and
+        # tracing tests in separate processes, before the native suites.
         commands = [sys.argv[1:]] if sys.argv[1:] else [
             ["cpp/build/Release/test/milvus_test", "--gtest_filter=ParallelUploadS3Test.*"],
+            ["cpp/build/Release/test/milvus_test",
+             "--gtest_filter=StorageTracingTest.NativeS3HeadPreservesParentAndDefersExport:"
+             "StorageTracingTest.NativeS3ReadPublishesAccountingBeforeReady"],
             ["cpp/build/Release/test/milvus_test", "--gtest_filter=NativeS3*"],
         ]
         for command in commands:

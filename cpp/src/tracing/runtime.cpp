@@ -7,7 +7,7 @@
 #include <string_view>
 #include <algorithm>
 #include <vector>
-#include <opentelemetry/sdk/common/attribute_utils.h>
+#include <unordered_map>
 #include "milvus-storage/common/fiu_local.h"
 
 namespace milvus_storage::tracing {
@@ -56,114 +56,51 @@ std::atomic<bool> contexts_seen{false};
 struct Budget {
   std::atomic<uint64_t> used{0};
   std::atomic<int64_t> dropped{0};
-  std::atomic<int64_t> reads{0}, requested_bytes{0}, returned_bytes{0};
+  struct ReadCounts {
+    uint64_t reads = 0, requested = 0, returned = 0, pending = 0;
+    bool missed = false;
+
+    void Add(int64_t request, int64_t result) {
+      ++reads;
+      requested += std::max<int64_t>(0, request);
+      returned += std::max<int64_t>(0, result);
+    }
+  };
+  std::mutex reads_mutex;
+  ReadCounts reads;
 };
-class OwnedAttributes final : public opentelemetry::common::KeyValueIterable {
-  public:
-  explicit OwnedAttributes(TraceScope::Attributes attributes) {
-    // AttributeMap::SetAttribute is noexcept despite allocating. Use the SDK's
-    // owning conversion directly so our allocation failures reach the caller's
-    // tracing-only catch boundary instead of terminating inside that setter.
-    for (const auto& [key, value] : attributes) {
-      attributes_.insert_or_assign(
-          std::string(key), opentelemetry::nostd::visit(opentelemetry::sdk::common::AttributeConverter{}, value));
-    }
+using AttributeMap = std::unordered_map<std::string, opentelemetry::common::AttributeValue>;
+AttributeMap SamplerAttributes(TraceScope::Attributes attributes) {
+  AttributeMap values;
+  for (const auto& [key, attribute] : attributes) {
+    auto value = attribute;
+    if (const auto* text = opentelemetry::nostd::get_if<const char*>(&attribute))
+      value = opentelemetry::nostd::string_view(*text);
+    values.insert_or_assign(std::string(key), value);
   }
-
-  bool ForEachKeyValue(
-      opentelemetry::nostd::function_ref<bool(opentelemetry::nostd::string_view, opentelemetry::common::AttributeValue)>
-          callback) const noexcept override {
-    try {
-      // Clang 14 cannot capture structured bindings in the visitor below.
-      for (const auto& entry : attributes_) {
-        const auto& key = entry.first;
-        const auto& attribute = entry.second;
-        const bool keep_going = opentelemetry::nostd::visit(
-            [&](const auto& value) {
-              using Value = std::decay_t<decltype(value)>;
-              if constexpr (std::is_same_v<Value, std::vector<bool>>) {
-                // vector<bool> has no contiguous bool storage to expose as a span.
-                auto values = std::make_unique<bool[]>(value.size());
-                std::copy(value.begin(), value.end(), values.get());
-                return callback(key, opentelemetry::nostd::span<const bool>(values.get(), value.size()));
-              } else if constexpr (std::is_same_v<Value, std::vector<std::string>>) {
-                std::vector<opentelemetry::nostd::string_view> values(value.begin(), value.end());
-                return callback(key, opentelemetry::nostd::span<const opentelemetry::nostd::string_view>(values));
-              } else if constexpr (std::is_arithmetic_v<Value>) {
-                return callback(key, value);
-              } else if constexpr (std::is_same_v<Value, std::string>) {
-                return callback(key, opentelemetry::nostd::string_view(value));
-              } else {
-                return callback(key, opentelemetry::nostd::span<const typename Value::value_type>(value));
-              }
-            },
-            attribute);
-        if (!keep_going)
-          return false;
-      }
-      return true;
-    } catch (const std::exception& error) {
-      RecordFailure(TraceFailure::Attributes, &error);
-      // SDK iteration callbacks are noexcept; our temporary array views must
-      // not let allocation failures escape through that contract.
-      return false;
-    } catch (...) {
-      RecordFailure(TraceFailure::Attributes);
-      // SDK iteration callbacks are noexcept; our temporary array views must
-      // not let allocation failures escape through that contract.
-      return false;
-    }
-  }
-
-  size_t size() const noexcept override { return attributes_.size(); }
-
-  private:
-  opentelemetry::sdk::common::AttributeMap attributes_;
-};
-struct DeferredSpan final : ot::SpanContextKeyValueIterable {
-  DeferredSpan(opentelemetry::nostd::string_view span_name,
-               TraceScope::Attributes span_attributes,
-               TraceScope::Links span_links)
-      : name(span_name), attributes(span_attributes) {
-    links.reserve(span_links.size());
-    for (const auto& [context, values] : span_links) links.emplace_back(context, values);
-  }
-
-  bool ForEachKeyValue(
-      opentelemetry::nostd::function_ref<bool(ot::SpanContext, const opentelemetry::common::KeyValueIterable&)>
-          callback) const noexcept override {
-    try {
-      for (const auto& [context, values] : links) {
-        if (!callback(context, values))
-          return false;
-      }
-      return true;
-    } catch (const std::exception& error) {
-      RecordFailure(TraceFailure::Attributes, &error);
-      return false;
-    } catch (...) {
-      RecordFailure(TraceFailure::Attributes);
-      return false;
-    }
-  }
-
-  size_t size() const noexcept override { return links.size(); }
-
-  const std::string name;
-  const OwnedAttributes attributes;
-  std::vector<std::pair<ot::SpanContext, OwnedAttributes>> links;
+  return values;
+}
+struct MetadataAttribute {
+  std::string key;
+  std::variant<int64_t, std::string> value;
 };
 struct SpanState : TraceCompletionNode {
   std::shared_ptr<TraceCompletionQueue> completions;
   std::shared_ptr<SpanState> pending_owner;
+  std::shared_ptr<SpanState> finish_after_start;
   arrow::StatusCode pending_code = arrow::StatusCode::OK;
   std::shared_ptr<ExtendStatusDetail> pending_detail;
   bool pending_exception = false;
   ot::EndSpanOptions end_options;
-  void Complete() noexcept;
+  std::weak_ptr<MetadataTraceBatch> metadata_batch;
+  std::weak_ptr<SpanState> linked_load;
+  std::vector<MetadataAttribute> metadata_attributes;
+  TraceTime start_time;
+  void Deliver(std::shared_ptr<SpanState> owner) noexcept;
+  void Complete(const std::shared_ptr<SpanState>& owner) noexcept;
   void CompletePending() noexcept override {
     auto owner = std::move(pending_owner);
-    Complete();
+    Complete(owner);
     if (!owner)
       delete this;
   }
@@ -185,17 +122,19 @@ struct SpanState : TraceCompletionNode {
   std::shared_ptr<const Configuration> config;
   std::shared_ptr<Budget> budget;
   const char* name;
-  std::unique_ptr<DeferredSpan> attributes;
-  ot::SpanKind kind = ot::SpanKind::kInternal;
   const char* operation = nullptr;
   const char* format = nullptr;
   ot::SpanContext link = ot::SpanContext::GetInvalid();
   bool finished = false;
+  bool starting = false;
   bool root = false;
   // Publishes the immutable span pointer (or a disabled decision) once Start
   // completes. Keep this beside the other flags to reuse their padding.
   std::atomic<bool> started{false};
-  void Start() noexcept;
+  void Start(TraceTime time = std::chrono::steady_clock::now(),
+             bool wait = false,
+             bool publishing_load = false) noexcept;
+  ot::SpanContext Identity() const noexcept;
   ~SpanState() override {
     if (span && !finished) {
       span->SetAttribute("storage.completion.unobserved", true);
@@ -211,6 +150,61 @@ struct Context {
   bool disabled = false;
   std::shared_ptr<TraceCompletionQueue> completions;
 };
+// A metadata loader can execute arbitrary Storage I/O before its result is
+// published. Keep completed span states here until that publication, since
+// synchronous SDK processors can reenter the cache from Start or End.
+struct MetadataTraceBatch {
+  std::mutex mutex;
+  bool published = false;
+  std::vector<std::shared_ptr<SpanState>> finished;
+
+  bool Pending() {
+    std::lock_guard lock(mutex);
+    return !published;
+  }
+
+  bool Hold(const std::shared_ptr<SpanState>& span) noexcept {
+    try {
+      std::lock_guard lock(mutex);
+      if (published)
+        return false;
+      finished.push_back(span);
+    } catch (const std::exception& error) {
+      RecordFailure(TraceFailure::Metadata, &error);
+    } catch (...) {
+      RecordFailure(TraceFailure::Metadata);
+    }
+    return true;
+  }
+};
+
+std::shared_ptr<MetadataTraceBatch> MakeMetadataTraceBatch() noexcept {
+  try {
+    return std::make_shared<MetadataTraceBatch>();
+  } catch (const std::exception& error) {
+    RecordFailure(TraceFailure::Metadata, &error);
+  } catch (...) {
+    RecordFailure(TraceFailure::Metadata);
+  }
+  return nullptr;
+}
+
+void PublishMetadataTraces(const std::shared_ptr<MetadataTraceBatch>& batch, const OperationTrace* load) noexcept {
+  if (!batch)
+    return;
+  // Business results have already been published. Establish the load identity
+  // before releasing follower traces so none needs to start the load itself.
+  if (load && load->owns_state_)
+    load->context_->operation->Start(std::chrono::steady_clock::now(), false, true);
+  std::vector<std::shared_ptr<SpanState>> finished;
+  {
+    std::lock_guard lock(batch->mutex);
+    batch->published = true;
+    finished.swap(batch->finished);
+  }
+  for (const auto& span : finished)
+    span->Deliver(span);
+}
 namespace {
 ot::SpanContext Parent(const ContextPtr& context) noexcept {
   if (!context)
@@ -223,26 +217,37 @@ ot::SpanContext Parent(const ContextPtr& context) noexcept {
     return ot::SpanContext::GetInvalid();
   return op->span ? op->span->GetContext() : Parent(op->parent);
 }
-void SpanState::Start() noexcept {
+ot::SpanContext SpanState::Identity() const noexcept {
+  return started.load(std::memory_order_acquire) && span ? span->GetContext() : ot::SpanContext::GetInvalid();
+}
+
+void SpanState::Start(TraceTime time, bool wait, bool publishing_load) noexcept {
+  if (started.load(std::memory_order_acquire))
+    return;
+  {
+    std::unique_lock lock(mutex);
+    if (starting) {
+      lock.unlock();
+      if (wait)
+        started.wait(false, std::memory_order_acquire);
+      return;
+    }
+    if (start_time == TraceTime{})
+      start_time = time;
+    if (auto batch = metadata_batch.lock(); !publishing_load && batch && batch->Pending())
+      return;
+    // A host Start callback may synchronously start Storage work again.
+    // Publish the immutable span only after the hook returns; competing
+    // telemetry may be suppressed, and business work never waits on the hook.
+    starting = true;
+  }
   try {
-    if (started.load(std::memory_order_acquire))
-      return;
-    std::lock_guard<std::mutex> lock(mutex);
-    if (span || finished) {
-      started.store(true, std::memory_order_release);
-      return;
-    }
     auto parent_context = Parent(parent);
-    if (!parent_context.IsValid() || !config->tracer) {
-      started.store(true, std::memory_order_release);
-      return;
-    }
-    ot::StartSpanOptions options;
-    options.parent = parent_context;
-    options.kind = kind;
-    if (attributes) {
-      span = config->tracer->StartSpan(attributes->name, attributes->attributes, *attributes, options);
-    } else {
+    if (parent_context.IsValid() && config->tracer) {
+      ot::StartSpanOptions options;
+      options.parent = parent_context;
+      options.start_steady_time = start_time;
+      options.start_system_time = std::chrono::system_clock::now() + (start_time - std::chrono::steady_clock::now());
       std::array<std::pair<opentelemetry::nostd::string_view, opentelemetry::common::AttributeValue>, 2> values;
       size_t count = 0;
       if (operation)
@@ -250,20 +255,28 @@ void SpanState::Start() noexcept {
       if (format)
         values[count++] = {"storage.format", format};
       auto initial = opentelemetry::nostd::span<const decltype(values)::value_type>(values.data(), count);
+      if (auto load = linked_load.lock())
+        link = load->Identity();
       if (link.IsValid()) {
         span = config->tracer->StartSpan(name, initial, {{link, {}}}, options);
       } else {
         span = config->tracer->StartSpan(name, initial, options);
       }
     }
-    started.store(true, std::memory_order_release);
   } catch (const std::exception& error) {
     RecordFailure(TraceFailure::Create, &error);
-    // No partially initialized span is published by this path.
   } catch (...) {
     RecordFailure(TraceFailure::Create);
-    // No partially initialized span is published by this path.
   }
+  std::shared_ptr<SpanState> finished_span;
+  {
+    std::lock_guard lock(mutex);
+    finished_span = std::move(finish_after_start);
+    started.store(true, std::memory_order_release);
+  }
+  started.notify_all();
+  if (finished_span)
+    Deliver(std::move(finished_span));
 }
 
 struct Data final : folly::RequestData {
@@ -282,13 +295,27 @@ void SetRequestContext(std::shared_ptr<folly::RequestContext> request) noexcept 
   }
 }
 
-std::shared_ptr<folly::RequestContext> SuppressRequestContext() noexcept {
-  // Folly saves this request when a continuation is registered. Clear it even
-  // when a shallow copy cannot be allocated, and keep it for scope teardown.
+std::shared_ptr<folly::RequestContext> WithoutStorage(const folly::RequestContext& request) {
+  auto copy = folly::RequestContext::copyAsChild(request);
+  copy->clearContextData(storage_key);
+  return copy;
+}
+
+std::shared_ptr<folly::RequestContext> MaskStorage() noexcept {
   auto previous = folly::RequestContext::saveContext();
-  if (previous)
-    SetRequestContext(nullptr);
-  return previous;
+  if (!previous || !previous->getContextData(storage_key))
+    return nullptr;
+  try {
+    SetRequestContext(WithoutStorage(*previous));
+    if (folly::RequestContext::try_get() != previous.get())
+      return previous;
+  } catch (const std::exception& error) {
+    RecordFailure(TraceFailure::Attach, &error);
+  } catch (...) {
+    RecordFailure(TraceFailure::Attach);
+  }
+  // Folly cannot copy arbitrary host keys under sustained allocation failure.
+  return nullptr;
 }
 }  // namespace
 
@@ -333,26 +360,45 @@ void StartCurrent() noexcept {
 ContextScope::ContextScope(ContextPtr context) noexcept {
   if (!context && !contexts_seen.load(std::memory_order_relaxed))
     return;
+  auto previous = folly::RequestContext::saveContext();
+  const auto* data = previous ? static_cast<const Data*>(previous->getContextData(storage_key)) : nullptr;
+  if (!context && !data)
+    return;
+  std::shared_ptr<folly::RequestContext> request;
   try {
+    request = previous ? WithoutStorage(*previous) : std::make_shared<folly::RequestContext>();
     FIU_DO_ON(FIUKEY_TRACING_CONTEXT_ATTACH_FAIL, {
       RecordFailure(TraceFailure::Attach);
-      previous_request_ = SuppressRequestContext();
-      return;
+      context.reset();
     });
-    const auto* request = folly::RequestContext::try_get();
-    const auto* data = request ? static_cast<const Data*>(request->getContextData(storage_key)) : nullptr;
-    if (context || (data && data->context))
-      scope_.emplace(storage_key, std::make_unique<Data>(std::move(context)));
-    return;
+    if (context)
+      request->setContextData(storage_key, std::make_unique<Data>(std::move(context)));
+    SetRequestContext(request);
+    installed_ = folly::RequestContext::try_get() != previous.get();
+    if (installed_) {
+      previous_request_ = std::move(previous);
+      return;
+    }
   } catch (const std::exception& error) {
     RecordFailure(TraceFailure::Attach, &error);
   } catch (...) {
     RecordFailure(TraceFailure::Attach);
   }
-  previous_request_ = SuppressRequestContext();
+  // Reuse the private mask if creating the new Storage entry failed. The
+  // original RequestData remains shared with the host in either case.
+  if (request && !request->getContextData(storage_key)) {
+    SetRequestContext(std::move(request));
+    installed_ = folly::RequestContext::try_get() != previous.get();
+    if (installed_) {
+      previous_request_ = std::move(previous);
+      return;
+    }
+  }
+  previous_request_ = MaskStorage();
+  installed_ = static_cast<bool>(previous_request_);
 }
 ContextScope::~ContextScope() {
-  if (previous_request_)
+  if (installed_)
     SetRequestContext(std::move(previous_request_));
 }
 
@@ -386,7 +432,7 @@ TraceScope::TraceScope(const TraceParent& parent, std::shared_ptr<TraceCompletio
   } catch (...) {
     RecordFailure(TraceFailure::Attach);
   }
-  previous_request_ = SuppressRequestContext();
+  previous_request_ = MaskStorage();
 }
 TraceScope::TraceScope(opentelemetry::nostd::string_view name,
                        Attributes attributes,
@@ -402,7 +448,7 @@ TraceScope::TraceScope(opentelemetry::nostd::string_view name,
   } catch (...) {
     RecordFailure(TraceFailure::Attach);
   }
-  previous_request_ = SuppressRequestContext();
+  previous_request_ = MaskStorage();
 }
 TraceScope::~TraceScope() noexcept {
   if (impl_) {
@@ -429,30 +475,40 @@ void TraceScope::SetAttribute(opentelemetry::nostd::string_view key,
 TraceScope AttachParent(const TraceParent& parent, std::shared_ptr<TraceCompletionQueue> completions) noexcept {
   return TraceScope(parent, std::move(completions));
 }
-arrow::Status SetTracerProvider(ProviderPtr provider) noexcept {
+arrow::Status SetTracerProvider(ProviderPtr provider) {
   try {
     FIU_RETURN_ON(FIUKEY_TRACING_CONFIGURATION_FAIL, arrow::Status::UnknownError("tracing configuration failure"));
     auto tracer = provider ? provider->GetTracer("milvus-storage", MILVUS_STORAGE_VERSION) : nullptr;
-    std::lock_guard<std::mutex> lock(configuration_mutex);
-    auto next = std::make_shared<Configuration>(*configuration);
-    next->provider = std::move(provider);
-    next->tracer = std::move(tracer);
-    configuration = std::move(next);
+    std::shared_ptr<const Configuration> retired;
+    {
+      std::lock_guard<std::mutex> lock(configuration_mutex);
+      FIU_DO_ON(FIUKEY_TRACING_CONFIGURATION_OOM, { throw std::bad_alloc(); });
+      auto next = std::make_shared<Configuration>();
+      next->options = configuration->options;
+      next->provider = std::move(provider);
+      next->tracer = std::move(tracer);
+      retired = std::exchange(configuration, std::move(next));
+    }
     return arrow::Status::OK();
+  } catch (const std::bad_alloc&) {
+    throw;
   } catch (const std::exception& e) {
     return detail::ExceptionStatus("Failed to configure Storage tracer provider", &e);
   } catch (...) {
     return detail::ExceptionStatus("Failed to configure Storage tracer provider");
   }
 }
-arrow::Status SetTraceOptions(const TraceOptions& options) noexcept {
+arrow::Status SetTraceOptions(const TraceOptions& options) {
   try {
     FIU_RETURN_ON(FIUKEY_TRACING_CONFIGURATION_FAIL, arrow::Status::UnknownError("tracing configuration failure"));
     std::lock_guard<std::mutex> lock(configuration_mutex);
+    FIU_DO_ON(FIUKEY_TRACING_CONFIGURATION_OOM, { throw std::bad_alloc(); });
     auto next = std::make_shared<Configuration>(*configuration);
     next->options = options;
     configuration = std::move(next);
     return arrow::Status::OK();
+  } catch (const std::bad_alloc&) {
+    throw;
   } catch (const std::exception& e) {
     return detail::ExceptionStatus("Failed to configure Storage trace options", &e);
   } catch (...) {
@@ -519,6 +575,8 @@ OperationTrace::OperationTrace(const char* name,
     if (native_completion)
       state->completions = context_->completions;
     state->parent = context_;
+    if (!root)
+      state->metadata_batch = context_->operation->metadata_batch;
     state->name = name;
     state->operation = operation;
     state->format = format;
@@ -546,18 +604,33 @@ OperationTrace::OperationTrace(const char* name,
 OperationTrace OperationTrace::WithAttributes(opentelemetry::nostd::string_view name,
                                               TraceScope::Attributes attributes,
                                               TraceScope::Links links,
-                                              ot::SpanKind kind,
-                                              bool lazy) noexcept {
+                                              ot::SpanKind kind) noexcept {
   OperationTrace trace("storage.custom", true);
   if (!trace.owns_state_)
     return trace;
   try {
     auto& state = trace.context_->operation;
-    state->attributes = std::make_unique<DeferredSpan>(name, attributes, links);
-    state->name = state->attributes->name.c_str();
-    state->kind = kind;
-    if (!lazy)
-      trace.Start();
+    if (auto batch = state->metadata_batch.lock(); batch && batch->Pending()) {
+      // This public eager extension cannot borrow its attributes across
+      // publication. Propagate the loader context without this custom span.
+      auto propagation = state->parent;
+      trace.context_ = std::move(propagation);
+      trace.owns_state_ = false;
+      return trace;
+    }
+    auto parent = Parent(state->parent);
+    if (parent.IsValid()) {
+      auto values = SamplerAttributes(attributes);
+      std::vector<std::pair<ot::SpanContext, AttributeMap>> link_values;
+      link_values.reserve(links.size());
+      for (const auto& [context, attributes] : links)
+        link_values.emplace_back(context, SamplerAttributes(attributes));
+      ot::StartSpanOptions options;
+      options.parent = parent;
+      options.kind = kind;
+      state->span = state->config->tracer->StartSpan(name, values, link_values, options);
+    }
+    state->started.store(true, std::memory_order_release);
     return trace;
   } catch (const std::exception& error) {
     RecordFailure(TraceFailure::Attributes, &error);
@@ -571,16 +644,47 @@ bool OperationTrace::IsEnabled() const { return context_ && context_->operation;
 void OperationTrace::AccountRead(int64_t requested, int64_t returned) const noexcept {
   if (!context_ || !context_->operation)
     return;
-  auto budget = context_->operation->budget;
-  budget->reads.fetch_add(1, std::memory_order_relaxed);
-  budget->requested_bytes.fetch_add(std::max<int64_t>(0, requested), std::memory_order_relaxed);
-  budget->returned_bytes.fetch_add(std::max<int64_t>(0, returned), std::memory_order_relaxed);
+  auto& budget = *context_->operation->budget;
+  std::lock_guard lock(budget.reads_mutex);
+  budget.reads.Add(requested, returned);
 }
-void OperationTrace::Start() const noexcept {
+void OperationTrace::BeginReadObservation() const noexcept {
+  if (!IsEnabled())
+    return;
+  auto& budget = *context_->operation->budget;
+  std::lock_guard lock(budget.reads_mutex);
+  ++budget.reads.pending;
+}
+void OperationTrace::EndReadObservation(int64_t requested, int64_t returned, bool observed) const noexcept {
+  if (!IsEnabled())
+    return;
+  auto& budget = *context_->operation->budget;
+  std::lock_guard lock(budget.reads_mutex);
+  --budget.reads.pending;
+  if (observed)
+    budget.reads.Add(requested, returned);
+  else
+    budget.reads.missed = true;
+}
+
+void CheckObservationSetup() { FIU_DO_ON(FIUKEY_TRACING_OBSERVE_FAIL, { throw std::bad_alloc(); }); }
+void OperationTrace::Start() const noexcept { StartAt(std::chrono::steady_clock::now()); }
+void OperationTrace::StartAt(TraceTime time) const noexcept {
   if (owns_state_)
-    context_->operation->Start();
+    context_->operation->Start(time, context_->operation->metadata_batch.expired());
 }
-void OperationTrace::Finish(const arrow::Status& status) const noexcept { FinishCode(status.code(), status.detail()); }
+void OperationTrace::DeferMetadata(const std::shared_ptr<MetadataTraceBatch>& batch) const noexcept {
+  if (owns_state_)
+    context_->operation->metadata_batch = batch;
+}
+void OperationTrace::LinkTo(const OperationTrace& load) const noexcept {
+  if (owns_state_ && load.owns_state_)
+    context_->operation->linked_load = load.context_->operation;
+}
+void OperationTrace::Finish(const arrow::Status& status) const noexcept { FinishAt(status, std::chrono::steady_clock::now()); }
+void OperationTrace::FinishAt(const arrow::Status& status, TraceTime time) const noexcept {
+  FinishImpl(status.code(), status.detail(), false, time);
+}
 void OperationTrace::FinishCode(arrow::StatusCode code, std::shared_ptr<arrow::StatusDetail> detail) const noexcept {
   FinishImpl(code, std::move(detail));
 }
@@ -591,43 +695,64 @@ void OperationTrace::FinishScope() const noexcept {
 }
 void OperationTrace::FinishImpl(arrow::StatusCode code,
                                 std::shared_ptr<arrow::StatusDetail> detail,
-                                bool exception) const noexcept {
-  try {
-    if (!owns_state_)
+                                bool exception,
+                                TraceTime time) const noexcept {
+  if (!owns_state_)
+    return;
+  auto op = context_->operation;
+  {
+    std::lock_guard lock(op->mutex);
+    if (op->finished)
       return;
-    auto op = context_->operation;
-    op->Start();
-    if (!op->started.load(std::memory_order_acquire))
-      return;
-    {
-      std::lock_guard<std::mutex> lock(op->mutex);
-      if (op->finished)
-        return;
-      op->finished = true;
-    }
-    if (!op->span)
-      return;
-    op->end_options.end_steady_time = std::chrono::steady_clock::now();
-    // Arrow Status copies allocate. Snapshot only the code and shared detail;
-    // classification strings are built later on the host's drain thread.
+    op->finished = true;
+    if (op->start_time == TraceTime{})
+      op->start_time = time;
+    op->end_options.end_steady_time = time;
+    // Arrow Status copies allocate. Snapshot only its code and shared detail.
     op->pending_code = code;
     op->pending_detail = std::dynamic_pointer_cast<ExtendStatusDetail>(std::move(detail));
     op->pending_exception = exception;
-    if (op->completions) {
-      op->pending_owner = op;
-      op->completions->Enqueue(op.get());
-    } else {
-      op->Complete();
-    }
-  } catch (const std::exception& error) {
-    RecordFailure(TraceFailure::Complete, &error);
-  } catch (...) {
-    RecordFailure(TraceFailure::Complete);
+  }
+  if (auto batch = op->metadata_batch.lock(); batch && batch->Hold(op))
+    return;
+  op->Deliver(op);
+}
+
+void SpanState::Deliver(std::shared_ptr<SpanState> owner) noexcept {
+  if (completions) {
+    pending_owner = std::move(owner);
+    completions->Enqueue(this);
+  } else {
+    Complete(owner);
   }
 }
-void SpanState::Complete() noexcept {
+
+void SpanState::Complete(const std::shared_ptr<SpanState>& owner) noexcept {
+  Start();
+  if (!started.load(std::memory_order_acquire)) {
+    std::lock_guard lock(mutex);
+    if (!started.load(std::memory_order_acquire)) {
+      // An SDK Start hook can be in flight. Preserve the completion and, for
+      // native work, return it to the host's drain once Start publishes.
+      finish_after_start = owner;
+      return;
+    }
+  }
+  if (!span)
+    return;
   try {
     try {
+      std::vector<MetadataAttribute> attributes;
+      {
+        std::lock_guard lock(mutex);
+        attributes.swap(metadata_attributes);
+      }
+      for (const auto& [key, value] : attributes) {
+        if (const auto* text = std::get_if<std::string>(&value))
+          span->SetAttribute(key, opentelemetry::nostd::string_view(*text));
+        else
+          span->SetAttribute(key, std::get<int64_t>(value));
+      }
       if (unobserved)
         span->SetAttribute("storage.completion.unobserved", true);
       if (pending_exception || pending_code != arrow::StatusCode::OK) {
@@ -644,10 +769,17 @@ void SpanState::Complete() noexcept {
         }
       }
       if (root) {
+        Budget::ReadCounts counts;
+        {
+          std::lock_guard lock(budget->reads_mutex);
+          counts = budget->reads;
+        }
         span->SetAttribute("storage.spans.dropped", budget->dropped.load());
-        span->SetAttribute("storage.io.reads", budget->reads.load());
-        span->SetAttribute("storage.io.requested_bytes", budget->requested_bytes.load());
-        span->SetAttribute("storage.io.returned_bytes", budget->returned_bytes.load());
+        span->SetAttribute("storage.io.reads", static_cast<int64_t>(counts.reads));
+        span->SetAttribute("storage.io.requested_bytes", static_cast<int64_t>(counts.requested));
+        span->SetAttribute("storage.io.returned_bytes", static_cast<int64_t>(counts.returned));
+        if (counts.pending || counts.missed)
+          span->SetAttribute("storage.io.incomplete", true);
       }
     } catch (const std::exception& error) {
       RecordFailure(TraceFailure::Attributes, &error);
@@ -672,9 +804,31 @@ void OperationTrace::Attribute(const char* key, const char* value) const noexcep
 }
 void OperationTrace::Attribute(opentelemetry::nostd::string_view key,
                                const opentelemetry::common::AttributeValue& value) const noexcept {
-  Start();
-  if (owns_state_ && context_->operation->started.load(std::memory_order_acquire) && context_->operation->span)
-    context_->operation->span->SetAttribute(key, value);
+  if (!owns_state_)
+    return;
+  auto& op = *context_->operation;
+  op.Start();
+  if (op.started.load(std::memory_order_acquire)) {
+    if (op.span)
+      op.span->SetAttribute(key, value);
+    return;
+  }
+  // Storage's cache-loader annotations are integers and short labels.
+  if (!op.metadata_batch.expired()) {
+    try {
+      std::lock_guard lock(op.mutex);
+      if (const auto* count = opentelemetry::nostd::get_if<int64_t>(&value))
+        op.metadata_attributes.push_back({std::string(key), *count});
+      else if (const auto* text = opentelemetry::nostd::get_if<const char*>(&value))
+        op.metadata_attributes.push_back({std::string(key), std::string(*text)});
+    } catch (const std::exception& error) {
+      RecordFailure(TraceFailure::Attributes, &error);
+    } catch (...) {
+      RecordFailure(TraceFailure::Attributes);
+    }
+  }
 }
-ot::SpanContext OperationTrace::span_context() const noexcept { return Parent(context_); }
+ot::SpanContext OperationTrace::span_context() const noexcept {
+  return owns_state_ ? context_->operation->Identity() : ot::SpanContext::GetInvalid();
+}
 }  // namespace milvus_storage::tracing

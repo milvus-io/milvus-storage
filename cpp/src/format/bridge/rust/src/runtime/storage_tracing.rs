@@ -13,7 +13,7 @@ use vortex::io::runtime::{AbortHandleRef, BlockingRuntime, Executor, Handle};
 unsafe impl Send for TraceContext {}
 unsafe impl Sync for TraceContext {}
 
-fn capture() -> cxx::SharedPtr<TraceContext> {
+pub(crate) fn capture() -> cxx::SharedPtr<TraceContext> {
     ffi::capture_trace_context().unwrap_or_else(|_| {
         ffi::record_trace_bridge_failure(false);
         cxx::SharedPtr::null()
@@ -30,7 +30,17 @@ fn attach(context: &cxx::SharedPtr<TraceContext>) -> Option<cxx::UniquePtr<ffi::
 }
 
 pub(crate) fn instrument<F: Future>(future: F) -> impl Future<Output = F::Output> {
-    let context = capture();
+    instrument_with(capture(), future)
+}
+
+pub(crate) fn neutral<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    instrument_with(cxx::SharedPtr::null(), future)
+}
+
+pub(crate) fn instrument_with<F: Future>(
+    context: cxx::SharedPtr<TraceContext>,
+    future: F,
+) -> impl Future<Output = F::Output> {
     async move {
         // Pin inside the wrapper's state rather than adding a heap allocation
         // for every future, including futures with tracing disabled.

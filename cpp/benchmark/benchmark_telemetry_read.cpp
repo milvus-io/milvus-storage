@@ -228,15 +228,21 @@ void FileRead(benchmark::State& state, int bytes) {
     auto fs = Value(FilesystemCache::getInstance().get(std::make_shared<const Properties>(Props())));
     auto file = Value(fs->OpenInputFile(groups->at(0)->files.at(0).path));
     std::vector<uint8_t> buffer(bytes);
+    int64_t processed = 0;
     for (auto _ : state) {
       auto result = WithParent([&] { return file->ReadAt(0, bytes, buffer.data()); });
       if (!result.ok()) {
         state.SkipWithError(result.status().ToString().c_str());
         break;
       }
+      if (*result != bytes) {
+        state.SkipWithError("short benchmark file read");
+        break;
+      }
+      processed += *result;
       benchmark::DoNotOptimize(buffer.data());
     }
-    state.SetBytesProcessed(state.iterations() * bytes);
+    state.SetBytesProcessed(processed);
   } catch (const std::exception& e) {
     state.SkipWithError(e.what());
   }

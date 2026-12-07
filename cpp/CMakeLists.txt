@@ -36,6 +36,16 @@ find_package(Azure REQUIRED CONFIG)
 find_package(Protobuf REQUIRED CONFIG)
 find_package(nlohmann_json REQUIRED CONFIG)
 find_package(opentelemetry-cpp REQUIRED)
+# The Conan component omits the STL ABI definition used by its own SDK.
+if(NOT STORAGE_OTEL_STL_VERSION MATCHES "^20(14|17|20|23)$")
+  message(FATAL_ERROR "Set STORAGE_OTEL_STL_VERSION to the STL ABI of the selected OpenTelemetry SDK (normally set by Conan)")
+endif()
+if(STORAGE_OTEL_STL_VERSION GREATER_EQUAL 2023)
+  set(CMAKE_CXX_STANDARD 23)
+endif()
+target_compile_definitions(opentelemetry-cpp::opentelemetry_common INTERFACE
+    OPENTELEMETRY_STL_VERSION=${STORAGE_OTEL_STL_VERSION})
+target_compile_features(opentelemetry-cpp::opentelemetry_common INTERFACE cxx_std_${CMAKE_CXX_STANDARD})
 find_package(google-cloud-cpp REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(CURL REQUIRED)
@@ -157,9 +167,6 @@ endif()
 target_include_directories(milvus-storage PUBLIC ${INCLUDE_PATHS})
 target_compile_options(milvus-storage PRIVATE -fPIC)
 target_compile_definitions(milvus-storage PRIVATE MILVUS_STORAGE_VERSION="${PROJECT_VERSION}")
-# Conan pins opentelemetry-cpp:with_stl=True. Its common component omits
-# this API ABI definition; propagate it explicitly to Storage's C++ hosts.
-target_compile_definitions(milvus-storage PUBLIC OPENTELEMETRY_STL_VERSION=2017)
 
 # On macOS, folly's static archive dead-strips IOThreadPoolExecutor.cpp,
 # losing the FLAGS_folly_iothreadpoolexecutor_max_read_at_once definition.
@@ -306,12 +313,16 @@ endfunction()
 
 add_pkg_config(libstorage)
 
+configure_file(cmake/StorageTracingFeatures.cmake.in StorageTracingFeatures.cmake @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/StorageTracingFeatures.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/storage")
+
 install(TARGETS milvus-storage
-    DESTINATION ${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/milvus-storage"
-        DESTINATION "${CMAKE_INSTALL_PREFIX}/include")
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 

@@ -51,8 +51,12 @@
 #define FIUKEY_MEMORY_SIZE_ESTIMATION_FAIL "memory_size_estimation.fail"
 
 // Optional tracing must never replace the business operation's result.
+#define FIUKEY_FFI_ASYNC_READ_CALLBACK_FAIL "ffi.async_read.callback.fail"
 #define FIUKEY_TRACING_SCOPE_FAIL "tracing.scope.fail"
+#define FIUKEY_TRACING_OBSERVE_FAIL "tracing.observe.fail"
+#define FIUKEY_TRACING_WRAP_FILE_FAIL "tracing.wrap_file.fail"
 #define FIUKEY_TRACING_CONTEXT_ATTACH_FAIL "tracing.context.attach.fail"
+#define FIUKEY_TRACING_CONFIGURATION_OOM "tracing.configuration.oom"
 #define FIUKEY_TRACING_CONFIGURATION_FAIL "tracing.configuration.fail"
 
 // Transaction/Manifest fault points

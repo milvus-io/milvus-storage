@@ -13,7 +13,7 @@
 // limitations under the License.
 
 #include "common/exception.h"
-#include "tracing/runtime.h"
+#include "tracing/filesystem.h"
 
 #include "milvus-storage/filesystem/s3/s3_filesystem.h"
 #include "milvus-storage/filesystem/fs.h"
@@ -828,7 +828,9 @@ class ObjectInputFile final : public arrow::io::RandomAccessFile {
   std::shared_ptr<const arrow::KeyValueMetadata> metadata_;
 };
 
-class ObjectCrtInputFile final : public arrow::io::RandomAccessFile, public NonBlockingRandomAccessFile {
+class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
+                                 public NonBlockingRandomAccessFile,
+                                 public tracing::ObservedReadProducer {
   protected:
   struct ReadState {
     explicit ReadState(int64_t size) : content_length(size) {}
@@ -905,14 +907,21 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile, public NonB
       trace.Attribute("storage.backend", "s3-crt");
       trace.Attribute("storage.operation", "head");
       try {
-        return tracing::Observe(native_->ReadMetadataAsync(path_.full_path, io_context)
-                                    .Then(tracing::Bind([state = read_state_](const NativeS3ObjectMetadata& result) {
-                                      std::lock_guard lock(state->metadata_mutex);
-                                      state->content_length.store(result.content_length, std::memory_order_release);
-                                      state->metadata = result.metadata;
-                                      return result.metadata;
-                                    })),
-                                trace);
+        return native_->ReadMetadataAsync(path_.full_path, io_context)
+            .Then([state = read_state_, trace](const NativeS3ObjectMetadata& result) {
+                    {
+                      std::lock_guard lock(state->metadata_mutex);
+                      state->content_length.store(result.content_length, std::memory_order_release);
+                      state->metadata = result.metadata;
+                    }
+                    trace.Finish(arrow::Status::OK());
+                    return result.metadata;
+                  },
+                  [trace](const arrow::Status& status)
+                      -> arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>> {
+                    trace.Finish(status);
+                    return status;
+                  });
       } catch (const std::exception& e) {
         auto error = detail::ExceptionStatus("HeadObject submission exception", &e);
         trace.Finish(error);
@@ -940,7 +949,6 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile, public NonB
 
     ctx->trace.Attribute("storage.backend", "s3-crt");
     ctx->trace.Attribute("storage.operation", "head");
-    (void)tracing::Observe(ctx->future, ctx->trace);
     try {
       ctx->client_lease->HeadObjectAsync(
           ctx->request, [ctx](const Aws::S3Crt::S3CrtClient*, const S3CrtModel::HeadObjectRequest&,
@@ -949,10 +957,10 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile, public NonB
             tracing::ContextScope trace_scope(ctx->trace.context());
             if (!outcome.IsSuccess()) {
               if (outcome.GetError().GetResponseCode() == Aws::Http::HttpResponseCode::NOT_FOUND) {
-                ctx->future.MarkFinished(WithS3RequestId(PathNotFound(ctx->path), outcome.GetError()));
+                ctx->Complete(WithS3RequestId(PathNotFound(ctx->path), outcome.GetError()));
                 return;
               }
-              ctx->future.MarkFinished(
+              ctx->Complete(
                   ErrorToStatus(std::forward_as_tuple("When reading information for key '", ctx->path.key,
                                                       "' in bucket '", ctx->path.bucket, "': "),
                                 "HeadObject", outcome.GetError()));
@@ -961,7 +969,7 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile, public NonB
 
             const auto content_length = outcome.GetResult().GetContentLength();
             if (content_length < 0) {
-              ctx->future.MarkFinished(arrow::Status::IOError("HeadObject returned a negative Content-Length"));
+              ctx->Complete(arrow::Status::IOError("HeadObject returned a negative Content-Length"));
               return;
             }
 
@@ -974,12 +982,12 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile, public NonB
             }
             // Complete outside the metadata lock: a caller continuation can read
             // the cache immediately. Executor selection remains with the caller.
-            ctx->future.MarkFinished(std::move(metadata));
+            ctx->Complete(std::move(metadata));
           });
     } catch (const std::exception& e) {
-      ctx->future.MarkFinished(detail::ExceptionStatus("HeadObject submission exception", &e));
+      ctx->Complete(detail::ExceptionStatus("HeadObject submission exception", &e));
     } catch (...) {
-      ctx->future.MarkFinished(detail::ExceptionStatus("HeadObject submission exception"));
+      ctx->Complete(detail::ExceptionStatus("HeadObject submission exception"));
     }
     return ctx->future;
   }
@@ -1027,31 +1035,49 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile, public NonB
   }
 
   Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
-    FIU_RETURN_ON(FIUKEY_S3FS_READER_READAT_FAIL,
-                  FailedReadFuture(MakeExtendError(ExtendStatusCode::StorageTransientNetwork,
-                                                   fmt::format("Injected fault: {}", FIUKEY_S3FS_READER_READAT_FAIL),
-                                                   fmt::format("Injected fault: {}", FIUKEY_S3FS_READER_READAT_FAIL))));
-    auto status = CheckClosed();
-    if (!status.ok()) {
-      return FailedReadFuture(status);
-    }
+    return ReadAtAsyncObserved(position, nbytes, out, false, {});
+  }
 
+  Future<int64_t> ReadAtAsyncObserved(int64_t position, int64_t nbytes, uint8_t* out,
+                                       bool, tracing::ReadTrace trace) override {
+    return SubmitRead<int64_t>(position, nbytes, out, {}, std::move(trace));
+  }
+
+  template <typename Value>
+  Future<Value> SubmitRead(int64_t position, int64_t nbytes, uint8_t* out, std::shared_ptr<arrow::ResizableBuffer> buffer,
+                           tracing::ReadTrace trace) {
+    auto fail = [&](arrow::Status status) {
+      trace.Finish(status, 0);
+      return Future<Value>::MakeFinished(std::move(status));
+    };
+    FIU_RETURN_ON(FIUKEY_S3FS_READER_READAT_FAIL,
+                  fail(MakeExtendError(ExtendStatusCode::StorageTransientNetwork,
+                                       fmt::format("Injected fault: {}", FIUKEY_S3FS_READER_READAT_FAIL),
+                                       fmt::format("Injected fault: {}", FIUKEY_S3FS_READER_READAT_FAIL))));
+    auto status = CheckClosed();
+    if (!status.ok())
+      return fail(std::move(status));
     auto maybe_read_size = GetReadSize(position, nbytes);
-    if (!maybe_read_size.ok()) {
-      return FailedReadFuture(maybe_read_size.status());
-    }
+    if (!maybe_read_size.ok())
+      return fail(maybe_read_size.status());
     nbytes = maybe_read_size.ValueOrDie();
     if (nbytes == 0) {
-      return Future<int64_t>::MakeFinished(0);
+      trace.Finish(arrow::Status::OK(), 0);
+      if constexpr (std::is_same_v<Value, int64_t>)
+        return Future<Value>::MakeFinished(0);
+      else
+        return Future<Value>::MakeFinished(std::move(buffer));
     }
 
     auto maybe_client_lease = holder_->Acquire();
     if (!maybe_client_lease.ok()) {
-      return FailedReadFuture(maybe_client_lease.status());
+      return fail(maybe_client_lease.status());
     }
 
-    auto ctx = std::make_shared<AsyncReadContext>();
-    ctx->future = Future<int64_t>::Make();
+    auto ctx = std::make_shared<AsyncReadContext<Value>>();
+    ctx->future = Future<Value>::Make();
+    ctx->read_trace = std::move(trace);
+    ctx->buffer = std::move(buffer);
     ctx->client_lease = std::move(maybe_client_lease).ValueOrDie();
     ctx->read_state = read_state_;
     ctx->metrics = holder_->GetMetrics();
@@ -1065,24 +1091,25 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile, public NonB
     if (gcp_bearer_) {
       auto endpoint =
           ctx->client_lease->accessEndpointProvider()->ResolveEndpoint(ctx->request.GetEndpointContextParams());
-      ARROW_RETURN_NOT_OK(GcpCredentialProvider::AuthorizeRead(ctx->client_lease->GetCredentialsProvider(),
-                                                               ctx->request, std::move(endpoint), path_.key,
-                                                               Aws::Http::HttpMethod::HTTP_GET)
-                              .status());
+      auto authorization = GcpCredentialProvider::AuthorizeRead(ctx->client_lease->GetCredentialsProvider(),
+                                                                ctx->request, std::move(endpoint), path_.key,
+                                                                Aws::Http::HttpMethod::HTTP_GET);
+      if (!authorization.ok()) {
+        ctx->Complete(authorization.status());
+        return ctx->future;
+      }
     }
     ctx->metrics->IncrementReadCount();
     ctx->trace.Attribute("storage.backend", "s3-crt");
     ctx->trace.Attribute("storage.operation", "get");
-    (void)tracing::Observe(ctx->future, ctx->trace);
     try {
       ctx->client_lease->GetObjectAsync(
           ctx->request, [ctx](const Aws::S3Crt::S3CrtClient*, const S3CrtModel::GetObjectRequest&,
                               S3CrtModel::GetObjectOutcome outcome,
                               const std::shared_ptr<const Aws::Client::AsyncCallerContext>&) mutable {
-            tracing::ContextScope trace_scope(ctx->trace.context());
             if (!outcome.IsSuccess()) {
               ctx->metrics->IncrementFailedCount();
-              ctx->future.MarkFinished(arrow::Result<int64_t>(ErrorToStatus("GetObject", outcome.GetError())));
+              ctx->Complete(arrow::Result<int64_t>(ErrorToStatus("GetObject", outcome.GetError())));
               return;
             }
 
@@ -1092,7 +1119,7 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile, public NonB
             if (response_content_length < 0 || response_content_length > ctx->nbytes ||
                 response_content_length != bytes_received) {
               ctx->metrics->IncrementFailedCount();
-              ctx->future.MarkFinished(arrow::Result<int64_t>(
+              ctx->Complete(arrow::Result<int64_t>(
                   arrow::Status::IOError("Unexpected GetObject Content-Length ", response_content_length,
                                          " for range read of ", ctx->nbytes, " bytes")));
               return;
@@ -1109,14 +1136,14 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile, public NonB
             if (bytes_read > 0) {
               ctx->metrics->IncrementReadBytes(bytes_read);
             }
-            ctx->future.MarkFinished(bytes_read);
+            ctx->Complete(bytes_read);
           });
     } catch (const std::exception& e) {
       ctx->metrics->IncrementFailedCount();
-      ctx->future.MarkFinished(detail::ExceptionStatus("GetObject submission exception", &e));
+      ctx->Complete(detail::ExceptionStatus("GetObject submission exception", &e));
     } catch (...) {
       ctx->metrics->IncrementFailedCount();
-      ctx->future.MarkFinished(detail::ExceptionStatus("GetObject submission exception"));
+      ctx->Complete(detail::ExceptionStatus("GetObject submission exception"));
     }
     // Keep executor selection at the caller-owned continuation boundary.
     return ctx->future;
@@ -1170,35 +1197,32 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile, public NonB
   Future<std::shared_ptr<Buffer>> ReadAsync(const arrow::io::IOContext& io_context,
                                             int64_t position,
                                             int64_t nbytes) override {
-    FIU_RETURN_ON(
-        FIUKEY_S3FS_READER_READAT_FAIL,
-        FailedBufferFuture(MakeExtendError(ExtendStatusCode::StorageTransientNetwork,
-                                           fmt::format("Injected fault: {}", FIUKEY_S3FS_READER_READAT_FAIL),
-                                           fmt::format("Injected fault: {}", FIUKEY_S3FS_READER_READAT_FAIL))));
-    auto status = CheckClosed();
-    if (!status.ok()) {
+    return ReadAsyncObserved(io_context, position, nbytes, {});
+  }
+
+  Future<std::shared_ptr<Buffer>> ReadAsyncObserved(const arrow::io::IOContext& io_context,
+                                                     int64_t position,
+                                                     int64_t nbytes,
+                                                     tracing::ReadTrace trace) override {
+    auto fail = [&](const arrow::Status& status) {
+      trace.Finish(status, 0);
       return FailedBufferFuture(status);
-    }
+    };
+    auto status = CheckClosed();
+    if (!status.ok())
+      return fail(status);
 
     auto maybe_read_size = GetReadSize(position, nbytes);
-    if (!maybe_read_size.ok()) {
-      return FailedBufferFuture(maybe_read_size.status());
-    }
+    if (!maybe_read_size.ok())
+      return fail(maybe_read_size.status());
     nbytes = maybe_read_size.ValueOrDie();
 
     auto maybe_buf = AllocateResizableBuffer(nbytes, io_context.pool());
-    if (!maybe_buf.ok()) {
-      return FailedBufferFuture(maybe_buf.status());
-    }
-    auto buf = std::move(maybe_buf).ValueOrDie();
-    auto* out = buf->mutable_data();
-
-    return ReadAtAsyncInto(position, nbytes, out)
-        .Then([buf = std::move(buf), nbytes](int64_t bytes_read) mutable -> arrow::Result<std::shared_ptr<Buffer>> {
-          DCHECK_LE(bytes_read, nbytes);
-          ARROW_RETURN_NOT_OK(buf->Resize(bytes_read));
-          return std::shared_ptr<Buffer>(std::move(buf));
-        });
+    if (!maybe_buf.ok())
+      return fail(maybe_buf.status());
+    std::shared_ptr<arrow::ResizableBuffer> buffer = std::move(maybe_buf).ValueOrDie();
+    auto* const out = buffer->mutable_data();
+    return SubmitRead<std::shared_ptr<Buffer>>(position, nbytes, out, std::move(buffer), std::move(trace));
   }
 
   std::vector<Future<std::shared_ptr<Buffer>>> ReadManyAsync(const arrow::io::IOContext& io_context,
@@ -1282,12 +1306,32 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile, public NonB
   std::shared_ptr<NativeS3Operations> native_;
   const bool gcp_bearer_;
 
+  template <typename Value>
   struct AsyncReadContext {
     tracing::OperationTrace trace = tracing::OperationTrace::Native("storage.backend.request", true);
+    tracing::ReadTrace read_trace;
+
+    void Complete(arrow::Result<int64_t> read_result) {
+      auto result = [&]() -> arrow::Result<Value> {
+        if (!read_result.ok())
+          return std::move(read_result).status();
+        if constexpr (std::is_same_v<Value, int64_t>) {
+          return *read_result;
+        } else {
+          ARROW_RETURN_NOT_OK(buffer->Resize(*read_result));
+          return std::move(buffer);
+        }
+      }();
+      read_trace.Finish(result);
+      trace.Finish(result.status());
+      future.MarkFinished(std::move(result));
+    }
+
     // AWS CRT retains this context through the callback. Never add owning
     // references to S3CrtClient, S3CrtClientHolder, or ObjectCrtInputFile here.
     // The lease owns only operation state and a non-owning client pointer.
-    Future<int64_t> future;
+    Future<Value> future;
+    std::shared_ptr<arrow::ResizableBuffer> buffer;
     S3CrtClientLease client_lease;
     S3CrtModel::GetObjectRequest request;
     std::shared_ptr<ReadState> read_state;
@@ -1298,6 +1342,10 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile, public NonB
 
   struct AsyncHeadContext {
     tracing::OperationTrace trace = tracing::OperationTrace::Native("storage.backend.request", true);
+    void Complete(arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>> result) {
+      trace.Finish(result.status());
+      future.MarkFinished(std::move(result));
+    }
     // Keep the same non-owning CRT client lifetime model as AsyncReadContext.
     // The path and read state remain valid without owning the file or holder.
     Future<std::shared_ptr<const arrow::KeyValueMetadata>> future;
