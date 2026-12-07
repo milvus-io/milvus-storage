@@ -317,6 +317,11 @@ struct ArrowFileSystemConfig {
   // Ignored by non-S3 filesystems. GCP uploads always use the SDK path.
   bool s3_use_crt = true;
 
+  // Azure only. Treat the storage account as a flat namespace account (Hierarchical
+  // Namespace disabled) without checking. The DFS endpoint is never called and only the
+  // Blob API is used. Set it only for storage accounts without Hierarchical Namespace.
+  bool azure_force_flat_namespace = false;
+
   // Shared Lance scheduler capacity for local and remote reader fragment I/O.
   // Zero selects Lance's default of 64; it does not disable scheduler sharing.
   uint32_t lance_io_parallelism = 64;
