@@ -178,8 +178,8 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
   // not start until the returned SemiFuture is consumed.
   auto self = this->shared_from_this();
 
-  return folly::makeSemiFuture().deferValue(tracing::Bind([self = std::move(self), key,
-                                                           load_fn](folly::Unit) -> folly::SemiFuture<MetadataResult> {
+  return folly::makeSemiFuture().deferValue([self = std::move(self), key, load_fn](folly::Unit)
+                                               -> folly::SemiFuture<MetadataResult> {
     tracing::OperationTrace lookup("storage.metadata.lookup");
     std::shared_ptr<InFlightLoad> in_flight_load;
     {
@@ -239,8 +239,8 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
         }
       });
       auto pending = std::move(load_future)
-                         .defer(tracing::Bind([self, key, in_flight_load, cleanup = std::move(cleanup)](
-                                                  folly::Try<MetadataResult>&& load_try) mutable -> MetadataResult {
+                         .defer([self, key, in_flight_load, cleanup = std::move(cleanup)](
+                                    folly::Try<MetadataResult>&& load_try) mutable -> MetadataResult {
                            MetadataResult result = [&]() -> MetadataResult {
                              if (load_try.hasException()) {
                                auto message = load_try.exception().what();
@@ -253,7 +253,7 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
                            auto completed = self->complete_load(key, in_flight_load, std::move(result));
                            cleanup.dismiss();
                            return completed;
-                         }));
+                         });
       // Attachment failures belong to the catch below, not to cancellation.
       in_flight_load->continuation_attached.store(true, std::memory_order_release);
       return pending;
@@ -266,7 +266,7 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
           key, in_flight_load,
           arrow::Status::UnknownError("Unknown exception while asynchronously loading format reader metadata")));
     }
-  }));
+  });
 }
 
 template <typename ReaderT>

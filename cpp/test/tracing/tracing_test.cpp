@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <future>
 #include <stdexcept>
+#include <folly/executors/InlineExecutor.h>
 #include <folly/executors/ManualExecutor.h>
 #include <arrow/io/memory.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
@@ -293,6 +294,42 @@ TEST_F(StorageTracingTest, TracingFailuresPreserveResultsAndMetadataFlightProgre
   EXPECT_TRUE(Work("restored").ok());
   EXPECT_EQ(CollectedSpans(data).size(), 1);
 }
+TEST_F(StorageTracingTest, FailedParentAttachmentMasksDeferredWorkAfterScopeExits) {
+  using Cache = FormatReaderMetadataCache<parquet::ParquetFormatReader>;
+  auto parent = AttachTestParent(Parent(1));
+  auto request = folly::RequestContext::saveContext();
+  auto cache = Cache::Make();
+  auto cache_future = folly::SemiFuture<Cache::MetadataResult>::makeEmpty();
+  auto work_future = folly::SemiFuture<arrow::Status>::makeEmpty();
+  {
+    ScopedFiuFault fault(FIUKEY_TRACING_CONTEXT_ATTACH_FAIL, false);
+    ASSERT_EQ(fault.enable_result(), 0);
+    auto failed_parent = AttachTestParent(Parent(2));
+    EXPECT_EQ(folly::RequestContext::try_get(), nullptr);
+    cache_future = cache->get_or_open_async("key", [] {
+      EXPECT_FALSE(HasContext());
+      return folly::makeSemiFuture(Cache::MetadataResult(std::make_shared<Cache::Trait::Metadata>()));
+    });
+    work_future = RunAsync("failed.async", [] {
+      return folly::makeSemiFuture().deferValue([](folly::Unit) {
+        EXPECT_FALSE(HasContext());
+        return Work("failed.work");
+      });
+    });
+  }
+  EXPECT_EQ(folly::RequestContext::saveContext(), request);
+  EXPECT_TRUE(std::move(cache_future).get().ok());
+  EXPECT_TRUE(std::move(work_future).get().ok());
+  EXPECT_EQ(folly::RequestContext::saveContext(), request);
+  EXPECT_TRUE(CollectedSpans(data).empty());
+
+  ASSERT_STATUS_OK(Work("restored"));
+  auto spans = CollectedSpans(data);
+  ASSERT_EQ(spans.size(), 1);
+  EXPECT_EQ(spans[0]->GetName(), "restored");
+  EXPECT_EQ(spans[0]->GetTraceId(), ExpectedTrace(1));
+  EXPECT_EQ(spans[0]->GetParentSpanId(), ExpectedSpan(1));
+}
 TEST_F(StorageTracingTest, FailedConfigurationPreservesProviderAndBudget) {
   ASSERT_STATUS_OK(SetTraceOptions({true, 1}));
   {
@@ -459,8 +496,20 @@ TEST_F(StorageTracingTest, OpaqueRustAttachmentOwnsSnapshotAndRestoresForeignPar
 TEST_F(StorageTracingTest, LazyFutureCapturesParentAndProviderBeforeConsumption) {
   auto future = [&] {
     auto scope = AttachTestParent(Parent(1));
-    return RunAsync("storage.read",
-                    [] { return folly::makeSemiFuture().deferValue(Bind([](folly::Unit) { return Work("child"); })); });
+    return RunAsync("storage.read", [] {
+      std::vector<folly::SemiFuture<arrow::Status>> children;
+      children.push_back(folly::makeSemiFuture()
+                             .deferValue([](folly::Unit) { return Work("first"); })
+                             .deferValue([](arrow::Status status) {
+                               EXPECT_TRUE(status.ok());
+                               return Work("second");
+                             }));
+      children.push_back(folly::makeSemiFuture().deferValue([](folly::Unit) { return Work("parallel"); }));
+      return folly::collectAll(std::move(children)).deferValue([](auto results) {
+        for (auto& result : results) EXPECT_TRUE(result.value().ok());
+        return Work("fan_in");
+      });
+    });
   }();
   EXPECT_TRUE(CollectedSpans(data).empty());
   std::shared_ptr<Memory> replacement;
@@ -471,16 +520,107 @@ TEST_F(StorageTracingTest, LazyFutureCapturesParentAndProviderBeforeConsumption)
     EXPECT_TRUE(std::move(future).via(&executor).get().ok());
   }
   auto spans = CollectedSpans(data);
-  ASSERT_EQ(spans.size(), 2);
-  for (auto& span : spans) EXPECT_EQ(span->GetTraceId(), ExpectedTrace(1));
-  EXPECT_EQ(spans[0]->GetParentSpanId(), spans[1]->GetSpanId());
+  ASSERT_EQ(spans.size(), 5);
+  EXPECT_EQ(spans.back()->GetName(), "storage.read");
+  EXPECT_EQ(spans.back()->GetParentSpanId(), ExpectedSpan(1));
+  for (const auto& span : spans) {
+    EXPECT_EQ(span->GetTraceId(), ExpectedTrace(1));
+    if (span != spans.back())
+      EXPECT_EQ(span->GetParentSpanId(), spans.back()->GetSpanId());
+  }
   EXPECT_TRUE(replacement->GetSpans().empty());
+}
+TEST_F(StorageTracingTest, NestedFuturesKeepExecutorAndRestoreOuterContext) {
+  folly::ManualExecutor executor;
+  ContextPtr outer_context;
+  auto future = [&] {
+    auto scope = AttachTestParent(Parent(1));
+    return RunAsync("outer", [&] {
+      outer_context = Capture();
+      return folly::makeSemiFuture()
+          .deferExValue([&](folly::Executor::KeepAlive<> outer, folly::Unit) {
+            EXPECT_EQ(outer.get(), &executor);
+            EXPECT_EQ(Capture(), outer_context);
+            return RunAsync("inner", [&] {
+              return folly::makeSemiFuture().deferExValue([&, outer = std::move(outer), inner_context = Capture()](
+                                                              folly::Executor::KeepAlive<> inner, folly::Unit) {
+                EXPECT_EQ(inner.get(), outer.get());
+                EXPECT_EQ(Capture(), inner_context);
+                EXPECT_NE(inner_context, outer_context);
+                return Work("inner_work");
+              });
+            });
+          })
+          .deferValue([&](arrow::Status status) {
+            EXPECT_TRUE(status.ok());
+            EXPECT_EQ(Capture(), outer_context);
+            return Work("outer_work");
+          });
+    });
+  }();
+
+  auto consumer = AttachTestParent(Parent(2));
+  auto consumer_context = Capture();
+  auto result = std::move(future).via(&executor);
+  executor.drain();
+  ASSERT_TRUE(result.isReady());
+  EXPECT_TRUE(std::move(result).get().ok());
+  EXPECT_EQ(Capture(), consumer_context);
+
+  auto spans = CollectedSpans(data);
+  ASSERT_EQ(spans.size(), 4);
+  EXPECT_EQ(spans[0]->GetName(), "inner_work");
+  EXPECT_EQ(spans[1]->GetName(), "inner");
+  EXPECT_EQ(spans[2]->GetName(), "outer_work");
+  EXPECT_EQ(spans[3]->GetName(), "outer");
+  EXPECT_EQ(spans[0]->GetParentSpanId(), spans[1]->GetSpanId());
+  EXPECT_EQ(spans[1]->GetParentSpanId(), spans[3]->GetSpanId());
+  EXPECT_EQ(spans[2]->GetParentSpanId(), spans[3]->GetSpanId());
+}
+TEST_F(StorageTracingTest, DeferredChainPropagatesSecondExecutorSubmissionFailure) {
+  class SubmissionRejected : public std::runtime_error {
+    public:
+    using std::runtime_error::runtime_error;
+  };
+  class BoundedExecutor : public folly::ManualExecutor {
+    public:
+    void add(folly::Func task) override {
+      if (++submissions == 2)
+        throw SubmissionRejected("second submission rejected");
+      folly::ManualExecutor::add(std::move(task));
+    }
+    int submissions = 0;
+  } executor;
+  folly::Promise<arrow::Status> pending;
+  auto parent = AttachTestParent(Parent(1));
+  auto future = RunAsync("bounded", [&] {
+    return folly::makeSemiFuture()
+        .deferValue([&](folly::Unit) { return pending.getSemiFuture(); })
+        .deferValue([](arrow::Status status) {
+          ADD_FAILURE() << "Rejected continuation ran";
+          return status;
+        });
+  });
+
+  auto result = std::move(future).via(&executor);
+  executor.drain();
+  EXPECT_EQ(executor.submissions, 1);
+  EXPECT_FALSE(result.isReady());
+  pending.setValue(arrow::Status::OK());
+  executor.drain();
+  ASSERT_TRUE(result.isReady());
+  try {
+    const auto status = std::move(result).get();
+    ADD_FAILURE() << "Expected the executor's submission exception, got " << status;
+  } catch (const SubmissionRejected& error) {
+    EXPECT_STREQ(error.what(), "second submission rejected");
+  }
 }
 TEST_F(StorageTracingTest, UnconsumedFutureDoesNotCreateWorkSpans) {
   auto scope = AttachTestParent(Parent(1));
   {
     auto future = RunAsync("storage.read", [] {
-      return folly::makeSemiFuture().deferValue(Bind([](folly::Unit) { return Work("storage.fs.read"); }));
+      return folly::makeSemiFuture().deferValue([](folly::Unit) { return Work("storage.fs.read"); });
     });
   }
   EXPECT_TRUE(CollectedSpans(data).empty());
@@ -489,6 +629,37 @@ TEST_F(StorageTracingTest, NoParentKeepsReadyFutureReady) {
   auto future = RunAsync("storage.read", [] { return folly::makeSemiFuture(arrow::Status::OK()); });
   EXPECT_TRUE(future.isReady());
   EXPECT_TRUE(std::move(future).get().ok());
+  EXPECT_TRUE(CollectedSpans(data).empty());
+}
+TEST_F(StorageTracingTest, UntracedLazyFutureMasksLaterConsumerParent) {
+  { auto scope = AttachTestParent(Parent(1)); }
+  folly::ManualExecutor executor;
+  folly::Promise<arrow::Status> promise;
+  auto future = RunAsync("untraced", [&] {
+    return folly::makeSemiFuture()
+        .deferExValue([&](folly::Executor::KeepAlive<> bound, folly::Unit) {
+          EXPECT_EQ(bound.get(), &executor);
+          EXPECT_FALSE(HasContext());
+          EXPECT_TRUE(Work("untraced_first").ok());
+          return promise.getSemiFuture();
+        })
+        .deferValue([](arrow::Status status) {
+          EXPECT_TRUE(status.ok());
+          EXPECT_FALSE(HasContext());
+          return Work("untraced_second");
+        });
+  });
+
+  auto consumer = AttachTestParent(Parent(2));
+  auto consumer_context = Capture();
+  auto result = std::move(future).via(&executor);
+  executor.drain();
+  EXPECT_FALSE(result.isReady());
+  promise.setValue(arrow::Status::OK());
+  executor.drain();
+  ASSERT_TRUE(result.isReady());
+  EXPECT_TRUE(std::move(result).get().ok());
+  EXPECT_EQ(Capture(), consumer_context);
   EXPECT_TRUE(CollectedSpans(data).empty());
 }
 TEST_F(StorageTracingTest, EmptyCapturedContextMasksLaterParent) {
@@ -737,22 +908,40 @@ TEST_F(StorageTracingTest, ArrowExecutorUsesOperationContextOnForeignSubmissionT
   ASSERT_EQ(spans.size(), 1);
   EXPECT_EQ(spans[0]->GetTraceId(), ExpectedTrace(1));
 }
+TEST_F(StorageTracingTest, ArrowExecutorRejectsInlineExecutorFromFuture) {
+  auto scope = AttachTestParent(Parent(1));
+  auto future = RunAsync("inline", [] {
+    return folly::makeSemiFuture().deferExValue([](folly::Executor::KeepAlive<> executor, folly::Unit) {
+      return parquet::MakeFollyArrowExecutor(std::move(executor)).status();
+    });
+  });
+  auto status = std::move(future).via(&folly::InlineExecutor::instance()).get();
+  EXPECT_TRUE(status.IsInvalid()) << status;
+  EXPECT_EQ(status.message(), "Parquet async reads require a non-inline Folly executor");
+}
 TEST_F(StorageTracingTest, MetadataFollowerLinksLeaderAndCacheDoesNotRetainParent) {
   using Cache = FormatReaderMetadataCache<parquet::ParquetFormatReader>;
   auto cache = Cache::Make();
   folly::CPUThreadPoolExecutor executor(2);
-  folly::Promise<Cache::MetadataResult> promise;
-  std::promise<void> entered;
+  auto promise = std::make_shared<folly::Promise<Cache::MetadataResult>>();
+  auto entered = std::make_shared<std::promise<void>>();
   auto leader =
       [&] {
         auto scope = AttachTestParent(Parent(1));
-        return cache->get_or_open_async("key", [&] {
-          entered.set_value();
-          return promise.getSemiFuture();
+        return cache->get_or_open_async("key", [promise, entered] {
+          return folly::makeSemiFuture().deferExValue(
+              [promise, entered, load_context = Capture()](folly::Executor::KeepAlive<> executor, folly::Unit) {
+                auto result = promise->getSemiFuture();
+                executor->add([entered, load_context] {
+                  EXPECT_EQ(Capture(), load_context);
+                  entered->set_value();
+                });
+                return result;
+              });
         });
       }()
           .via(&executor);
-  entered.get_future().get();
+  ASSERT_EQ(entered->get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
   // Drive the follower synchronously until it has subscribed to the active flight.
   folly::ManualExecutor follower_executor;
   auto follower =
@@ -764,9 +953,10 @@ TEST_F(StorageTracingTest, MetadataFollowerLinksLeaderAndCacheDoesNotRetainParen
         });
       }()
           .via(&follower_executor);
-  follower_executor.run();
+  follower_executor.drain();
+  EXPECT_FALSE(follower.isReady());
   auto metadata = std::make_shared<Cache::Trait::Metadata>();
-  promise.setValue(Cache::MetadataResult(metadata));
+  promise->setValue(Cache::MetadataResult(metadata));
   EXPECT_TRUE(std::move(leader).get().ok());
   follower_executor.drain();
   EXPECT_TRUE(std::move(follower).get().ok());
@@ -812,7 +1002,7 @@ TEST_F(StorageTracingTest, MetadataFlightSupportsMixedTracedAndUntracedCallers) 
           return load();
         }()
             .via(&executor);
-    executor.run();
+    executor.drain();
     auto follow = [&] {
       return cache->get_or_open_async("key", []() -> folly::SemiFuture<Cache::MetadataResult> {
         ADD_FAILURE() << "follower must share the load";
@@ -828,7 +1018,8 @@ TEST_F(StorageTracingTest, MetadataFlightSupportsMixedTracedAndUntracedCallers) 
           return follow();
         }()
             .via(&executor);
-    executor.run();
+    executor.drain();
+    EXPECT_FALSE(follower.isReady());
     auto metadata = std::make_shared<Cache::Trait::Metadata>();
     promise.setValue(Cache::MetadataResult(metadata));
     executor.drain();
@@ -1022,9 +1213,10 @@ TEST_F(StorageTracingTest, DisabledProviderSnapshotRemainsDisabledAfterInjection
   auto future = [&] {
     auto scope = AttachTestParent(Parent(1));
     return RunAsync("storage.read",
-                    [] { return folly::makeSemiFuture().deferValue(Bind([](folly::Unit) { return Work("child"); })); });
+                    [] { return folly::makeSemiFuture().deferValue([](folly::Unit) { return Work("child"); }); });
   }();
   ASSERT_STATUS_OK(SetTracerProvider(Provider(data)));
+  auto consumer = AttachTestParent(Parent(2));
   EXPECT_TRUE(std::move(future).get().ok());
   EXPECT_TRUE(CollectedSpans(data).empty());
 }

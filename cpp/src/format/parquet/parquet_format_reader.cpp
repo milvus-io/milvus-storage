@@ -626,8 +626,8 @@ ParquetFormatReader::MetaTrait::load_metadata_async(const api::ColumnGroupFile& 
   // Metadata loading is deferred so same-key cache followers can join the
   // singleflight before footer work starts.
   return folly::makeSemiFuture().deferValue(
-      tracing::Bind([file, properties, key_retriever](
-                        folly::Unit) -> folly::SemiFuture<arrow::Result<ParquetFormatReader::MetaTrait::MetadataPtr>> {
+      [file, properties,
+       key_retriever](folly::Unit) -> folly::SemiFuture<arrow::Result<ParquetFormatReader::MetaTrait::MetadataPtr>> {
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, file.path));
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(file.path));
         auto reader = std::make_shared<ParquetFormatReader>(
@@ -636,11 +636,11 @@ ParquetFormatReader::MetaTrait::load_metadata_async(const api::ColumnGroupFile& 
         // Keep the temporary reader alive until its immutable metadata snapshot
         // has been built from the opened footer.
         return reader->open_async().deferValue(
-            tracing::Bind([reader = std::move(reader), file](arrow::Status status) -> arrow::Result<MetadataPtr> {
+            [reader = std::move(reader), file](arrow::Status status) -> arrow::Result<MetadataPtr> {
               ARROW_RETURN_NOT_OK(status);
               return create_metadata_from_reader(reader, file);
-            }));
-      }));
+            });
+      });
 }
 
 arrow::Result<std::shared_ptr<ParquetFormatReader>> ParquetFormatReader::MetaTrait::create_from_metadata(
@@ -697,10 +697,10 @@ ParquetFormatReader::MetaTrait::create_from_metadata_async(MetadataPtr metadata,
   // metadata reconstruction intentionally uses this deferred synchronous fallback;
   // the non-blocking async-open guarantee applies only to unencrypted files.
   return folly::makeSemiFuture().deferValue(
-      tracing::Bind([metadata = std::move(metadata), file, read_schema, needed_columns,
-                     predicate](folly::Unit) -> arrow::Result<std::shared_ptr<ParquetFormatReader>> {
+      [metadata = std::move(metadata), file, read_schema, needed_columns,
+       predicate](folly::Unit) -> arrow::Result<std::shared_ptr<ParquetFormatReader>> {
         return create_from_metadata(std::move(metadata), file, read_schema, needed_columns, predicate);
-      }));
+      });
 }
 
 arrow::Status ParquetFormatReader::open() {
@@ -1137,8 +1137,8 @@ folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async() {
         // supplied by the consumer and only transfers open-time CPU continuations.
         auto self = shared_from_this();
         return folly::makeSemiFuture().deferExValue(
-            tracing::Bind([self = std::move(self)](folly::Executor::KeepAlive<> executor,
-                                                   folly::Unit) mutable -> folly::SemiFuture<arrow::Status> {
+            [self = std::move(self)](folly::Executor::KeepAlive<> executor,
+                                     folly::Unit) mutable -> folly::SemiFuture<arrow::Status> {
               assert(self->file_reader_ == nullptr);
 
               if (self->file_size_ > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
@@ -1202,22 +1202,21 @@ folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async() {
               // retains self until the provider callback has returned, so reader and
               // filesystem destruction cannot be triggered by the CRT callback.
               return bridge_arrow_future(std::move(file_reader_future), std::move(arrow_executor))
-                  .deferValue(tracing::Bind(
-                      [self, footer_stream = std::move(footer_stream)](
-                          arrow::Result<std::shared_ptr<::parquet::arrow::FileReader>>&& file_reader_result)
-                          -> arrow::Status {
-                        if (!file_reader_result.ok()) {
-                          const auto& status = file_reader_result.status();
-                          return status.WithMessage(status.message(), " [path=", self->path_, "]");
-                        }
+                  .deferValue([self, footer_stream = std::move(footer_stream)](
+                                  arrow::Result<std::shared_ptr<::parquet::arrow::FileReader>>&& file_reader_result)
+                                  -> arrow::Status {
+                    if (!file_reader_result.ok()) {
+                      const auto& status = file_reader_result.status();
+                      return status.WithMessage(status.message(), " [path=", self->path_, "]");
+                    }
 
-                        auto file_reader = std::move(file_reader_result).ValueOrDie();
-                        (void)talon::internal::ControlTalonForFile(footer_stream.get(), false);
-                        // FIXME: Load Bloom filters asynchronously. finish_open() can issue
-                        // synchronous Bloom filter reads on the caller's executor.
-                        return self->finish_open(std::move(file_reader));
-                      }));
-            }));
+                    auto file_reader = std::move(file_reader_result).ValueOrDie();
+                    (void)talon::internal::ControlTalonForFile(footer_stream.get(), false);
+                    // FIXME: Load Bloom filters asynchronously. finish_open() can issue
+                    // synchronous Bloom filter reads on the caller's executor.
+                    return self->finish_open(std::move(file_reader));
+                  });
+            });
       },
       "open_async", "parquet");
 }
@@ -1778,7 +1777,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> Parq
         // Defer both generator work and executor binding until the future is consumed.
         // Building this SemiFuture does not create or select a thread pool: Folly keeps
         // a DeferredExecutor placeholder until via() or get() supplies the executor.
-        return folly::makeSemiFuture().deferExValue(tracing::Bind(
+        return folly::makeSemiFuture().deferExValue(
             [file_reader = file_reader_, rg_indices = std::move(rg_indices),
              projected_leaf_column_indices = projected_leaf_column_indices_, first_rg_slice_offset, total_rows,
              projected_schema = std::move(projected_schema)](folly::Executor::KeepAlive<> executor,
@@ -1826,7 +1825,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> Parq
                         return arrow::RecordBatchReader::Make(std::move(batches), projected_schema);
                       })),
                   std::move(arrow_executor));
-            }));
+            });
       },
       "read_with_range_async", "parquet");
 }
@@ -1848,7 +1847,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ParquetFormatRea
         // As with range reads, keep the executor unbound while constructing the
         // SemiFuture. Folly binds its DeferredExecutor placeholder only when the
         // consumer drives the future with via() or get().
-        return folly::makeSemiFuture().deferExValue(tracing::Bind(
+        return folly::makeSemiFuture().deferExValue(
             [file_reader = file_reader_, row_indices, chunk_indices = std::move(chunk_indices),
              unique_chunk_indices = std::move(unique_chunk_indices),
              projected_leaf_column_indices = projected_leaf_column_indices_, row_group_infos = row_group_infos_](
@@ -1896,7 +1895,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ParquetFormatRea
                         return CopySelectedRows(table, table_take_indices);
                       })),
                   std::move(arrow_executor));
-            }));
+            });
       },
       "take_async", "parquet");
 }
