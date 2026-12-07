@@ -58,9 +58,9 @@ return result;
 
 ### 故障隔离和兼容性
 
-配置函数返回 Arrow Status，失败时保留原配置；宿主必须检查返回值。Scope 初始化、Context attachment 和注释操作的内部错误被隔离；若 attachment 无法建立，进程内暂时抑制上下文捕获，直到失败 guard 全部退出，以免工作被挂到错误的 parent。该保守处理可能丢失其他并发请求的 spans。不可恢复的依赖内部 noexcept 分配失败不在该保证内。
+配置函数返回 Arrow Status，`std::bad_alloc` 直接传播，失败时保留原配置。替换 provider 在配置锁外释放旧快照，SDK 可以在关闭处理时重新进入 Storage。Scope 挂载失败时优先保留宿主 RequestData，只屏蔽 Storage key。若持续内存不足且 Folly 无法构造浅拷贝，保留当前宿主上下文，此时 Storage parent 也可能保留。该限制也适用于要求 Folly 捕获当前上下文的外部 continuation。
 
-配置函数从 void 改为返回 Status，公共 TraceScope 布局也有变化。C++ 宿主与 Storage 必须一起重编译，并保持相同 OTel ABI；不能只替换动态库。C/Rust FFI 的既有接口没有改变。
+早期开发版曾使用 void 配置函数。引入 tracing 之前的基线没有公共 tracing API。C++ 宿主须使用与 Storage 链接的 SDK 相同的 OTel ABI 和编译选项。Conan 向 CMake consumer 传递 ABI 和 C++ 标准要求。pkg-config 使用 `libstorage` 获取 ABI 宏，并通过 `pkg-config --variable=cxx_standard libstorage` 查询编译标准。宿主须提供兼容的 Arrow 和 OTel SDK。Linux 的安装包可用 `cpp/scripts/test_installed_tracing.sh` 验证数组属性跨 SDK 调用。
 
 ### Provider
 
@@ -111,11 +111,11 @@ Storage 当前不选择调用方 Folly executor；tracing 不创建调度 execut
 - `Observe`：观察源 Arrow Future，Future 被丢弃也会观察完成；传入的 trace 必须按 native completion 创建，回调只负责入队。
 - `Bind`：用于 Arrow callback、Storage 线程池任务和 Rust FFI callback 等边界，在执行时恢复捕获的 context。
 
-`AttachParent(parent, completions)` 的队列由宿主拥有；调用 `Drain()` 的线程负责注释和 `Span::End()`，所以同步 exporter 也只阻塞该线程。队列不创建后台线程；native callback 的入队操作不调用 exporter，也不分配完成节点；完成时间在回调时记录，不包含 drain 延迟。正常完成、提交异常和 abandoned native span 都只入队一次。宿主必须定期 drain，并在所有生产者退出后做最终 drain，再关闭 provider。丢弃 Future 不等于取消已提交的 I/O；最终 drain 必须等待这些回调结束。积压节点会保留其 context/provider/queue，宿主不能把“不再 drain”当作关闭流程。
+`AttachParent(parent, completions)` 的队列由宿主拥有；native 读取的完成线程可直接设置读取字节数等属性，然后入队。调用 `Drain()` 的线程设置完成状态并执行 `Span::End()` 与同步导出。队列不创建后台线程；native callback 的入队操作不调用 exporter，也不分配完成节点；完成时间在回调时记录，不包含 drain 延迟。正常完成、提交异常和 abandoned native span 都只入队一次。宿主必须定期 drain，并在所有生产者退出后做最终 drain，再关闭 provider。丢弃 Future 不等于取消已提交的 I/O；最终 drain 必须等待这些回调结束。积压节点会保留其 context/provider/queue，宿主不能把“不再 drain”当作关闭流程。
 
 没有传入队列时，native async span 被抑制并累计 `MissingCompletionQueue`；业务结果和同步/Folly instrumentation 保持原语义。即使当前业务入口是同步调用，它内部也可能使用 native I/O；需要完整 I/O tracing 时同样应传入队列。
 
-`GetTraceFailures()` 返回按阶段区分的单调累计计数：Create、Attach、Attributes、Complete、Metadata、RustCapture、RustAttach、MissingCompletionQueue。每个阶段同时保留 allocation_failures 和 standard_exceptions 分类计数，避免把内存不足与普通异常混为一谈。计数更新只使用原子加法，不写日志、不调用宿主代码；宿主可采集差值。Rust 中正常的空 parent 不计为失败。Attach 计数覆盖 ContextScope 和两个 TraceScope 构造入口；挂载失败时暂时清空当前 `RequestContext`，使该 scope 内注册的 continuation 捕获空上下文；退出 scope 时恢复原上下文。配置和业务边界仍返回原异常诊断，`bad_alloc` 映射为 OutOfMemory；span 内仍只记录脱敏分类。
+`GetTraceFailures()` 返回按阶段区分的单调累计计数：Create、Attach、Attributes、Complete、Metadata、RustCapture、RustAttach、MissingCompletionQueue。每个阶段同时保留 allocation_failures 和 standard_exceptions 分类计数，避免把内存不足与普通异常混为一谈。计数更新只使用原子加法，不写日志、不调用宿主代码；宿主可采集差值。Rust 中正常的空 parent 不计为失败。Attach 计数覆盖 ContextScope 和两个 TraceScope 构造入口。失败时安装仅移除 Storage key 的浅拷贝，该 scope 注册的 continuation 仍可捕获宿主键。退出 scope 时恢复原上下文。业务状态保留原异常诊断，span 只记录脱敏分类。
 
 ### RequestContext 与 fiber
 
@@ -154,7 +154,7 @@ Fiber A：恢复 RequestContext A → Storage 读取 A
 - handle 指向 C++ 拥有、不可变且可跨线程引用的上下文；Rust wrapper 的 Clone/Drop 对应 retain/release。
 - attach 返回的 token 只在本次执行片段有效，同一次 poll/闭包内按栈顺序 detach；token 不能保留到下一次 poll，也不能跨线程转交。
 - future wrapper 在进入 poll 时 attach，Ready/Pending/错误退出时 detach。panic 路径必须恢复；已有跨 FFI panic/异常隔离保持不变。
-- context 随 open/scan 状态显式传递，覆盖 Vortex runtime adapter 创建的实际子任务。若引擎存在不可适配边界，该路径标记未覆盖，不能声称全部 I/O 已串联。
+- Vortex 的 footer I/O 绑定 opener。共享文件和 coalescing view 的 segment driver 以空 Storage 上下文启动，scan/read 保留各自逻辑请求。锁定版 Vortex 的 segment 消息没有请求 token，共享数据读取可以合并多个订阅者的范围，因此该物理 I/O 不挂到任一请求。Talon 共享初始化的每个 read continuation 绑定自己的快照，origin fallback 继承该订阅者。
 - C++ 反向 FFI 不能抛异常穿过边界；使用现有 `LoonFFIResult` 约定。内部桥接和公共符号导出范围要区分；需要公开的新符号按 binding 构建更新 exports map。
 
 Rust `tracing-opentelemetry` 不是第一版依赖。后续若需要现有引擎内部 tracing spans，可独立评估；引入时仍须设置 parent 并使用按 poll 激活的 instrument wrapper。
@@ -173,11 +173,13 @@ Rust `tracing-opentelemetry` 不是第一版依赖。后续若需要现有引擎
 | Rust | CXX 私有 owning handle；共享 Tokio runtime 的 block_on/spawn/spawn_blocking；future 每 poll attach/detach；Vortex Executor 的 async、CPU、blocking I/O 子任务委托原执行器，保留其调度和 profiling labels |
 | 反向 FFI | Rust 在 poll/闭包内调用 C++ 文件系统；异步完成 callback 重新激活提交时上下文 |
 
-惰性 Future 在实际工作开始时创建 span。未消费且未开始工作的 Future 不导出虚假工作 span。Arrow source future 完成观测独立于消费者，丢弃返回的 Future 不会提前结束后台 I/O span。Vortex 原生操作直接在完成 callback 中结束 span，返回原始 Future，不增加 consumer executor 调度。其他 Folly 操作通过完成 continuation 观测最终结果；若消费者丢弃已开始的操作，最后一个工作上下文释放时结束尚未完成的 span，并设置 `storage.completion.unobserved=true`，不把它当作真实取消。
+惰性 Future 在实际工作开始时创建 span。未消费且未开始工作的 Future 不导出虚假工作 span。Storage 控制的 native read 在发布 ready 之前记账和入队。对通用 Arrow Future eager 注册观测并返回源 Future，消费者丢弃 Future 也可观察完成。观测注册失败或根 span 在回调之前结束时，`storage.io.incomplete=true` 表示聚合值不完整。Vortex 完成 callback 提交 Finish，宿主 drain 执行 End。已 ready 的 Folly 结果直接观察并返回原 Future，pending 操作在完成 continuation 观测最终结果；若消费者丢弃已开始的操作，最后一个工作上下文释放时结束尚未完成的 span，并设置 `storage.completion.unobserved=true`，不把它当作真实取消。
 
 tracing 的 `Run`、`RunAsync`、`RunNativeAsync` 与文件装饰器只观测业务结果，不转换业务异常。同步调用或提交抛出的异常原样传播，Folly continuation 保留原始 Try/异常；已存在的业务边界（例如 CRT 提交、CXX/FFI）继续负责自己的错误转换。是否有 parent、是否配置 provider、是否采样都不改变该契约。异常 span 仅记录 `UnknownError` 分类，不导出异常原文。
 
-同步结果（包括宏早返回）统一传给 `Finish(status)`；Folly 返回的失败 ready future 在消费时也会记录结果。已经开始的操作在异常展开时由只读异常观测 guard 结束 span；它不捕获业务异常。不要为了埋点在各个 Reader 返回分支复制完成逻辑，也不要让通用 scope 析构猜测 Status。
+同步结果（包括宏早返回）统一传给 `Finish(status)`；Folly 返回的失败 ready future 当场记录结果。已经开始的操作在异常展开时由只读异常观测 guard 结束 span；它不捕获业务异常。不要为了埋点在各个 Reader 返回分支复制完成逻辑，也不要让通用 scope 析构猜测 Status。
+
+Metadata cache 在持锁期间选定 loader 或订阅者。singleflight 先发布结果并通知同步和异步订阅者，然后执行延迟的 SDK Start/End。时长使用工作边界的时间戳，follower link 只指向已创建的 load span。被 loader 调用的公共 eager span 在发布前只传播 loader 上下文，避免在 SDK 回调期间等待同一个 flight。同步 caller 遇到 async leader 时可独立加载，以避免等待自己的 executor。
 
 CXX 将异常转换为 Result；Rust guard 在 Pending、Ready 和 panic unwind 时析构。attach token 不跨 poll/线程保留。桥接没有引入 Rust OTel SDK 或 exporter，也未新增公开 C 业务 ABI，FFI 导出表保持现有范围。
 
@@ -222,8 +224,8 @@ metadata singleflight 中 leader 记录一次实际 load/I/O；每个 follower �
 ### 关闭路径后续修复
 
 - null provider 的操作只保存带 parent 的不可变 disabled Context，不分配 SpanState、Budget 或 span mutex；后续注入 provider 不会改变该操作的关闭状态。
-- disabled 文件读取不再安装完成 observer、批量 Completion 或更新 I/O 原子计数。启用请求仅关闭 I/O spans 或耗尽 span 预算时，仍保留根操作的 I/O 汇总。
-- disabled `RunAsync` 的 ready Future 直接返回；未完成 Future 保留不额外捕获 OperationTrace、不执行 Finish 的异常转换，维持失败 Result/Status 的既有行为。该处理仍有 continuation 成本，Folly 自身仍传播 RequestContext。
+- disabled 文件读取不安装完成 observer、批量 Completion 或更新 I/O 汇总计数。启用请求仅关闭 I/O spans 或耗尽 span 预算时，仍保留根操作的 I/O 汇总。
+- 未启用 tracing 时，`RunAsync` 直接返回原 Future。Folly 继续传播 RequestContext。
 - Vortex Executor 直接向 Tokio 提交泛型 tracing wrapper，移除对已装箱 future/task 的第二次装箱；profiling labels、CPU/阻塞池选择和 AbortHandle 行为与锁定 Vortex 版本一致。使用现有依赖图中的 custom-labels，没有升级第三方版本。
 - Vortex 文件读写调用端删除重复 `bind`，由 Executor 统一 capture/attach。空 snapshot 的遮蔽与恢复仍在每次 poll/task 内执行。
 
@@ -339,7 +341,7 @@ build/Release/test/Test_FFI
 - 主指标：每操作 wall time 和整个进程的 CPU time；配对比值取几何均值，并计算 log-ratio 的 Student t 区间。进程峰值 RSS 单独保存，不等于每操作分配量。
 - 已采样模式使用容量为 1 的内存 exporter 与 `SimpleSpanProcessor`，包括本地 span 构造/处理成本，不包括网络导出。
 
-模式 0 的进程从未调用 `AttachParent`；不代表启用过 tracing 后再次关闭的所有历史状态。模式 1/2/3 在每次操作外建立 parent scope，其耗时计入操作，因此小块 `ReadAt` 也包含每次注入 parent 的成本。
+这些历史模式不传 native completion queue，未测量 native span 和 drain 的开销。模式 0 的进程从未调用 `AttachParent`；不代表启用过 tracing 后再次关闭的所有历史状态。模式 1/2/3 在每次操作外建立 parent scope，其耗时计入操作，因此小块 `ReadAt` 也包含每次注入 parent 的成本。
 
 ### 可复现入口
 

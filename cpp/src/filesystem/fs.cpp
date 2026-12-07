@@ -226,7 +226,7 @@ arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> FileSystemProxy::Ope
   FIU_RETURN_ON(FIUKEY_FS_OPEN_INPUT_FAIL,
                 arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_FS_OPEN_INPUT_FAIL)));
   ARROW_ASSIGN_OR_RAISE(auto file, SubTreeFileSystem::OpenInputFile(path));
-  return tracing::WrapFile(std::move(file), type_name());
+  return tracing::WrapFile(std::move(file), *this);
 }
 
 arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> FileSystemProxy::OpenInputFile(
@@ -234,7 +234,7 @@ arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> FileSystemProxy::Ope
   FIU_RETURN_ON(FIUKEY_FS_OPEN_INPUT_FAIL,
                 arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_FS_OPEN_INPUT_FAIL)));
   ARROW_ASSIGN_OR_RAISE(auto file, SubTreeFileSystem::OpenInputFile(info));
-  return tracing::WrapFile(std::move(file), type_name());
+  return tracing::WrapFile(std::move(file), *this);
 }
 
 arrow::Result<FileSystemPtr> CreateArrowFileSystem(const ArrowFileSystemConfig& config) {

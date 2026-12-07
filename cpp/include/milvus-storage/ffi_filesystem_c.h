@@ -254,7 +254,9 @@ FFI_EXPORT LoonFFIResult loon_filesystem_reader_supports_async(FileSystemReaderH
  * Read data asynchronously from the inputstream.
  *
  * The callback is invoked exactly once after a successful async submission; it may be invoked before this
- * function returns if the underlying future is already complete. The caller owns any error message in the
+ * function returns if the underlying future is already complete or if registering its callback failed after
+ * accepting the read. In that failure path the function waits for the accepted read before invoking the callback.
+ * The caller owns any error message in the
  * callback result and must release it with loon_ffi_free_result. out_data must remain valid and writable
  * until the callback is invoked.
  *

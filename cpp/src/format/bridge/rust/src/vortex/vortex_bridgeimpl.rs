@@ -41,6 +41,7 @@ use vortex_compressor::estimate::{CompressionEstimate, EstimateVerdict};
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteStrategyBuilder;
 
+use crate::storage_tracing;
 use crate::VORTEX_RT;
 use crate::VORTEX_SESSION;
 use crate::filesystem_c::*;
@@ -1302,14 +1303,14 @@ impl VortexFile {
         // Other coalescing views already have the parsed footer and only read data.
         read_source.start_data_reads();
         let footer = self.inner.footer().clone();
-        let file = VORTEX_RT.block_on(async move {
+        let file = VORTEX_RT.block_on(storage_tracing::neutral(async move {
             VORTEX_SESSION
                 .open_options()
                 .with_footer(footer)
                 .open(Arc::new(read_source))
                 .await
                 .map_err(VortexError::from)
-        })?;
+        }))?;
 
         Ok(file)
     }
@@ -1798,8 +1799,9 @@ async fn open_file_impl(
             open_options.with_initial_read_size(footer_size as usize + vortex::file::EOF_SIZE);
     }
     let read_source = Arc::new(read_source);
-    let file = open_options
-        .open(read_source.clone())
+    // The pinned Vortex open spawns a long-lived segment driver from its
+    // session. Give that spawn a neutral context; the source binds footer I/O.
+    let file = storage_tracing::neutral(open_options.open(read_source.clone()))
         .await
         .map_err(VortexError::from)?;
 

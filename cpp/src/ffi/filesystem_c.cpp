@@ -472,44 +472,45 @@ LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
     }
 
     auto* talon_file = should_exact_read ? dynamic_cast<talon::internal::TalonInputFile*>(async_file) : nullptr;
+    auto complete = tracing::Bind(
+        [input_file, callback, user_data, nbytes, offset](const arrow::Result<int64_t>& read_result) noexcept {
+          (void)input_file;
+          LoonFFIResult result{LOON_GOT_EXCEPTION, nullptr};
+          uint64_t bytes = 0;
+          try {
+            if (read_result.ok()) {
+              const auto actual = read_result.ValueOrDie();
+              if (static_cast<uint64_t>(actual) == nbytes) {
+                result = {LOON_SUCCESS, nullptr};
+                bytes = nbytes;
+              } else {
+                result = CreateFFIResult(LOON_LOGICAL_ERROR, "Read size mismatch, expected size=", nbytes,
+                                         ", actual size=", actual, ", [offset=", offset, "]");
+              }
+            } else {
+              const auto& status = read_result.status();
+              result = CreateFFIResult(FFIErrorCodeFromExtendStatus(status, LOON_ARROW_ERROR),
+                                       "Fail to read object data asynchronously, details: ", status.ToString());
+            }
+          } catch (...) {
+            // Keep the allocation-free fallback result.
+          }
+          try {
+            callback(user_data, result, bytes);
+          } catch (...) {
+            // The caller owns the result and user data once invoked.
+          }
+        });
     auto future = talon_file ? talon_file->ReadExactAtAsync(offset, nbytes, out_data)
                              : async_file->ReadAtAsyncInto(offset, nbytes, out_data);
-    future.AddCallback(tracing::Bind(
-        [input_file, callback, user_data, nbytes, offset](const arrow::Result<int64_t>& read_result) mutable noexcept {
-          try {
-            (void)input_file;
-            if (read_result.ok()) {
-              auto bytes_read = read_result.ValueOrDie();
-              if (bytes_read != nbytes) {
-                auto result = CreateFFIResult(LOON_LOGICAL_ERROR, "Read size mismatch, expected size=", nbytes,
-                                              ", actual size=", bytes_read, ", [offset=", offset, "]");
-                callback(user_data, result, 0);
-                return;
-              }
-
-              callback(user_data, LoonFFIResult{LOON_SUCCESS, nullptr}, static_cast<uint64_t>(bytes_read));
-              return;
-            }
-
-            auto status = read_result.status();
-            auto result = CreateFFIResult(FFIErrorCodeFromExtendStatus(status, LOON_ARROW_ERROR),
-                                          "Fail to read object data asynchronously, details: ", status.ToString());
-            callback(user_data, result, 0);
-            return;
-          } catch (const std::bad_alloc&) {
-            callback(user_data, LoonFFIResult{LOON_GOT_EXCEPTION, nullptr}, 0);
-          } catch (const std::exception& e) {
-            LoonFFIResult failure{LOON_GOT_EXCEPTION, nullptr};
-            try {
-              failure = CreateFFIResult(LOON_GOT_EXCEPTION, e.what());
-            } catch (...) {
-              // Allocation-free fallback if constructing the diagnostic also fails.
-            }
-            callback(user_data, failure, 0);
-          } catch (...) {
-            callback(user_data, LoonFFIResult{LOON_GOT_EXCEPTION, nullptr}, 0);
-          }
-        }));
+    try {
+      FIU_DO_ON(FIUKEY_FFI_ASYNC_READ_CALLBACK_FAIL, { throw std::bad_alloc(); });
+      future.AddCallback(complete);
+    } catch (...) {
+      // Arrow failed to install the callback. The read already owns access to
+      // the caller's buffer, so keep the accepted contract even under OOM.
+      complete(future.result());
+    }
 
     RETURN_SUCCESS();
   } catch (const std::exception& e) {

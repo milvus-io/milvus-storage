@@ -35,7 +35,8 @@ using ProviderPtr = opentelemetry::nostd::shared_ptr<opentelemetry::trace::Trace
 
 // Storage never installs a global provider, creates an exporter, or shuts down
 // an injected provider. The host must use a matching OTel C++ ABI.
-arrow::Status SetTracerProvider(ProviderPtr provider) noexcept;
+// Configuration allocation failures propagate as std::bad_alloc.
+arrow::Status SetTracerProvider(ProviderPtr provider);
 
 struct TraceOptions {
   bool io_spans = true;
@@ -43,7 +44,7 @@ struct TraceOptions {
   uint32_t max_spans_per_operation = 256;
 };
 // Changes apply to subsequent operations; active operations retain their snapshot.
-arrow::Status SetTraceOptions(const TraceOptions& options) noexcept;
+arrow::Status SetTraceOptions(const TraceOptions& options);
 
 // Monotonic, allocation-free diagnostics. Snapshot fields independently; callers
 // may export deltas through their own metrics system. No logging/export callbacks

@@ -220,7 +220,7 @@ class StorageConan(ConanFile):
         # opentelemetry-cpp revision from milvus-io/conanfiles#307: no longer
         # propagates OPENTELEMETRY_STL_VERSION to consumers; published on the
         # @milvus/dev channel.
-        self.requires("opentelemetry-cpp/1.23.0@milvus/dev#130f7c74648bcd0cf6a3a141387e5539")
+        self.requires("opentelemetry-cpp/1.23.0@milvus/dev#130f7c74648bcd0cf6a3a141387e5539", transitive_headers=True)
         # azure-sdk-for-cpp is a transitive dep of Arrow, but must be declared
         # as a direct dep so CMakeDeps generates standalone cmake config files.
         # Without this, find_package(Azure) can't find include directories.
@@ -283,8 +283,18 @@ class StorageConan(ConanFile):
     def layout(self):
         cmake_layout(self)
 
+    def _otel_stl_version(self):
+        # Match the pinned OTel recipe's WITH_STL mapping using the selected
+        # dependency's settings (which can differ from Storage's own settings).
+        otel = self.dependencies["opentelemetry-cpp"]
+        if not otel.options.with_stl:
+            raise ConanInvalidConfiguration("Storage's embedded milvus-common requires OpenTelemetry WITH_STL")
+        cppstd = str(otel.settings.get_safe("compiler.cppstd") or "")
+        return {"14": 2014, "17": 2017, "20": 2020, "23": 2023}.get(cppstd.removeprefix("gnu"), 2017)
+
     def generate(self):
         tc = CMakeToolchain(self)
+        tc.cache_variables["STORAGE_OTEL_STL_VERSION"] = self._otel_stl_version()
         tc.variables["CMAKE_POSITION_INDEPENDENT_CODE"] = self.options.get_safe(
             "fPIC", True
         )
@@ -370,8 +380,13 @@ class StorageConan(ConanFile):
         self.cpp_info.set_property("cmake_file_name", "storage")
         self.cpp_info.set_property("cmake_target_name", "storage::storage")
         self.cpp_info.set_property("pkg_config_name", "libstorage")
+        self.cpp_info.set_property("cmake_build_modules", ["lib/cmake/storage/StorageTracingFeatures.cmake"])
 
         self.cpp_info.components["libstorage"].libs = ["milvus-storage"]
+        self.cpp_info.components["libstorage"].defines = [
+            "HAVE_CPP_STDLIB", "OPENTELEMETRY_STL_VERSION={}".format(self._otel_stl_version())
+        ]
+        self.cpp_info.components["libstorage"].requires.append("opentelemetry-cpp::opentelemetry_common")
 
         if self.options.with_ut:
             self.cpp_info.components["libstorage"].requires.append("gtest::gtest")

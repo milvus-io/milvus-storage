@@ -41,6 +41,7 @@
 #include "milvus-storage/filesystem/s3/s3_filesystem.h"
 #include "milvus-storage/filesystem/util_internal.h"
 #include "talon/talon_bridge.h"
+#include "tracing/filesystem.h"
 
 namespace milvus_storage::talon {
 namespace {
@@ -66,7 +67,7 @@ struct TalonFileSystemState {
   LRUCache<std::string, TalonObjectStat> object_stats{kObjectStatCacheCapacity};
 };
 
-class TalonInputFileImpl final : public internal::TalonInputFile {
+class TalonInputFileImpl final : public internal::TalonInputFile, public tracing::ObservedReadProducer {
   using Reader = std::shared_ptr<TalonObjectReader>;
   using Metadata = std::shared_ptr<const arrow::KeyValueMetadata>;
 
@@ -110,59 +111,62 @@ class TalonInputFileImpl final : public internal::TalonInputFile {
   }
 
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
-    return ReadAtInto(position, nbytes, out, /*should_exact_read=*/false);
+    return ReadAtAsyncObserved(position, nbytes, out, false, {});
   }
 
   arrow::Future<int64_t> ReadExactAtAsync(int64_t position, int64_t nbytes, uint8_t* out) override {
-    return ReadAtInto(position, nbytes, out, /*should_exact_read=*/true);
+    return ReadAtAsyncObserved(position, nbytes, out, true, {});
   }
 
-  arrow::Future<int64_t> ReadAtInto(int64_t position, int64_t nbytes, uint8_t* out, bool should_exact_read) {
+  arrow::Future<int64_t> ReadAtAsyncObserved(int64_t position,
+                                             int64_t nbytes,
+                                             uint8_t* out,
+                                             bool should_exact_read,
+                                             tracing::ReadTrace trace) override {
+    auto done = [trace](arrow::Result<int64_t> result) {
+      trace.Finish(result);
+      return arrow::Future<int64_t>::MakeFinished(std::move(result));
+    };
     auto read_size = GetReadSize(position, nbytes);
-    if (!read_size.ok()) {
-      return arrow::Future<int64_t>::MakeFinished(read_size.status());
-    }
+    if (!read_size.ok())
+      return done(read_size.status());
     const auto requested_bytes = nbytes;
     const bool use_talon = ShouldUseTalon(requested_bytes);
     nbytes = read_size.ValueOrDie();
-    if (nbytes > 0 && out == nullptr) {
-      return arrow::Future<int64_t>::MakeFinished(
-          arrow::Result<int64_t>(arrow::Status::Invalid("Talon read destination is null")));
-    }
-
-    if (nbytes == 0) {
-      return arrow::Future<int64_t>::MakeFinished(0);
-    }
+    if (nbytes > 0 && out == nullptr)
+      return done(arrow::Status::Invalid("Talon read destination is null"));
+    if (nbytes == 0)
+      return done(0);
     if (!use_talon) {
-      auto* const origin_file = state_->origin_file.get();
-      if (auto* const async_file = dynamic_cast<NonBlockingRandomAccessFile*>(origin_file)) {
-        return async_file->ReadAtAsyncInto(position, nbytes, out);
-      }
-      return arrow::Future<int64_t>::MakeFinished(origin_file->ReadAt(position, nbytes, out));
+      auto* const origin = state_->origin_file.get();
+      if (auto* producer = dynamic_cast<tracing::ObservedReadProducer*>(origin))
+        return producer->ReadAtAsyncObserved(position, nbytes, out, false, std::move(trace));
+      if (auto* async = dynamic_cast<NonBlockingRandomAccessFile*>(origin))
+        return trace.Observe(async->ReadAtAsyncInto(position, nbytes, out));
+      return done(origin->ReadAt(position, nbytes, out));
     }
 
     const bool use_exact = should_exact_read && ShouldUseExactRead(requested_bytes);
-    return EnsureReaderAsync().Then([position, nbytes, out, use_exact, state = state_,
-                                     metrics =
-                                         state_->filesystem->metrics](const Reader& reader) -> arrow::Future<int64_t> {
-      auto read_size = GetReadSize(position, nbytes, reader->KnownSize());
-      if (!read_size.ok()) {
-        return arrow::Future<int64_t>::MakeFinished(read_size.status());
-      }
-      const auto length = read_size.ValueOrDie();
-      if (length == 0) {
-        return arrow::Future<int64_t>::MakeFinished(0);
-      }
-      // Count submitted Talon reads independently of any origin fallback.
-      metrics->IncrementReadCount();
-      // A failed Talon read can have written a prefix. Retry the entire range.
-      return WithOriginFallback(
-          ReadFromTalon(reader, use_exact, position, length, out), state, metrics,
-          [position, length, out](NonBlockingRandomAccessFile& file) {
-            return file.ReadAtAsyncInto(position, length, out);
-          },
-          [position, length, out](arrow::io::RandomAccessFile& file) { return file.ReadAt(position, length, out); });
-    });
+    return EnsureReaderAsync().Then(
+        tracing::Bind([position, nbytes, out, use_exact, state = state_, metrics = state_->filesystem->metrics, trace,
+                       done](const Reader& reader) -> arrow::Future<int64_t> {
+          auto size = GetReadSize(position, nbytes, reader->KnownSize());
+          if (!size.ok())
+            return done(size.status());
+          const auto length = *size;
+          if (length == 0)
+            return done(0);
+          metrics->IncrementReadCount();
+          // A failed Talon read can have written a prefix. Retry the entire range.
+          return WithOriginFallback(ReadFromTalon(reader, use_exact, position, length, out), state, metrics,
+                                    [position, length, out](NonBlockingRandomAccessFile& file) {
+                                      return file.ReadAtAsyncInto(position, length, out);
+                                    },
+                                    [position, length, out](arrow::io::RandomAccessFile& file) {
+                                      return file.ReadAt(position, length, out);
+                                    }, trace);
+        }),
+        [done](const arrow::Status& status) { return done(status); });
   }
 
   arrow::Result<int64_t> ReadAt(int64_t position, int64_t nbytes, void* out) override {
@@ -189,7 +193,7 @@ class TalonInputFileImpl final : public internal::TalonInputFile {
     ARROW_ASSIGN_OR_RAISE(const auto reader, reader_future.result());
     ARROW_ASSIGN_OR_RAISE(nbytes, GetReadSize(position, nbytes, reader->KnownSize()));
     ARROW_ASSIGN_OR_RAISE(auto buffer, arrow::AllocateResizableBuffer(nbytes, pool_));
-    const auto read_future = ReadAtInto(position, requested_bytes, buffer->mutable_data(), should_exact_read);
+    const auto read_future = ReadAtAsyncObserved(position, requested_bytes, buffer->mutable_data(), should_exact_read, {});
     ARROW_ASSIGN_OR_RAISE(const int64_t bytes_read, read_future.result());
     ARROW_RETURN_NOT_OK(buffer->Resize(bytes_read));
     return std::shared_ptr<arrow::Buffer>(std::move(buffer));
@@ -198,58 +202,70 @@ class TalonInputFileImpl final : public internal::TalonInputFile {
   arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsync(const arrow::io::IOContext& io_context,
                                                           int64_t position,
                                                           int64_t nbytes) override {
-    auto read_size = GetReadSize(position, nbytes);
-    if (!read_size.ok()) {
-      return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(read_size.status());
-    }
-    const auto requested_bytes = nbytes;
-    const bool use_talon = ShouldUseTalon(requested_bytes);
-    nbytes = read_size.ValueOrDie();
-    if (nbytes == 0) {
-      return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(std::make_shared<arrow::Buffer>(nullptr, 0));
-    }
+    return ReadAsyncObserved(io_context, position, nbytes, {});
+  }
+
+  arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsyncObserved(const arrow::io::IOContext& io_context,
+                                                                  int64_t position,
+                                                                  int64_t nbytes,
+                                                                  tracing::ReadTrace trace) override {
+    using BufferResult = arrow::Result<std::shared_ptr<arrow::Buffer>>;
+    auto done = [trace](BufferResult result) {
+      trace.Finish(result);
+      return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(std::move(result));
+    };
+    auto size = GetReadSize(position, nbytes);
+    if (!size.ok())
+      return done(size.status());
+    const bool use_talon = ShouldUseTalon(nbytes);
+    nbytes = *size;
+    if (nbytes == 0)
+      return done(std::make_shared<arrow::Buffer>(nullptr, 0));
     if (!use_talon) {
-      // Preserve the origin's native async path and the caller's I/O context.
-      return state_->origin_file->ReadAsync(io_context, position, nbytes);
+      auto* const origin = state_->origin_file.get();
+      if (auto* producer = dynamic_cast<tracing::ObservedReadProducer*>(origin))
+        return producer->ReadAsyncObserved(io_context, position, nbytes, std::move(trace));
+      return trace.Observe(origin->ReadAsync(io_context, position, nbytes));
     }
     return EnsureReaderAsync().Then(
-        [position, nbytes, pool = io_context.pool(), state = state_,
-         metrics = state_->filesystem->metrics](const Reader& reader) -> arrow::Future<std::shared_ptr<arrow::Buffer>> {
-          // A cold open has no size yet. Resolve and clamp before allocating,
-          // including when the caller supplies a large read extending past EOF.
-          auto read_size = GetReadSize(position, nbytes, reader->KnownSize());
-          if (!read_size.ok()) {
-            return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(read_size.status());
-          }
-          const auto length = read_size.ValueOrDie();
+        tracing::Bind([position, nbytes, pool = io_context.pool(), state = state_, metrics = state_->filesystem->metrics,
+                       trace, done](const Reader& reader) -> arrow::Future<std::shared_ptr<arrow::Buffer>> {
+          auto size = GetReadSize(position, nbytes, reader->KnownSize());
+          if (!size.ok())
+            return done(size.status());
+          const auto length = *size;
           auto maybe_buffer = arrow::AllocateResizableBuffer(length, pool);
-          if (!maybe_buffer.ok()) {
-            return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(maybe_buffer.status());
-          }
+          if (!maybe_buffer.ok())
+            return done(maybe_buffer.status());
           auto buffer = std::move(maybe_buffer).ValueOrDie();
-          if (length == 0) {
-            return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(
-                std::shared_ptr<arrow::Buffer>(std::move(buffer)));
-          }
+          if (length == 0)
+            return done(std::shared_ptr<arrow::Buffer>(std::move(buffer)));
           auto* const out = buffer->mutable_data();
           metrics->IncrementReadCount();
-          return WithOriginFallback(
-                     reader->ReadAtAsync(position, length, out), state, metrics,
-                     [position, length, out](NonBlockingRandomAccessFile& file) {
-                       return file.ReadAtAsyncInto(position, length, out);
-                     },
-                     [position, length, out](arrow::io::RandomAccessFile& file) {
-                       return file.ReadAt(position, length, out);
-                     })
-              .Then([buffer = std::move(buffer),
-                     length](const int64_t bytes_read) mutable -> arrow::Result<std::shared_ptr<arrow::Buffer>> {
-                if (bytes_read > length) {
-                  return arrow::Status::IOError("Talon returned more bytes than requested");
-                }
-                ARROW_RETURN_NOT_OK(buffer->Resize(bytes_read));
-                return std::shared_ptr<arrow::Buffer>(std::move(buffer));
-              });
-        });
+          return WithOriginFallback(reader->ReadAtAsync(position, length, out), state, metrics,
+                                    [position, length, out](NonBlockingRandomAccessFile& file) {
+                                      return file.ReadAtAsyncInto(position, length, out);
+                                    },
+                                    [position, length, out](arrow::io::RandomAccessFile& file) {
+                                      return file.ReadAt(position, length, out);
+                                    },
+                                    {})
+              .Then([buffer = std::move(buffer), length, trace](const int64_t bytes_read) mutable -> BufferResult {
+                      auto result = [&]() -> BufferResult {
+                        if (bytes_read > length)
+                          return arrow::Status::IOError("Talon returned more bytes than requested");
+                        ARROW_RETURN_NOT_OK(buffer->Resize(bytes_read));
+                        return std::shared_ptr<arrow::Buffer>(std::move(buffer));
+                      }();
+                      trace.Finish(result);
+                      return result;
+                    },
+                    [trace](const arrow::Status& status) -> BufferResult {
+                      trace.Finish(status, 0);
+                      return status;
+                    });
+        }),
+        [done](const arrow::Status& status) { return done(status); });
   }
 
   arrow::Result<int64_t> Read(int64_t nbytes, void* out) override {
@@ -350,18 +366,21 @@ class TalonInputFileImpl final : public internal::TalonInputFile {
                                                    std::shared_ptr<ReaderState> state,
                                                    const std::shared_ptr<FilesystemMetrics>& metrics,
                                                    ReadOriginAsync read_origin_async,
-                                                   ReadOrigin read_origin) {
+                                                   ReadOrigin read_origin,
+                                                   tracing::ReadTrace trace) {
     return future.Then(
-        [metrics](const int64_t value) {
+        [metrics, trace](const int64_t value) {
           metrics->IncrementReadBytes(value);
+          trace.Finish(arrow::Status::OK(), value);
           return value;
         },
         // An in-flight Talon read can outlive the TalonInputFile that issued it.
         // Keep ReaderState (and therefore the open origin file) alive until the
         // fallback finishes. Capturing only the origin file would keep it
         // allocated, but ReaderState's destructor would already have closed it.
-        [metrics, state = std::move(state), read_origin_async = std::move(read_origin_async),
-         read_origin = std::move(read_origin)](const arrow::Status& talon_error) -> arrow::Future<int64_t> {
+        tracing::Bind([metrics, state = std::move(state), read_origin_async = std::move(read_origin_async),
+                       read_origin = std::move(read_origin), trace](const arrow::Status& talon_error)
+                          -> arrow::Future<int64_t> {
           // Record the Talon failure before fallback; origin accounts for its own I/O.
           metrics->IncrementFailedCount();
           arrow::Future<int64_t> origin_future;
@@ -373,14 +392,18 @@ class TalonInputFileImpl final : public internal::TalonInputFile {
           }
           // Native CRT requests own their I/O state. Keep origin owners out of
           // their completion callbacks to avoid destroying a CRT client there.
-          return origin_future.Then([](const int64_t value) { return value; },
-                                    [talon_error](const arrow::Status& origin_error) -> arrow::Result<int64_t> {
+          return origin_future.Then([trace](const int64_t value) {
+                                      trace.Finish(arrow::Status::OK(), value);
+                                      return value;
+                                    },
+                                    [talon_error, trace](const arrow::Status& origin_error) -> arrow::Result<int64_t> {
+                                      trace.Finish(origin_error, 0);
                                       // Preserve the provider's status code and detail for caller classification.
                                       return origin_error.WithMessage(
                                           "Talon failed: ", talon_error.ToString(),
                                           "; origin filesystem fallback failed: ", origin_error.message());
                                     });
-        });
+        }));
   }
 
   arrow::Result<int64_t> GetReadSize(const int64_t position, const int64_t nbytes) const {
