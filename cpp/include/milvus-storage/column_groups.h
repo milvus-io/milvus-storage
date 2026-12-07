@@ -28,6 +28,8 @@ namespace milvus_storage::api {
 // Well-known property keys for ColumnGroupFile
 constexpr const char* kPropertyFileSize = "file_size";
 constexpr const char* kPropertyFooterSize = "footer_size";
+// JSON object mapping physical column names to the sum of their input Arrow buffer bytes per batch.
+constexpr const char* kPropertyColumnUncompressedSizes = "column_uncompressed_sizes";
 constexpr const char* kPropertyMetadata = "metadata";
 
 /**

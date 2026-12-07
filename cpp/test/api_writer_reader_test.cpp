@@ -39,6 +39,7 @@
 #include <folly/OperationCancelled.h>
 #include <folly/executors/ManualExecutor.h>
 #include <folly/synchronization/Baton.h>
+#include <nlohmann/json.hpp>
 
 #include "include/test_env.h"
 #include "milvus-storage/common/arrow_util.h"
@@ -487,6 +488,29 @@ TEST_P(APIWriterReaderTest, WriterCloseAfterInitColumnGroupWritersFail) {
 }
 #endif
 
+TEST_P(APIWriterReaderTest, ColumnSizeSerializationFailureOmitsProperty) {
+  if (format != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Exercise metadata serialization with the Parquet writer";
+  }
+
+  const auto schema = arrow::schema({schema_->field(0)->WithName("invalid-\xFF")});
+  const auto batch = arrow::RecordBatch::Make(schema, test_batch_->num_rows(), {test_batch_->column(0)});
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema));
+  auto writer = Writer::create(base_path_, schema, std::move(policy), std::make_shared<const Properties>(properties_));
+  ASSERT_OK(writer->write(batch));
+
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 1);
+  ASSERT_EQ(cgs->front()->files.size(), 1);
+  const auto& file = cgs->front()->files.front();
+  EXPECT_EQ(file.end_index - file.start_index, batch->num_rows());
+  EXPECT_FALSE(file.properties.contains(kPropertyColumnUncompressedSizes));
+
+  ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
+  transaction->AppendFiles(*cgs);
+  ASSERT_OK(transaction->Commit().status());
+}
+
 TEST_P(APIWriterReaderTest, TestWriteNotExistPath) {
   auto verify_writer = [&](const std::string& base_path, const std::shared_ptr<const api::Properties>& properties) {
     ASSERT_AND_ASSIGN(auto temp_fs, GetFileSystem(properties));
@@ -569,6 +593,12 @@ TEST_P(APIWriterReaderTest, WriteWithTransactionAppendFiles) {
   auto cgs = manifest->columnGroups();
   ASSERT_EQ(cgs.size(), 1);
   ASSERT_EQ(cgs[0]->files.size(), loop_times);
+  for (const auto& file : cgs[0]->files) {
+    ASSERT_TRUE(file.properties.contains(kPropertyColumnUncompressedSizes));
+    const auto sizes = nlohmann::json::parse(file.properties.at(kPropertyColumnUncompressedSizes));
+    EXPECT_EQ(sizes.size(), schema_->num_fields());
+    EXPECT_EQ(sizes.at("id"), test_batch_->num_rows() * sizeof(int64_t));
+  }
 
   // verify data
   auto cgs_ptr = std::make_shared<ColumnGroups>(cgs);
@@ -2993,13 +3023,15 @@ TEST_P(APIWriterReaderTest, TestEmptyFiles) {
 
 TEST_P(APIWriterReaderTest, TestFileRolling) {
   size_t write_times = 10;
-  uint64_t single_batch_rows = test_batch_->num_rows();
-  uint64_t single_batch_size = GetRecordBatchMemorySize(test_batch_);
+  const auto sliced_batch = test_batch_->Slice(3, 17);
+  const auto single_batch_rows = sliced_batch->num_rows();
+  const auto single_batch_size = GetRecordBatchMemorySize(sliced_batch);
   // {rolling size, expected files}
   std::unordered_map<uint64_t, size_t> test_rolling = {
       {0, write_times},                  // always rolling
       {single_batch_size, write_times},  // 1B, always rolling
       {single_batch_size * write_times / 5, 5},
+      {single_batch_size * 4, 3},
       {single_batch_size * write_times / 2, 2},
       {single_batch_size * write_times, 1},
       {single_batch_size * write_times * 2, 1},
@@ -3016,13 +3048,28 @@ TEST_P(APIWriterReaderTest, TestFileRolling) {
     auto writer =
         Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties));
     for (size_t i = 0; i < write_times; ++i) {
-      ASSERT_OK(writer->write(test_batch_));
+      ASSERT_OK(writer->write(sliced_batch));
       ASSERT_OK(writer->flush());
     }
     ASSERT_AND_ASSIGN(auto cgs, writer->close());
-    EXPECT_EQ(cgs->size(), 1);
-    EXPECT_NE((*cgs)[0], nullptr);
-    EXPECT_EQ((*cgs)[0]->files.size(), expected_files);
+    ASSERT_EQ(cgs->size(), 1);
+    ASSERT_NE((*cgs)[0], nullptr);
+    const auto& files = (*cgs)[0]->files;
+    ASSERT_EQ(files.size(), expected_files);
+    for (const auto& file : files) {
+      ASSERT_TRUE(file.properties.contains(kPropertyColumnUncompressedSizes));
+      const auto sizes = nlohmann::json::parse(file.properties.at(kPropertyColumnUncompressedSizes));
+      ASSERT_EQ(sizes.size(), sliced_batch->num_columns());
+      const auto rows = file.end_index - file.start_index;
+      ASSERT_GT(rows, 0);
+      ASSERT_EQ(rows % single_batch_rows, 0);
+      const auto batch_count = rows / single_batch_rows;
+      for (int i = 0; i < sliced_batch->num_columns(); ++i) {
+        const auto& name = schema_->field(i)->name();
+        const auto size = GetArrowArrayMemorySize(sliced_batch->column(i)) * batch_count;
+        EXPECT_EQ(sizes.at(name), size) << file.path << " column " << name;
+      }
+    }
   }
 
   ASSERT_AND_ASSIGN(
