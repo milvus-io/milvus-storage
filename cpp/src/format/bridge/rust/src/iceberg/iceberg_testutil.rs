@@ -19,12 +19,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Float64Array, Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
-use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
+use parquet_arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
+use parquet_arrow_schema::{DataType, Field, Schema as ArrowSchema};
 
 use iceberg::io::{
     FileIO, FileIOBuilder, LocalFsStorageFactory, MemoryStorageFactory, StorageFactory,

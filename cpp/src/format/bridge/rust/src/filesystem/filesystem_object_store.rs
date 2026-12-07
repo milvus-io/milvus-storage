@@ -112,7 +112,7 @@ unsafe extern "C" fn object_store_async_read_callback(
     }
 }
 
-async fn read_object_store_async_via_ffi(
+pub(crate) async fn read_object_store_async_via_ffi(
     reader: Arc<ReaderHandle>,
     location: ObjectPath,
     range: Range<u64>,
@@ -434,7 +434,7 @@ fn validate_get_options(options: &GetOptions) -> object_store::Result<()> {
 #[derive(Clone, Debug)]
 pub(crate) struct FooterRead;
 
-fn read_object_store_blocking(
+pub(crate) fn read_object_store_blocking(
     reader: &ReaderHandle,
     location: &ObjectPath,
     offset: u64,

@@ -382,7 +382,17 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
 
     auto base_path = GetUniquePath(config.path_suffix);
     ARROW_ASSIGN_OR_RAISE(auto policy, CreateSinglePolicy(format, loader.schema()));
-    auto writer = Writer::create(base_path, loader.schema(), std::move(policy), properties);
+    // Control the writer backend independently from the reader backend under test
+    // when TEST_ENV_PARQUET_WRITE_BACKEND is set so both backends read identical files.
+    auto write_props = properties;
+    if (const char* wb = std::getenv("TEST_ENV_PARQUET_WRITE_BACKEND"); wb && *wb != '\0') {
+      auto copy = std::make_shared<api::Properties>(*properties);
+      if (auto err = api::SetValue(*copy, PROPERTY_PARQUET_BACKEND, wb); err.has_value()) {
+        return arrow::Status::Invalid("Invalid TEST_ENV_PARQUET_WRITE_BACKEND: ", *err);
+      }
+      write_props = std::move(copy);
+    }
+    auto writer = Writer::create(base_path, loader.schema(), std::move(policy), write_props);
     if (!writer) {
       return arrow::Status::Invalid("Failed to create CRT reader benchmark writer");
     }
@@ -1168,6 +1178,24 @@ BENCHMARK_REGISTER_F(CrtReaderBenchmark, ConcurrentOpenGetAllChunksCompressed)
         {static_cast<int64_t>(CrtIoMode::Block), static_cast<int64_t>(CrtIoMode::AsyncCrt)},
         {kGetAllChunksCompressedThreads},
     })
+    ->Unit(::benchmark::kMillisecond)
+    ->UseManualTime();
+
+//=============================================================================
+// Parquet Backend Comparison Benchmarks
+// Run with: --benchmark_filter="ParquetBackendBench/"
+// Exclude with: --benchmark_filter="-ParquetBackendBench/"
+//=============================================================================
+
+BENCHMARK_REGISTER_F(CrtReaderBenchmark, ConcurrentOpenTake)
+    ->Name("ParquetBackendBench/CrtConcurrentOpenTake_512R")
+    ->Args({0, static_cast<int64_t>(CrtIoMode::AsyncCrt), 512, kTakeRowsPerReader})
+    ->Unit(::benchmark::kMillisecond)
+    ->UseManualTime();
+
+BENCHMARK_REGISTER_F(CrtReaderBenchmark, ConcurrentOpenRead)
+    ->Name("ParquetBackendBench/CrtConcurrentOpenRead_512R")
+    ->Args({0, static_cast<int64_t>(CrtIoMode::AsyncCrt), kReadThreads})
     ->Unit(::benchmark::kMillisecond)
     ->UseManualTime();
 

@@ -49,6 +49,7 @@
 #include "milvus-storage/format/lance/lance_table_reader.h"
 #include "milvus-storage/format/paimon/paimon_format_reader.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 
 namespace milvus_storage::api {
@@ -261,7 +262,7 @@ arrow::Result<std::shared_ptr<ReaderT>> ColumnGroupReaderImpl<ReaderT>::open_rea
     }
     return typed_reader;
   } else {
-    auto key = ReaderT::MetaTrait::cache_key(file);
+    auto key = ReaderT::MetaTrait::cache_key(file, properties_);
     ARROW_ASSIGN_OR_RAISE(auto metadata, cache_.get<ReaderT>()->get_or_open(key, [this, file]() {
       return FormatReader::load_metadata<ReaderT>(file, properties_, key_retriever_);
     }));
@@ -305,7 +306,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> ColumnGroupReaderImpl
     // Share only immutable metadata across tasks, then apply projection and
     // predicate to a new stateful reader for this file operation.
     auto typed_cache = cache_.get<ReaderT>();
-    auto key = ReaderT::MetaTrait::cache_key(file);
+    auto key = ReaderT::MetaTrait::cache_key(file, properties_);
     return typed_cache
         ->get_or_open_async(key,
                             [file, properties = properties_, key_retriever = key_retriever_]() {
@@ -873,7 +874,8 @@ arrow::Result<std::unique_ptr<ColumnGroupReader>> ColumnGroupReader::create(
 
   auto create_reader = [&](const milvus_storage::MetadataCache& metadata_cache) {
     return metadata_cache.dispatch(
-        column_group->format, [&](auto typed_cache) -> arrow::Result<std::unique_ptr<ColumnGroupReader>> {
+        column_group->format,
+        [&](auto typed_cache) -> arrow::Result<std::unique_ptr<ColumnGroupReader>> {
           if (!typed_cache) {
             return arrow::Status::Invalid("Format reader metadata cache is null");
           }
@@ -884,7 +886,8 @@ arrow::Result<std::unique_ptr<ColumnGroupReader>> ColumnGroupReader::create(
               out_schema, column_group, properties, filtered_columns, key_retriever, metadata_cache, predicate);
           ARROW_RETURN_NOT_OK(reader->open());
           return reader;
-        });
+        },
+        properties);
   };
 
   if (!cache_enabled) {
@@ -953,7 +956,8 @@ folly::SemiFuture<arrow::Result<std::unique_ptr<ColumnGroupReader>>> ColumnGroup
                 ARROW_RETURN_NOT_OK(status);
                 return std::move(reader);
               });
-        });
+        },
+        properties);
   };
 
   if (!cache_enabled) {

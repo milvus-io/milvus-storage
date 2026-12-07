@@ -43,6 +43,8 @@
 
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/format/column_group_lazy_reader.h"
+#include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/format.h"
 #include "milvus-storage/format/format_reader_cache.h"
 #include "milvus-storage/format/deltalake/deltalake_format_reader.h"
@@ -52,6 +54,7 @@
 #include "milvus-storage/format/lance/lance_table_reader.h"
 #include "milvus-storage/format/paimon/paimon_format_reader.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/reader.h"
@@ -1498,5 +1501,117 @@ INSTANTIATE_TEST_SUITE_P(Formats,
                                            LOON_FORMAT_LANCE_TABLE,
                                            LOON_FORMAT_ICEBERG_TABLE,
                                            LOON_FORMAT_DELTALAKE_TABLE));
+
+TEST_P(FormatReaderMetadataCacheIOTest, ParquetMetadataCacheIsolatesCppAndRustBackends) {
+  if (GetParam() != LOON_FORMAT_PARQUET || fs_config_.storage_type != "local") {
+    GTEST_SKIP() << "Parquet local cache isolation test runs once.";
+  }
+
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(LOON_FORMAT_PARQUET, schema_));
+  auto writer = api::Writer::create(base_path_ + "/parquet_backend_cache", schema_, std::move(policy),
+                                    std::make_shared<const api::Properties>(properties_));
+  ASSERT_NE(writer, nullptr);
+  ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema_, 0, false, 64));
+  ASSERT_STATUS_OK(writer->write(batch));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 1u);
+  const auto& file = (*cgs)[0]->files[0];
+
+  auto default_props = std::make_shared<api::Properties>(properties_);
+  default_props->erase(PROPERTY_PARQUET_BACKEND);
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto rust_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+
+  // C++ and Rust Parquet readers are distinct types with separate typed caches
+  // inside MetadataCache (`get<ParquetFormatReader>()` vs `get<ParquetRustFormatReader>()`).
+  using CppTrait = parquet::ParquetFormatReader::MetaTrait;
+  using RustTrait = parquet::ParquetRustFormatReader::MetaTrait;
+  EXPECT_EQ(CppTrait::cache_key(file), CppTrait::cache_key(file, default_props));
+  EXPECT_EQ(CppTrait::cache_key(file, default_props), CppTrait::cache_key(file, cpp_props));
+  EXPECT_NE(CppTrait::cache_key(file, cpp_props), RustTrait::cache_key(file, rust_props));
+
+  MetadataCache shared_cache(true);
+
+  // 1. Default C++ loads once; explicit "cpp" hits the exact same entry in the C++ cache.
+  ASSERT_AND_ASSIGN(auto cg_def, api::ColumnGroupReader::create(schema_, (*cgs)[0], {"id"}, default_props, nullptr, "",
+                                                                shared_cache));
+  ASSERT_AND_ASSIGN(auto cg_cpp,
+                    api::ColumnGroupReader::create(schema_, (*cgs)[0], {"name"}, cpp_props, nullptr, "", shared_cache));
+  auto cpp_entry = shared_cache.get<parquet::ParquetFormatReader>()->get(CppTrait::cache_key(file, cpp_props));
+  ASSERT_TRUE(cpp_entry.has_value());
+  EXPECT_NE((*cpp_entry)->payload.parquet_metadata, nullptr);
+  EXPECT_FALSE(
+      shared_cache.get<parquet::ParquetRustFormatReader>()->get(RustTrait::cache_key(file, rust_props)).has_value());
+
+  // 2. Rust loads its own entry into the distinct Rust typed cache in the same MetadataCache.
+  ASSERT_AND_ASSIGN(auto cg_rust, api::ColumnGroupReader::create(schema_, (*cgs)[0], {"id", "name"}, rust_props,
+                                                                 nullptr, "", shared_cache));
+  auto rust_entry = shared_cache.get<parquet::ParquetRustFormatReader>()->get(RustTrait::cache_key(file, rust_props));
+  ASSERT_TRUE(rust_entry.has_value());
+  EXPECT_NE((*rust_entry)->payload.rust_metadata, nullptr);
+  EXPECT_NE(static_cast<const void*>(cpp_entry->get()), static_cast<const void*>(rust_entry->get()));
+
+  // 3. Alternating & concurrent sync/async ColumnGroupReader + ColumnGroupLazyReader reuse per-backend entries.
+  std::vector<std::thread> threads;
+  std::atomic<int> failures{0};
+  for (int t = 0; t < 4; ++t) {
+    threads.emplace_back([&, t]() {
+      const auto props = (t % 2 == 0) ? cpp_props : rust_props;
+      auto r_res =
+          api::ColumnGroupReader::create_async(schema_, (*cgs)[0], {"id", "value"}, props, nullptr, "", shared_cache)
+              .get();
+      if (!r_res.ok()) {
+        ++failures;
+        return;
+      }
+      auto chunk_res = (*r_res)->get_chunk(0);
+      if (!chunk_res.ok() || (*chunk_res)->num_rows() <= 0) {
+        ++failures;
+        return;
+      }
+      auto lazy_res = api::ColumnGroupLazyReader::create(schema_, (*cgs)[0], props, {"id"}, nullptr, shared_cache);
+      if (!lazy_res.ok()) {
+        ++failures;
+        return;
+      }
+      auto take_res = (*lazy_res)->take({0, 1}, 1);
+      if (!take_res.ok() || (*take_res)->num_rows() != 2) {
+        ++failures;
+      }
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+
+  // 4. An invalid parquet.backend (non-string or unknown string) in Properties must
+  // fail identically on both a cold cache and a warm cache before touching any cache entry.
+  auto invalid_props = std::make_shared<api::Properties>(*default_props);
+  (*invalid_props)[PROPERTY_PARQUET_BACKEND] = int32_t{42};
+  EXPECT_EQ(parquet::BackendCacheKeySuffix(invalid_props), ";backend=invalid");
+
+  MetadataCache cold_cache(true);
+  auto cold_res = api::ColumnGroupReader::create(schema_, (*cgs)[0], {"id"}, invalid_props, nullptr, "", cold_cache);
+  EXPECT_FALSE(cold_res.ok());
+  auto warm_res = api::ColumnGroupReader::create(schema_, (*cgs)[0], {"id"}, invalid_props, nullptr, "", shared_cache);
+  EXPECT_FALSE(warm_res.ok());
+  auto warm_async_res =
+      api::ColumnGroupReader::create_async(schema_, (*cgs)[0], {"id"}, invalid_props, nullptr, "", shared_cache).get();
+  EXPECT_FALSE(warm_async_res.ok());
+  auto warm_lazy_res =
+      api::ColumnGroupLazyReader::create(schema_, (*cgs)[0], invalid_props, {"id"}, nullptr, shared_cache);
+  EXPECT_FALSE(warm_lazy_res.ok());
+
+  // Both entries remain distinct and unchanged (same MetadataPtr addresses).
+  auto cpp_after = shared_cache.get<parquet::ParquetFormatReader>()->get(CppTrait::cache_key(file, cpp_props));
+  auto rust_after = shared_cache.get<parquet::ParquetRustFormatReader>()->get(RustTrait::cache_key(file, rust_props));
+  ASSERT_TRUE(cpp_after.has_value());
+  ASSERT_TRUE(rust_after.has_value());
+  EXPECT_EQ(cpp_after->get(), cpp_entry->get());
+  EXPECT_EQ(rust_after->get(), rust_entry->get());
+}
 
 }  // namespace milvus_storage::test

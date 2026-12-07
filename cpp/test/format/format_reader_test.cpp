@@ -60,8 +60,11 @@
 #include "milvus-storage/reader.h"
 #include "milvus-storage/writer.h"
 #include "milvus-storage/filesystem/async_random_access_file.h"
+#include "milvus-storage/filesystem/ffi/filesystem_internal.h"
+#include "milvus-storage/ffi_filesystem_c.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/talon/talon_file_system_producer.h"
+#include "milvus-storage/format/format.h"
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/format/format_statistics.h"
 #include "milvus-storage/format/async_tasks.h"
@@ -69,11 +72,19 @@
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
 #include "milvus-storage/format/lance/lance_table_reader.h"
 #include "milvus-storage/format/lance/lance_table_writer.h"
+#include "milvus-storage/format/parquet/parquet_format.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_writer.h"
 #include "milvus-storage/format/parquet/parquet_writer.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "test_env.h"
+
+// Internal bridge entry point exercised with a deferred native completion.
+extern "C" LoonFFIResult loon_filesystem_reader_get_size_async(FileSystemReaderHandle,
+                                                               void (*)(void*, LoonFFIResult, uint64_t),
+                                                               void*);
 
 namespace milvus_storage::test {
 
@@ -82,6 +93,7 @@ using namespace milvus_storage::api;
 namespace {
 
 static_assert(FormatReaderWithAsyncMetadata<parquet::ParquetFormatReader>);
+static_assert(FormatReaderWithAsyncMetadata<parquet::ParquetRustFormatReader>);
 static_assert(FormatReaderWithAsyncMetadata<vortex::VortexFormatReader>);
 static_assert(FormatReaderWithAsyncMetadata<lance::LanceTableReader>);
 static_assert(!FormatReaderWithAsyncMetadata<iceberg::IcebergFormatReader>);
@@ -134,6 +146,8 @@ struct FileSystemReadStats {
   std::function<arrow::Future<std::shared_ptr<arrow::Buffer>>(
       std::shared_ptr<arrow::io::RandomAccessFile>, int64_t, int64_t)>
       read_async;
+  std::function<arrow::Future<int64_t>(std::shared_ptr<arrow::io::RandomAccessFile>, int64_t, int64_t, uint8_t*)>
+      read_at_async_into;
 
   int record_async_read(int64_t position, int64_t nbytes) {
     const auto read_index = async_read_into_count.fetch_add(1, std::memory_order_relaxed);
@@ -286,6 +300,9 @@ class AsyncCountingRandomAccessFile final : public arrow::io::RandomAccessFile,
   }
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
     const auto read_index = stats_->record_async_read(position, nbytes);
+    if (stats_->read_at_async_into) {
+      return stats_->read_at_async_into(file_, position, nbytes, out);
+    }
     if (pending_open_ && read_index == 0) {
       {
         std::lock_guard<std::mutex> lock(pending_open_->read_mutex);
@@ -297,7 +314,7 @@ class AsyncCountingRandomAccessFile final : public arrow::io::RandomAccessFile,
       pending_open_->read_requested.post();
       return pending_open_->read_future;
     }
-    if (pending_open_) {
+    if (pending_open_ && read_index == 1) {
       pending_open_->second_read_requested.post();
     }
     return arrow::Future<int64_t>::MakeFinished(file_->ReadAt(position, nbytes, out));
@@ -356,6 +373,33 @@ class AsyncCountingFileSystem final : public arrow::fs::SubTreeFileSystem {
 };
 
 }  // namespace
+
+TEST(FormatReaderUtilityTest, RustFilesystemSizeCallbackUsesNativeFuture) {
+  auto stats = std::make_shared<FileSystemReadStats>();
+  auto pending = std::make_shared<PendingAsyncOpenState>();
+  auto data = std::make_shared<arrow::io::BufferReader>(arrow::Buffer::FromString("1234"));
+  RandomAccessFileWrapper file(std::make_shared<AsyncCountingRandomAccessFile>(data, stats, pending));
+  struct CallbackState {
+    std::weak_ptr<arrow::io::RandomAccessFile> file;
+    std::optional<uint64_t> size;
+  } state{file.get(), std::nullopt};
+  auto callback = [](void* ctx, LoonFFIResult status, uint64_t value) {
+    EXPECT_TRUE(loon_ffi_is_success(&status));
+    loon_ffi_free_result(&status);
+    auto& state = *static_cast<CallbackState*>(ctx);
+    EXPECT_EQ(state.file.use_count(), 1) << "Only the reader handle may own the file when the waiter wakes";
+    state.size = value;
+  };
+  auto submitted =
+      loon_filesystem_reader_get_size_async(reinterpret_cast<FileSystemReaderHandle>(&file), callback, &state);
+  ASSERT_TRUE(loon_ffi_is_success(&submitted));
+  loon_ffi_free_result(&submitted);
+  EXPECT_FALSE(state.size.has_value());
+  pending->complete_size(4);
+  EXPECT_EQ(state.size, 4u);
+  EXPECT_EQ(stats->async_get_size_count.load(), 1);
+  EXPECT_FALSE(pending->sync_get_size_before_ready.load());
+}
 
 TEST(FormatReaderUtilityTest, MemorySizeDistributionAvoidsIntermediateOverflow) {
   constexpr uint64_t kGiB = uint64_t{1} << 30;
@@ -979,7 +1023,7 @@ TEST_P(FormatReaderTest, ParquetOpenRejectsMismatchedRowGroupMetadataRowCounts) 
     auto reader = std::make_shared<parquet::ParquetFormatReader>(
         fs_, path, std::make_shared<const api::Properties>(properties_), std::vector<std::string>{"id"}, nullptr);
     ASSERT_STATUS_OK(reader->open());
-    ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_chunk_metadatas());
     ASSERT_EQ(row_group_infos.size(), kNumRowGroups);
     for (const auto& info : row_group_infos) {
       EXPECT_EQ(info.memory_size, kForgedMemorySize);
@@ -1053,6 +1097,804 @@ TEST_P(FormatReaderTest, ParquetFooterFastPathUsesCrtReadAtAsyncInto) {
   ASSERT_EQ(batch->num_rows(), test_batch_->num_rows());
 }
 
+TEST_P(FormatReaderTest, RustParquetReaderSyncAsyncRangeTakeProjectionAndClone) {
+  if (GetParam() != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Test parquet only.";
+  }
+
+  auto nested_schema = arrow::schema({
+      arrow::field("id", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"1"})),
+      arrow::field(
+          "user",
+          arrow::struct_({arrow::field("age", arrow::int32(), true), arrow::field("name", arrow::utf8(), true)}), true,
+          arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"2"})),
+      arrow::field("score", arrow::float64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"3"})),
+  });
+
+  constexpr int64_t kRows = 200;
+  arrow::Int64Builder id_b;
+  arrow::Int32Builder age_b;
+  arrow::StringBuilder name_b;
+  arrow::DoubleBuilder score_b;
+  const std::string name_pad(10240, 'x');
+  for (int64_t i = 0; i < kRows; ++i) {
+    ASSERT_STATUS_OK(id_b.Append(i));
+    ASSERT_STATUS_OK(age_b.Append(static_cast<int32_t>(20 + (i % 50))));
+    if (i % 7 == 0) {
+      ASSERT_STATUS_OK(name_b.AppendNull());
+    } else {
+      ASSERT_STATUS_OK(name_b.Append("user_" + std::to_string(i) + "_" + name_pad));
+    }
+    ASSERT_STATUS_OK(score_b.Append(static_cast<double>(i) * 1.5));
+  }
+  ASSERT_AND_ASSIGN(auto id_arr, id_b.Finish());
+  ASSERT_AND_ASSIGN(auto age_arr, age_b.Finish());
+  ASSERT_AND_ASSIGN(auto name_arr, name_b.Finish());
+  ASSERT_AND_ASSIGN(auto score_arr, score_b.Finish());
+  ASSERT_AND_ASSIGN(auto user_arr,
+                    arrow::StructArray::Make({age_arr, name_arr}, nested_schema->field(1)->type()->fields()));
+  auto full_batch = arrow::RecordBatch::Make(nested_schema, kRows, {id_arr, user_arr, score_arr});
+
+  auto rust_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+
+  for (const std::string writer_backend : {"cpp", "rust"}) {
+    SCOPED_TRACE("writer=" + writer_backend);
+    auto write_props = std::make_shared<api::Properties>(properties_);
+    ASSERT_EQ(SetValue(*write_props, PROPERTY_PARQUET_BACKEND, writer_backend.c_str()), std::nullopt);
+    const auto path = base_path_ + "/rust_reader_from_" + writer_backend + ".parquet";
+    ASSERT_AND_ASSIGN(auto parquet_fmt, Format::get(LOON_FORMAT_PARQUET));
+    ASSERT_AND_ASSIGN(auto writer, parquet_fmt->create_writer(fs_, nested_schema, path, "", write_props));
+    ASSERT_STATUS_OK(writer->Write(full_batch->Slice(0, 100)));
+    ASSERT_STATUS_OK(writer->Flush());
+    ASSERT_STATUS_OK(writer->Write(full_batch->Slice(100, 100)));
+    ASSERT_STATUS_OK(writer->Flush());
+    ASSERT_AND_ASSIGN(auto file, writer->Close());
+
+    // Reverse + nested projection: ["score", "user", "id"]
+    const std::vector<std::string> proj{"score", "user", "id"};
+    ASSERT_AND_ASSIGN(auto cpp_reader,
+                      FormatReader::create(nested_schema, LOON_FORMAT_PARQUET, file, cpp_props, proj, nullptr));
+    ASSERT_AND_ASSIGN(auto rust_reader,
+                      FormatReader::create(nested_schema, LOON_FORMAT_PARQUET, file, rust_props, proj, nullptr));
+
+    // Schema metadata (PARQUET:field_id), row group infos, and column memory estimates must match C++.
+    ASSERT_NE(rust_reader->get_schema(), nullptr);
+    for (int i = 0; i < nested_schema->num_fields(); ++i) {
+      ASSERT_NE(rust_reader->get_schema()->field(i)->metadata(), nullptr);
+      ASSERT_AND_ASSIGN(auto fid, rust_reader->get_schema()->field(i)->metadata()->Get(ARROW_FIELD_ID_KEY));
+      EXPECT_EQ(fid, std::to_string(i + 1));
+    }
+    ASSERT_AND_ASSIGN(auto cpp_rgs, cpp_reader->get_chunk_metadatas());
+    ASSERT_AND_ASSIGN(auto rust_rgs, rust_reader->get_chunk_metadatas());
+    ASSERT_GE(rust_rgs.size(), 2u);
+    ASSERT_EQ(rust_rgs.size(), cpp_rgs.size());
+    for (size_t i = 0; i < cpp_rgs.size(); ++i) {
+      EXPECT_EQ(rust_rgs[i].start_offset, cpp_rgs[i].start_offset);
+      EXPECT_EQ(rust_rgs[i].end_offset, cpp_rgs[i].end_offset);
+      EXPECT_EQ(rust_rgs[i].memory_size, cpp_rgs[i].memory_size);
+      EXPECT_EQ(rust_rgs[i].read_size, cpp_rgs[i].read_size);
+      ASSERT_AND_ASSIGN(auto cpp_memsz, cpp_reader->get_rg_column_memsz(static_cast<int64_t>(i)));
+      ASSERT_AND_ASSIGN(auto rust_memsz, rust_reader->get_rg_column_memsz(static_cast<int64_t>(i)));
+      EXPECT_EQ(rust_memsz, cpp_memsz);
+    }
+
+    // get_chunk / get_chunks / take / read_with_range match C++ exactly.
+    ASSERT_AND_ASSIGN(auto cpp_c0, cpp_reader->get_chunk(0));
+    ASSERT_AND_ASSIGN(auto rust_c0, rust_reader->get_chunk(0));
+    EXPECT_TRUE(rust_c0->Equals(*cpp_c0));
+
+    ASSERT_AND_ASSIGN(auto cpp_chunks, cpp_reader->get_chunks({0, 1}));
+    ASSERT_AND_ASSIGN(auto rust_chunks, rust_reader->get_chunks({0, 1}));
+    EXPECT_EQ(rust_chunks.size(), 2u);
+    ASSERT_AND_ASSIGN(auto cpp_chunks_t, arrow::Table::FromRecordBatches(cpp_chunks));
+    ASSERT_AND_ASSIGN(auto rust_chunks_t, arrow::Table::FromRecordBatches(rust_chunks));
+    EXPECT_TRUE(rust_chunks_t->Equals(*cpp_chunks_t));
+
+    const std::vector<int64_t> take_ids{0, 17, 99, 100, 150, 199};
+    ASSERT_AND_ASSIGN(auto cpp_take, cpp_reader->take(take_ids));
+    ASSERT_AND_ASSIGN(auto rust_take, rust_reader->take(take_ids));
+    EXPECT_TRUE(rust_take->Equals(*cpp_take));
+
+    ASSERT_AND_ASSIGN(auto cpp_range_r, cpp_reader->read_with_range(50, 160));
+    ASSERT_AND_ASSIGN(auto rust_range_r, rust_reader->read_with_range(50, 160));
+    ASSERT_AND_ASSIGN(auto cpp_range_t, cpp_range_r->ToTable());
+    ASSERT_AND_ASSIGN(auto rust_range_t, rust_range_r->ToTable());
+    EXPECT_TRUE(rust_range_t->Equals(*cpp_range_t));
+
+    // Async open + async range + async take work with CountingExecutor AND InlineExecutor (Tokio model).
+    auto async_reader = std::make_shared<parquet::ParquetRustFormatReader>(fs_, path, rust_props, proj, nullptr,
+                                                                           /*file_size=*/0, /*footer_size=*/0);
+    CountingExecutor counting_exec;
+    ASSERT_STATUS_OK(async_reader->open_async().via(&counting_exec).get());
+    EXPECT_GE(counting_exec.add_count(), 1);
+
+    auto inline_exec = &folly::InlineExecutor::instance();
+    ASSERT_AND_ASSIGN(auto async_range_r, async_reader->read_with_range_async(50, 160).via(inline_exec).get());
+    ASSERT_AND_ASSIGN(auto async_range_t, async_range_r->ToTable());
+    EXPECT_TRUE(async_range_t->Equals(*cpp_range_t));
+
+    ASSERT_AND_ASSIGN(auto async_take_t, async_reader->take_async(take_ids).via(&counting_exec).get());
+    EXPECT_TRUE(async_take_t->Equals(*cpp_take));
+
+    // clone_reader() works and shares metadata without breaking reads.
+    ASSERT_AND_ASSIGN(auto cpp_c1, cpp_reader->get_chunk(1));
+    ASSERT_AND_ASSIGN(auto cloned, rust_reader->clone_reader());
+    ASSERT_AND_ASSIGN(auto cloned_c1, cloned->get_chunk(1));
+    EXPECT_TRUE(cloned_c1->Equals(*cpp_c1));
+  }
+
+  // All supported codecs: C++ write -> Rust read and Rust write -> C++/Rust read
+  // (brotli is checked against Arrow C++ build availability; Rust always supports brotli).
+  auto codec_batch = full_batch->Slice(0, 16);
+  const bool cpp_has_brotli = arrow::util::Codec::IsAvailable(arrow::Compression::BROTLI);
+  for (const std::string codec : {"uncompressed", "snappy", "gzip", "lz4", "zstd", "brotli"}) {
+    for (const std::string writer_backend : {"cpp", "rust"}) {
+      if (codec == "brotli" && writer_backend == "cpp" && !cpp_has_brotli) {
+        continue;
+      }
+      SCOPED_TRACE("codec=" + codec + "_writer=" + writer_backend);
+      auto wprops = std::make_shared<api::Properties>(properties_);
+      ASSERT_EQ(SetValue(*wprops, PROPERTY_PARQUET_BACKEND, writer_backend.c_str()), std::nullopt);
+      ASSERT_EQ(SetValue(*wprops, PROPERTY_WRITER_COMPRESSION, codec.c_str()), std::nullopt);
+      if (codec == "uncompressed" || codec == "snappy" || codec == "lz4") {
+        ASSERT_EQ(SetValue(*wprops, PROPERTY_WRITER_COMPRESSION_LEVEL, "-1"), std::nullopt);
+      }
+      const auto path = base_path_ + "/codec_" + codec + "_" + writer_backend + ".parquet";
+      ASSERT_AND_ASSIGN(auto parquet_fmt, Format::get(LOON_FORMAT_PARQUET));
+      ASSERT_AND_ASSIGN(auto writer, parquet_fmt->create_writer(fs_, nested_schema, path, "", wprops));
+      ASSERT_STATUS_OK(writer->Write(codec_batch));
+      ASSERT_AND_ASSIGN(auto file, writer->Close());
+
+      for (const auto& rprops : {cpp_props, rust_props}) {
+        if (codec == "brotli" && rprops == cpp_props && !cpp_has_brotli) {
+          continue;
+        }
+        ASSERT_AND_ASSIGN(auto reader,
+                          FormatReader::create(nested_schema, LOON_FORMAT_PARQUET, file, rprops, {}, nullptr));
+        ASSERT_AND_ASSIGN(auto chunk, reader->get_chunk(0));
+        EXPECT_TRUE(chunk->Equals(*codec_batch));
+      }
+    }
+  }
+
+  // Empty 0-row Parquet file + missing file async error propagation.
+  const auto empty_path = base_path_ + "/rust_empty.parquet";
+  ASSERT_AND_ASSIGN(auto empty_writer,
+                    parquet::ParquetRustFileWriter::Make(fs_, nested_schema, empty_path, rust_props));
+  ASSERT_AND_ASSIGN(auto empty_file, empty_writer->Close());
+  ASSERT_AND_ASSIGN(auto empty_reader,
+                    FormatReader::create(nested_schema, LOON_FORMAT_PARQUET, empty_file, rust_props, {}, nullptr));
+  ASSERT_AND_ASSIGN(auto empty_rgs, empty_reader->get_chunk_metadatas());
+  EXPECT_TRUE(empty_rgs.empty());
+  EXPECT_EQ(empty_reader->get_schema()->num_fields(), nested_schema->num_fields());
+
+  auto missing_reader = std::make_shared<parquet::ParquetRustFormatReader>(
+      fs_, base_path_ + "/does_not_exist.parquet", rust_props, std::vector<std::string>{}, nullptr);
+  EXPECT_FALSE(missing_reader->open_async().get().ok());
+}
+
+TEST_P(FormatReaderTest, RustParquetLazyPrebufferIssuesWithinRowGroupRangesConcurrently) {
+  if (GetParam() != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Test parquet only.";
+  }
+
+  // Build a 2-row-group file with > 8 KiB padding columns separating `c0` and `c2`
+  // both within each row group and across the row-group boundary.
+  auto wide_schema = arrow::schema({
+      arrow::field("c0", arrow::int64(), false),
+      arrow::field("pad_mid", arrow::fixed_size_binary(4096), false),
+      arrow::field("c2", arrow::int64(), false),
+      arrow::field("pad_tail", arrow::fixed_size_binary(4096), false),
+  });
+  auto make_pad_array = [](int64_t rows, uint64_t seed) -> arrow::Result<std::shared_ptr<arrow::Array>> {
+    arrow::FixedSizeBinaryBuilder builder(arrow::fixed_size_binary(4096));
+    std::vector<uint8_t> buf(4096);
+    uint64_t state = seed;
+    for (int64_t r = 0; r < rows; ++r) {
+      for (size_t off = 0; off < buf.size(); off += 8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        std::memcpy(buf.data() + off, &state, 8);
+      }
+      ARROW_RETURN_NOT_OK(builder.Append(buf.data()));
+    }
+    return builder.Finish();
+  };
+
+  const auto file_path = base_path_ + "/rust_lazy_concurrent_ranges.parquet";
+  ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(file_path));
+  ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*wide_schema, arrow::default_memory_pool(), sink));
+  for (int rg = 0; rg < 2; ++rg) {
+    arrow::Int64Builder c0_b;
+    arrow::Int64Builder c2_b;
+    for (int64_t i = 0; i < 8; ++i) {
+      ASSERT_STATUS_OK(c0_b.Append(rg * 8 + i));
+      ASSERT_STATUS_OK(c2_b.Append(100 + rg * 8 + i));
+    }
+    ASSERT_AND_ASSIGN(auto c0_arr, c0_b.Finish());
+    ASSERT_AND_ASSIGN(auto c2_arr, c2_b.Finish());
+    ASSERT_AND_ASSIGN(auto pad_mid, make_pad_array(8, 0x9e3779b97f4a7c15ULL + static_cast<uint64_t>(rg)));
+    ASSERT_AND_ASSIGN(auto pad_tail, make_pad_array(8, 0xd1b54a32d192ed03ULL + static_cast<uint64_t>(rg)));
+    auto rg_batch = arrow::RecordBatch::Make(wide_schema, 8, {c0_arr, pad_mid, c2_arr, pad_tail});
+    ASSERT_STATUS_OK(writer->NewBufferedRowGroup());
+    ASSERT_STATUS_OK(writer->WriteRecordBatch(*rg_batch));
+  }
+  ASSERT_STATUS_OK(writer->Close());
+  ASSERT_STATUS_OK(sink->Close());
+
+  ASSERT_AND_ASSIGN(auto file_info, fs_->GetFileInfo(file_path));
+  auto rust_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_READER_PARQUET_PREBUFFER_LAZY, "true"), std::nullopt);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT, "8192"), std::nullopt);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT, "33554432"), std::nullopt);
+
+  auto stats = std::make_shared<FileSystemReadStats>();
+  auto counting_fs = std::make_shared<AsyncCountingFileSystem>(fs_, stats);
+  auto reader = std::make_shared<parquet::ParquetRustFormatReader>(
+      counting_fs, file_path, rust_props, std::vector<std::string>{"c0", "c2"}, nullptr,
+      static_cast<uint64_t>(file_info.size()), /*footer_size=*/0);
+  ASSERT_STATUS_OK(reader->open());
+
+  // Hold RG 0's two ranges concurrently, verify only RG 0's reads are submitted
+  // before release, then verify RG 1 submits its two ranges concurrently as well.
+  struct PendingRead {
+    std::shared_ptr<arrow::io::RandomAccessFile> file;
+    int64_t position = 0;
+    int64_t nbytes = 0;
+    uint8_t* out = nullptr;
+    arrow::Future<int64_t> future;
+  };
+  struct TwoPhaseGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<PendingRead> pending;
+    int total_data_reads = 0;
+    int max_in_flight = 0;
+    bool hold_first_group = true;
+  };
+  auto gate = std::make_shared<TwoPhaseGate>();
+  stats->read_at_async_into = [gate](std::shared_ptr<arrow::io::RandomAccessFile> file, int64_t position,
+                                     int64_t nbytes, uint8_t* out) {
+    auto fut = arrow::Future<int64_t>::Make();
+    std::vector<PendingRead> to_complete;
+    {
+      std::lock_guard<std::mutex> lock(gate->mu);
+      ++gate->total_data_reads;
+      gate->pending.push_back(PendingRead{std::move(file), position, nbytes, out, fut});
+      gate->max_in_flight = std::max(gate->max_in_flight, static_cast<int>(gate->pending.size()));
+      if (!gate->hold_first_group && gate->pending.size() == 2) {
+        to_complete.swap(gate->pending);
+      }
+    }
+    gate->cv.notify_all();
+    for (auto& req : to_complete) {
+      req.future.MarkFinished(req.file->ReadAt(req.position, req.nbytes, req.out));
+    }
+    return fut;
+  };
+
+  folly::CPUThreadPoolExecutor executor(2);
+  auto release_gate = folly::makeGuard([gate] {
+    std::vector<PendingRead> stuck;
+    {
+      std::lock_guard<std::mutex> lock(gate->mu);
+      gate->hold_first_group = false;
+      stuck.swap(gate->pending);
+    }
+    for (auto& req : stuck) {
+      req.future.MarkFinished(arrow::Status::Cancelled("test timeout"));
+    }
+  });
+  auto take_future = reader->take_async({0, 15}).via(&executor);
+
+  {
+    std::unique_lock<std::mutex> lock(gate->mu);
+    ASSERT_TRUE(gate->cv.wait_for(lock, std::chrono::seconds(5), [&] { return gate->pending.size() >= 2; }))
+        << "RG 0 did not submit both ranges concurrently";
+    EXPECT_EQ(gate->total_data_reads, 2);
+    EXPECT_EQ(gate->pending.size(), 2u);
+    gate->hold_first_group = false;
+    std::vector<PendingRead> rg0_reads;
+    rg0_reads.swap(gate->pending);
+    lock.unlock();
+    for (auto& req : rg0_reads) {
+      req.future.MarkFinished(req.file->ReadAt(req.position, req.nbytes, req.out));
+    }
+  }
+
+  ASSERT_TRUE(take_future.wait(std::chrono::seconds(5)).isReady())
+      << "lazy prebuffer did not complete RG 1 ranges concurrently after RG 0 release";
+  ASSERT_AND_ASSIGN(auto table, std::move(take_future).get());
+  ASSERT_EQ(table->num_rows(), 2);
+  ASSERT_EQ(table->num_columns(), 2);
+  EXPECT_EQ(gate->total_data_reads, 4);
+  EXPECT_EQ(gate->max_in_flight, 2);
+  ASSERT_AND_ASSIGN(auto batch, table->CombineChunksToBatch());
+  auto c0_out = std::static_pointer_cast<arrow::Int64Array>(batch->column(0));
+  auto c2_out = std::static_pointer_cast<arrow::Int64Array>(batch->column(1));
+  EXPECT_EQ(c0_out->Value(0), 0);
+  EXPECT_EQ(c0_out->Value(1), 15);
+  EXPECT_EQ(c2_out->Value(0), 100);
+  EXPECT_EQ(c2_out->Value(1), 115);
+
+  // Failure with a sibling range still pending must propagate cleanly without stalling or crashing.
+  auto fail_gate = std::make_shared<TwoPhaseGate>();
+  stats->read_at_async_into = [fail_gate](std::shared_ptr<arrow::io::RandomAccessFile> file, int64_t position,
+                                          int64_t nbytes, uint8_t* out) {
+    auto fut = arrow::Future<int64_t>::Make();
+    {
+      std::lock_guard<std::mutex> lock(fail_gate->mu);
+      ++fail_gate->total_data_reads;
+      fail_gate->pending.push_back(PendingRead{std::move(file), position, nbytes, out, fut});
+    }
+    fail_gate->cv.notify_all();
+    return fut;
+  };
+  auto release_fail_gate = folly::makeGuard([fail_gate] {
+    std::vector<PendingRead> stuck;
+    {
+      std::lock_guard<std::mutex> lock(fail_gate->mu);
+      stuck.swap(fail_gate->pending);
+    }
+    for (auto& req : stuck) {
+      req.future.MarkFinished(arrow::Status::IOError("cleanup"));
+    }
+  });
+  auto fail_future = reader->take_async({0, 15}).via(&executor);
+  PendingRead sibling_read;
+  {
+    std::unique_lock<std::mutex> lock(fail_gate->mu);
+    ASSERT_TRUE(fail_gate->cv.wait_for(lock, std::chrono::seconds(5), [&] { return fail_gate->pending.size() == 2; }));
+    auto first = std::move(fail_gate->pending[0]);
+    sibling_read = std::move(fail_gate->pending[1]);
+    fail_gate->pending.clear();
+    lock.unlock();
+    first.future.MarkFinished(arrow::Status::IOError("injected sibling range failure"));
+  }
+  ASSERT_TRUE(fail_future.wait(std::chrono::seconds(5)).isReady());
+  auto fail_res = std::move(fail_future).get();
+  EXPECT_FALSE(fail_res.ok());
+  // Completing the sibling after cancellation must remain memory-safe.
+  sibling_read.future.MarkFinished(
+      sibling_read.file->ReadAt(sibling_read.position, sibling_read.nbytes, sibling_read.out));
+}
+
+TEST_P(FormatReaderTest, RustParquetReaderEncryptionCompatibilityAndRejections) {
+  if (GetParam() != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Test parquet only.";
+  }
+
+  auto schema = arrow::schema({arrow::field("id", arrow::int64(), false), arrow::field("name", arrow::utf8(), true)});
+  arrow::Int64Builder id_b;
+  arrow::StringBuilder name_b;
+  for (int64_t i = 0; i < 32; ++i) {
+    ASSERT_STATUS_OK(id_b.Append(i));
+    ASSERT_STATUS_OK(name_b.Append("row_" + std::to_string(i)));
+  }
+  ASSERT_AND_ASSIGN(auto ids, id_b.Finish());
+  ASSERT_AND_ASSIGN(auto names, name_b.Finish());
+  auto batch = arrow::RecordBatch::Make(schema, 32, {ids, names});
+  ASSERT_AND_ASSIGN(auto expected_table, arrow::Table::FromRecordBatches({batch}));
+
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto rust_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+
+  // 1. Plaintext file with a configured key_retriever must succeed (plaintext_files_allowed).
+  {
+    const auto plain_path = base_path_ + "/plain_with_key_retriever.parquet";
+    ASSERT_AND_ASSIGN(auto writer, parquet::ParquetFileWriter::Make(fs_, schema, plain_path, cpp_props));
+    ASSERT_STATUS_OK(writer->Write(batch));
+    ASSERT_AND_ASSIGN(auto file, writer->Close());
+    auto unexpected_key = [](const std::string&) -> std::string { return "should-not-be-needed"; };
+    ASSERT_AND_ASSIGN(auto reader,
+                      FormatReader::create(schema, LOON_FORMAT_PARQUET, file, rust_props, {}, unexpected_key));
+    ASSERT_AND_ASSIGN(auto chunk, reader->get_chunk(0));
+    EXPECT_TRUE(chunk->Equals(*batch));
+  }
+
+  // Helper: write an encrypted Parquet file using Arrow C++ directly (supports GCM/CTR, 16/24/32B, encrypted/plaintext
+  // footer).
+  auto write_cpp_encrypted = [&](const std::string& path, const std::string& raw_key, const std::string& key_meta,
+                                 ::parquet::ParquetCipher::type cipher, bool plaintext_footer) {
+    ::parquet::FileEncryptionProperties::Builder enc_builder(raw_key);
+    enc_builder.algorithm(cipher)->footer_key_metadata(key_meta);
+    if (plaintext_footer) {
+      enc_builder.set_plaintext_footer();
+    }
+    auto writer_props = ::parquet::WriterProperties::Builder().encryption(enc_builder.build())->build();
+    ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(path));
+    ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink,
+                                                                      std::move(writer_props)));
+    ASSERT_STATUS_OK(writer->WriteRecordBatch(*batch));
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+  };
+
+  // 2. AES_GCM_V1 with 16B and 32B binary keys (containing embedded NUL) across encrypted & plaintext footers.
+  for (size_t key_len : {size_t{16}, size_t{32}}) {
+    for (bool plaintext_footer : {false, true}) {
+      SCOPED_TRACE("gcm_len=" + std::to_string(key_len) + "_pt=" + std::to_string(plaintext_footer));
+      std::string binary_key(key_len, '\xab');
+      binary_key[key_len / 2] = '\0';
+      const std::string key_meta = "meta_" + std::to_string(key_len);
+      const auto path =
+          base_path_ + "/gcm_" + std::to_string(key_len) + "_" + (plaintext_footer ? "pt" : "ef") + ".parquet";
+      write_cpp_encrypted(path, binary_key, key_meta, ::parquet::ParquetCipher::AES_GCM_V1, plaintext_footer);
+
+      auto retriever = [binary_key, key_meta](const std::string& meta) -> std::string {
+        return meta == key_meta ? binary_key : std::string();
+      };
+      api::ColumnGroupFile file{path, 0, 32};
+
+      // Without key_retriever, Rust must fail clearly on both encrypted and signed plaintext footers.
+      auto no_key = FormatReader::create(schema, LOON_FORMAT_PARQUET, file, rust_props, {}, nullptr);
+      ASSERT_FALSE(no_key.ok());
+
+      // With key_retriever, both C++ and Rust read exact data, including clone_reader() and open_async().
+      for (const auto& props : {cpp_props, rust_props}) {
+        ASSERT_AND_ASSIGN(auto reader, FormatReader::create(schema, LOON_FORMAT_PARQUET, file, props, {}, retriever));
+        ASSERT_AND_ASSIGN(auto chunk, reader->get_chunk(0));
+        EXPECT_TRUE(chunk->Equals(*batch));
+        ASSERT_AND_ASSIGN(auto cloned, reader->clone_reader());
+        ASSERT_AND_ASSIGN(auto cloned_chunk, cloned->get_chunk(0));
+        EXPECT_TRUE(cloned_chunk->Equals(*batch));
+      }
+
+      auto async_rust = std::make_shared<parquet::ParquetRustFormatReader>(fs_, path, rust_props,
+                                                                           std::vector<std::string>{}, retriever);
+      CountingExecutor exec;
+      ASSERT_STATUS_OK(async_rust->open_async().via(&exec).get());
+      ASSERT_AND_ASSIGN(auto async_chunk, async_rust->get_chunk(0));
+      EXPECT_TRUE(async_chunk->Equals(*batch));
+    }
+  }
+
+  // Both the default (omitted) and explicit C++ readers decode historical files that Rust rejects.
+  auto default_props = std::make_shared<api::Properties>(properties_);
+  default_props->erase(PROPERTY_PARQUET_BACKEND);
+  auto check_rejected = [&](const std::string& path, const std::string& key, const char* error, const char* secret) {
+    auto retriever = [key](const std::string&) { return key; };
+    api::ColumnGroupFile file{path, 0, 32};
+    ASSERT_AND_ASSIGN(auto def_reader,
+                      FormatReader::create(schema, LOON_FORMAT_PARQUET, file, default_props, {}, retriever));
+    ASSERT_AND_ASSIGN(auto def_chunk, def_reader->get_chunk(0));
+    EXPECT_TRUE(def_chunk->Equals(*batch));
+    ASSERT_AND_ASSIGN(auto cpp_reader,
+                      FormatReader::create(schema, LOON_FORMAT_PARQUET, file, cpp_props, {}, retriever));
+    ASSERT_AND_ASSIGN(auto cpp_chunk, cpp_reader->get_chunk(0));
+    EXPECT_TRUE(cpp_chunk->Equals(*batch));
+
+    auto rust_res = FormatReader::create(schema, LOON_FORMAT_PARQUET, file, rust_props, {}, retriever);
+    ASSERT_FALSE(rust_res.ok());
+    EXPECT_NE(rust_res.status().message().find(error), std::string::npos) << rust_res.status();
+    EXPECT_EQ(rust_res.status().message().find(secret), std::string::npos) << rust_res.status();
+  };
+  for (bool plaintext_footer : {false, true}) {
+    SCOPED_TRACE("aes192_plaintext_footer=" + std::to_string(plaintext_footer));
+    const std::string key = "secret-aes192-key-24byte";
+    const auto path = base_path_ + "/aes192_" + (plaintext_footer ? "pt" : "ef") + ".parquet";
+    write_cpp_encrypted(path, key, "k24", ::parquet::ParquetCipher::AES_GCM_V1, plaintext_footer);
+    ASSERT_NO_FATAL_FAILURE(check_rejected(path, key, "24 bytes", "secret-aes192"));
+  }
+  // Arrow C++ hardcodes AES_GCM_V1 for plaintext footers, so the CTR sample has an encrypted footer.
+  const std::string key = "secret-ctr-16byt";
+  const auto path = base_path_ + "/ctr16_ef.parquet";
+  write_cpp_encrypted(path, key, "kctr", ::parquet::ParquetCipher::AES_GCM_CTR_V1, /*plaintext_footer=*/false);
+  ASSERT_NO_FATAL_FAILURE(check_rejected(path, key, "AES_GCM_CTR_V1", "secret-ctr"));
+}
+
+TEST_P(FormatReaderTest, ParquetOpenRejectsMismatchedRowGroupMetadataAcrossBackends) {
+  if (GetParam() != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Test parquet only.";
+  }
+
+  auto schema = arrow::schema({arrow::field("id", arrow::int64(), false)});
+  auto write_with_private_meta = [&](const std::string& path, const RowGroupMetadataVector& meta) {
+    ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(path));
+    ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink));
+    for (int rg = 0; rg < 3; ++rg) {
+      arrow::Int64Builder b;
+      ASSERT_STATUS_OK(b.AppendValues({rg * 3 + 0, rg * 3 + 1, rg * 3 + 2}));
+      ASSERT_AND_ASSIGN(auto arr, b.Finish());
+      auto batch = arrow::RecordBatch::Make(schema, 3, {arr});
+      ASSERT_STATUS_OK(writer->NewBufferedRowGroup());
+      ASSERT_STATUS_OK(writer->WriteRecordBatch(*batch));
+    }
+    ASSERT_STATUS_OK(writer->AddKeyValueMetadata(arrow::key_value_metadata({ROW_GROUP_META_KEY}, {meta.Serialize()})));
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+  };
+
+  // Control: honest ROW_GROUP_META_KEY matching physical [3, 3, 3] rows opens cleanly
+  // and preserves custom memory_size estimates on both backends.
+  RowGroupMetadataVector honest_meta;
+  honest_meta.Add(RowGroupMetadata(16, 3, 0));
+  honest_meta.Add(RowGroupMetadata(24, 3, 3));
+  honest_meta.Add(RowGroupMetadata(32, 3, 6));
+  const auto honest_path = base_path_ + "/honest_private_rg_counts_dual.parquet";
+  write_with_private_meta(honest_path, honest_meta);
+
+  // Stale: private ROW_GROUP_META_KEY claims [2, 3, 4] rows while the actual
+  // physical Parquet row groups contain [3, 3, 3] rows.
+  RowGroupMetadataVector stale_meta;
+  stale_meta.Add(RowGroupMetadata(16, 2, 0));
+  stale_meta.Add(RowGroupMetadata(24, 3, 2));
+  stale_meta.Add(RowGroupMetadata(32, 4, 5));
+  const auto stale_path = base_path_ + "/stale_private_rg_counts.parquet";
+  write_with_private_meta(stale_path, stale_meta);
+
+  // Confirm the stale ROW_GROUP_META_KEY was actually persisted in the Parquet footer.
+  {
+    ASSERT_AND_ASSIGN(auto raw_file, fs_->OpenInputFile(stale_path));
+    auto raw_reader = ::parquet::ParquetFileReader::Open(raw_file);
+    auto kv = raw_reader->metadata()->key_value_metadata();
+    ASSERT_NE(kv, nullptr);
+    ASSERT_AND_ASSIGN(auto serialized, kv->Get(ROW_GROUP_META_KEY));
+    auto parsed = RowGroupMetadataVector::Deserialize(serialized);
+    ASSERT_EQ(parsed.size(), 3u);
+    EXPECT_EQ(parsed.Get(0).row_num(), 2u);
+    EXPECT_EQ(parsed.Get(1).row_num(), 3u);
+    EXPECT_EQ(parsed.Get(2).row_num(), 4u);
+    ASSERT_EQ(raw_reader->metadata()->num_row_groups(), 3);
+    EXPECT_EQ(raw_reader->metadata()->RowGroup(0)->num_rows(), 3);
+    EXPECT_EQ(raw_reader->metadata()->RowGroup(1)->num_rows(), 3);
+    EXPECT_EQ(raw_reader->metadata()->RowGroup(2)->num_rows(), 3);
+  }
+
+  auto make_reader = [&](const std::string& backend, const std::string& path,
+                         const std::shared_ptr<const api::Properties>& props) -> std::shared_ptr<FormatReader> {
+    if (backend == "rust") {
+      return std::make_shared<parquet::ParquetRustFormatReader>(fs_, path, props, std::vector<std::string>{"id"},
+                                                                nullptr);
+    }
+    return std::make_shared<parquet::ParquetFormatReader>(fs_, path, props, std::vector<std::string>{"id"}, nullptr);
+  };
+
+  for (const std::string backend : {"cpp", "rust"}) {
+    SCOPED_TRACE(backend);
+    auto props = std::make_shared<api::Properties>(properties_);
+    ASSERT_EQ(SetValue(*props, PROPERTY_PARQUET_BACKEND, backend.c_str()), std::nullopt);
+
+    // Honest metadata opens and reads all rows while preserving memory_size from ROW_GROUP_META_KEY.
+    {
+      auto reader = make_reader(backend, honest_path, props);
+      ASSERT_STATUS_OK(reader->open());
+      ASSERT_AND_ASSIGN(auto all, reader->get_chunks({0, 1, 2}));
+      std::vector<int64_t> values;
+      for (const auto& b : all) {
+        auto col = std::static_pointer_cast<arrow::Int64Array>(b->column(0));
+        for (int64_t i = 0; i < col->length(); ++i) {
+          values.push_back(col->Value(i));
+        }
+      }
+      EXPECT_EQ(values, (std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6, 7, 8}));
+
+      ASSERT_AND_ASSIGN(auto rgs, reader->get_chunk_metadatas());
+      ASSERT_EQ(rgs.size(), 3u);
+      EXPECT_EQ(rgs[0].start_offset, 0u);
+      EXPECT_EQ(rgs[0].end_offset, 3u);
+      EXPECT_EQ(rgs[0].memory_size, 16u);
+      EXPECT_EQ(rgs[1].start_offset, 3u);
+      EXPECT_EQ(rgs[1].end_offset, 6u);
+      EXPECT_EQ(rgs[1].memory_size, 24u);
+      EXPECT_EQ(rgs[2].start_offset, 6u);
+      EXPECT_EQ(rgs[2].end_offset, 9u);
+      EXPECT_EQ(rgs[2].memory_size, 32u);
+    }
+
+    // Mismatched row counts must be rejected with Status::Invalid on both sync and async open.
+    {
+      auto reader = make_reader(backend, stale_path, props);
+      auto status = reader->open();
+      ASSERT_TRUE(status.IsInvalid()) << status.ToString();
+      EXPECT_NE(status.message().find("row count does not match"), std::string::npos) << status.ToString();
+    }
+    {
+      auto reader = make_reader(backend, stale_path, props);
+      auto status = std::move(reader->open_async()).get();
+      ASSERT_TRUE(status.IsInvalid()) << status.ToString();
+      EXPECT_NE(status.message().find("row count does not match"), std::string::npos) << status.ToString();
+    }
+  }
+}
+
+TEST_P(FormatReaderTest, RustParquetColdCacheKeyedAsyncOpenWithInlineExecutor) {
+  if (GetParam() != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Test parquet only.";
+  }
+
+  auto schema = arrow::schema({arrow::field("id", arrow::int64(), false)});
+  arrow::Int64Builder b;
+  ASSERT_STATUS_OK(b.AppendValues({10, 20, 30}));
+  ASSERT_AND_ASSIGN(auto arr, b.Finish());
+  auto batch = arrow::RecordBatch::Make(schema, 3, {arr});
+
+  const std::string raw_key = "0123456789abcdef";
+  const auto enc_path = base_path_ + "/keyed_inline_enc.parquet";
+  {
+    ::parquet::FileEncryptionProperties::Builder enc_builder(raw_key);
+    enc_builder.algorithm(::parquet::ParquetCipher::AES_GCM_V1)->footer_key_metadata("k1");
+    auto wp = ::parquet::WriterProperties::Builder().encryption(enc_builder.build())->build();
+    ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(enc_path));
+    ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink, wp));
+    ASSERT_STATUS_OK(writer->WriteRecordBatch(*batch));
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+  }
+  const auto plain_path = base_path_ + "/keyed_inline_plain.parquet";
+  {
+    ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(plain_path));
+    ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink));
+    ASSERT_STATUS_OK(writer->WriteRecordBatch(*batch));
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+  }
+
+  auto rust_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  auto retriever = [raw_key](const std::string&) { return raw_key; };
+
+  const auto main_thread = std::this_thread::get_id();
+  for (const auto& path : {enc_path, plain_path}) {
+    SCOPED_TRACE(path);
+    ASSERT_AND_ASSIGN(auto info, fs_->GetFileInfo(path));
+    api::ColumnGroupFile file{path, 0, 3};
+    file.properties[api::kPropertyFileSize] = std::to_string(info.size());
+
+    // Hold the first footer read until InlineExecutor attaches the continuation,
+    // so the Tokio completion thread runs create_from_metadata_async inline.
+    ASSERT_AND_ASSIGN(auto base_meta,
+                      parquet::ParquetRustFormatReader::MetaTrait::load_metadata(file, rust_props, retriever));
+    auto stats = std::make_shared<FileSystemReadStats>();
+    auto pending = std::make_shared<PendingAsyncOpenState>();
+    auto counting_fs = std::make_shared<AsyncCountingFileSystem>(fs_, stats, pending);
+    auto release_guard = folly::makeGuard([pending] {
+      if (!pending->read_future.is_finished()) {
+        pending->read_future.MarkFinished(arrow::Status::Cancelled("cleanup"));
+      }
+    });
+
+    auto cache = FormatReaderMetadataCache<parquet::ParquetRustFormatReader>::Make();
+    const auto key = parquet::ParquetRustFormatReader::MetaTrait::cache_key(file, rust_props);
+    std::atomic<std::thread::id> continuation_thread{};
+    auto open_fut =
+        cache
+            ->get_or_open_async(
+                key,
+                [&] {
+                  auto loader_reader = std::make_shared<parquet::ParquetRustFormatReader>(
+                      counting_fs, path, rust_props, std::vector<std::string>{"id"}, retriever,
+                      static_cast<uint64_t>(info.size()), /*footer_size=*/0);
+                  return loader_reader->open_async().deferValue(
+                      [loader_reader, base_meta](
+                          arrow::Status st) -> arrow::Result<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr> {
+                        ARROW_RETURN_NOT_OK(st);
+                        return base_meta;
+                      });
+                })
+            .deferValue([file, schema, &continuation_thread](
+                            arrow::Result<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>&& meta_res)
+                            -> folly::SemiFuture<arrow::Result<std::shared_ptr<parquet::ParquetRustFormatReader>>> {
+              continuation_thread.store(std::this_thread::get_id());
+              if (!meta_res.ok()) {
+                return folly::makeSemiFuture(
+                    arrow::Result<std::shared_ptr<parquet::ParquetRustFormatReader>>(meta_res.status()));
+              }
+              return parquet::ParquetRustFormatReader::MetaTrait::create_from_metadata_async(
+                  std::move(meta_res).ValueOrDie(), file, schema, {"id"}, "");
+            })
+            .via(&folly::InlineExecutor::instance());
+
+    ASSERT_TRUE(pending->read_requested.try_wait_for(std::chrono::seconds(5))) << "first footer read was not started";
+    ASSERT_FALSE(open_fut.isReady());
+    pending->complete_read();
+
+    ASSERT_AND_ASSIGN(auto reader, std::move(open_fut).get());
+    EXPECT_NE(continuation_thread.load(), main_thread)
+        << "create_from_metadata_async did not execute inline on the Tokio completion thread";
+    ASSERT_AND_ASSIGN(auto chunk, reader->get_chunk(0));
+    EXPECT_TRUE(chunk->Equals(*batch));
+  }
+}
+
+TEST_P(FormatReaderTest, RustParquetRejectsInvalidUtf8Path) {
+  if (GetParam() != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Test parquet only.";
+  }
+
+  auto rust_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  const std::string invalid_utf8_path = base_path_ + "/\xff\xfe.parquet";
+
+  auto bad_sync = std::make_shared<parquet::ParquetRustFormatReader>(fs_, invalid_utf8_path, rust_props,
+                                                                     std::vector<std::string>{"id"}, nullptr);
+  auto bad_sync_status = bad_sync->open();
+  EXPECT_TRUE(bad_sync_status.IsInvalid()) << bad_sync_status;
+
+  auto bad_async = std::make_shared<parquet::ParquetRustFormatReader>(fs_, invalid_utf8_path, rust_props,
+                                                                      std::vector<std::string>{"id"}, nullptr);
+  auto bad_async_status = bad_async->open_async().via(&folly::InlineExecutor::instance()).get();
+  EXPECT_TRUE(bad_async_status.IsInvalid()) << bad_async_status;
+}
+
+TEST_P(FormatReaderTest, RustParquetHistoricalFooterLimitsBinaryKvAndRowGroupOrdinal) {
+  if (GetParam() != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Test parquet only.";
+  }
+
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto rust_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+
+  // 1. Non-UTF-8 binary KV metadata value written by Arrow C++: C++ reads it, Rust rejects it cleanly.
+  {
+    const std::string non_utf8_value("\xff\xfe\x80\x81", 4);
+    auto schema = arrow::schema({arrow::field("id", arrow::int64(), false)});
+    arrow::Int64Builder b;
+    ASSERT_STATUS_OK(b.Append(42));
+    ASSERT_AND_ASSIGN(auto arr, b.Finish());
+    auto batch = arrow::RecordBatch::Make(schema, 1, {arr});
+
+    const auto path = base_path_ + "/binary_kv.parquet";
+    ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(path));
+    ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink));
+    ASSERT_STATUS_OK(writer->WriteRecordBatch(*batch));
+    ASSERT_STATUS_OK(writer->AddKeyValueMetadata(arrow::key_value_metadata({"binary_kv"}, {non_utf8_value})));
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+
+    auto cpp_reader =
+        std::make_shared<parquet::ParquetFormatReader>(fs_, path, cpp_props, std::vector<std::string>{"id"}, nullptr);
+    ASSERT_STATUS_OK(cpp_reader->open());
+    ASSERT_AND_ASSIGN(auto chunk, cpp_reader->get_chunk(0));
+    EXPECT_EQ(chunk->num_rows(), 1);
+
+    auto rust_reader = std::make_shared<parquet::ParquetRustFormatReader>(fs_, path, rust_props,
+                                                                          std::vector<std::string>{"id"}, nullptr);
+    auto rust_status = rust_reader->open();
+    EXPECT_FALSE(rust_status.ok());
+  }
+
+  // 2. Plaintext footer with 32,769 row groups (> i16::MAX ordinal): C++ reads it, Rust rejects it cleanly.
+  {
+    auto schema = arrow::schema({arrow::field("id", arrow::int32(), false)});
+    arrow::Int32Builder b;
+    ASSERT_STATUS_OK(b.Append(1));
+    ASSERT_AND_ASSIGN(auto arr, b.Finish());
+    auto batch = arrow::RecordBatch::Make(schema, 1, {arr});
+
+    const auto path = base_path_ + "/many_row_groups.parquet";
+    ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(path));
+    ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink));
+    constexpr int kOverflowRowGroups = 32769;
+    for (int i = 0; i < kOverflowRowGroups; ++i) {
+      ASSERT_STATUS_OK(writer->NewBufferedRowGroup());
+      ASSERT_STATUS_OK(writer->WriteRecordBatch(*batch));
+    }
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+
+    auto cpp_reader =
+        std::make_shared<parquet::ParquetFormatReader>(fs_, path, cpp_props, std::vector<std::string>{"id"}, nullptr);
+    ASSERT_STATUS_OK(cpp_reader->open());
+    ASSERT_AND_ASSIGN(auto rg_infos, cpp_reader->get_chunk_metadatas());
+    EXPECT_EQ(rg_infos.size(), static_cast<size_t>(kOverflowRowGroups));
+
+    auto rust_reader = std::make_shared<parquet::ParquetRustFormatReader>(fs_, path, rust_props,
+                                                                          std::vector<std::string>{"id"}, nullptr);
+    auto rust_status = rust_reader->open();
+    EXPECT_FALSE(rust_status.ok());
+  }
+}
+
 TEST_P(FormatReaderTest, ParquetAsyncReadUsesCallerExecutorForDecode) {
   std::string format = GetParam();
   if (format != LOON_FORMAT_PARQUET) {
@@ -1065,8 +1907,9 @@ TEST_P(FormatReaderTest, ParquetAsyncReadUsesCallerExecutorForDecode) {
   ASSERT_STATUS_OK(writer->Write(test_batch_));
   ASSERT_AND_ASSIGN(auto file, writer->Close());
 
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(schema_, LOON_FORMAT_PARQUET, file,
-                                                      std::make_shared<const api::Properties>(properties_),
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(schema_, LOON_FORMAT_PARQUET, file, cpp_props,
                                                       /*needed_columns=*/{}, nullptr));
 
   CountingExecutor executor;
@@ -1103,6 +1946,7 @@ TEST_P(FormatReaderTest, ParquetByteTasksProgressWhileEarlierReadsArePending) {
     // Keep each selected column chunk in its own lazy read range. Holding a
     // response must not stop independent row groups from issuing their reads.
     auto properties = properties_;
+    ASSERT_EQ(SetValue(properties, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
     ASSERT_EQ(SetValue(properties, PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY, "bytes"), std::nullopt);
     ASSERT_EQ(SetValue(properties, PROPERTY_READER_ASYNC_TASK_SPLIT_SIZE_BYTES, "2"), std::nullopt);
     ASSERT_EQ(SetValue(properties, PROPERTY_READER_PARQUET_PREBUFFER_LAZY, "true"), std::nullopt);
@@ -1424,8 +2268,9 @@ TEST_P(FormatReaderTest, ParquetAsyncReadRejectsInlineExecutor) {
   ASSERT_STATUS_OK(writer->Write(test_batch_));
   ASSERT_AND_ASSIGN(auto file, writer->Close());
 
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(schema_, LOON_FORMAT_PARQUET, file,
-                                                      std::make_shared<const api::Properties>(properties_),
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(schema_, LOON_FORMAT_PARQUET, file, cpp_props,
                                                       /*needed_columns=*/{}, nullptr));
 
   auto range_result = std::move(reader->read_with_range_async(0, test_batch_->num_rows()))
@@ -1556,10 +2401,12 @@ TEST_P(FormatReaderTest, ParquetOpenAsyncGetsMissingFileSizeAsynchronously) {
 
   auto stats = std::make_shared<FileSystemReadStats>();
   auto counting_fs = std::make_shared<AsyncCountingFileSystem>(fs_, stats);
-  auto reader = std::make_shared<parquet::ParquetFormatReader>(
-      counting_fs, file_path, std::make_shared<const api::Properties>(properties_),
-      /*needed_columns=*/std::vector<std::string>{}, nullptr,
-      /*file_size=*/0, file.Get<uint64_t>(api::kPropertyFooterSize));
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto reader =
+      std::make_shared<parquet::ParquetFormatReader>(counting_fs, file_path, cpp_props,
+                                                     /*needed_columns=*/std::vector<std::string>{}, nullptr,
+                                                     /*file_size=*/0, file.Get<uint64_t>(api::kPropertyFooterSize));
 
   CountingExecutor executor;
   ASSERT_STATUS_OK(std::move(reader->open_async()).via(&executor).get());
@@ -1617,10 +2464,12 @@ TEST_P(FormatReaderTest, ParquetOpenAsyncKeepsCallerExecutorAvailableWhileIoIsPe
   auto stats = std::make_shared<FileSystemReadStats>();
   auto pending_open = std::make_shared<PendingAsyncOpenState>();
   auto counting_fs = std::make_shared<AsyncCountingFileSystem>(fs_, stats, pending_open);
-  auto reader = std::make_shared<parquet::ParquetFormatReader>(
-      counting_fs, file_path, std::make_shared<const api::Properties>(properties_),
-      /*needed_columns=*/std::vector<std::string>{}, nullptr,
-      /*file_size=*/0, file.Get<uint64_t>(api::kPropertyFooterSize));
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto reader =
+      std::make_shared<parquet::ParquetFormatReader>(counting_fs, file_path, cpp_props,
+                                                     /*needed_columns=*/std::vector<std::string>{}, nullptr,
+                                                     /*file_size=*/0, file.Get<uint64_t>(api::kPropertyFooterSize));
 
   CountingExecutor executor;
   auto open_future = reader->open_async().via(&executor);
@@ -1666,8 +2515,9 @@ TEST_P(FormatReaderTest, ParquetOpenAsyncRunsOpenContinuationsOnCallerExecutor) 
   auto stats = std::make_shared<FileSystemReadStats>();
   auto pending_open = std::make_shared<PendingAsyncOpenState>();
   auto counting_fs = std::make_shared<AsyncCountingFileSystem>(fs_, stats, pending_open);
-  auto reader = std::make_shared<parquet::ParquetFormatReader>(counting_fs, file_path,
-                                                               std::make_shared<const api::Properties>(properties_),
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto reader = std::make_shared<parquet::ParquetFormatReader>(counting_fs, file_path, cpp_props,
                                                                /*needed_columns=*/std::vector<std::string>{}, nullptr,
                                                                /*file_size=*/0, /*footer_size=*/8);
 
@@ -1719,10 +2569,12 @@ TEST_P(FormatReaderTest, ParquetOpenAsyncPropagatesCallerExecutorRejection) {
   auto stats = std::make_shared<FileSystemReadStats>();
   auto pending_open = std::make_shared<PendingAsyncOpenState>();
   auto counting_fs = std::make_shared<AsyncCountingFileSystem>(fs_, stats, pending_open);
-  auto reader = std::make_shared<parquet::ParquetFormatReader>(
-      counting_fs, file_path, std::make_shared<const api::Properties>(properties_),
-      /*needed_columns=*/std::vector<std::string>{}, nullptr,
-      /*file_size=*/0, file.Get<uint64_t>(api::kPropertyFooterSize));
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto reader =
+      std::make_shared<parquet::ParquetFormatReader>(counting_fs, file_path, cpp_props,
+                                                     /*needed_columns=*/std::vector<std::string>{}, nullptr,
+                                                     /*file_size=*/0, file.Get<uint64_t>(api::kPropertyFooterSize));
 
   RejectOnceExecutor executor;
   auto open_future = reader->open_async().via(&executor);
@@ -1981,8 +2833,14 @@ TEST_P(FormatReaderTest, TalonStreamSwitchesToOriginAfterOpen) {
       SCOPED_TRACE(async);
       std::shared_ptr<FormatReader> reader;
       if (format == LOON_FORMAT_PARQUET) {
-        reader = std::make_shared<parquet::ParquetFormatReader>(read_fs, uri.key, props, columns, KeyRetriever{},
-                                                                file_size, footer_size);
+        ASSERT_AND_ASSIGN(auto backend, parquet::GetBackend(props));
+        if (backend == parquet::Backend::Rust) {
+          reader = std::make_shared<parquet::ParquetRustFormatReader>(read_fs, uri.key, props, columns, KeyRetriever{},
+                                                                      file_size, footer_size);
+        } else {
+          reader = std::make_shared<parquet::ParquetFormatReader>(read_fs, uri.key, props, columns, KeyRetriever{},
+                                                                  file_size, footer_size);
+        }
       } else {
         reader = std::make_shared<vortex::VortexFormatReader>(read_fs, read_schema, uri.key, props, columns, file_size,
                                                               footer_size);
@@ -2012,6 +2870,134 @@ TEST_P(FormatReaderTest, TalonStreamSwitchesToOriginAfterOpen) {
       EXPECT_TRUE(data->column(0)->Equals(arrow::ChunkedArray(batch->column(0))));
       EXPECT_EQ(metrics->GetReadCount() == before_range, talon_open_only);
       EXPECT_GT(root_metrics->GetReadCount(), origin_before_read);
+    }
+  }
+}
+
+TEST_P(FormatReaderTest, RustParquetTalonOpenOnlyAndDisableBeforeOpen) {
+  if (GetParam() != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Test parquet only.";
+  }
+
+  ASSERT_AND_ASSIGN(auto dir, arrow::internal::TemporaryDir::Make("loon-rust-talon-footer-"));
+  const auto root = dir->path().ToString();
+  api::Properties properties;
+  ASSERT_EQ(SetValue(properties, PROPERTY_FS_STORAGE_TYPE, "local"), std::nullopt);
+  ASSERT_EQ(SetValue(properties, PROPERTY_FS_ROOT_PATH, root.c_str()), std::nullopt);
+  ASSERT_AND_ASSIGN(auto root_fs, GetFileSystem(std::make_shared<const api::Properties>(properties)));
+  const auto root_observable = std::dynamic_pointer_cast<Observable>(root_fs);
+  ASSERT_NE(root_observable, nullptr);
+  ASSERT_AND_ASSIGN(auto root_metrics, root_observable->GetMetrics(kOriginMetricsSource));
+  ASSERT_NE(root_metrics, nullptr);
+
+  ArrowFileSystemConfig config;
+  config.storage_type = "remote";
+  config.cloud_provider = kCloudProviderAWS;
+  config.bucket_name = "test-bucket";
+  config.talon_mode = TalonMode::Full;
+  config.talon_coordinator = "127.0.0.1:0";
+
+  const auto bucket_root = root + "/" + config.bucket_name;
+  ASSERT_EQ(SetValue(properties, PROPERTY_FS_ROOT_PATH, bucket_root.c_str()), std::nullopt);
+  ASSERT_EQ(SetValue(properties, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  auto props = std::make_shared<const api::Properties>(std::move(properties));
+  ASSERT_AND_ASSIGN(auto origin, GetFileSystem(props));
+  ASSERT_STATUS_OK(CreateTestDir(origin, "test"));
+
+  constexpr std::array<bool, 4> kIdOnly{true, false, false, false};
+  ASSERT_AND_ASSIGN(auto read_schema, CreateTestSchema(kIdOnly));
+  ASSERT_AND_ASSIGN(auto batch, CreateTestData(read_schema, /*start_offset=*/0, /*randdata=*/true,
+                                               /*num_rows=*/16384, 0, 0, kIdOnly));
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(LOON_FORMAT_PARQUET, read_schema));
+  auto writer = Writer::create("test", read_schema, std::move(policy), props);
+  ASSERT_STATUS_OK(writer->write(batch));
+  ASSERT_AND_ASSIGN(auto groups, writer->close());
+  ASSERT_EQ(groups->size(), 1);
+  ASSERT_EQ(groups->front()->files.size(), 1);
+  const auto& file = groups->front()->files.front();
+  const auto file_size = file.Get<uint64_t>(api::kPropertyFileSize);
+  const auto footer_size = file.Get<uint64_t>(api::kPropertyFooterSize);
+  ASSERT_GT(file_size, 96 * 1024);
+  ASSERT_GT(footer_size, 0);
+  ASSERT_AND_ASSIGN(auto uri, StorageUri::Parse(file.path));
+
+  const std::vector<std::string> columns{"id"};
+  folly::CPUThreadPoolExecutor executor{2};
+  for (const bool talon_open_only : {false, true}) {
+    SCOPED_TRACE("talon_open_only=" + std::to_string(talon_open_only));
+    config.talon_open_only = talon_open_only;
+    ASSERT_AND_ASSIGN(auto talon_fs, TalonFileSystemProducer(config, root_fs).Make());
+    auto read_fs = std::make_shared<FileSystemProxy>(config.bucket_name, std::move(talon_fs));
+    ASSERT_AND_ASSIGN(auto metrics, read_fs->GetMetrics(kTalonMetricsSource));
+    ASSERT_NE(metrics, nullptr);
+
+    // 1. Standard Rust reader: footer goes through Talon; data bypasses Talon iff talon_open_only.
+    for (const bool async : {false, true}) {
+      SCOPED_TRACE("async=" + std::to_string(async));
+      auto reader = std::make_shared<parquet::ParquetRustFormatReader>(read_fs, uri.key, props, columns, KeyRetriever{},
+                                                                       file_size, footer_size);
+      const auto before_open = metrics->GetReadCount();
+      ASSERT_STATUS_OK(async ? reader->open_async().via(&executor).get() : reader->open());
+      const auto after_open = metrics->GetReadCount();
+      ASSERT_EQ(after_open, before_open + 1);
+
+      const auto origin_before_read = root_metrics->GetReadCount();
+      const auto before_range = metrics->GetReadCount();
+      ASSERT_AND_ASSIGN(auto batches, async ? reader->read_with_range_async(0, batch->num_rows()).via(&executor).get()
+                                            : reader->read_with_range(0, batch->num_rows()));
+      ASSERT_AND_ASSIGN(auto data, batches->ToTable());
+      ASSERT_EQ(data->num_columns(), 1);
+      EXPECT_TRUE(data->column(0)->Equals(arrow::ChunkedArray(batch->column(0))));
+      EXPECT_EQ(metrics->GetReadCount() == before_range, talon_open_only);
+      EXPECT_GT(root_metrics->GetReadCount(), origin_before_read);
+
+      if (talon_open_only && !async) {
+        const auto before_clone = metrics->GetReadCount();
+        const auto origin_before_clone = root_metrics->GetReadCount();
+        ASSERT_AND_ASSIGN(auto cloned, reader->clone_reader());
+        ASSERT_AND_ASSIGN(auto cloned_batches, cloned->read_with_range(0, batch->num_rows()));
+        ASSERT_AND_ASSIGN(auto cloned_data, cloned_batches->ToTable());
+        EXPECT_TRUE(cloned_data->column(0)->Equals(arrow::ChunkedArray(batch->column(0))));
+        EXPECT_EQ(metrics->GetReadCount(), before_clone);
+        EXPECT_GT(root_metrics->GetReadCount(), origin_before_clone);
+      }
+    }
+
+    // 2. disable_talon_before_open=true (Iceberg positional delete): both footer and data bypass Talon when open_only
+    // on both C++ (sync & async) and Rust backends.
+    if (talon_open_only) {
+      auto cpp_open_props = std::make_shared<api::Properties>(*props);
+      ASSERT_EQ(SetValue(*cpp_open_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+      for (const auto& [name, test_props] : std::vector<std::pair<std::string, std::shared_ptr<const api::Properties>>>{
+               {"rust", props}, {"cpp", cpp_open_props}}) {
+        for (const bool async : {false, true}) {
+          SCOPED_TRACE("disable_before_open_" + name + "_async=" + std::to_string(async));
+          std::shared_ptr<FormatReader> del_reader;
+          if (name == "rust") {
+            del_reader = std::make_shared<parquet::ParquetRustFormatReader>(read_fs, uri.key, test_props, columns,
+                                                                            KeyRetriever{}, file_size, footer_size,
+                                                                            /*disable_talon_before_open=*/true);
+          } else {
+            del_reader = std::make_shared<parquet::ParquetFormatReader>(read_fs, uri.key, test_props, columns,
+                                                                        KeyRetriever{}, file_size, footer_size,
+                                                                        /*disable_talon_before_open=*/true);
+          }
+          const auto before_open = metrics->GetReadCount();
+          const auto origin_before_open = root_metrics->GetReadCount();
+          ASSERT_STATUS_OK(async ? del_reader->open_async().via(&executor).get() : del_reader->open());
+          EXPECT_EQ(metrics->GetReadCount(), before_open);
+          EXPECT_GT(root_metrics->GetReadCount(), origin_before_open);
+
+          const auto origin_before_data = root_metrics->GetReadCount();
+          ASSERT_AND_ASSIGN(auto batches,
+                            async ? del_reader->read_with_range_async(0, batch->num_rows()).via(&executor).get()
+                                  : del_reader->read_with_range(0, batch->num_rows()));
+          ASSERT_AND_ASSIGN(auto data, batches->ToTable());
+          EXPECT_TRUE(data->column(0)->Equals(arrow::ChunkedArray(batch->column(0))));
+          EXPECT_EQ(metrics->GetReadCount(), before_open);
+          EXPECT_GT(root_metrics->GetReadCount(), origin_before_data);
+        }
+      }
     }
   }
 }
@@ -2102,7 +3088,12 @@ TEST_P(FormatReaderTest, TalonFilesystemSuppliesFooterOnly) {
       ASSERT_NO_FATAL_FAILURE(verify_data(async_cached, !encrypted));
     };
     if (format == LOON_FORMAT_PARQUET) {
-      ASSERT_NO_FATAL_FAILURE(verify_cached_data.template operator()<parquet::ParquetFormatReader>());
+      ASSERT_AND_ASSIGN(auto backend, parquet::GetBackend(props));
+      if (backend == parquet::Backend::Rust) {
+        ASSERT_NO_FATAL_FAILURE(verify_cached_data.template operator()<parquet::ParquetRustFormatReader>());
+      } else {
+        ASSERT_NO_FATAL_FAILURE(verify_cached_data.template operator()<parquet::ParquetFormatReader>());
+      }
     } else {
       ASSERT_NO_FATAL_FAILURE(verify_cached_data.template operator()<vortex::VortexFormatReader>());
     }
@@ -2122,8 +3113,9 @@ TEST_P(FormatReaderTest, ParquetLoadMetadataAsyncUsesCallerExecutor) {
   ASSERT_AND_ASSIGN(auto column_groups, writer->close());
   const auto& file = column_groups->front()->files.front();
 
-  auto future = parquet::ParquetFormatReader::MetaTrait::load_metadata_async(
-      file, std::make_shared<const api::Properties>(properties_), nullptr);
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto future = parquet::ParquetFormatReader::MetaTrait::load_metadata_async(file, cpp_props, nullptr);
   EXPECT_FALSE(future.isReady());
 
   CountingExecutor executor;
@@ -2458,7 +3450,9 @@ TEST_P(FormatReaderTest, ParquetCreateFromMetadataReappliesProjection) {
   ASSERT_EQ(value_infos.size(), 1);
   EXPECT_EQ(id_infos[0].column_statistics, cached_statistics);
   EXPECT_EQ(value_infos[0].column_statistics, cached_statistics);
-  const auto row_group = metadata->payload.parquet_metadata->RowGroup(0);
+  ASSERT_AND_ASSIGN(auto raw_file, fs_->OpenInputFile(file_path));
+  auto raw_reader = ::parquet::ParquetFileReader::Open(raw_file);
+  const auto row_group = raw_reader->metadata()->RowGroup(0);
   EXPECT_EQ(id_infos[0].read_size, row_group->ColumnChunk(0)->total_compressed_size());
   EXPECT_EQ(value_infos[0].read_size, row_group->ColumnChunk(1)->total_compressed_size());
   // Readers with another projection must not overwrite this reader's sizes.
@@ -2490,24 +3484,31 @@ TEST_P(FormatReaderTest, ParquetCreateFromMetadataSharesParsedMetadata) {
   ASSERT_GT(file.Get<uint64_t>(api::kPropertyFileSize), 0);
   ASSERT_GT(file.Get<uint64_t>(api::kPropertyFooterSize), 0);
 
-  ASSERT_AND_ASSIGN(auto metadata, FormatReader::load_metadata<parquet::ParquetFormatReader>(
-                                       file, std::make_shared<const api::Properties>(properties_), nullptr));
-  ASSERT_NE(nullptr, metadata->payload.parquet_metadata);
-  const auto metadata_ref_count = metadata->payload.parquet_metadata.use_count();
+  auto verify_shared_metadata = [&]<typename ReaderT>(const auto& get_shared_ptr) {
+    ASSERT_AND_ASSIGN(auto metadata, FormatReader::load_metadata<ReaderT>(
+                                         file, std::make_shared<const api::Properties>(properties_), nullptr));
+    ASSERT_NE(nullptr, get_shared_ptr(metadata));
+    const auto metadata_ref_count = get_shared_ptr(metadata).use_count();
 
-  ASSERT_AND_ASSIGN(auto first_reader, FormatReader::create_from_metadata<parquet::ParquetFormatReader>(
-                                           metadata, file, schema_, {"id"}, ""));
-  ASSERT_AND_ASSIGN(auto second_reader, FormatReader::create_from_metadata<parquet::ParquetFormatReader>(
-                                            metadata, file, schema_, {"value"}, ""));
+    ASSERT_AND_ASSIGN(auto first_reader,
+                      FormatReader::create_from_metadata<ReaderT>(metadata, file, schema_, {"id"}, ""));
+    ASSERT_AND_ASSIGN(auto second_reader,
+                      FormatReader::create_from_metadata<ReaderT>(metadata, file, schema_, {"value"}, ""));
 
-  ASSERT_GE(metadata->payload.parquet_metadata.use_count(), metadata_ref_count + 2);
+    ASSERT_GE(get_shared_ptr(metadata).use_count(), metadata_ref_count + 2);
 
-  ASSERT_AND_ASSIGN(auto first_batch, first_reader->get_chunk(0));
-  ASSERT_AND_ASSIGN(auto second_batch, second_reader->get_chunk(0));
-  ASSERT_EQ(first_batch->num_columns(), 1);
-  ASSERT_EQ(second_batch->num_columns(), 1);
-  ASSERT_EQ(first_batch->schema()->field(0)->name(), "id");
-  ASSERT_EQ(second_batch->schema()->field(0)->name(), "value");
+    ASSERT_AND_ASSIGN(auto first_batch, first_reader->get_chunk(0));
+    ASSERT_AND_ASSIGN(auto second_batch, second_reader->get_chunk(0));
+    ASSERT_EQ(first_batch->num_columns(), 1);
+    ASSERT_EQ(second_batch->num_columns(), 1);
+    ASSERT_EQ(first_batch->schema()->field(0)->name(), "id");
+    ASSERT_EQ(second_batch->schema()->field(0)->name(), "value");
+  };
+
+  ASSERT_NO_FATAL_FAILURE(verify_shared_metadata.template operator()<parquet::ParquetFormatReader>(
+      [](const auto& metadata) -> const auto& { return metadata->payload.parquet_metadata; }));
+  ASSERT_NO_FATAL_FAILURE(verify_shared_metadata.template operator()<parquet::ParquetRustFormatReader>(
+      [](const auto& metadata) -> const auto& { return metadata->payload.rust_metadata; }));
 }
 
 TEST_P(FormatReaderTest, NestedProjectionPreservesTopLevelColumns) {
@@ -2572,10 +3573,12 @@ TEST_P(FormatReaderTest, NestedProjectionPreservesTopLevelColumns) {
     const auto& file = column_groups->front()->files.front();
     ASSERT_AND_ASSIGN(auto metadata, parquet::ParquetFormatReader::MetaTrait::load_metadata(
                                          file, std::make_shared<const api::Properties>(properties_), nullptr));
-    ASSERT_NE(metadata->payload.parquet_metadata, nullptr);
     ASSERT_EQ(metadata->row_group_infos.size(), 1);
 
-    auto parquet_row_group = metadata->payload.parquet_metadata->RowGroup(0);
+    ASSERT_AND_ASSIGN(auto uri, StorageUri::Parse(file.path));
+    ASSERT_AND_ASSIGN(auto raw_file, fs_->OpenInputFile(uri.key));
+    auto raw_reader = ::parquet::ParquetFileReader::Open(raw_file);
+    auto parquet_row_group = raw_reader->metadata()->RowGroup(0);
     ASSERT_EQ(parquet_row_group->num_columns(), 6);
     auto leaf_size = [&parquet_row_group](int leaf_column_index) {
       return static_cast<uint64_t>(parquet_row_group->ColumnChunk(leaf_column_index)->total_uncompressed_size());
@@ -2699,14 +3702,20 @@ TEST_P(FormatReaderTest, NestedProjectionPreservesTopLevelColumns) {
 
   const std::vector<int> extension_projected_field_indices = {2, 1};
   const std::vector<std::string> extension_needed_columns = {"note", "extension_profile"};
-  ASSERT_AND_ASSIGN(auto extension_expected_batch,
+  ASSERT_AND_ASSIGN(auto extension_expected_logical_batch,
+                    extension_batch->SelectColumns(extension_projected_field_indices));
+  ASSERT_AND_ASSIGN(auto extension_expected_storage_batch,
                     extension_storage_batch->SelectColumns(extension_projected_field_indices));
-  ASSERT_AND_ASSIGN(auto extension_reader,
-                    parquet::ParquetFormatReader::MetaTrait::create_from_metadata(
-                        metadata, extension_file, extension_expected_batch->schema(), extension_needed_columns, ""));
+  ASSERT_AND_ASSIGN(auto extension_reader, parquet::ParquetFormatReader::MetaTrait::create_from_metadata(
+                                               metadata, extension_file, extension_expected_storage_batch->schema(),
+                                               extension_needed_columns, ""));
 
   ASSERT_AND_ASSIGN(auto extension_chunk, extension_reader->get_chunk(0));
-  assert_batch_equal(extension_chunk, extension_expected_batch);
+  if (extension_chunk->schema()->field(1)->type()->id() == arrow::Type::EXTENSION) {
+    assert_batch_equal(extension_chunk, extension_expected_logical_batch);
+  } else {
+    assert_batch_equal(extension_chunk, extension_expected_storage_batch);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(FormatReaderTestP,

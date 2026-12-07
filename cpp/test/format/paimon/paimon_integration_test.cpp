@@ -246,7 +246,8 @@ TEST_F(PaimonIntegrationTest, DeletionVectorReadsBypassDisabledMetadataCache) {
   auto schema = arrow::schema({arrow::field("id", arrow::int64()), arrow::field("name", arrow::utf8())});
   ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_METADATA_CACHE_ENABLE, "false"), std::nullopt);
 
-  const auto key = paimon::PaimonFormatReader::MetaTrait::cache_key(files.front());
+  const auto props = std::make_shared<const api::Properties>(properties_);
+  const auto key = paimon::PaimonFormatReader::MetaTrait::cache_key(files.front(), props);
   const std::vector<int64_t> expected_ids = {0, 2, 3, 4, 6, 7, 8};
   MetadataCache cache;
   for (int round = 0; round < 2; ++round) {
@@ -401,13 +402,12 @@ TEST_F(PaimonIntegrationTest, ExplicitDataSplitReadsAppendTable) {
   column_group->files = files;
   auto schema = arrow::schema({arrow::field("id", arrow::int64())});
   MetadataCache cache;
-  ASSERT_AND_ASSIGN(
-      auto column_group_reader,
-      api::ColumnGroupReader::create(schema, column_group, {"id"}, std::make_shared<const api::Properties>(properties_),
-                                     nullptr, "", cache));
+  const auto props = std::make_shared<const api::Properties>(properties_);
+  ASSERT_AND_ASSIGN(auto column_group_reader,
+                    api::ColumnGroupReader::create(schema, column_group, {"id"}, props, nullptr, "", cache));
   EXPECT_EQ(column_group_reader->total_rows(), static_cast<int64_t>(kRows));
   EXPECT_FALSE(cache.get<paimon::PaimonFormatReader>()
-                   ->get(paimon::PaimonFormatReader::MetaTrait::cache_key(files.front()))
+                   ->get(paimon::PaimonFormatReader::MetaTrait::cache_key(files.front(), props))
                    .has_value());
 }
 
@@ -1386,6 +1386,41 @@ TEST_F(PaimonIntegrationTest, VortexWithoutMemoryStatisticsReturnsNotImplemented
   ASSERT_GT(reader->total_number_of_chunks(), 0);
   auto estimate = reader->get_chunk_estimated_size(0);
   EXPECT_TRUE(estimate.status().IsNotImplemented()) << estimate.status().ToString();
+}
+
+TEST_F(PaimonIntegrationTest, RustParquetBackendReadsDirectParquetAndIsolatesCache) {
+  ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 12, "deletion-vector", {2, 7}).status());
+  ASSERT_AND_ASSIGN(auto files, Explore("auto"));
+  ASSERT_EQ(files.size(), 1u);
+  ASSERT_EQ(ReadPath(files.front()), "direct-file");
+
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto rust_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+
+  using Trait = paimon::PaimonFormatReader::MetaTrait;
+  EXPECT_EQ(Trait::cache_key(files.front()), Trait::cache_key(files.front(), cpp_props));
+  EXPECT_NE(Trait::cache_key(files.front(), cpp_props), Trait::cache_key(files.front(), rust_props));
+
+  ASSERT_AND_ASSIGN(auto cpp_meta, Trait::load_metadata(files.front(), cpp_props, nullptr));
+  ASSERT_AND_ASSIGN(auto rust_meta, Trait::load_metadata(files.front(), rust_props, nullptr));
+  EXPECT_TRUE(std::holds_alternative<parquet::ParquetFormatReader::MetaTrait::MetadataPtr>(
+      cpp_meta->payload.direct_file_metadata));
+  EXPECT_TRUE(std::holds_alternative<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>(
+      rust_meta->payload.direct_file_metadata));
+  ASSERT_AND_ASSIGN(auto cpp_reader, Trait::create_from_metadata(cpp_meta, files.front(), nullptr, {"id"}, ""));
+  ASSERT_AND_ASSIGN(auto rust_reader, Trait::create_from_metadata(rust_meta, files.front(), nullptr, {"id"}, ""));
+
+  ASSERT_AND_ASSIGN(auto cpp_chunk, cpp_reader->get_chunk(0));
+  ASSERT_AND_ASSIGN(auto rust_chunk, rust_reader->get_chunk(0));
+  EXPECT_EQ(rust_chunk->num_rows(), 10);
+  EXPECT_TRUE(rust_chunk->Equals(*cpp_chunk));
+
+  ASSERT_AND_ASSIGN(auto cloned, rust_reader->clone_reader());
+  ASSERT_AND_ASSIGN(auto cloned_take, cloned->take({0, 5, 9}));
+  ASSERT_AND_ASSIGN(auto cpp_take, cpp_reader->take({0, 5, 9}));
+  EXPECT_TRUE(cloned_take->Equals(*cpp_take));
 }
 
 }  // namespace

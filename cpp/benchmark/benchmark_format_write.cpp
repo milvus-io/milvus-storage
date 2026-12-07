@@ -15,6 +15,7 @@
 #include "benchmark_format_common.h"
 
 #include <arrow/filesystem/filesystem.h>
+#include "milvus-storage/filesystem/observable.h"
 
 namespace milvus_storage::benchmark {
 
@@ -33,6 +34,9 @@ class FormatWriteBenchmark : public FormatBenchFixtureBase<> {
     schema_ = GetLoaderSchema();
 
     // Pre-load all batches for write benchmarks (measure pure write performance)
+    batches_.clear();
+    total_bytes_ = 0;
+    total_rows_ = 0;
     auto reader_result = GetLoaderBatchReader();
     if (!reader_result.ok()) {
       st.SkipWithError(("Failed to get batch reader: " + reader_result.status().ToString()).c_str());
@@ -91,6 +95,15 @@ BENCHMARK_DEFINE_F(FormatWriteBenchmark, WriteComparison)(::benchmark::State& st
   // Track total bytes and rows for throughput calculation
   int64_t total_bytes_written = 0;
   int64_t total_rows_written = 0;
+  int64_t last_file_size = 0;
+  int64_t last_footer_size = 0;
+  std::shared_ptr<FilesystemMetrics> origin_metrics;
+  if (auto observable = std::dynamic_pointer_cast<Observable>(fs_)) {
+    if (auto res = observable->GetMetrics(kOriginMetricsSource); res.ok()) {
+      origin_metrics = *res;
+      origin_metrics->Reset();
+    }
+  }
 
   for (auto _ : st) {
     std::string path = GetUniquePath(format);
@@ -110,12 +123,33 @@ BENCHMARK_DEFINE_F(FormatWriteBenchmark, WriteComparison)(::benchmark::State& st
     // Close and get column groups
     BENCH_ASSERT_AND_ASSIGN(auto cgs, writer->close(), st);
 
+    int64_t iter_file_size = 0;
+    int64_t iter_footer_size = 0;
+    for (const auto& cg : *cgs) {
+      for (const auto& f : cg->files) {
+        iter_file_size += static_cast<int64_t>(f.Get<uint64_t>(kPropertyFileSize));
+        iter_footer_size += static_cast<int64_t>(f.Get<uint64_t>(kPropertyFooterSize));
+      }
+    }
+    last_file_size = iter_file_size;
+    last_footer_size = iter_footer_size;
     total_bytes_written += total_bytes_;
     total_rows_written += total_rows_;
   }
 
   // Report metrics
   ReportThroughput(st, total_bytes_written, total_rows_written);
+  if (last_file_size > 0) {
+    ReportSize(st, "file_size", last_file_size, ::benchmark::Counter::kDefaults);
+  }
+  if (last_footer_size > 0) {
+    ReportSize(st, "footer_size", last_footer_size, ::benchmark::Counter::kDefaults);
+  }
+  if (origin_metrics) {
+    st.counters["write_ops"] = ::benchmark::Counter(static_cast<double>(origin_metrics->GetWriteCount()),
+                                                    ::benchmark::Counter::kAvgIterations);
+    ReportSize(st, "io_write_bytes", origin_metrics->GetWriteBytes(), ::benchmark::Counter::kAvgIterations);
+  }
 
   // Add labels for better output readability
   st.SetLabel(format + "/" + GetDataDescription());
@@ -411,5 +445,17 @@ BENCHMARK_REGISTER_F(FormatWriteBenchmark, CompressionAnalysis)
     ->Unit(::benchmark::kMillisecond)
     ->UseRealTime()
     ->Iterations(3);
+
+//=============================================================================
+// Parquet Backend Comparison Benchmarks
+// Run with: --benchmark_filter="ParquetBackendBench/"
+// Exclude with: --benchmark_filter="-ParquetBackendBench/"
+//=============================================================================
+
+BENCHMARK_REGISTER_F(FormatWriteBenchmark, WriteComparison)
+    ->Name("ParquetBackendBench/WriteComparison")
+    ->Args({0, 0, 1})  // Parquet + Small + Default
+    ->Unit(::benchmark::kMillisecond)
+    ->UseRealTime();
 
 }  // namespace milvus_storage::benchmark

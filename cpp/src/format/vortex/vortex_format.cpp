@@ -19,7 +19,7 @@
 
 namespace milvus_storage {
 
-std::shared_ptr<FormatReader> VortexFormat::make_reader(
+arrow::Result<std::shared_ptr<FormatReader>> VortexFormat::make_reader(
     const std::shared_ptr<arrow::fs::FileSystem>& fs,
     const std::shared_ptr<arrow::Schema>& read_schema,
     const std::string& resolved_path,

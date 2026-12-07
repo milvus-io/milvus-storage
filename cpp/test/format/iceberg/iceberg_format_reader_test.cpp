@@ -19,12 +19,16 @@
 #include <arrow/api.h>
 #include <arrow/io/api.h>
 #include <parquet/arrow/writer.h>
+#include <parquet/encryption/encryption.h>
+#include <parquet/file_reader.h>
 
+#include "milvus-storage/common/config.h"
+#include "milvus-storage/common/constants.h"
+#include "milvus-storage/common/metadata.h"
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/format/format_reader_cache.h"
 #include "milvus-storage/format/format_statistics.h"
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
-#include "milvus-storage/common/config.h"
 #include "test_env.h"
 
 namespace milvus_storage::iceberg {
@@ -485,6 +489,308 @@ TEST_F(IcebergFormatReaderTest, InvalidJsonMetadata) {
                                      std::vector<std::string>{"id"}, nullptr);
 
   ASSERT_FALSE(result.ok());
+}
+
+TEST_F(IcebergFormatReaderTest, RustBackendReadsDataAndPositionalDeletesWithIsolatedCache) {
+  WriteDataFile(10);
+  WritePositionalDeleteFile(data_file_path_, {1, 4, 7});
+
+  auto delete_meta = MakeDeleteMetadataJson(delete_file_path_);
+  ColumnGroupFile file{data_file_path_, 0, data_num_rows_, delete_meta};
+
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto rust_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+
+  EXPECT_EQ(IcebergFormatReader::MetaTrait::cache_key(file),
+            IcebergFormatReader::MetaTrait::cache_key(file, cpp_props));
+  EXPECT_NE(IcebergFormatReader::MetaTrait::cache_key(file, cpp_props),
+            IcebergFormatReader::MetaTrait::cache_key(file, rust_props));
+
+  auto cache = milvus_storage::FormatReaderMetadataCache<IcebergFormatReader>::Make();
+  ASSERT_AND_ASSIGN(auto cpp_meta,
+                    cache->get_or_open(IcebergFormatReader::MetaTrait::cache_key(file, cpp_props), [&]() {
+                      return IcebergFormatReader::MetaTrait::load_metadata(file, cpp_props, nullptr);
+                    }));
+  ASSERT_AND_ASSIGN(auto rust_meta,
+                    cache->get_or_open(IcebergFormatReader::MetaTrait::cache_key(file, rust_props), [&]() {
+                      return IcebergFormatReader::MetaTrait::load_metadata(file, rust_props, nullptr);
+                    }));
+  EXPECT_NE(cpp_meta.get(), rust_meta.get());
+  EXPECT_TRUE(
+      std::holds_alternative<parquet::ParquetFormatReader::MetaTrait::MetadataPtr>(cpp_meta->payload.data_metadata));
+  EXPECT_TRUE(std::holds_alternative<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>(
+      rust_meta->payload.data_metadata));
+
+  ASSERT_AND_ASSIGN(auto cpp_reader,
+                    IcebergFormatReader::MetaTrait::create_from_metadata(cpp_meta, file, nullptr, {"value", "id"}, ""));
+  ASSERT_AND_ASSIGN(auto rust_reader, IcebergFormatReader::MetaTrait::create_from_metadata(rust_meta, file, nullptr,
+                                                                                           {"value", "id"}, ""));
+  ASSERT_AND_ASSIGN(auto cpp_chunk, cpp_reader->get_chunk(0));
+  ASSERT_AND_ASSIGN(auto rust_chunk, rust_reader->get_chunk(0));
+  EXPECT_EQ(rust_chunk->num_rows(), 7);
+  EXPECT_TRUE(rust_chunk->Equals(*cpp_chunk));
+
+  ASSERT_AND_ASSIGN(auto cloned, rust_reader->clone_reader());
+  ASSERT_AND_ASSIGN(auto cloned_take, cloned->take({0, 3, 6}));
+  ASSERT_AND_ASSIGN(auto cpp_take, cpp_reader->take({0, 3, 6}));
+  EXPECT_TRUE(cloned_take->Equals(*cpp_take));
+}
+
+TEST_F(IcebergFormatReaderTest, PositionalDeletesRejectStalePrivateMetadataAndMatchHonestMetadata) {
+  auto schema = arrow::schema({arrow::field("id", arrow::int64(), false)});
+  auto write_data_file = [&](const std::string& path, const RowGroupMetadataVector& meta) {
+    ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(path));
+    ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink));
+    for (int rg = 0; rg < 3; ++rg) {
+      arrow::Int64Builder b;
+      ASSERT_STATUS_OK(b.AppendValues({rg * 3 + 0, rg * 3 + 1, rg * 3 + 2}));
+      ASSERT_AND_ASSIGN(auto arr, b.Finish());
+      auto batch = arrow::RecordBatch::Make(schema, 3, {arr});
+      ASSERT_STATUS_OK(writer->NewBufferedRowGroup());
+      ASSERT_STATUS_OK(writer->WriteRecordBatch(*batch));
+    }
+    ASSERT_STATUS_OK(writer->AddKeyValueMetadata(arrow::key_value_metadata({ROW_GROUP_META_KEY}, {meta.Serialize()})));
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+  };
+
+  // 1. Stale ROW_GROUP_META_KEY claiming [2, 3, 4] against physical [3, 3, 3]
+  // must be rejected on open and metadata load for both backends.
+  RowGroupMetadataVector stale_meta;
+  stale_meta.Add(RowGroupMetadata(16, 2, 0));
+  stale_meta.Add(RowGroupMetadata(24, 3, 2));
+  stale_meta.Add(RowGroupMetadata(32, 4, 5));
+  const std::string stale_data_path = base_path_ + "/stale_iceberg_data.parquet";
+  write_data_file(stale_data_path, stale_meta);
+
+  // Confirm the stale ROW_GROUP_META_KEY is persisted in the reopened Parquet footer.
+  {
+    ASSERT_AND_ASSIGN(auto raw_file, fs_->OpenInputFile(stale_data_path));
+    auto raw_reader = ::parquet::ParquetFileReader::Open(raw_file);
+    auto kv = raw_reader->metadata()->key_value_metadata();
+    ASSERT_NE(kv, nullptr);
+    ASSERT_AND_ASSIGN(auto serialized, kv->Get(ROW_GROUP_META_KEY));
+    auto parsed = RowGroupMetadataVector::Deserialize(serialized);
+    ASSERT_EQ(parsed.size(), 3u);
+    EXPECT_EQ(parsed.Get(0).row_num(), 2u);
+    EXPECT_EQ(parsed.Get(1).row_num(), 3u);
+    EXPECT_EQ(parsed.Get(2).row_num(), 4u);
+  }
+
+  // 2. Honest ROW_GROUP_META_KEY matching physical [3, 3, 3] with positional
+  // delete at physical row 3 (ID 3, first row of group 1).
+  RowGroupMetadataVector honest_meta;
+  honest_meta.Add(RowGroupMetadata(16, 3, 0));
+  honest_meta.Add(RowGroupMetadata(24, 3, 3));
+  honest_meta.Add(RowGroupMetadata(32, 3, 6));
+  const std::string honest_data_path = base_path_ + "/honest_iceberg_data.parquet";
+  write_data_file(honest_data_path, honest_meta);
+
+  auto write_delete_file = [&](const std::string& del_path, const std::string& target_data_path) {
+    auto del_schema =
+        arrow::schema({arrow::field("file_path", arrow::utf8(), false), arrow::field("pos", arrow::int64(), false)});
+    arrow::StringBuilder path_b;
+    arrow::Int64Builder pos_b;
+    ASSERT_STATUS_OK(path_b.Append(target_data_path));
+    ASSERT_STATUS_OK(pos_b.Append(3));
+    ASSERT_AND_ASSIGN(auto path_arr, path_b.Finish());
+    ASSERT_AND_ASSIGN(auto pos_arr, pos_b.Finish());
+    auto del_batch = arrow::RecordBatch::Make(del_schema, 1, {path_arr, pos_arr});
+    ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(del_path));
+    ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*del_schema, arrow::default_memory_pool(), sink));
+    ASSERT_STATUS_OK(writer->WriteRecordBatch(*del_batch));
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+  };
+
+  const std::string stale_del_path = base_path_ + "/stale_iceberg_del.parquet";
+  const std::string honest_del_path = base_path_ + "/honest_iceberg_del.parquet";
+  write_delete_file(stale_del_path, stale_data_path);
+  write_delete_file(honest_del_path, honest_data_path);
+
+  ColumnGroupFile stale_file{stale_data_path, 0, 9, MakeDeleteMetadataJson(stale_del_path)};
+  ColumnGroupFile honest_file{honest_data_path, 0, 9, MakeDeleteMetadataJson(honest_del_path)};
+
+  auto collect_ids = [](const std::vector<std::shared_ptr<arrow::RecordBatch>>& batches) {
+    std::vector<int64_t> ids;
+    for (const auto& b : batches) {
+      auto col = std::static_pointer_cast<arrow::Int64Array>(b->column(0));
+      for (int64_t i = 0; i < col->length(); ++i) {
+        ids.push_back(col->Value(i));
+      }
+    }
+    return ids;
+  };
+
+  auto collect_table_ids = [](const std::shared_ptr<arrow::Table>& table) {
+    std::vector<int64_t> ids;
+    auto col = table->column(0);
+    for (int c = 0; c < col->num_chunks(); ++c) {
+      auto arr = std::static_pointer_cast<arrow::Int64Array>(col->chunk(c));
+      for (int64_t i = 0; i < arr->length(); ++i) {
+        ids.push_back(arr->Value(i));
+      }
+    }
+    return ids;
+  };
+
+  auto assert_reader_results = [&](const std::shared_ptr<FormatReader>& reader) {
+    ASSERT_AND_ASSIGN(auto rg1_single, reader->get_chunk(1));
+    EXPECT_EQ(collect_ids({rg1_single}), (std::vector<int64_t>{4, 5}));
+    ASSERT_AND_ASSIGN(auto rg1_batch, reader->get_chunks({1}));
+    EXPECT_EQ(collect_ids(rg1_batch), (std::vector<int64_t>{4, 5}));
+    ASSERT_AND_ASSIGN(auto all_batches, reader->get_chunks({0, 1, 2}));
+    EXPECT_EQ(collect_ids(all_batches), (std::vector<int64_t>{0, 1, 2, 4, 5, 6, 7, 8}));
+
+    ASSERT_AND_ASSIGN(auto take_single, reader->take({2}));
+    EXPECT_EQ(collect_table_ids(take_single), (std::vector<int64_t>{2}));
+    ASSERT_AND_ASSIGN(auto take_multi, reader->take({0, 2, 3}));
+    EXPECT_EQ(collect_table_ids(take_multi), (std::vector<int64_t>{0, 2, 4}));
+    ASSERT_AND_ASSIGN(auto take_empty, reader->take({}));
+    EXPECT_EQ(take_empty->num_rows(), 0);
+    EXPECT_FALSE(reader->take({8}).ok());
+
+    ASSERT_AND_ASSIGN(auto range_reader, reader->read_with_range(2, 4));
+    ASSERT_AND_ASSIGN(auto range_batches, range_reader->ToRecordBatches());
+    EXPECT_EQ(collect_ids(range_batches), (std::vector<int64_t>{2, 4}));
+
+    ASSERT_AND_ASSIGN(auto full_range_reader, reader->read_with_range(0, 8));
+    ASSERT_AND_ASSIGN(auto full_range_batches, full_range_reader->ToRecordBatches());
+    EXPECT_EQ(collect_ids(full_range_batches), (std::vector<int64_t>{0, 1, 2, 4, 5, 6, 7, 8}));
+
+    ASSERT_AND_ASSIGN(auto empty_range_reader, reader->read_with_range(2, 2));
+    ASSERT_AND_ASSIGN(auto empty_range_batches, empty_range_reader->ToRecordBatches());
+    EXPECT_EQ(collect_ids(empty_range_batches), (std::vector<int64_t>{}));
+
+    EXPECT_FALSE(reader->read_with_range(0, 9).ok());
+  };
+
+  for (const std::string backend : {"cpp", "rust"}) {
+    SCOPED_TRACE(backend);
+    auto props = std::make_shared<api::Properties>(properties_);
+    ASSERT_EQ(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, backend.c_str()), std::nullopt);
+
+    // Stale private metadata must fail on both direct create and metadata load.
+    auto stale_reader = FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, stale_file, props, {"id"}, nullptr);
+    ASSERT_TRUE(stale_reader.status().IsInvalid()) << stale_reader.status().ToString();
+    EXPECT_NE(stale_reader.status().message().find("row count does not match"), std::string::npos)
+        << stale_reader.status().ToString();
+
+    auto stale_meta_result = IcebergFormatReader::MetaTrait::load_metadata(stale_file, props, nullptr);
+    ASSERT_TRUE(stale_meta_result.status().IsInvalid()) << stale_meta_result.status().ToString();
+    EXPECT_NE(stale_meta_result.status().message().find("row count does not match"), std::string::npos)
+        << stale_meta_result.status().ToString();
+
+    // Honest private metadata succeeds on both direct and metadata-cache paths.
+    ASSERT_AND_ASSIGN(auto reader,
+                      FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, honest_file, props, {"id"}, nullptr));
+    assert_reader_results(reader);
+
+    ASSERT_AND_ASSIGN(auto meta, IcebergFormatReader::MetaTrait::load_metadata(honest_file, props, nullptr));
+    ASSERT_EQ(meta->row_group_infos.size(), 3u);
+    EXPECT_EQ(meta->row_group_infos[0].end_offset - meta->row_group_infos[0].start_offset, 3u);
+    EXPECT_EQ(meta->row_group_infos[1].end_offset - meta->row_group_infos[1].start_offset, 2u);
+    EXPECT_EQ(meta->row_group_infos[2].end_offset - meta->row_group_infos[2].start_offset, 3u);
+    ASSERT_AND_ASSIGN(auto cached_reader,
+                      IcebergFormatReader::MetaTrait::create_from_metadata(meta, honest_file, nullptr, {"id"}, ""));
+    assert_reader_results(cached_reader);
+  }
+}
+
+TEST_F(IcebergFormatReaderTest, EncryptedParquetMetadataLoadAndCreateFromMetadata) {
+  auto schema = arrow::schema({arrow::field("id", arrow::int64(), false)});
+  const std::string enc_data_path = base_path_ + "/encrypted_iceberg_data.parquet";
+  const std::string raw_key = "0123456789abcdef";
+  const std::string key_meta = "iceberg_enc_key";
+  {
+    ::parquet::FileEncryptionProperties::Builder enc_builder(raw_key);
+    enc_builder.algorithm(::parquet::ParquetCipher::AES_GCM_V1)->footer_key_metadata(key_meta);
+    auto writer_props = ::parquet::WriterProperties::Builder().encryption(enc_builder.build())->build();
+    ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(enc_data_path));
+    ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink,
+                                                                      std::move(writer_props)));
+    for (int rg = 0; rg < 2; ++rg) {
+      arrow::Int64Builder b;
+      ASSERT_STATUS_OK(b.AppendValues({rg * 4 + 0, rg * 4 + 1, rg * 4 + 2, rg * 4 + 3}));
+      ASSERT_AND_ASSIGN(auto arr, b.Finish());
+      auto batch = arrow::RecordBatch::Make(schema, 4, {arr});
+      ASSERT_STATUS_OK(writer->NewBufferedRowGroup());
+      ASSERT_STATUS_OK(writer->WriteRecordBatch(*batch));
+    }
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+  }
+
+  // Delete physical rows 1 (RG 0) and 5 (RG 1) -> logical rows [0, 2, 3, 4, 6, 7].
+  WritePositionalDeleteFile(enc_data_path, {1, 5});
+  auto delete_meta = MakeDeleteMetadataJson(delete_file_path_);
+  ColumnGroupFile file{enc_data_path, 0, 8, delete_meta};
+
+  milvus_storage::KeyRetriever key_retriever = [raw_key, key_meta](const std::string& meta) -> std::string {
+    return meta == key_meta ? raw_key : std::string();
+  };
+
+  auto collect_ids = [](const std::vector<std::shared_ptr<arrow::RecordBatch>>& batches) {
+    std::vector<int64_t> ids;
+    for (const auto& b : batches) {
+      auto col = std::static_pointer_cast<arrow::Int64Array>(b->column(0));
+      for (int64_t i = 0; i < col->length(); ++i) {
+        ids.push_back(col->Value(i));
+      }
+    }
+    return ids;
+  };
+  auto collect_table_ids = [](const std::shared_ptr<arrow::Table>& table) {
+    std::vector<int64_t> ids;
+    auto col = table->column(0);
+    for (int c = 0; c < col->num_chunks(); ++c) {
+      auto arr = std::static_pointer_cast<arrow::Int64Array>(col->chunk(c));
+      for (int64_t i = 0; i < arr->length(); ++i) {
+        ids.push_back(arr->Value(i));
+      }
+    }
+    return ids;
+  };
+
+  for (const std::string backend : {"cpp", "rust"}) {
+    SCOPED_TRACE(backend);
+    auto props = std::make_shared<api::Properties>(properties_);
+    ASSERT_EQ(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, backend.c_str()), std::nullopt);
+
+    ASSERT_AND_ASSIGN(auto meta, IcebergFormatReader::MetaTrait::load_metadata(file, props, key_retriever));
+    ASSERT_NE(meta, nullptr);
+    if (backend == "rust") {
+      auto* rust_meta =
+          std::get_if<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>(&meta->payload.data_metadata);
+      ASSERT_NE(rust_meta, nullptr);
+      ASSERT_NE(*rust_meta, nullptr);
+      EXPECT_EQ((*rust_meta)->payload.rust_metadata, nullptr);
+    } else {
+      auto* cpp_meta = std::get_if<parquet::ParquetFormatReader::MetaTrait::MetadataPtr>(&meta->payload.data_metadata);
+      ASSERT_NE(cpp_meta, nullptr);
+      ASSERT_NE(*cpp_meta, nullptr);
+      EXPECT_EQ((*cpp_meta)->payload.parquet_metadata, nullptr);
+    }
+    ASSERT_EQ(meta->row_group_infos.size(), 2u);
+    EXPECT_EQ(meta->row_group_infos[0].start_offset, 0u);
+    EXPECT_EQ(meta->row_group_infos[0].end_offset, 3u);
+    EXPECT_EQ(meta->row_group_infos[1].start_offset, 3u);
+    EXPECT_EQ(meta->row_group_infos[1].end_offset, 6u);
+
+    ASSERT_AND_ASSIGN(auto reader,
+                      IcebergFormatReader::MetaTrait::create_from_metadata(meta, file, nullptr, {"id"}, ""));
+    ASSERT_AND_ASSIGN(auto rg0, reader->get_chunk(0));
+    EXPECT_EQ(collect_ids({rg0}), (std::vector<int64_t>{0, 2, 3}));
+    ASSERT_AND_ASSIGN(auto rg1, reader->get_chunk(1));
+    EXPECT_EQ(collect_ids({rg1}), (std::vector<int64_t>{4, 6, 7}));
+    ASSERT_AND_ASSIGN(auto taken, reader->take({0, 2, 4}));
+    EXPECT_EQ(collect_table_ids(taken), (std::vector<int64_t>{0, 3, 6}));
+    ASSERT_AND_ASSIGN(auto range_reader, reader->read_with_range(2, 5));
+    ASSERT_AND_ASSIGN(auto range_batches, range_reader->ToRecordBatches());
+    EXPECT_EQ(collect_ids(range_batches), (std::vector<int64_t>{3, 4, 6}));
+  }
 }
 
 }  // namespace

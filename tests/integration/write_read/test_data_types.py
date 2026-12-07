@@ -6,8 +6,10 @@ Verify write/read roundtrip for various Arrow data types.
 
 import math
 import random
+from decimal import Decimal
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from milvus_storage import Reader, Writer
 
@@ -329,3 +331,104 @@ class TestDataTypes:
             temp_case_path, complex_schema, batch, default_properties
         )
         assert total == 3
+
+
+@pytest.mark.parametrize("codec", ["uncompressed", "snappy", "gzip", "lz4", "zstd", "brotli"])
+def test_rust_parquet_is_readable_by_pyarrow(temp_case_path, test_config, codec):
+    if not test_config.is_local:
+        pytest.skip("Reading the physical Parquet file requires local storage")
+    fields = [
+        ("flag", pa.bool_(), True),
+        ("float", pa.float32(), -1.5),
+        ("double", pa.float64(), 1.25),
+        ("text", pa.string(), "中文"),
+        ("binary", pa.binary(), b"\x00\xff"),
+        ("fixed", pa.binary(2), b"ab"),
+        ("decimal", pa.decimal128(18, 2), Decimal("12.34")),
+        ("time", pa.timestamp("us", tz="UTC"), 123456),
+        ("list", pa.list_(pa.int32()), [1, 2]),
+        ("vector", pa.list_(pa.float32(), 2), [1.0, 2.0]),
+        ("struct", pa.struct([("x", pa.string())]), {"x": "nested"}),
+        ("map", pa.map_(pa.string(), pa.int32()), [("a", 1)]),
+    ]
+    for dtype in (pa.int8, pa.int16, pa.int32, pa.int64, pa.uint8, pa.uint16, pa.uint32, pa.uint64):
+        fields.append((str(dtype()), dtype(), 42))
+    schema = pa.schema([
+        pa.field(name, dtype, metadata={"PARQUET:field_id": str(i), "user-field": name})
+        for i, (name, dtype, _) in enumerate(fields)
+    ])
+    batch = pa.record_batch([pa.array([value], type=dtype) for _, dtype, value in fields], schema=schema)
+    props = test_config.get_properties(**{
+        "parquet.backend": "rust",
+        "writer.format": "parquet",
+        "writer.policy": "single",
+        "writer.compression": codec,
+        "writer.compression_level": "-1" if codec == "snappy" else "3",
+    })
+    with Writer(temp_case_path, schema, props) as writer:
+        writer.write(batch)
+        groups = writer.close()
+    with groups:
+        file, = groups.to_list()[0].files
+        with open(f"{test_config.root_path}/{file.path}", "rb") as f:
+            parquet_file = pq.ParquetFile(f)
+            assert parquet_file.read().to_pydict() == batch.to_pydict()
+            for expected, actual in zip(schema, parquet_file.schema_arrow):
+                assert actual.metadata == expected.metadata
+            expected_codec = "ZSTD" if codec == "uncompressed" else codec.upper()
+            group = parquet_file.metadata.row_group(0)
+            assert group.column(0).compression == expected_codec
+            fixed = group.column(schema.get_field_index("fixed"))
+            assert fixed.compression == "UNCOMPRESSED"
+            assert fixed.statistics is None
+
+        # Verify both C++ and Rust public Readers decode the file identically.
+        for read_backend in ("cpp", "rust"):
+            read_props = test_config.get_properties(**{"parquet.backend": read_backend})
+            try:
+                with Reader(groups, schema, properties=read_props) as reader:
+                    assert pa.Table.from_batches(list(reader.scan())).to_pydict() == batch.to_pydict(), read_backend
+                    assert pa.Table.from_batches(reader.take([0])).to_pydict() == batch.to_pydict(), read_backend
+            except pa.ArrowNotImplementedError as exc:
+                # Arrow C++ may be compiled without brotli (Conan with_brotli=False).
+                if read_backend == "cpp" and codec == "brotli" and "codec 'brotli' not built" in str(exc):
+                    continue
+                raise
+
+
+@pytest.mark.parametrize("backend", ["cpp", "rust"])
+def test_snappy_compression_level_validation_matches_across_backends(temp_case_path, test_config, backend):
+    if not test_config.is_local:
+        pytest.skip("Reading the physical Parquet file requires local storage")
+    schema = pa.schema([pa.field("id", pa.int64())])
+    batch = pa.record_batch([pa.array([1, 2, 3], type=pa.int64())], schema=schema)
+
+    # Omitting writer.compression_level inherits the registry default (3), rejected on both backends.
+    default_level_props = test_config.get_properties(**{
+        "parquet.backend": backend,
+        "writer.format": "parquet",
+        "writer.policy": "single",
+        "writer.compression": "snappy",
+    })
+    with pytest.raises(Exception, match="compression level"):
+        with Writer(f"{temp_case_path}/{backend}_default_level", schema, default_level_props) as writer:
+            writer.write(batch)
+            writer.close()
+
+    # Explicitly passing writer.compression_level=-1 succeeds on both backends.
+    valid_props = test_config.get_properties(**{
+        "parquet.backend": backend,
+        "writer.format": "parquet",
+        "writer.policy": "single",
+        "writer.compression": "snappy",
+        "writer.compression_level": "-1",
+    })
+    with Writer(f"{temp_case_path}/{backend}_minus_one", schema, valid_props) as writer:
+        writer.write(batch)
+        groups = writer.close()
+    with groups:
+        file, = groups.to_list()[0].files
+        with open(f"{test_config.root_path}/{file.path}", "rb") as f:
+            parquet_file = pq.ParquetFile(f)
+            assert parquet_file.metadata.row_group(0).column(0).compression == "SNAPPY"
+            assert parquet_file.read().to_pydict() == batch.to_pydict()

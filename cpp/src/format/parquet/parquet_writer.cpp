@@ -15,167 +15,36 @@
 #include "milvus-storage/format/parquet/parquet_writer.h"
 
 #include <memory>
-
-#include <arrow/io/buffered.h>
-#include <arrow/io/memory.h>
-#include <arrow/util/byte_size.h>
-#include <arrow/util/compression.h>
-#include <parquet/properties.h>
-#include <parquet/metadata.h>
-#include <boost/variant.hpp>
-#include <boost/filesystem/path.hpp>
-#include <boost/filesystem/operations.hpp>
 #include <utility>
 
+#include <arrow/io/memory.h>
+#include <arrow/util/byte_size.h>
 #include <fmt/format.h>
+#include <parquet/metadata.h>
+#include <parquet/properties.h>
 
+#include "format/parquet/parquet_common.h"
 #include "milvus-storage/common/config.h"
-#include "milvus-storage/common/encryption_util.h"
 #include "milvus-storage/common/constants.h"
-#include "milvus-storage/common/macro.h"
 #include "milvus-storage/common/metadata.h"
-#include "milvus-storage/common/arrow_util.h"
-#include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/upload_sizable.h"
 
 namespace milvus_storage::parquet {
-
-static ::parquet::Compression::type convert_compression_type(const std::string& compression) {
-  if (compression == "uncompressed") {
-    return ::parquet::Compression::UNCOMPRESSED;
-  } else if (compression == "snappy") {
-    return ::parquet::Compression::SNAPPY;
-  } else if (compression == "gzip") {
-    return ::parquet::Compression::GZIP;
-  } else if (compression == "lz4") {
-    return ::parquet::Compression::LZ4;
-  } else if (compression == "zstd") {
-    return ::parquet::Compression::ZSTD;
-  } else if (compression == "brotli") {
-    return ::parquet::Compression::BROTLI;
-  } else {
-    return ::parquet::Compression::ZSTD;
-  }
-}
-
-static arrow::Result<std::shared_ptr<::parquet::WriterProperties>> convert_write_properties(
-    const std::shared_ptr<const milvus_storage::api::Properties>& properties) {
-  ::parquet::WriterProperties::Builder builder;
-
-  bool enc_enable = api::GetValueNoError<bool>(properties, PROPERTY_WRITER_ENC_ENABLE);
-  if (enc_enable) {
-    const auto encoded_key = api::GetValueNoError<std::string>(properties, PROPERTY_WRITER_ENC_KEY);
-    auto key_result = DecodeBase64EncryptionKey(encoded_key);
-    if (!key_result.ok()) {
-      return key_result.status().WithMessage("writer.enc.key: ", key_result.status().message());
-    }
-    auto enc_key = std::move(key_result).ValueOrDie();
-    auto enc_meta = api::GetValueNoError<std::string>(properties, PROPERTY_WRITER_ENC_META);
-    auto enc_algorithm = api::GetValueNoError<std::string>(properties, PROPERTY_WRITER_ENC_ALGORITHM);
-
-    // create builder with key
-    ::parquet::FileEncryptionProperties::Builder file_encryption_builder(enc_key);
-    // set metadata
-    file_encryption_builder.footer_key_metadata(enc_meta);
-
-    // set algorithm
-    if (enc_algorithm == ENCRYPTION_ALGORITHM_AES_GCM_V1) {
-      file_encryption_builder.algorithm(::parquet::ParquetCipher::AES_GCM_V1);
-    } else if (enc_algorithm == ENCRYPTION_ALGORITHM_AES_GCM_CTR_V1) {
-      file_encryption_builder.algorithm(::parquet::ParquetCipher::AES_GCM_CTR_V1);
-    } else {
-      // impossible case
-      assert(false);
-    }
-
-    builder.encryption(file_encryption_builder.build());
-  }
-
-  // Set compression
-  auto compression = milvus_storage::api::GetValueNoError<std::string>(properties, PROPERTY_WRITER_COMPRESSION);
-  builder.compression(convert_compression_type(compression));
-
-  auto compression_level = milvus_storage::api::GetValueNoError<int32_t>(properties, PROPERTY_WRITER_COMPRESSION_LEVEL);
-  if (compression_level >= 0) {
-    builder.compression_level(compression_level);
-  }
-
-  auto enable_dictionary = milvus_storage::api::GetValueNoError<bool>(properties, PROPERTY_WRITER_ENABLE_DICTIONARY);
-  if (enable_dictionary) {
-    builder.enable_dictionary();
-  } else {
-    builder.disable_dictionary();
-  }
-
-  // Fall back to PLAIN once the per-column dictionary reaches 1/16 of the
-  // row group size. With parquet's default 1 MB limit and our ~1 MB row
-  // groups, high-cardinality columns end up with a dictionary page that
-  // mirrors the column data instead of falling back, inflating the file.
-  builder.dictionary_pagesize_limit(DEFAULT_MAX_ROW_GROUP_SIZE / 16);
-
-  return builder.build();
-}
 
 ParquetFileWriter::ParquetFileWriter(std::shared_ptr<arrow::Schema> schema,
                                      std::shared_ptr<arrow::fs::FileSystem> fs,
                                      const std::string& file_path,
                                      const milvus_storage::StorageConfig& storage_config,
                                      const std::shared_ptr<::parquet::WriterProperties>& writer_props)
-    : schema_(std::move(schema)),
-      fs_(std::move(fs)),
+    : fs_(std::move(fs)),
+      schema_(std::move(schema)),
       file_path_(file_path),
       storage_config_(storage_config),
       sink_(nullptr),
       writer_(nullptr),
-
+      writer_props_(internal::normalize_writer_properties(schema_, writer_props)),
       cached_batches_(),
-      cached_batch_sizes_() {
-  auto builder = ::parquet::WriterProperties::Builder(*writer_props);
-  builder.max_row_group_length(
-      std::numeric_limits<int64_t>::max());  // no limit on row group size, let the writer handle it
-  if (writer_props->file_encryption_properties()) {
-    auto deep_copied_decryption = writer_props->file_encryption_properties()->DeepClone();
-    builder.encryption(std::move(deep_copied_decryption));
-  }
-  // Legacy callers (e.g. PackedRecordBatchWriter) often construct an empty
-  // parquet::WriterProperties whose file-level compression defaults to
-  // UNCOMPRESSED. Apply ZSTD level 3 in that case so the legacy path
-  // matches the property-registry default used by the new properties-based
-  // ParquetFileWriter::Make. Explicit non-UNCOMPRESSED settings from the
-  // caller are preserved.
-  if (writer_props->default_column_properties().compression() == ::parquet::Compression::UNCOMPRESSED) {
-    builder.compression(::parquet::Compression::ZSTD);
-    builder.compression_level(3);
-  }
-
-  for (int i = 0; i < schema_->num_fields(); ++i) {
-    auto field = schema_->field(i);
-    switch (field->type()->id()) {
-      case arrow::Type::FIXED_SIZE_BINARY:
-        // Dense vector columns are effectively random bytes; ZSTD wastes
-        // CPU on them without shrinking the output. Always emit them
-        // UNCOMPRESSED and skip statistics. The per-column level is reset
-        // to the codec-default sentinel because parquet rejects
-        // "UNCOMPRESSED + explicit level" at build time.
-        builder.compression(field->name(), ::parquet::Compression::UNCOMPRESSED);
-        builder.compression_level(field->name(), ::arrow::util::kUseDefaultCompressionLevel);
-        builder.disable_statistics(field->name());
-        break;
-      case arrow::Type::BINARY:
-        // Variable-length binary may carry LOB payloads or sparse vectors;
-        // leave the caller's compression choice alone. Statistics on long
-        // binary blobs are not useful, so skip those.
-        builder.disable_statistics(field->name());
-        break;
-      default:
-        // TODO: truncate statistics for long varible length columns when arrow support it.
-        // See: https://github.com/apache/arrow/issues/36139
-        break;
-    }
-  }
-
-  writer_props_ = builder.build();
-}
+      cached_batch_sizes_() {}
 
 arrow::Result<std::unique_ptr<ParquetFileWriter>> ParquetFileWriter::Make(
     std::shared_ptr<arrow::fs::FileSystem> fs,
@@ -184,9 +53,11 @@ arrow::Result<std::unique_ptr<ParquetFileWriter>> ParquetFileWriter::Make(
     const std::shared_ptr<const milvus_storage::api::Properties>& properties) {
   ARROW_ASSIGN_OR_RAISE(auto part_size,
                         milvus_storage::api::GetValue<int64_t>(properties, PROPERTY_FS_MULTI_PART_UPLOAD_SIZE));
-  ARROW_ASSIGN_OR_RAISE(auto writer_properties, convert_write_properties(properties));
-  return ParquetFileWriter::Make(std::move(schema), std::move(fs), file_path, milvus_storage::StorageConfig{part_size},
-                                 writer_properties);
+  ARROW_ASSIGN_OR_RAISE(auto writer_properties, internal::convert_write_properties(properties));
+  auto writer = std::unique_ptr<ParquetFileWriter>(new ParquetFileWriter(
+      std::move(schema), std::move(fs), file_path, milvus_storage::StorageConfig{part_size}, writer_properties));
+  ARROW_RETURN_NOT_OK(writer->init());
+  return writer;
 }
 
 arrow::Result<std::unique_ptr<ParquetFileWriter>> ParquetFileWriter::Make(
@@ -206,19 +77,13 @@ arrow::Status ParquetFileWriter::init() {
     return arrow::Status::Invalid("Invalid file system for parquet file writer");
   }
 
+  ARROW_RETURN_NOT_OK(internal::validate_writer_codecs(schema_, *writer_props_));
   // Although the DIR is created in `column_group_writer`,
   // the current logic cannot be removed. It is still dependent
   // by `packed/`.
-  if (IsLocalFileSystem(fs_)) {
-    boost::filesystem::path dir_path(file_path_);
-    auto parent_dir_path = dir_path.parent_path();
-    auto create_dir_result = fs_->CreateDir(parent_dir_path.string());
-    if (!create_dir_result.ok()) {
-      return arrow::Status::IOError(fmt::format("Failed to create directory [path={}, details: {}]",
-                                                parent_dir_path.string(),  // NOLINT
-                                                create_dir_result.ToString()));
-    }
-  }
+  ARROW_RETURN_NOT_OK(internal::ensure_local_parent_dir(fs_, file_path_));
+
+  kv_metadata_ = std::make_shared<arrow::KeyValueMetadata>();
 
   // Try OpenOutputStreamWithUploadSize first, fall back to normal OpenOutputStream if not supported
   arrow::Result<std::shared_ptr<arrow::io::OutputStream>> sink_result;
@@ -245,11 +110,13 @@ arrow::Status ParquetFileWriter::init() {
         fmt::format("Failed to create parquet writer: {}", writer_result.status().ToString()));
   }
   writer_ = std::move(writer_result).ValueOrDie();
-  kv_metadata_ = std::make_shared<arrow::KeyValueMetadata>();
   return arrow::Status::OK();
 }
 
 arrow::Status ParquetFileWriter::Write(const std::shared_ptr<arrow::RecordBatch> record) {
+  if (closed_) {
+    return arrow::Status::Invalid(fmt::format("Cannot write to a closed parquet writer. [file_path={}]", file_path_));
+  }
   if (!record) {
     return arrow::Status::OK();
   }
@@ -262,60 +129,16 @@ arrow::Status ParquetFileWriter::Write(const std::shared_ptr<arrow::RecordBatch>
 }
 
 size_t ParquetFileWriter::GetRetainedBufferSize() const {
-  size_t size = 0;
-  for (const auto& batch : cached_batches_) {
-    // Count backing buffers, not just the logical rows of a retained slice.
-    size += GetRecordBatchMemorySize(batch);
-  }
-  return size;
+  return internal::compute_retained_buffer_size(cached_batches_);
 }
 
 arrow::Status ParquetFileWriter::Flush() {
-  std::vector<std::shared_ptr<arrow::RecordBatch>> row_group_batches;
-  std::vector<size_t> row_group_batch_sizes;
-  size_t rg_size = 0;
-
-  for (size_t i = 0; i < cached_batches_.size(); ++i) {
-    const auto& batch = cached_batches_[i];
-    size_t batch_size = cached_batch_sizes_[i];
-    int64_t total_rows = batch->num_rows();
-    double avg_row_size = static_cast<double>(batch_size) / total_rows;
-    int64_t offset = 0;
-
-    while (offset < total_rows) {
-      // Check if current row group is already full
-      if (rg_size >= milvus_storage::DEFAULT_MAX_ROW_GROUP_SIZE) {
-        ARROW_RETURN_NOT_OK(write_row_group(row_group_batches, rg_size));
-        row_group_batches.clear();
-        row_group_batch_sizes.clear();
-        rg_size = 0;
-      }
-
-      size_t remain_size = 0;
-      if (rg_size < milvus_storage::DEFAULT_MAX_ROW_GROUP_SIZE) {
-        remain_size = milvus_storage::DEFAULT_MAX_ROW_GROUP_SIZE - rg_size;
-      }
-
-      auto max_rows = static_cast<int64_t>(remain_size / avg_row_size);
-      if (max_rows <= 0) {
-        max_rows = 1;
-      }
-      int64_t slice_len = std::min(max_rows, total_rows - offset);
-      auto slice = batch->Slice(offset, slice_len);
-      size_t slice_size = avg_row_size * slice_len;
-      row_group_batches.emplace_back(slice);
-      row_group_batch_sizes.emplace_back(slice_size);
-      rg_size += slice_size;
-      offset += slice_len;
-    }
+  if (closed_) {
+    return arrow::Status::Invalid(fmt::format("Cannot flush a closed parquet writer. [file_path={}]", file_path_));
   }
-
-  // Keep remaining batches for next flush
-  cached_batches_ = row_group_batches;
-  cached_batch_sizes_ = row_group_batch_sizes;
-  cached_size_ = rg_size;
-
-  return arrow::Status::OK();
+  return internal::flush_cached_batches(cached_batches_, cached_batch_sizes_, cached_size_,
+                                        [this](const std::vector<std::shared_ptr<arrow::RecordBatch>>& batches,
+                                               size_t group_size) { return write_row_group(batches, group_size); });
 }
 
 arrow::Status ParquetFileWriter::write_row_group(const std::vector<std::shared_ptr<arrow::RecordBatch>>& batch,
@@ -341,6 +164,10 @@ arrow::Result<size_t> ParquetFileWriter::Tell() const {
 }
 
 arrow::Status ParquetFileWriter::AppendKVMetadata(const std::string& key, const std::string& value) {
+  if (closed_) {
+    return arrow::Status::Invalid(
+        fmt::format("Cannot append metadata to a closed parquet writer. [file_path={}]", file_path_));
+  }
   kv_metadata_->Append(key, value);
   return arrow::Status::OK();
 }
@@ -387,7 +214,6 @@ arrow::Result<api::ColumnGroupFile> ParquetFileWriter::Close() {
   ARROW_RETURN_NOT_OK(sink_->Flush());
   ARROW_ASSIGN_OR_RAISE(auto file_size, sink_->Tell());
   ARROW_RETURN_NOT_OK(sink_->Close());
-
   closed_ = true;
   return api::ColumnGroupFile{
       .path = file_path_,

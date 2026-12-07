@@ -234,7 +234,7 @@ concept FormatReaderWithMetadata =
       requires std::same_as<typename ReaderT::MetaTrait::MetadataPtr,
                             std::shared_ptr<const typename ReaderT::MetaTrait::Metadata>>;
 
-      { ReaderT::MetaTrait::cache_key(file) } -> std::convertible_to<std::string>;
+      { ReaderT::MetaTrait::cache_key(file, properties) } -> std::convertible_to<std::string>;
       {
         ReaderT::MetaTrait::load_metadata(file, properties, key_retriever)
       } -> std::same_as<arrow::Result<typename ReaderT::MetaTrait::MetadataPtr>>;

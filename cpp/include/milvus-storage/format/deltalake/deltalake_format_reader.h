@@ -4,10 +4,6 @@
 
 #include "milvus-storage/format/format_reader.h"
 
-namespace milvus_storage::parquet {
-class ParquetFormatReader;
-}
-
 namespace milvus_storage::deltalake {
 
 class DeltaTableContext;
@@ -27,7 +23,8 @@ class DeltaLakeFormatReader final : public FormatReader, public std::enable_shar
     };
     using Metadata = FormatReaderMetadata<Payload>;
     using MetadataPtr = std::shared_ptr<const Metadata>;
-    static std::string cache_key(const api::ColumnGroupFile& file);
+    static std::string cache_key(const api::ColumnGroupFile& file,
+                                 const std::shared_ptr<const api::Properties>& properties = nullptr);
     static arrow::Result<MetadataPtr> load_metadata(const api::ColumnGroupFile& file,
                                                     const std::shared_ptr<const api::Properties>& properties,
                                                     const KeyRetriever& key_retriever);
@@ -62,7 +59,7 @@ class DeltaLakeFormatReader final : public FormatReader, public std::enable_shar
   std::shared_ptr<const DeltaFileMetadata> file_;
   std::shared_ptr<BlockingDeltaReadPlan> plan_;
   std::shared_ptr<arrow::Schema> output_schema_;
-  std::shared_ptr<parquet::ParquetFormatReader> parquet_;
+  std::shared_ptr<FormatReader> parquet_;
 };
 
 }  // namespace milvus_storage::deltalake

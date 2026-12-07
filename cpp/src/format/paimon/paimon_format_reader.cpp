@@ -27,6 +27,7 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
+#include "milvus-storage/format/parquet/parquet_format.h"
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/log.h"
 #include "milvus-storage/filesystem/fs.h"
@@ -422,9 +423,10 @@ class DataSplitRangeReader final : public arrow::RecordBatchReader {
 
 }  // namespace
 
-std::string PaimonFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file) {
+std::string PaimonFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file,
+                                                     const std::shared_ptr<const api::Properties>& properties) {
   auto metadata = file.Get<std::string>(api::kPropertyMetadata);
-  return fmt::format("paimon|path:{}|metadata:{}", file.path, metadata);
+  return fmt::format("paimon|path:{}|metadata:{}{}", file.path, metadata, parquet::BackendCacheKeySuffix(properties));
 }
 
 arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::MetaTrait::load_metadata(
@@ -445,7 +447,7 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
   const auto read_options = iceberg::ToReaderOptions(fs_config);
 
   auto metadata = std::make_shared<Metadata>();
-  metadata->cache_key = cache_key(file);
+  metadata->cache_key = cache_key(file, properties);
   metadata->path = file.path;
   metadata->payload.read_path = parsed.read_path;
   metadata->payload.data_format = parsed.data_format;
@@ -454,12 +456,22 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
   if (parsed.read_path == kDirectFileReadPath) {
     size_t direct_cache_size = 0;
     if (parsed.data_format == "parquet") {
-      ARROW_ASSIGN_OR_RAISE(auto parquet_metadata,
-                            parquet::ParquetFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
-      metadata->file_schema = parquet_metadata->file_schema;
-      metadata->payload.direct_physical_row_groups = parquet_metadata->row_group_infos;
-      direct_cache_size = parquet_metadata->cache_size;
-      metadata->payload.direct_file_metadata = std::move(parquet_metadata);
+      ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+      if (backend == parquet::Backend::Rust) {
+        ARROW_ASSIGN_OR_RAISE(auto parquet_metadata, parquet::ParquetRustFormatReader::MetaTrait::load_metadata(
+                                                         file, properties, key_retriever));
+        metadata->file_schema = parquet_metadata->file_schema;
+        metadata->payload.direct_physical_row_groups = parquet_metadata->row_group_infos;
+        direct_cache_size = parquet_metadata->cache_size;
+        metadata->payload.direct_file_metadata = std::move(parquet_metadata);
+      } else {
+        ARROW_ASSIGN_OR_RAISE(auto parquet_metadata,
+                              parquet::ParquetFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
+        metadata->file_schema = parquet_metadata->file_schema;
+        metadata->payload.direct_physical_row_groups = parquet_metadata->row_group_infos;
+        direct_cache_size = parquet_metadata->cache_size;
+        metadata->payload.direct_file_metadata = std::move(parquet_metadata);
+      }
     } else if (parsed.data_format == "vortex") {
       ARROW_ASSIGN_OR_RAISE(auto vortex_metadata,
                             vortex::VortexFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
@@ -567,15 +579,21 @@ arrow::Result<std::shared_ptr<PaimonFormatReader>> PaimonFormatReader::MetaTrait
 
   std::shared_ptr<FormatReader> direct_file_reader;
   if (metadata->payload.data_format == "parquet") {
-    auto cached =
-        std::get_if<parquet::ParquetFormatReader::MetaTrait::MetadataPtr>(&metadata->payload.direct_file_metadata);
-    if (cached == nullptr) {
+    if (auto cached = std::get_if<parquet::ParquetFormatReader::MetaTrait::MetadataPtr>(
+            &metadata->payload.direct_file_metadata)) {
+      std::shared_ptr<parquet::ParquetFormatReader> parquet_reader;
+      ARROW_ASSIGN_OR_RAISE(parquet_reader, parquet::ParquetFormatReader::MetaTrait::create_from_metadata(
+                                                *cached, file, output_schema, needed_columns, ""));
+      direct_file_reader = std::static_pointer_cast<FormatReader>(std::move(parquet_reader));
+    } else if (auto cached = std::get_if<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>(
+                   &metadata->payload.direct_file_metadata)) {
+      std::shared_ptr<parquet::ParquetRustFormatReader> parquet_reader;
+      ARROW_ASSIGN_OR_RAISE(parquet_reader, parquet::ParquetRustFormatReader::MetaTrait::create_from_metadata(
+                                                *cached, file, output_schema, needed_columns, ""));
+      direct_file_reader = std::static_pointer_cast<FormatReader>(std::move(parquet_reader));
+    } else {
       return arrow::Status::Invalid("Paimon cached metadata does not match data format parquet");
     }
-    std::shared_ptr<parquet::ParquetFormatReader> parquet_reader;
-    ARROW_ASSIGN_OR_RAISE(parquet_reader, parquet::ParquetFormatReader::MetaTrait::create_from_metadata(
-                                              *cached, file, output_schema, needed_columns, ""));
-    direct_file_reader = std::static_pointer_cast<FormatReader>(std::move(parquet_reader));
   } else if (metadata->payload.data_format == "vortex") {
     auto cached =
         std::get_if<vortex::VortexFormatReader::MetaTrait::MetadataPtr>(&metadata->payload.direct_file_metadata);

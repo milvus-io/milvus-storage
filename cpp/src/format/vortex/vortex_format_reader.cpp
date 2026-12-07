@@ -431,7 +431,8 @@ static void vortex_open_async_callback(void* ctx_raw, uintptr_t handle, const ch
 
 }  // namespace
 
-std::string VortexFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file) {
+std::string VortexFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file,
+                                                     const std::shared_ptr<const api::Properties>& /*properties*/) {
   std::string key =
       fmt::format("vortex:path={};file_size={};footer_size={}", file.path, file.Get<uint64_t>(api::kPropertyFileSize),
                   file.Get<uint64_t>(api::kPropertyFooterSize));
@@ -449,7 +450,7 @@ arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr> VortexFormatReader::Me
   }
 
   auto metadata = std::make_shared<Metadata>(Metadata{
-      .cache_key = cache_key(file),
+      .cache_key = cache_key(file, reader->properties_),
       .path = reader->path_,
       .file_schema = reader->file_schema_,
       .row_group_infos = reader->row_group_infos_,

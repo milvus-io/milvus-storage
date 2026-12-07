@@ -9,6 +9,7 @@
 #include <span>
 #include <unordered_set>
 #include <unordered_map>
+#include <variant>
 #include <arrow/compute/api.h>
 #include <arrow/builder.h>
 #include <arrow/table.h>
@@ -17,8 +18,10 @@
 
 #include "format/deltalake/deltalake_common.h"
 #include "milvus-storage/format/format_statistics.h"
+#include "milvus-storage/format/parquet/parquet_format.h"
 #include "milvus-storage/common/lrucache.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
 
 namespace milvus_storage::deltalake {
 namespace {
@@ -117,9 +120,23 @@ uint64_t LogicalToPhysical(uint64_t logical, std::span<const uint64_t> deleted) 
 }
 
 struct DeltaFileMetadata {
-  parquet::ParquetFormatReader::MetaTrait::MetadataPtr parquet;
+  std::variant<parquet::ParquetFormatReader::MetaTrait::MetadataPtr,
+               parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>
+      parquet;
   api::ColumnGroupFile physical_file;
   std::shared_ptr<BlockingDeltaFile> kernel;
+
+  const std::vector<ChunkMetadata>& physical_row_groups() const {
+    return std::visit([](const auto& meta) -> const std::vector<ChunkMetadata>& { return meta->row_group_infos; },
+                      parquet);
+  }
+  const std::shared_ptr<arrow::Schema>& physical_schema() const {
+    return std::visit([](const auto& meta) -> const std::shared_ptr<arrow::Schema>& { return meta->file_schema; },
+                      parquet);
+  }
+  uint64_t parquet_cache_size() const {
+    return std::visit([](const auto& meta) -> uint64_t { return meta->cache_size; }, parquet);
+  }
 };
 
 class DeltaTableContext {
@@ -147,11 +164,13 @@ static arrow::Result<std::shared_ptr<DeltaTableContext>> GetTable(
   });
 }
 
-std::string DeltaLakeFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file) {
+std::string DeltaLakeFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file,
+                                                        const std::shared_ptr<const api::Properties>& properties) {
   auto parsed = SnapshotDescriptor::Parse(file);
   if (!parsed.ok())
-    return "invalid-delta:" + file.path + file.Get<std::string>(api::kPropertyMetadata);
-  return parsed->FileCacheKey(file);
+    return "invalid-delta:" + file.path + file.Get<std::string>(api::kPropertyMetadata) +
+           parquet::BackendCacheKeySuffix(properties);
+  return parsed->FileCacheKey(file) + parquet::BackendCacheKeySuffix(properties);
 }
 
 arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatReader::MetaTrait::load_metadata(
@@ -167,9 +186,15 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
   // through the ordinary Parquet metadata loader and the original properties.
   if (table->binding.is_local)
     source->physical_file.path = resolved.path;
-  ARROW_ASSIGN_OR_RAISE(source->parquet, parquet::ParquetFormatReader::MetaTrait::load_metadata(
-                                             source->physical_file, properties, key_retriever));
-  const auto& physical_groups = source->parquet->row_group_infos;
+  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+  if (backend == parquet::Backend::Rust) {
+    ARROW_ASSIGN_OR_RAISE(source->parquet, parquet::ParquetRustFormatReader::MetaTrait::load_metadata(
+                                               source->physical_file, properties, key_retriever));
+  } else {
+    ARROW_ASSIGN_OR_RAISE(source->parquet, parquet::ParquetFormatReader::MetaTrait::load_metadata(
+                                               source->physical_file, properties, key_retriever));
+  }
+  const auto& physical_groups = source->physical_row_groups();
   uint64_t physical_rows = 0;
   for (const auto& group : physical_groups) {
     if (group.start_offset != physical_rows || group.end_offset < group.start_offset)
@@ -178,11 +203,11 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
   }
   // The ordinary metadata loader exposes the decoded schema and group ranges
   // even when an encrypted footer cannot be reused by stateful readers.
-  ARROW_ASSIGN_OR_RAISE(source->kernel,
-                        table->snapshot->LoadFile(resolved.url, source->parquet->file_schema, physical_rows,
-                                                  file.end_index, file.Get<uint64_t>(api::kPropertyFileSize)));
+  ARROW_ASSIGN_OR_RAISE(
+      source->kernel, table->snapshot->LoadFile(resolved.url, source->physical_schema(), physical_rows, file.end_index,
+                                                file.Get<uint64_t>(api::kPropertyFileSize)));
   auto metadata = std::make_shared<Metadata>();
-  metadata->cache_key = descriptor.FileCacheKey(file);
+  metadata->cache_key = cache_key(file, properties);
   metadata->path = file.path;
   metadata->file_schema = table->schema;
   // Resolve statistics against the full logical file schema once for all readers of this metadata.
@@ -199,7 +224,7 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
   // Partition fields may also be materialized in Parquet. Kernel still
   // reconstructs them from Add metadata, so schema equality alone is not enough.
   const bool memory_available =
-      !table->snapshot->HasPartitionColumns() && source->parquet->file_schema->Equals(*table->schema, false);
+      !table->snapshot->HasPartitionColumns() && source->physical_schema()->Equals(*table->schema, false);
   uint64_t offset = 0;
   const auto deleted = source->kernel->Deletions();
   for (const auto& physical : physical_groups) {
@@ -219,7 +244,7 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
     return arrow::Status::Invalid("Delta row-group counts disagree with file metadata");
   // Charge only this file's state. The shared snapshot must not be counted
   // once for every file entry; cache_size remains an approximate estimate.
-  metadata->cache_size = sizeof(Metadata) + sizeof(DeltaFileMetadata) + source->parquet->cache_size +
+  metadata->cache_size = sizeof(Metadata) + sizeof(DeltaFileMetadata) + source->parquet_cache_size() +
                          source->kernel->MemorySize() + metadata->row_group_infos.size() * sizeof(ChunkMetadata);
   metadata->payload = Payload{std::move(table), std::move(source), properties, key_retriever};
   return MetadataPtr(std::move(metadata));
@@ -233,7 +258,7 @@ arrow::Result<std::shared_ptr<DeltaLakeFormatReader>> DeltaLakeFormatReader::Met
     const std::string&) {
   ARROW_ASSIGN_OR_RAISE(auto descriptor, SnapshotDescriptor::Parse(file));
   if (!metadata || !metadata->payload.table || !metadata->payload.file ||
-      metadata->cache_key != descriptor.FileCacheKey(file)) {
+      metadata->cache_key != cache_key(file, metadata->payload.properties)) {
     return arrow::Status::Invalid("Delta metadata does not match file descriptor");
   }
   ARROW_ASSIGN_OR_RAISE(auto names, RequestedColumns(metadata->file_schema, read_schema, needed_columns));
@@ -250,16 +275,25 @@ DeltaLakeFormatReader::DeltaLakeFormatReader(MetaTrait::MetadataPtr metadata,
 arrow::Status DeltaLakeFormatReader::open() {
   if (!output_schema_) {
     ARROW_ASSIGN_OR_RAISE(auto schema, plan_->Schema());
-    std::shared_ptr<parquet::ParquetFormatReader> reader;
+    std::shared_ptr<FormatReader> reader;
     const auto columns = plan_->Columns();
     if (!columns.empty()) {
       // Footer metadata is shared; each Reader keeps its own I/O options and
       // decryption callback when creating a new stateful Parquet reader.
-      auto source = std::make_shared<parquet::ParquetFormatReader::MetaTrait::Metadata>(*file_->parquet);
-      source->payload.properties = metadata_->payload.properties;
-      source->payload.key_retriever = metadata_->payload.key_retriever;
-      ARROW_ASSIGN_OR_RAISE(reader, parquet::ParquetFormatReader::MetaTrait::create_from_metadata(
-                                        source, file_->physical_file, nullptr, columns, ""));
+      if (auto* cpp_meta = std::get_if<parquet::ParquetFormatReader::MetaTrait::MetadataPtr>(&file_->parquet)) {
+        auto source = std::make_shared<parquet::ParquetFormatReader::MetaTrait::Metadata>(**cpp_meta);
+        source->payload.properties = metadata_->payload.properties;
+        source->payload.key_retriever = metadata_->payload.key_retriever;
+        ARROW_ASSIGN_OR_RAISE(reader, parquet::ParquetFormatReader::MetaTrait::create_from_metadata(
+                                          source, file_->physical_file, nullptr, columns, ""));
+      } else {
+        const auto& rust_meta = std::get<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>(file_->parquet);
+        auto source = std::make_shared<parquet::ParquetRustFormatReader::MetaTrait::Metadata>(*rust_meta);
+        source->payload.properties = metadata_->payload.properties;
+        source->payload.key_retriever = metadata_->payload.key_retriever;
+        ARROW_ASSIGN_OR_RAISE(reader, parquet::ParquetRustFormatReader::MetaTrait::create_from_metadata(
+                                          source, file_->physical_file, nullptr, columns, ""));
+      }
     }
     parquet_ = std::move(reader);
     output_schema_ = std::move(schema);
@@ -332,7 +366,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> DeltaLakeFormatReader::get_ch
   if (!parquet_)
     return materialize_rows(group.end_offset - group.start_offset);
   ARROW_ASSIGN_OR_RAISE(auto batch, parquet_->get_chunk(index));
-  const auto& physical = file_->parquet->row_group_infos[index];
+  const auto& physical = file_->physical_row_groups()[index];
   if (static_cast<uint64_t>(batch->num_rows()) != physical.end_offset - physical.start_offset)
     return arrow::Status::Invalid("Delta decoded row group count differs from file metadata");
   return transform(batch, physical.start_offset);

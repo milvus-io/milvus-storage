@@ -112,7 +112,7 @@ class PlainFormat : public Format {
       const std::shared_ptr<const api::Properties>& properties) override;
 
   protected:
-  [[nodiscard]] virtual std::shared_ptr<FormatReader> make_reader(
+  [[nodiscard]] virtual arrow::Result<std::shared_ptr<FormatReader>> make_reader(
       const std::shared_ptr<arrow::fs::FileSystem>& fs,
       const std::shared_ptr<arrow::Schema>& read_schema,
       const std::string& resolved_path,

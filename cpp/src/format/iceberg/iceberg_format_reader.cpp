@@ -15,6 +15,7 @@
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
 
 #include <algorithm>
+#include <numeric>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -28,12 +29,12 @@
 #include <arrow/table.h>
 #include <fmt/format.h>
 #include <folly/json/json.h>
-#include <parquet/arrow/reader.h>
 
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/format_statistics.h"
 #include "milvus-storage/format/iceberg/iceberg_common.h"
+#include "milvus-storage/format/parquet/parquet_format.h"
 
 namespace milvus_storage::iceberg {
 namespace {
@@ -82,31 +83,6 @@ arrow::Status ReadPositionalDeleteFile(const std::string& delete_file_path,
   ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, delete_file_path));
   ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(delete_file_path));
 
-  // Open the delete file as Parquet
-  ARROW_ASSIGN_OR_RAISE(auto input_file, fs->OpenInputFile(uri.key));
-  // Position deletes are data, even when loaded as part of metadata preparation.
-  (void)talon::internal::ControlTalonForFile(input_file.get(), false);
-
-  ::parquet::arrow::FileReaderBuilder builder;
-  std::unique_ptr<::parquet::arrow::FileReader> file_reader;
-  ARROW_RETURN_NOT_OK(builder.Open(std::move(input_file)));
-  ARROW_RETURN_NOT_OK(builder.memory_pool(arrow::default_memory_pool())->Build(&file_reader));
-
-  // Read all row groups into a table with columns: file_path, pos
-  std::shared_ptr<arrow::Schema> schema;
-  ARROW_RETURN_NOT_OK(file_reader->GetSchema(&schema));
-
-  int file_path_idx = schema->GetFieldIndex("file_path");
-  int pos_idx = schema->GetFieldIndex("pos");
-
-  if (file_path_idx < 0 || pos_idx < 0) {
-    return arrow::Status::Invalid(
-        fmt::format("Positional delete file missing required columns (file_path, pos): {}", delete_file_path));
-  }
-
-  std::shared_ptr<arrow::Table> table;
-  ARROW_RETURN_NOT_OK(file_reader->ReadTable({file_path_idx, pos_idx}, &table));
-
   // Normalize data_file_uri to scheme://bucket/key for matching.
   // data_file_uri may be in Milvus format (scheme://address/bucket/key),
   // while the delete file's file_path column may use an Azure URI alias with
@@ -114,17 +90,14 @@ arrow::Status ReadPositionalDeleteFile(const std::string& delete_file_path,
   // to the same scheme://bucket/key form.
   auto normalized_data_uri = MilvusURIToIcebergURI(data_file_uri);
 
-  // Filter rows where file_path matches our data file and collect pos values
-  auto file_path_col = table->column(0);  // file_path (first in our projection)
-  auto pos_col = table->column(1);        // pos (second in our projection)
-
-  for (int chunk_idx = 0; chunk_idx < file_path_col->num_chunks(); ++chunk_idx) {
-    auto file_path_array = std::static_pointer_cast<arrow::StringArray>(file_path_col->chunk(chunk_idx));
-    auto pos_array = std::static_pointer_cast<arrow::Int64Array>(pos_col->chunk(chunk_idx));
-
-    for (int64_t row = 0; row < file_path_array->length(); ++row) {
-      if (!file_path_array->IsNull(row)) {
-        std::string row_file_path(file_path_array->GetView(row));
+  auto collect_from_arrays = [&](const std::shared_ptr<arrow::Array>& file_path_array,
+                                 const std::shared_ptr<arrow::Int64Array>& pos_array) -> arrow::Status {
+    auto process_string_array = [&](const auto& arr) {
+      for (int64_t row = 0; row < arr->length(); ++row) {
+        if (arr->IsNull(row)) {
+          continue;
+        }
+        std::string row_file_path(arr->GetView(row));
         // Match by: 1) exact match with original URI,
         //           2) direct match after Milvus address stripping (S3/GCS),
         //           3) match after Azure @endpoint stripping.
@@ -135,9 +108,62 @@ arrow::Status ReadPositionalDeleteFile(const std::string& delete_file_path,
           }
         }
       }
+      return arrow::Status::OK();
+    };
+
+    if (auto arr = std::dynamic_pointer_cast<arrow::StringArray>(file_path_array)) {
+      return process_string_array(arr);
     }
+    if (auto arr = std::dynamic_pointer_cast<arrow::StringViewArray>(file_path_array)) {
+      return process_string_array(arr);
+    }
+    if (auto arr = std::dynamic_pointer_cast<arrow::LargeStringArray>(file_path_array)) {
+      return process_string_array(arr);
+    }
+    return arrow::Status::Invalid(
+        fmt::format("Positional delete file has invalid column types (expected string file_path, int64 pos): {}",
+                    delete_file_path));
+  };
+
+  // Position deletes are data, even when loaded as part of metadata preparation:
+  // disable Talon before reading even the footer (`disable_talon_before_open=true`).
+  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+  std::shared_ptr<FormatReader> reader;
+  if (backend == parquet::Backend::Rust) {
+    reader = std::make_shared<parquet::ParquetRustFormatReader>(fs, uri.key, properties,
+                                                                std::vector<std::string>{"file_path", "pos"}, nullptr,
+                                                                0, 0, /*disable_talon_before_open=*/true);
+  } else {
+    reader = std::make_shared<parquet::ParquetFormatReader>(fs, uri.key, properties,
+                                                            std::vector<std::string>{"file_path", "pos"}, nullptr, 0, 0,
+                                                            /*disable_talon_before_open=*/true);
+  }
+  auto open_status = reader->open();
+  if (!open_status.ok()) {
+    if (open_status.IsInvalid() && open_status.message().find("not found in schema") != std::string::npos) {
+      return arrow::Status::Invalid(
+          fmt::format("Positional delete file missing required columns (file_path, pos): {}", delete_file_path));
+    }
+    return open_status;
   }
 
+  ARROW_ASSIGN_OR_RAISE(auto rg_infos, reader->get_chunk_metadatas());
+  if (rg_infos.empty()) {
+    return arrow::Status::OK();
+  }
+  std::vector<int> rg_indices(rg_infos.size());
+  std::iota(rg_indices.begin(), rg_indices.end(), 0);
+  ARROW_ASSIGN_OR_RAISE(auto batches, reader->get_chunks(rg_indices));
+  for (const auto& batch : batches) {
+    auto pos_array =
+        batch->num_columns() >= 2 ? std::dynamic_pointer_cast<arrow::Int64Array>(batch->column(1)) : nullptr;
+    if (batch->num_columns() < 2 || !batch->column(0) || !pos_array) {
+      return arrow::Status::Invalid(
+          fmt::format("Positional delete file has invalid column types (expected string file_path, int64 pos): {}",
+                      delete_file_path));
+    }
+    ARROW_RETURN_NOT_OK(collect_from_arrays(batch->column(0), pos_array));
+  }
   return arrow::Status::OK();
 }
 
@@ -184,7 +210,8 @@ arrow::Result<std::shared_ptr<const std::unordered_set<int64_t>>> LoadPositional
 
 }  // namespace
 
-std::string IcebergFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file) {
+std::string IcebergFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file,
+                                                      const std::shared_ptr<const api::Properties>& properties) {
   const auto file_size = file.Get<uint64_t>(api::kPropertyFileSize);
   const auto footer_size = file.Get<uint64_t>(api::kPropertyFooterSize);
 
@@ -193,6 +220,7 @@ std::string IcebergFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile
   if (metadata_it != file.properties.end()) {
     key += fmt::format(";delete_metadata_size={};delete_metadata={}", metadata_it->second.size(), metadata_it->second);
   }
+  key += parquet::BackendCacheKeySuffix(properties);
   return key;
 }
 
@@ -200,27 +228,51 @@ arrow::Result<IcebergFormatReader::MetaTrait::MetadataPtr> IcebergFormatReader::
     const api::ColumnGroupFile& file,
     const std::shared_ptr<const api::Properties>& properties,
     const milvus_storage::KeyRetriever& key_retriever) {
-  ARROW_ASSIGN_OR_RAISE(auto data_metadata,
-                        parquet::ParquetFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
-  if (!data_metadata) {
-    return arrow::Status::Invalid(fmt::format("Failed to load Iceberg data metadata. [path={}]", file.path));
+  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+  std::string data_path;
+  std::shared_ptr<arrow::Schema> file_schema;
+  std::vector<ChunkMetadata> physical_row_groups;
+  uint64_t data_cache_size = 0;
+  decltype(Payload::data_metadata) data_metadata_variant;
+
+  if (backend == parquet::Backend::Rust) {
+    ARROW_ASSIGN_OR_RAISE(auto data_metadata,
+                          parquet::ParquetRustFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
+    if (!data_metadata) {
+      return arrow::Status::Invalid(fmt::format("Failed to load Iceberg data metadata. [path={}]", file.path));
+    }
+    data_path = data_metadata->path;
+    file_schema = data_metadata->file_schema;
+    physical_row_groups = data_metadata->row_group_infos;
+    data_cache_size = data_metadata->cache_size;
+    data_metadata_variant = std::move(data_metadata);
+  } else {
+    ARROW_ASSIGN_OR_RAISE(auto data_metadata,
+                          parquet::ParquetFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
+    if (!data_metadata) {
+      return arrow::Status::Invalid(fmt::format("Failed to load Iceberg data metadata. [path={}]", file.path));
+    }
+    data_path = data_metadata->path;
+    file_schema = data_metadata->file_schema;
+    physical_row_groups = data_metadata->row_group_infos;
+    data_cache_size = data_metadata->cache_size;
+    data_metadata_variant = std::move(data_metadata);
   }
 
   auto delete_metadata = GetDeleteMetadataBytes(file);
   ARROW_ASSIGN_OR_RAISE(auto deleted_positions, LoadPositionalDeletes(delete_metadata, file.path, properties));
   auto sorted_deletions = MakeSortedDeletions(deleted_positions);
   ARROW_ASSIGN_OR_RAISE(auto logical_row_group_infos,
-                        build_logical_row_group_infos(data_metadata->row_group_infos, *sorted_deletions));
+                        build_logical_row_group_infos(physical_row_groups, *sorted_deletions));
 
   auto metadata = std::make_shared<Metadata>();
-  metadata->cache_key = cache_key(file);
-  metadata->path = data_metadata->path;
-  metadata->file_schema = data_metadata->file_schema;
+  metadata->cache_key = cache_key(file, properties);
+  metadata->path = std::move(data_path);
+  metadata->file_schema = std::move(file_schema);
   metadata->row_group_infos = std::move(logical_row_group_infos);
-  metadata->cache_size =
-      data_metadata->cache_size +
-      EstimateDeleteChargeBytes(delete_metadata, *deleted_positions, *sorted_deletions, metadata->row_group_infos);
-  metadata->payload.data_metadata = std::move(data_metadata);
+  metadata->cache_size = data_cache_size + EstimateDeleteChargeBytes(delete_metadata, *deleted_positions,
+                                                                     *sorted_deletions, metadata->row_group_infos);
+  metadata->payload.data_metadata = std::move(data_metadata_variant);
   metadata->payload.data_file_uri = file.path;
   metadata->payload.delete_metadata = std::move(delete_metadata);
   metadata->payload.properties = properties;
@@ -240,14 +292,23 @@ arrow::Result<std::shared_ptr<IcebergFormatReader>> IcebergFormatReader::MetaTra
   if (!metadata) {
     return arrow::Status::Invalid("Cannot open Iceberg reader from null metadata");
   }
-  if (!metadata->payload.data_metadata) {
+
+  std::shared_ptr<FormatReader> inner_reader;
+  if (auto* cpp_meta =
+          std::get_if<parquet::ParquetFormatReader::MetaTrait::MetadataPtr>(&metadata->payload.data_metadata);
+      cpp_meta && *cpp_meta) {
+    ARROW_ASSIGN_OR_RAISE(inner_reader, parquet::ParquetFormatReader::MetaTrait::create_from_metadata(
+                                            *cpp_meta, file, read_schema, needed_columns, predicate));
+  } else if (auto* rust_meta = std::get_if<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>(
+                 &metadata->payload.data_metadata);
+             rust_meta && *rust_meta) {
+    ARROW_ASSIGN_OR_RAISE(inner_reader, parquet::ParquetRustFormatReader::MetaTrait::create_from_metadata(
+                                            *rust_meta, file, read_schema, needed_columns, predicate));
+  } else {
     return arrow::Status::Invalid(
         fmt::format("Cannot open Iceberg reader from metadata without Parquet metadata. [path={}]", metadata->path));
   }
 
-  ARROW_ASSIGN_OR_RAISE(auto inner_reader,
-                        parquet::ParquetFormatReader::MetaTrait::create_from_metadata(
-                            metadata->payload.data_metadata, file, read_schema, needed_columns, predicate));
   auto deleted_positions =
       metadata->payload.deleted_positions ? metadata->payload.deleted_positions : EmptyDeletedPositions();
   auto sorted_deletions =
@@ -267,8 +328,10 @@ IcebergFormatReader::IcebergFormatReader(const std::shared_ptr<arrow::fs::FileSy
                                          const std::shared_ptr<const api::Properties>& properties,
                                          const std::vector<std::string>& needed_columns,
                                          const std::function<std::string(const std::string&)>& key_retriever)
-    : inner_reader_(
-          std::make_shared<parquet::ParquetFormatReader>(fs, resolved_path, properties, needed_columns, key_retriever)),
+    : fs_(fs),
+      resolved_path_(resolved_path),
+      key_retriever_(key_retriever),
+      inner_reader_(nullptr),
       data_file_uri_(data_file_uri),
       delete_metadata_(delete_metadata),
       properties_(properties),
@@ -277,7 +340,7 @@ IcebergFormatReader::IcebergFormatReader(const std::shared_ptr<arrow::fs::FileSy
       deleted_positions_(EmptyDeletedPositions()),
       sorted_deletions_(EmptySortedDeletions()) {}
 
-IcebergFormatReader::IcebergFormatReader(std::shared_ptr<parquet::ParquetFormatReader> inner,
+IcebergFormatReader::IcebergFormatReader(std::shared_ptr<FormatReader> inner,
                                          const std::string& data_file_uri,
                                          const std::shared_ptr<const api::Properties>& properties,
                                          std::vector<uint8_t> delete_metadata,
@@ -297,6 +360,16 @@ IcebergFormatReader::IcebergFormatReader(std::shared_ptr<parquet::ParquetFormatR
       logical_row_group_infos_(std::move(logical_row_group_infos)) {}
 
 arrow::Status IcebergFormatReader::open() {
+  if (!inner_reader_) {
+    ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties_));
+    if (backend == parquet::Backend::Rust) {
+      inner_reader_ = std::make_shared<parquet::ParquetRustFormatReader>(fs_, resolved_path_, properties_,
+                                                                         needed_columns_, key_retriever_);
+    } else {
+      inner_reader_ = std::make_shared<parquet::ParquetFormatReader>(fs_, resolved_path_, properties_, needed_columns_,
+                                                                     key_retriever_);
+    }
+  }
   ARROW_RETURN_NOT_OK(inner_reader_->open());
   ARROW_ASSIGN_OR_RAISE(projected_schema_, build_projected_schema(inner_reader_->get_schema(), needed_columns_));
   ARROW_ASSIGN_OR_RAISE(deleted_positions_, load_positional_deletes());
@@ -474,6 +547,9 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> IcebergFormatReader::get_chun
 
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> IcebergFormatReader::get_chunks(
     const std::vector<int>& rg_indices_in_file) {
+  if (rg_indices_in_file.empty()) {
+    return std::vector<std::shared_ptr<arrow::RecordBatch>>{};
+  }
   ARROW_ASSIGN_OR_RAISE(auto batches, inner_reader_->get_chunks(rg_indices_in_file));
 
   if (!deleted_positions_ || deleted_positions_->empty()) {
@@ -481,13 +557,67 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> IcebergFormatRea
   }
 
   ARROW_ASSIGN_OR_RAISE(auto rg_infos, inner_reader_->get_chunk_metadatas());
+  int64_t expected_rows = 0;
+  for (int rg_idx : rg_indices_in_file) {
+    if (rg_idx < 0 || static_cast<size_t>(rg_idx) >= rg_infos.size()) {
+      return arrow::Status::Invalid(fmt::format("Row group index out of range: {}", rg_idx));
+    }
+    expected_rows += static_cast<int64_t>(rg_infos[rg_idx].end_offset - rg_infos[rg_idx].start_offset);
+  }
+  int64_t decoded_rows = 0;
+  for (const auto& batch : batches) {
+    if (batch) {
+      decoded_rows += batch->num_rows();
+    }
+  }
+  if (decoded_rows != expected_rows) {
+    return arrow::Status::Invalid(
+        fmt::format("Inner reader decoded {} rows, expected {} across {} requested row groups", decoded_rows,
+                    expected_rows, rg_indices_in_file.size()));
+  }
 
+  // Carry each physical row group's running offset across decoder batches so
+  // both split batches (e.g., multi-chunk Binary columns) and 0-row groups map
+  // every row to its exact physical row index for delete filtering.
   std::vector<std::shared_ptr<arrow::RecordBatch>> filtered;
   filtered.reserve(batches.size());
-  for (size_t i = 0; i < batches.size(); ++i) {
-    int rg_idx = rg_indices_in_file[i];
-    ARROW_ASSIGN_OR_RAISE(auto fb, filter_batch(batches[i], rg_infos[rg_idx].start_offset));
-    filtered.push_back(std::move(fb));
+  size_t rg_pos = 0;
+  int64_t rg_consumed = 0;
+  auto advance_exhausted_rgs = [&]() {
+    while (rg_pos < rg_indices_in_file.size()) {
+      const auto& info = rg_infos[rg_indices_in_file[rg_pos]];
+      const auto rg_rows = static_cast<int64_t>(info.end_offset - info.start_offset);
+      if (rg_consumed < rg_rows) {
+        break;
+      }
+      ++rg_pos;
+      rg_consumed = 0;
+    }
+  };
+
+  for (const auto& batch : batches) {
+    if (!batch || batch->num_rows() == 0) {
+      filtered.push_back(batch);
+      continue;
+    }
+    int64_t in_batch_offset = 0;
+    while (in_batch_offset < batch->num_rows()) {
+      advance_exhausted_rgs();
+      if (rg_pos >= rg_indices_in_file.size()) {
+        return arrow::Status::Invalid("Decoded batches exceeded requested physical row-group rows");
+      }
+      const auto& info = rg_infos[rg_indices_in_file[rg_pos]];
+      const auto rg_rows = static_cast<int64_t>(info.end_offset - info.start_offset);
+      const int64_t rg_remaining = rg_rows - rg_consumed;
+      const int64_t take_rows = std::min(batch->num_rows() - in_batch_offset, rg_remaining);
+      const auto physical_offset = info.start_offset + static_cast<uint64_t>(rg_consumed);
+      auto slice =
+          (in_batch_offset == 0 && take_rows == batch->num_rows()) ? batch : batch->Slice(in_batch_offset, take_rows);
+      ARROW_ASSIGN_OR_RAISE(auto fb, filter_batch(slice, physical_offset));
+      filtered.push_back(std::move(fb));
+      in_batch_offset += take_rows;
+      rg_consumed += take_rows;
+    }
   }
 
   return filtered;
@@ -544,13 +674,12 @@ std::shared_ptr<arrow::Schema> IcebergFormatReader::get_schema() const { return 
 
 arrow::Result<std::shared_ptr<FormatReader>> IcebergFormatReader::clone_reader() {
   ARROW_ASSIGN_OR_RAISE(auto cloned_inner, inner_reader_->clone_reader());
-  auto cloned_parquet = std::dynamic_pointer_cast<parquet::ParquetFormatReader>(cloned_inner);
-  if (!cloned_parquet) {
-    return arrow::Status::Invalid("Failed to clone inner ParquetFormatReader");
+  if (!cloned_inner) {
+    return arrow::Status::Invalid("Failed to clone inner Parquet reader");
   }
 
   return std::shared_ptr<FormatReader>(new IcebergFormatReader(
-      std::move(cloned_parquet), data_file_uri_, properties_, delete_metadata_, deleted_positions_, sorted_deletions_,
+      std::move(cloned_inner), data_file_uri_, properties_, delete_metadata_, deleted_positions_, sorted_deletions_,
       logical_row_group_infos_, needed_columns_, projected_schema_));
 }
 

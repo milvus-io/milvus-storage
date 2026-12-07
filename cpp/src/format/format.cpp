@@ -130,8 +130,9 @@ arrow::Result<std::shared_ptr<FormatReader>> PlainFormat::create_reader(
   ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, file.path));
   ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(file.path));
 
-  auto reader = make_reader(fs, read_schema, uri.key, properties, needed_columns, key_retriever,
-                            file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize));
+  ARROW_ASSIGN_OR_RAISE(auto reader, make_reader(fs, read_schema, uri.key, properties, needed_columns, key_retriever,
+                                                 file.Get<uint64_t>(api::kPropertyFileSize),
+                                                 file.Get<uint64_t>(api::kPropertyFooterSize)));
   ARROW_RETURN_NOT_OK(reader->open());
   return reader;
 }
@@ -149,9 +150,10 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> PlainFormat::cre
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, file.path));
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(file.path));
 
-        auto reader =
+        FOLLY_ARROW_ASSIGN_OR_RAISE(
+            auto reader,
             make_reader(std::move(fs), read_schema, uri.key, properties, needed_columns, key_retriever,
-                        file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize));
+                        file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize)));
         // Retain the stateful reader until open_async() completes successfully.
         return reader->open_async().deferValue(
             [reader = std::move(reader)](arrow::Status status) -> arrow::Result<std::shared_ptr<FormatReader>> {

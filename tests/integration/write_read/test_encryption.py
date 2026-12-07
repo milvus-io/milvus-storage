@@ -21,17 +21,27 @@ def _read_ids(reader, method):
 
 
 @pytest.mark.parametrize("method", ["scan", "take", "chunk"])
-@pytest.mark.parametrize("key_length", [16, 24, 32])
-@pytest.mark.parametrize("algorithm", ["AES_GCM_V1", "AES_GCM_CTR_V1"])
+@pytest.mark.parametrize(
+    "backend,key_length,algorithm",
+    [
+        (backend, length, algorithm)
+        for backend in (None, "cpp")
+        for length in (16, 24, 32)
+        for algorithm in ("AES_GCM_V1", "AES_GCM_CTR_V1")
+    ] + [("rust", 16, "AES_GCM_V1"), ("rust", 32, "AES_GCM_V1")],
+)
 @pytest.mark.e2e_smoke
 def test_binary_encryption_key_roundtrip(
-    temp_case_path, default_properties, method, key_length, algorithm
+    temp_case_path, default_properties, method, backend, key_length, algorithm
 ):
     schema = pa.schema([pa.field("id", pa.int64())])
     key = bytes((i * 17 + 1) % 256 for i in range(key_length))
     properties = dict(default_properties)
+    if backend:
+        properties["parquet.backend"] = backend
     properties.update(
         {
+            "writer.format": "parquet",
             "writer.enc.enable": "true",
             "writer.enc.key": base64.b64encode(key).decode("ascii"),
             "writer.enc.meta": "e2e-key",
@@ -44,14 +54,42 @@ def test_binary_encryption_key_roundtrip(
         )
         column_groups = writer.close()
 
-    with column_groups, Reader(
-        column_groups, schema, properties=default_properties
-    ) as reader:
-        reader.set_key_retriever(
-            lambda metadata: key if metadata == "e2e-key" else None
-        )
-        ids = _read_ids(reader, method)
-    assert ids == ([0, 2, 4] if method == "take" else list(range(5)))
+    read_backends = [None, "rust"] if (key_length in (16, 32) and algorithm == "AES_GCM_V1") else [None]
+    with column_groups:
+        for read_backend in read_backends:
+            read_props = dict(default_properties)
+            if read_backend:
+                read_props["parquet.backend"] = read_backend
+            with Reader(column_groups, schema, properties=read_props) as reader:
+                reader.set_key_retriever(
+                    lambda metadata: key if metadata == "e2e-key" else None
+                )
+                ids = _read_ids(reader, method)
+            assert ids == ([0, 2, 4] if method == "take" else list(range(5)))
+
+
+@pytest.mark.parametrize(
+    "key_length,algorithm,reason",
+    [(24, "AES_GCM_V1", "24 bytes"),
+     (16, "AES_GCM_CTR_V1", "AES_GCM_CTR_V1")],
+)
+def test_rust_writer_rejects_unsupported_encryption(
+    temp_case_path, default_properties, key_length, algorithm, reason
+):
+    encoded = base64.b64encode(bytes(range(key_length))).decode("ascii")
+    props = {
+        **default_properties,
+        "writer.format": "parquet",
+        "parquet.backend": "rust",
+        "writer.enc.enable": "true",
+        "writer.enc.key": encoded,
+        "writer.enc.algorithm": algorithm,
+    }
+    batch = pa.record_batch({"id": [1]})
+    with pytest.raises(FFIError, match=reason) as error:
+        with Writer(temp_case_path, batch.schema, props) as writer:
+            writer.write(batch)
+    assert encoded not in str(error.value)
 
 
 @pytest.mark.parametrize("cache_enabled", ["true", "false"])

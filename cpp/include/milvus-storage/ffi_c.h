@@ -463,7 +463,7 @@ typedef uintptr_t LoonWriterHandle;
  * @brief Creates a new Writer for a milvus storage dataset
  *
  * When writer.enc.enable is true, writer.enc.key must contain the standard
- * padded Base64 encoding of the binary AES key (16, 24 or 32 bytes), for both
+ * padded Base64 encoding of the binary AES key (C++ backend: 16, 24 or 32 bytes; Rust: 16 or 32 bytes), for both
  * C and native C++ writers. Properties retain this text; the Parquet writer
  * decodes the key when creating encryption properties. Invalid keys fail the
  * write/close operation that creates the Parquet writer. writer.enc.meta is
@@ -691,7 +691,7 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
  * use to the KMS(key management system) integration.
  *
  * The callback receives key metadata and returns the standard padded Base64
- * encoding of the raw AES key (16, 24 or 32 bytes). Its returned string is
+ * encoding of the raw AES key (C++ backend: 16, 24 or 32 bytes; Rust: 16 or 32 bytes). Its returned string is
  * borrowed and must remain valid until this adapter has copied it; storage
  * does not free it. Null or invalid encoding means no usable key and fails
  * encrypted reads. The adapter decodes before passing the key to the native

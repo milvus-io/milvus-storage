@@ -56,7 +56,8 @@ class LanceTableReader final : public FormatReader, public std::enable_shared_fr
     using Metadata = FormatReaderMetadata<Payload>;
     using MetadataPtr = std::shared_ptr<const Metadata>;
 
-    static std::string cache_key(const milvus_storage::api::ColumnGroupFile& file);
+    static std::string cache_key(const milvus_storage::api::ColumnGroupFile& file,
+                                 const std::shared_ptr<const milvus_storage::api::Properties>& properties = nullptr);
 
     static arrow::Result<MetadataPtr> load_metadata(
         const milvus_storage::api::ColumnGroupFile& file,

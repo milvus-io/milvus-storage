@@ -217,6 +217,23 @@ LoonFFIResult loon_filesystem_writer_close(FileSystemWriterHandle handle) {
   RETURN_UNREACHABLE();
 }
 
+extern "C" LoonFFIResult loon_filesystem_writer_abort(FileSystemWriterHandle handle) {
+  try {
+    if (!handle) {
+      RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments: handle must not be null");
+    }
+
+    auto output_stream = reinterpret_cast<OutputStreamWrapper*>(handle)->get();
+    auto abort_result = output_stream->Abort();
+    RETURN_ARROW_ERROR_IF(abort_result, LOON_ARROW_ERROR, abort_result.ToString());
+
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
+  RETURN_UNREACHABLE();
+}
+
 void loon_filesystem_writer_destroy(FileSystemWriterHandle handle) {
   if (handle) {
     auto* wrapper = reinterpret_cast<OutputStreamWrapper*>(handle);
@@ -431,6 +448,56 @@ LoonFFIResult loon_filesystem_reader_readat(FileSystemReaderHandle handle,
 extern "C" bool loon_filesystem_reader_control_talon(FileSystemReaderHandle handle, bool enable) noexcept {
   auto input_file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
   return talon::internal::ControlTalonForFile(input_file.get(), enable);
+}
+
+extern "C" LoonFFIResult loon_filesystem_reader_get_size(FileSystemReaderHandle handle, uint64_t* out_size) {
+  try {
+    if (!handle || !out_size) {
+      RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments to reader get size");
+    }
+    auto file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
+    auto size = file->GetSize();
+    RETURN_ARROW_ERROR_IF(size.status(), LOON_ARROW_ERROR, size.status().ToString());
+    if (*size < 0) {
+      RETURN_ERROR(LOON_LOGICAL_ERROR, "Negative file size");
+    }
+    *out_size = static_cast<uint64_t>(*size);
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
+}
+
+using LoonFileSystemGetSizeAsyncCallback = void (*)(void*, LoonFFIResult, uint64_t);
+
+extern "C" LoonFFIResult loon_filesystem_reader_get_size_async(FileSystemReaderHandle handle,
+                                                               LoonFileSystemGetSizeAsyncCallback callback,
+                                                               void* user_data) {
+  try {
+    if (!handle || !callback) {
+      RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments to async reader get size");
+    }
+    auto file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
+    auto* native = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
+    if (!native) {
+      RETURN_ERROR(LOON_NOT_SUPPORT, "Reader does not support async get size");
+    }
+    native->GetSizeAsync().AddCallback([file, callback, user_data](const arrow::Result<int64_t>& size) mutable {
+      // The waiting Rust task still owns its reader until callback wakes it.
+      file.reset();
+      if (!size.ok()) {
+        auto code = FFIErrorCodeFromExtendStatus(size.status(), LOON_ARROW_ERROR);
+        callback(user_data, CreateFFIResult(code, size.status().ToString()), 0);
+      } else if (*size < 0) {
+        callback(user_data, CreateFFIResult(LOON_LOGICAL_ERROR, "Negative file size"), 0);
+      } else {
+        callback(user_data, LoonFFIResult{LOON_SUCCESS, nullptr}, static_cast<uint64_t>(*size));
+      }
+    });
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
 }
 
 LoonFFIResult loon_filesystem_reader_supports_async(FileSystemReaderHandle handle, bool* out_supported) {

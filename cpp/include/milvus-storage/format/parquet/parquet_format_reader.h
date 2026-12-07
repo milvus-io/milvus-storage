@@ -21,12 +21,12 @@
 #include <vector>
 
 #include <arrow/filesystem/filesystem.h>
+#include <parquet/arrow/reader.h>
 #include <parquet/arrow/schema.h>
 #include <parquet/type_fwd.h>
-#include <parquet/arrow/reader.h>
 
-#include "milvus-storage/properties.h"
 #include "milvus-storage/format/format_reader.h"
+#include "milvus-storage/properties.h"
 
 namespace milvus_storage::parquet {
 
@@ -43,7 +43,8 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
     using Metadata = FormatReaderMetadata<Payload>;
     using MetadataPtr = std::shared_ptr<const Metadata>;
 
-    static std::string cache_key(const api::ColumnGroupFile& file);
+    static std::string cache_key(const api::ColumnGroupFile& file,
+                                 const std::shared_ptr<const api::Properties>& properties = nullptr);
     static arrow::Result<MetadataPtr> load_metadata(const api::ColumnGroupFile& file,
                                                     const std::shared_ptr<const api::Properties>& properties,
                                                     const milvus_storage::KeyRetriever& key_retriever);
@@ -78,7 +79,10 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
                       const std::vector<std::string>& needed_columns,
                       const std::function<std::string(const std::string&)>& key_retriever,
                       uint64_t file_size = 0,
-                      uint64_t footer_size = 0);
+                      uint64_t footer_size = 0,
+                      bool disable_talon_before_open = false);
+
+  ~ParquetFormatReader() override = default;
 
   // open the file
   [[nodiscard]] arrow::Status open() override;
@@ -149,6 +153,7 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
   std::function<std::string(const std::string&)> key_retriever_;
   uint64_t file_size_ = 0;    ///< Pre-known file size to skip S3 HEAD requests
   uint64_t footer_size_ = 0;  ///< Pre-known footer size for single-IO footer read
+  bool disable_talon_before_open_ = false;
 
   // init after open()/open_async()
   // Parquet ReadRowGroup expects leaf-column indices, not top-level Arrow field indices.
