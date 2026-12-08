@@ -132,7 +132,7 @@ std::string LocalFilePath(std::string path) {
 }
 
 int64_t ReadAllRows(const std::shared_ptr<FormatReader>& reader) {
-  auto infos = reader->get_row_group_infos().ValueOrDie();
+  auto infos = reader->get_chunk_metadatas().ValueOrDie();
   int64_t rows = 0;
   for (size_t index = 0; index < infos.size(); ++index) {
     rows += reader->get_chunk(static_cast<int>(index)).ValueOrDie()->num_rows();
@@ -159,6 +159,7 @@ arrow::Status RewriteParquetWithRowGroups(const std::string& path, int32_t rows_
 }
 
 TEST_F(PaimonIntegrationTest, AutoUsesDirectFileForAppendParquet) {
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
   constexpr uint64_t kRows = 12;
   ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, kRows, "append").status());
 
@@ -169,10 +170,18 @@ TEST_F(PaimonIntegrationTest, AutoUsesDirectFileForAppendParquet) {
     EXPECT_GT(file.Get<uint64_t>(api::kPropertyFileSize), 0);
   }
 
-  ASSERT_AND_ASSIGN(
-      auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
-                                        std::make_shared<const api::Properties>(properties_), {"id", "name"}, nullptr));
+  ASSERT_AND_ASSIGN(auto reader,
+                    FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                         std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
   EXPECT_EQ(ReadAllRows(reader), files.front().end_index);
+  ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_metadatas());
+  ASSERT_FALSE(chunks.empty());
+  ASSERT_NE(chunks[0].column_statistics, nullptr);
+  EXPECT_TRUE(chunks[0].column_statistics->contains("name"));
+  const auto& id_statistics = chunks[0].column_statistics->at("id");
+  ASSERT_NE(id_statistics.min, nullptr);
+  EXPECT_TRUE(id_statistics.min->Equals(arrow::Int64Scalar(0)));
+  EXPECT_EQ(id_statistics.null_count, 0);
 }
 
 TEST_F(PaimonIntegrationTest, ReadsWithoutMetadataCache) {
@@ -378,7 +387,7 @@ TEST_F(PaimonIntegrationTest, ExplicitDataSplitReadsAppendTable) {
   ASSERT_AND_ASSIGN(auto reader,
                     FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
                                          std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
-  ASSERT_AND_ASSIGN(auto row_groups, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_groups, reader->get_chunk_metadatas());
   ASSERT_FALSE(row_groups.empty());
   EXPECT_FALSE(row_groups.front().memory_size_available);
   auto column_sizes = reader->get_rg_column_memsz(0);
@@ -403,6 +412,7 @@ TEST_F(PaimonIntegrationTest, ExplicitDataSplitReadsAppendTable) {
 }
 
 TEST_F(PaimonIntegrationTest, ExplicitDataSplitAppliesDeletionVector) {
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
   ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 10, "deletion-vector", {1, 5, 9}).status());
 
   ASSERT_AND_ASSIGN(auto files, Explore("data-split"));
@@ -413,8 +423,9 @@ TEST_F(PaimonIntegrationTest, ExplicitDataSplitAppliesDeletionVector) {
                                          std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
 
   std::vector<int64_t> ids;
-  ASSERT_AND_ASSIGN(auto groups, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto groups, reader->get_chunk_metadatas());
   for (size_t group = 0; group < groups.size(); ++group) {
+    EXPECT_EQ(groups[group].column_statistics, nullptr);
     ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(static_cast<int>(group)));
     auto values = std::dynamic_pointer_cast<arrow::Int64Array>(batch->column(0));
     ASSERT_NE(values, nullptr);
@@ -500,6 +511,7 @@ TEST_F(PaimonIntegrationTest, JavaBitmap64DeletionVectorFailsClosedAsNotImplemen
 }
 
 TEST_F(PaimonIntegrationTest, AutoUsesDirectFileAndAppliesDeletionVector) {
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
   constexpr uint64_t kRows = 10;
   ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, kRows, "deletion-vector", {1, 5, 9}).status());
 
@@ -512,6 +524,13 @@ TEST_F(PaimonIntegrationTest, AutoUsesDirectFileAndAppliesDeletionVector) {
       auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
                                         std::make_shared<const api::Properties>(properties_), {"id", "name"}, nullptr));
   EXPECT_EQ(ReadAllRows(reader), 7);
+  ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_metadatas());
+  ASSERT_EQ(chunks.size(), 1);
+  ASSERT_NE(chunks[0].column_statistics, nullptr);
+  const auto& id_statistics = chunks[0].column_statistics->at("id");
+  ASSERT_NE(id_statistics.max, nullptr);
+  EXPECT_TRUE(id_statistics.max->Equals(arrow::Int64Scalar(9)));
+  EXPECT_EQ(id_statistics.null_count, 0);
 
   ASSERT_AND_ASSIGN(auto taken, reader->take({0, 1, 4, 6}));
   ASSERT_EQ(taken->num_rows(), 4);
@@ -673,7 +692,7 @@ TEST_F(PaimonIntegrationTest, AutoUsesDataSplitForMergeOnRead) {
       auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
                                         std::make_shared<const api::Properties>(properties_), {"id", "name"}, nullptr));
   int64_t rows = 0;
-  ASSERT_AND_ASSIGN(auto groups, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto groups, reader->get_chunk_metadatas());
   for (size_t group = 0; group < groups.size(); ++group) {
     ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(static_cast<int>(group)));
     auto ids = std::dynamic_pointer_cast<arrow::Int64Array>(batch->column(0));

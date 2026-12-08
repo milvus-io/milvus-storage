@@ -120,7 +120,7 @@ void VerifyPaimonManifestRoundTrip(const std::string& source,
               files[index].Get<std::string>(kPropertyMetadata));
     ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, round_tripped->files[index],
                                                         properties, columns, nullptr));
-    ASSERT_AND_ASSIGN(auto row_groups, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto row_groups, reader->get_chunk_metadatas());
     for (size_t group = 0; group < row_groups.size(); ++group) {
       ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(static_cast<int>(group)));
       actual_rows += batch->num_rows();
@@ -212,7 +212,7 @@ TEST_F(LoonTest, CreateAndReadIceberg) {
                     FormatReader::create(nullptr, read_cgs[0]->format, f,
                                          std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ASSERT_GE(rg_infos.size(), 1);
 
   int64_t total_rows = 0;
@@ -323,7 +323,7 @@ TEST_F(LoonTest, SequentialReadFiltersDeletes) {
                     FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, f,
                                          std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
 
   int64_t total_rows = 0;
   std::vector<int64_t> all_ids;

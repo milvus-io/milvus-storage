@@ -171,6 +171,19 @@ arrow::Status BlockingDataset::DeleteRows(const std::string& uri,
   });
 }
 
+arrow::Status BlockingDataset::CreateScalarIndex(const std::string& uri,
+                                                 const std::string& column,
+                                                 const std::string& index_type,
+                                                 const std::string& index_params_json,
+                                                 const StorageOptions& native_options) {
+  return CatchRustStatus("Failed to create Lance scalar index", [&]() {
+    rust::Vec<rust::String> keys, values;
+    ConvertStorageOptions(native_options, keys, values);
+    ffi::create_scalar_index(rust::Str(uri), rust::Str(column), rust::Str(index_type), rust::Str(index_params_json),
+                             std::move(keys), std::move(values));
+  });
+}
+
 arrow::Result<std::vector<uint64_t>> BlockingDataset::GetAllFragmentIds() const {
   return CatchRustResult<std::vector<uint64_t>>("Failed to get Lance fragment IDs", [&]() {
     auto fragment_ids = impl_->get_all_fragment_ids();
@@ -244,6 +257,17 @@ arrow::Result<uint64_t> BlockingFragmentReader::RowCount() const {
 
 std::shared_ptr<const FragmentFilesMetadata> BlockingFragmentReader::GetFilesMetadata() const {
   return std::make_shared<FragmentFilesMetadata>(impl_->get_files_metadata());
+}
+
+arrow::Status BlockingFragmentReader::ReadFragmentZoneMapsAsync(const BlockingDataset& dataset,
+                                                                const std::vector<uint64_t>& chunk_ends,
+                                                                LanceAsyncCallback callback,
+                                                                void* context) const {
+  return CatchRustStatus("Failed to read Lance ZoneMap", [&]() {
+    impl_->read_fragment_zone_maps_async(dataset.Impl(),
+                                         rust::Slice<const uint64_t>(chunk_ends.data(), chunk_ends.size()),
+                                         reinterpret_cast<size_t>(callback), reinterpret_cast<size_t>(context));
+  });
 }
 
 arrow::Result<std::vector<uint64_t>> BlockingFragmentReader::EstimateFragmentColumnMemory() const {

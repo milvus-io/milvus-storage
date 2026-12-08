@@ -850,7 +850,7 @@ class DeltaReaderTest : public DeltaExplorationTest {
 
   void CheckDvReads(const std::shared_ptr<FormatReader>& reader, const std::vector<int64_t>& expected) {
     ASSERT_GE(expected.size(), 2);
-    ASSERT_AND_ASSIGN(auto groups, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto groups, reader->get_chunk_metadatas());
     std::vector<int> indices;
     for (size_t i = 0; i < groups.size(); ++i) indices.push_back(i);
     ASSERT_AND_ASSIGN(auto chunks, reader->get_chunks(indices));
@@ -993,18 +993,25 @@ TEST_F(DeltaReaderTest, ReadsKernelWrittenCheckpointWithoutJsonCommit) {
 }
 
 TEST_F(DeltaReaderTest, ReadsEveryMethodWithDeletionVectorsAcrossGroups) {
+  ASSERT_EQ(api::SetValue(*properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
   const auto table = Table();
-  WriteRows(table + "/part.parquet", arrow::schema({arrow::field("id", arrow::int64())}),
-            {Json{{"id", 0}}, Json{{"id", 1}}, Json{{"id", 2}}, Json{{"id", 3}}, Json{{"id", 4}}, Json{{"id", 5}}});
+  WriteRows(
+      table + "/part.parquet", arrow::schema({arrow::field("id", arrow::int64())}),
+      {Json{{"id", 0}}, Json{{"id", nullptr}}, Json{{"id", 2}}, Json{{"id", 3}}, Json{{"id", 4}}, Json{{"id", 5}}});
   auto add = Add(table, "part.parquet", 6);
   add["add"]["deletionVector"] = Deletions(table, {1, 2, 3});
   Commit(table, 0, {DvProtocol(), Metadata(Schema()), add});
   ASSERT_AND_ASSIGN(auto files, Explore(table));
   ASSERT_EQ(files.size(), 1);
   ASSERT_AND_ASSIGN(auto reader, Open(files[0]));
-  ASSERT_AND_ASSIGN(auto groups, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto groups, reader->get_chunk_metadatas());
   ASSERT_EQ(groups.size(), 3);
   EXPECT_EQ(groups[1].start_offset, groups[1].end_offset);
+  ASSERT_NE(groups[0].column_statistics, nullptr);
+  EXPECT_EQ(groups[0].column_statistics->at("id").null_count, std::nullopt);
+  EXPECT_EQ(groups[1].column_statistics, nullptr);
+  ASSERT_NE(groups[2].column_statistics, nullptr);
+  EXPECT_EQ(groups[2].column_statistics->at("id").null_count, 0);
   ASSERT_AND_ASSIGN(auto chunks, reader->get_chunks({0, 1, 2}));
   EXPECT_EQ(chunks[0]->num_rows(), 1);
   EXPECT_EQ(chunks[1]->num_rows(), 0);
@@ -1213,10 +1220,17 @@ TEST_F(DeltaReaderTest, FailedDvReadsRetryWithinAnExistingSnapshotCache) {
 }
 
 TEST_F(DeltaReaderTest, MappedWidenedMissingAndPartitionColumns) {
+  ASSERT_EQ(api::SetValue(*properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
   for (const auto& mode : {"name", "id"}) {
     const auto table = Table(mode);
-    WriteData(table + "/part.parquet", 4, "physical_id", arrow::int32(),
-              arrow::key_value_metadata({"PARQUET:field_id"}, {"1"}));
+    WriteRows(table + "/part.parquet",
+              arrow::schema({arrow::field("physical_id", arrow::int32(), true,
+                                          arrow::key_value_metadata({"PARQUET:field_id"}, {"1"})),
+                             arrow::field("physical_value", arrow::int64(), true,
+                                          arrow::key_value_metadata({"PARQUET:field_id"}, {"4"}))}),
+              {Json{{"physical_id", 0}, {"physical_value", 10}}, Json{{"physical_id", 1}, {"physical_value", 20}},
+               Json{{"physical_id", 2}, {"physical_value", 30}}, Json{{"physical_id", 3}, {"physical_value", 40}}},
+              4);
     auto schema = Schema("id", "long", TypeChange("integer", "long"));
     schema["fields"][0]["metadata"]["delta.columnMapping.id"] = 1;
     schema["fields"][0]["metadata"]["delta.columnMapping.physicalName"] = "physical_id";
@@ -1230,6 +1244,11 @@ TEST_F(DeltaReaderTest, MappedWidenedMissingAndPartitionColumns) {
              {"type", "string"},
              {"nullable", true},
              {"metadata", Json{{"delta.columnMapping.id", 3}, {"delta.columnMapping.physicalName", "physical_note"}}}});
+    schema["fields"].push_back(Json{
+        {"name", "value"},
+        {"type", "long"},
+        {"nullable", true},
+        {"metadata", Json{{"delta.columnMapping.id", 4}, {"delta.columnMapping.physicalName", "physical_value"}}}});
     auto add = Add(table, "part.parquet", 4);
     add["add"]["partitionValues"] = Json{{"physical_region", "apac"}};
     auto protocol = WideningProtocol();
@@ -1238,18 +1257,31 @@ TEST_F(DeltaReaderTest, MappedWidenedMissingAndPartitionColumns) {
     Commit(table, 0,
            {protocol,
             Metadata(schema, Json::array({"region"}),
-                     Json{{"delta.columnMapping.mode", mode}, {"delta.columnMapping.maxColumnId", "3"}}),
+                     Json{{"delta.columnMapping.mode", mode}, {"delta.columnMapping.maxColumnId", "4"}}),
             add});
     ASSERT_AND_ASSIGN(auto files, Explore(table));
-    ASSERT_AND_ASSIGN(auto reader, Open(files[0], {"note", "id", "region"}));
-    EXPECT_EQ(reader->get_schema()->field_names(), (std::vector<std::string>{"id", "region", "note"}));
+    ASSERT_AND_ASSIGN(auto reader, Open(files[0], {"note", "value", "id", "region"}));
+    EXPECT_EQ(reader->get_schema()->field_names(), (std::vector<std::string>{"id", "region", "note", "value"}));
     ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(0));
-    EXPECT_EQ(batch->schema()->field_names(), (std::vector<std::string>{"note", "id", "region"}));
+    EXPECT_EQ(batch->schema()->field_names(), (std::vector<std::string>{"note", "value", "id", "region"}));
     EXPECT_EQ(batch->column(0)->null_count(), 4);
-    EXPECT_EQ(batch->column(1)->type_id(), arrow::Type::INT64);
-    ASSERT_AND_ASSIGN(auto region, batch->column(2)->GetScalar(0));
+    EXPECT_EQ(batch->column(2)->type_id(), arrow::Type::INT64);
+    ASSERT_AND_ASSIGN(auto region, batch->column(3)->GetScalar(0));
     EXPECT_EQ(region->ToString(), "apac");
+    ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_metadatas());
+    ASSERT_EQ(chunks.size(), 1);
+    ASSERT_NE(chunks[0].column_statistics, nullptr);
+    ASSERT_EQ(chunks[0].column_statistics->size(), 1);
+    const auto& value_statistics = chunks[0].column_statistics->at("value");
+    ASSERT_NE(value_statistics.min, nullptr);
+    ASSERT_NE(value_statistics.max, nullptr);
+    EXPECT_TRUE(value_statistics.min->Equals(arrow::Int64Scalar(10)));
+    EXPECT_TRUE(value_statistics.max->Equals(arrow::Int64Scalar(40)));
     ASSERT_AND_ASSIGN(auto constants, Open(files[0], {"region", "note"}));
+    ASSERT_AND_ASSIGN(auto constant_chunks, constants->get_chunk_metadatas());
+    ASSERT_EQ(constant_chunks.size(), 1);
+    ASSERT_NE(constant_chunks[0].column_statistics, nullptr);
+    EXPECT_TRUE(constant_chunks[0].column_statistics->contains("value"));
     ASSERT_AND_ASSIGN(auto constant_rows, constants->take({1, 3}));
     EXPECT_EQ(constant_rows->num_rows(), 2);
     ASSERT_AND_ASSIGN(auto zero, Open(files[0], {}, arrow::schema({})));
@@ -1299,7 +1331,7 @@ TEST_F(DeltaReaderTest, ConstantOnlyReadsPreserveLiveRangesAndValidation) {
         }
       }
     };
-    ASSERT_AND_ASSIGN(auto groups, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto groups, reader->get_chunk_metadatas());
     ASSERT_EQ(groups.size(), live_rows.size());
     for (size_t group = 0; group < groups.size(); ++group) {
       EXPECT_EQ(groups[group].end_offset - groups[group].start_offset, live_rows[group]);
@@ -1354,8 +1386,8 @@ TEST_F(DeltaReaderTest, ProjectedReadBytesDriveSchedulingWithoutScalingForDeleti
   const auto footer = ::parquet::ParquetFileReader::Open(input)->metadata();
   ASSERT_AND_ASSIGN(auto narrow, Open(files[0], {"id"}));
   ASSERT_AND_ASSIGN(auto wide, Open(files[0], {"id", "payload"}));
-  ASSERT_AND_ASSIGN(auto narrow_groups, narrow->get_row_group_infos());
-  ASSERT_AND_ASSIGN(auto wide_groups, wide->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto narrow_groups, narrow->get_chunk_metadatas());
+  ASSERT_AND_ASSIGN(auto wide_groups, wide->get_chunk_metadatas());
   ASSERT_EQ(narrow_groups.size(), 4);
   ASSERT_EQ(wide_groups.size(), narrow_groups.size());
   for (size_t group = 0; group < narrow_groups.size(); ++group) {
@@ -1369,7 +1401,7 @@ TEST_F(DeltaReaderTest, ProjectedReadBytesDriveSchedulingWithoutScalingForDeleti
     EXPECT_TRUE(wide_groups[group].memory_size_available);
   }
   ASSERT_AND_ASSIGN(auto clone, narrow->clone_reader());
-  ASSERT_AND_ASSIGN(auto cloned_groups, clone->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto cloned_groups, clone->get_chunk_metadatas());
   ASSERT_EQ(cloned_groups.size(), narrow_groups.size());
   for (size_t group = 0; group < cloned_groups.size(); ++group)
     EXPECT_EQ(cloned_groups[group].read_size, narrow_groups[group].read_size);
@@ -1510,7 +1542,7 @@ TEST_F(DeltaReaderTest, ProjectsNestedBatchesThroughOrdinaryParquetReader) {
   // nested leaf, including dropped children, but exclude the unused root field.
   ASSERT_AND_ASSIGN(auto input, arrow::io::ReadableFile::Open(table + "/part.parquet"));
   const auto footer = ::parquet::ParquetFileReader::Open(input)->metadata();
-  ASSERT_AND_ASSIGN(auto groups, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto groups, reader->get_chunk_metadatas());
   ASSERT_EQ(groups.size(), 2);
   for (size_t group = 0; group < groups.size(); ++group) {
     const auto physical_group = footer->RowGroup(group);
@@ -1755,7 +1787,7 @@ TEST_F(DeltaReaderTest, MaterializedPartitionsKeepMemoryEstimatesUnavailable) {
   ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(0));
   ASSERT_EQ(batch->num_rows(), 2);
   EXPECT_EQ(std::static_pointer_cast<arrow::StringArray>(batch->column(1))->GetString(0), "west");
-  ASSERT_AND_ASSIGN(auto groups, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto groups, reader->get_chunk_metadatas());
   ASSERT_EQ(groups.size(), 1);
   EXPECT_FALSE(groups[0].memory_size_available);
   ASSERT_TRUE(groups[0].read_size.has_value());

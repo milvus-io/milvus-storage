@@ -130,6 +130,14 @@ class BlockingDataset {
                                   const std::string& predicate,
                                   const StorageOptions& native_options = {});
 
+  /// Build a Lance scalar index on the latest snapshot and commit a new version.
+  /// An empty index_params_json uses the defaults for index_type.
+  static arrow::Status CreateScalarIndex(const std::string& uri,
+                                         const std::string& column,
+                                         const std::string& index_type,
+                                         const std::string& index_params_json = {},
+                                         const StorageOptions& native_options = {});
+
   explicit BlockingDataset(rust::Box<ffi::BlockingDataset> impl) : impl_(std::move(impl)) {}
 
   static std::shared_ptr<BlockingDataset> FromHandle(uint64_t handle) {
@@ -211,6 +219,14 @@ class BlockingFragmentReader {
 
   // Shares retained v2 footers, deletion state, and row IDs, independent of this projection.
   std::shared_ptr<const FragmentFilesMetadata> GetFilesMetadata() const;
+
+  // Returns one statistics batch for the contiguous logical chunks ending at chunk_ends.
+  // Indexed columns are structs with min, max, and a nullable UInt64 null count, in that order.
+  // Handle 0 indicates unavailable statistics.
+  arrow::Status ReadFragmentZoneMapsAsync(const BlockingDataset& dataset,
+                                          const std::vector<uint64_t>& chunk_ends,
+                                          LanceAsyncCallback callback,
+                                          void* context) const;
 
   // Top-level dataset columns in schema order. Uses retained footers without I/O;
   // returns NotImplemented when estimation is unavailable, including legacy files.

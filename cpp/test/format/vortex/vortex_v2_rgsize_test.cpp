@@ -297,7 +297,7 @@ TEST_F(VortexV2RowGroupSizeTest, TestV2RowGroupCountUsesLogicalSizeForSlicedUtf8
                                               std::vector<std::string>{"str"}, vx_file_size, vx_footer_size);
   ASSERT_STATUS_OK(vx_reader.open());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
   const auto logical_bytes = static_cast<uint64_t>(total_rows) * (str_len + 16);
   ASSERT_LE(rg_infos.size(), MaxExpectedRowGroups(logical_bytes, row_group_max_size, total_rows));
   ASSERT_GT(rg_infos.size(), 1u);
@@ -353,7 +353,7 @@ TEST_F(VortexV2RowGroupSizeTest, TestV2RowGroupCountUsesLogicalSizeForSlicedStri
                                  std::vector<std::string>{"str"}, vx_file_size, vx_footer_size);
   ASSERT_STATUS_OK(vx_reader.open());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
   const auto logical_bytes = static_cast<uint64_t>(total_rows) * (str_len + 16);
   ASSERT_LE(rg_infos.size(), MaxExpectedRowGroups(logical_bytes, row_group_max_size, total_rows));
   ASSERT_GT(rg_infos.size(), 1u);
@@ -411,7 +411,7 @@ TEST_F(VortexV2RowGroupSizeTest, TestV2RowGroupCountUsesAverageSampleForSkewedSt
                                  std::vector<std::string>{"str"}, vx_file_size, vx_footer_size);
   ASSERT_STATUS_OK(vx_reader.open());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
   const auto logical_bytes = static_cast<uint64_t>(total_rows) * (small_len + 16) + large_len - small_len;
   ASSERT_LE(rg_infos.size(), MaxExpectedRowGroups(logical_bytes, row_group_max_size, total_rows));
   ASSERT_GT(rg_infos.size(), 1u);
@@ -465,7 +465,7 @@ TEST_F(VortexV2RowGroupSizeTest, TestV2RowGroupReestimatesSkewedSingleBatchRemai
                                  std::vector<std::string>{"str"}, vx_file_size, vx_footer_size);
   ASSERT_STATUS_OK(vx_reader.open());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
   const auto logical_bytes = static_cast<uint64_t>(total_rows) * (small_len + 16) + large_len - small_len;
   ASSERT_LE(rg_infos.size(), MaxExpectedRowGroups(logical_bytes, row_group_max_size, total_rows));
   ASSERT_GT(rg_infos.size(), 1u);
@@ -509,7 +509,7 @@ TEST_F(VortexV2RowGroupSizeTest, TestV2RowGroupSplitsSingleLargeBatch) {
                                  std::vector<std::string>{"str"}, vx_file_size, vx_footer_size);
   ASSERT_STATUS_OK(vx_reader.open());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
   const auto logical_bytes = static_cast<uint64_t>(total_rows) * (str_len + 16);
   ASSERT_LE(rg_infos.size(), MaxExpectedRowGroups(logical_bytes, row_group_max_size, total_rows));
   ASSERT_GT(rg_infos.size(), 1u);
@@ -567,7 +567,7 @@ TEST_F(VortexV2RowGroupSizeTest, TestV2RowGroupSizes) {
                                                 std::vector<std::string>{field_name}, vx_file_size, vx_footer_size);
     ASSERT_STATUS_OK(vx_reader.open());
 
-    ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
     const auto max_expected_row_groups = MaxExpectedRowGroups(logical_bytes, row_group_max_size, array->length());
     ASSERT_LE(rg_infos.size(), max_expected_row_groups)
         << name << " should split by logical data size, not retained slice backing buffers";
@@ -1002,7 +1002,7 @@ TEST_F(VortexV2RowGroupSizeTest, TestV2RowGroupSizesForListOfStructValues) {
                                                 std::vector<std::string>{"value"}, vx_file_size, vx_footer_size);
     ASSERT_STATUS_OK(vx_reader.open());
 
-    ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
     ASSERT_LE(rg_infos.size(), MaxExpectedRowGroups(logical_bytes, row_group_max_size, array->length()));
     ASSERT_GT(rg_infos.size(), 1u);
 
@@ -1096,7 +1096,7 @@ TEST_F(VortexV2RowGroupSizeTest, TestV2RowGroupSizesForMixedTopLevelColumns) {
                                  std::vector<std::string>{"id", "str", "vector"}, vx_file_size, vx_footer_size);
   ASSERT_STATUS_OK(vx_reader.open());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
   const auto logical_bytes =
       static_cast<uint64_t>(total_rows) * (sizeof(int64_t) + str_len + 16 + values_per_row * sizeof(float));
   ASSERT_LE(rg_infos.size(), MaxExpectedRowGroups(logical_bytes, row_group_max_size, total_rows));

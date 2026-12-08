@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <numeric>
@@ -36,7 +37,9 @@
 
 #include <arrow/api.h>
 #include <arrow/extension_type.h>
+#include <arrow/filesystem/localfs.h>
 #include <arrow/io/api.h>
+#include <arrow/scalar.h>
 #include <arrow/testing/gtest_util.h>
 #include <arrow/util/base64.h>
 #include <arrow/util/io_util.h>
@@ -59,6 +62,7 @@
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/talon/talon_file_system_producer.h"
 #include "milvus-storage/format/format_reader.h"
+#include "milvus-storage/format/format_statistics.h"
 #include "milvus-storage/format/async_tasks.h"
 #include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
@@ -363,6 +367,78 @@ TEST(FormatReaderUtilityTest, MemorySizeDistributionKeepsZeroWeightsZero) {
   EXPECT_EQ(distributed, (std::vector<uint64_t>{1, 2, 0}));
 }
 
+TEST(FormatReaderUtilityTest, ParquetChunkBloomFilterOutlivesReader) {
+  // Apache parquet-testing fixture with a BYTE_ARRAY Bloom filter.
+  const auto fixture = "data_index_bloom_encoding_with_length.parquet";
+  auto path = std::filesystem::path("test/format/parquet/data") / fixture;
+  if (!std::filesystem::exists(path)) {
+    path = std::filesystem::path(__FILE__).parent_path() / "parquet/data" / fixture;
+  }
+  const auto fs = std::make_shared<arrow::fs::LocalFileSystem>();
+  api::Properties properties;
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
+  parquet::ParquetFormatReader default_reader(fs, path.string(), std::make_shared<const api::Properties>(properties),
+                                              {}, nullptr);
+  ASSERT_STATUS_OK(default_reader.open());
+  const auto column = default_reader.get_schema()->field(0);
+  ASSERT_AND_ASSIGN(auto default_chunks, default_reader.get_chunk_metadatas());
+  ASSERT_FALSE(default_chunks.empty());
+  const auto& default_statistics = default_chunks.front().column_statistics;
+  if (default_statistics && default_statistics->contains(column->name())) {
+    EXPECT_EQ(default_statistics->at(column->name()).bloom_filter, nullptr);
+  }
+
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_READER_ENABLE_OPEN_WITH_BLOOMFILTER, "true"), std::nullopt);
+  auto reader = std::make_unique<parquet::ParquetFormatReader>(
+      fs, path.string(), std::make_shared<const api::Properties>(std::move(properties)), std::vector<std::string>{},
+      nullptr);
+  ASSERT_STATUS_OK(reader->open());
+  ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_metadatas());
+  ASSERT_FALSE(chunks.empty());
+  ASSERT_NE(chunks.front().column_statistics, nullptr);
+  ASSERT_TRUE(chunks.front().column_statistics->contains(column->name()));
+  const auto statistics = chunks.front().column_statistics->at(column->name());
+  ASSERT_NE(statistics.bloom_filter, nullptr);
+  chunks.clear();
+  reader.reset();
+
+  ASSERT_AND_ASSIGN(auto present, arrow::MakeScalar(column->type(), std::string("Hello")));
+  ASSERT_AND_ASSIGN(auto absent, arrow::MakeScalar(column->type(), std::string("NOT_EXISTS")));
+  ASSERT_AND_ASSIGN(auto may_contain_present, statistics.bloom_filter->may_contain(*present));
+  ASSERT_AND_ASSIGN(auto may_contain_absent, statistics.bloom_filter->may_contain(*absent));
+  EXPECT_TRUE(may_contain_present);
+  EXPECT_FALSE(may_contain_absent);
+}
+
+TEST(FormatReaderUtilityTest, ParquetEncryptedFooterSkipsUnsupportedBloomFilter) {
+  // The plaintext Bloom filter fixture with an encrypted footer and explicit UTF-8 sort order.
+  const auto fixture = "data_index_bloom_encrypted_footer.parquet";
+  auto path = std::filesystem::path("test/format/parquet/data") / fixture;
+  if (!std::filesystem::exists(path)) {
+    path = std::filesystem::path(__FILE__).parent_path() / "parquet/data" / fixture;
+  }
+  const std::string key(16, 'k');
+  api::Properties properties;
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_READER_ENABLE_OPEN_WITH_BLOOMFILTER, "true"), std::nullopt);
+  parquet::ParquetFormatReader reader(std::make_shared<arrow::fs::LocalFileSystem>(), path.string(),
+                                      std::make_shared<const api::Properties>(std::move(properties)), {},
+                                      [key](const std::string&) { return key; });
+  ASSERT_STATUS_OK(reader.open());
+
+  ASSERT_AND_ASSIGN(auto chunks, reader.get_chunk_metadatas());
+  ASSERT_FALSE(chunks.empty());
+  ASSERT_NE(chunks.front().column_statistics, nullptr);
+  const auto& statistics = chunks.front().column_statistics->at(reader.get_schema()->field(0)->name());
+  EXPECT_EQ(statistics.bloom_filter, nullptr);
+  ASSERT_NE(statistics.min, nullptr);
+  ASSERT_NE(statistics.max, nullptr);
+  EXPECT_EQ(statistics.min->ToString(), "Hello");
+  EXPECT_EQ(statistics.max->ToString(), "today");
+  ASSERT_AND_ASSIGN(auto batch, reader.get_chunk(0));
+  EXPECT_GT(batch->num_rows(), 0);
+}
+
 class FormatReaderTest : public ::testing::TestWithParam<std::string> {
   protected:
   void SetUp() override {
@@ -415,6 +491,110 @@ class FormatReaderTest : public ::testing::TestWithParam<std::string> {
   milvus_storage::api::Properties properties_;
 };
 
+TEST_P(FormatReaderTest, ChunkInfoIncludesStatisticsForManifestRange) {
+  const auto format = GetParam();
+  if (format == LOON_FORMAT_LANCE_TABLE && IsCloudEnv()) {
+    GTEST_SKIP() << "Lance writes in this fixture require a local filesystem.";
+  }
+  const auto schema = arrow::schema({schema_->GetFieldByName("id"),
+                                     schema_->GetFieldByName("value")->WithType(arrow::int64())->WithNullable(true),
+                                     schema_->GetFieldByName("name")});
+  arrow::Int64Builder values;
+  ASSERT_STATUS_OK(values.Append(100));
+  ASSERT_STATUS_OK(values.AppendNull());
+  ASSERT_STATUS_OK(values.AppendValues({2, 3, -50}));
+  ASSERT_AND_ASSIGN(auto value_array, values.Finish());
+  const std::string prefix(96, 'a');
+  const std::vector<std::string> names{prefix + "z", prefix + "b", prefix + "c", prefix + "d", prefix + "a"};
+  arrow::StringBuilder name_builder;
+  ASSERT_STATUS_OK(name_builder.AppendValues(names));
+  ASSERT_AND_ASSIGN(auto name_array, name_builder.Finish());
+  const auto batch =
+      arrow::RecordBatch::Make(schema, 5, {test_batch_->GetColumnByName("id")->Slice(0, 5), value_array, name_array});
+
+  const auto properties = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(api::SetValue(*properties, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema));
+  auto writer = Writer::create(base_path_, schema, std::move(policy), properties);
+  ASSERT_STATUS_OK(writer->write(batch));
+  ASSERT_AND_ASSIGN(auto groups, writer->close());
+  ASSERT_EQ(groups->size(), 1);
+  ASSERT_EQ(groups->front()->files.size(), 1);
+
+  const auto projection =
+      std::make_shared<std::vector<std::string>>(std::initializer_list<std::string>{"value", "name"});
+  const auto reader = Reader::create(groups, schema, projection, properties);
+  ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_reader(0));
+  ASSERT_EQ(chunks->total_number_of_chunks(), 1);
+  ASSERT_AND_ASSIGN(auto full_info, chunks->get_chunk_info(0));
+  EXPECT_TRUE(chunks->get_chunk_info(-1).status().IsInvalid());
+  EXPECT_TRUE(chunks->get_chunk_info(1).status().IsInvalid());
+  EXPECT_EQ(full_info.row_offset_in_file, 0);
+  EXPECT_EQ(full_info.number_of_rows, 5);
+  EXPECT_EQ(full_info.global_row_end, 5);
+  if (format == LOON_FORMAT_LANCE_TABLE) {
+    EXPECT_EQ(full_info.column_statistics, nullptr);
+  } else {
+    ASSERT_NE(full_info.column_statistics, nullptr);
+    EXPECT_EQ(full_info.column_statistics->size(), 3);
+    EXPECT_TRUE(full_info.column_statistics->contains("id"));
+    const auto& full = full_info.column_statistics->at("value");
+    ASSERT_NE(full.min, nullptr);
+    ASSERT_NE(full.max, nullptr);
+    EXPECT_TRUE(full.min->Equals(arrow::Int64Scalar(-50)));
+    EXPECT_TRUE(full.max->Equals(arrow::Int64Scalar(100)));
+    EXPECT_EQ(full.null_count, 1);
+    EXPECT_EQ(full.bloom_filter, nullptr);
+  }
+
+  auto sliced_group = std::make_shared<api::ColumnGroup>(*groups->front());
+  sliced_group->files.front().start_index = 1;
+  sliced_group->files.front().end_index = 4;
+  const auto sliced_groups = std::make_shared<ColumnGroups>();
+  sliced_groups->push_back(std::move(sliced_group));
+  const auto sliced_reader = Reader::create(sliced_groups, schema, projection, properties);
+  ASSERT_AND_ASSIGN(auto sliced_chunks, sliced_reader->get_chunk_reader_async(0).get());
+  ASSERT_EQ(sliced_chunks->total_number_of_chunks(), 1);
+  ASSERT_AND_ASSIGN(auto sliced_info, sliced_chunks->get_chunk_info(0));
+  EXPECT_EQ(sliced_info.row_offset_in_file, 1);
+  EXPECT_EQ(sliced_info.row_offset_in_row_group, 1);
+  EXPECT_EQ(sliced_info.number_of_rows, 3);
+  EXPECT_EQ(sliced_info.global_row_end, 3);
+  if (format == LOON_FORMAT_LANCE_TABLE) {
+    EXPECT_EQ(sliced_info.column_statistics, nullptr);
+  } else {
+    ASSERT_NE(sliced_info.column_statistics, nullptr);
+    const auto& sliced = sliced_info.column_statistics->at("value");
+    ASSERT_NE(sliced.min, nullptr);
+    ASSERT_NE(sliced.max, nullptr);
+    EXPECT_TRUE(sliced.min->Equals(arrow::Int64Scalar(-50)));
+    EXPECT_TRUE(sliced.max->Equals(arrow::Int64Scalar(100)));
+    EXPECT_EQ(sliced.null_count, std::nullopt);
+
+    const auto& string_bounds = sliced_info.column_statistics->at("name");
+    EXPECT_EQ(string_bounds.null_count, 0);
+    const auto* lower = dynamic_cast<const arrow::BaseBinaryScalar*>(string_bounds.min.get());
+    const auto* upper = dynamic_cast<const arrow::BaseBinaryScalar*>(string_bounds.max.get());
+    ASSERT_NE(lower, nullptr);
+    ASSERT_NE(upper, nullptr);
+    EXPECT_LE(lower->view(), std::string_view(names[1]));
+    EXPECT_GE(upper->view(), std::string_view(names[3]));
+    if (format == LOON_FORMAT_VORTEX) {
+      // The persisted bounds for this long common prefix are looser than even the full row group.
+      EXPECT_LT(lower->view(), std::string_view(names.back()));
+      EXPECT_GT(upper->view(), std::string_view(names.front()));
+    }
+  }
+
+  const auto disabled_reader =
+      Reader::create(sliced_groups, schema, projection, std::make_shared<const api::Properties>(properties_));
+  ASSERT_AND_ASSIGN(auto disabled_chunks, disabled_reader->get_chunk_reader_async(0).get());
+  ASSERT_EQ(disabled_chunks->total_number_of_chunks(), 1);
+  ASSERT_AND_ASSIGN(auto disabled_info, disabled_chunks->get_chunk_info(0));
+  EXPECT_EQ(disabled_info.global_row_end, 3);
+  EXPECT_EQ(disabled_info.column_statistics, nullptr);
+}
+
 TEST_P(FormatReaderTest, EstimatedMemorySizesAreReasonable) {
   const auto format = GetParam();
   api::SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "4096");
@@ -432,7 +612,7 @@ TEST_P(FormatReaderTest, EstimatedMemorySizesAreReasonable) {
   ASSERT_AND_ASSIGN(auto format_reader,
                     FormatReader::create(schema_, format, column_groups->front()->files.front(),
                                          std::make_shared<const api::Properties>(properties_), {}, nullptr));
-  ASSERT_AND_ASSIGN(auto row_group_infos, format_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_group_infos, format_reader->get_chunk_metadatas());
   ASSERT_FALSE(row_group_infos.empty());
 
   uint64_t estimated_total_size = 0;
@@ -534,19 +714,19 @@ TEST_P(FormatReaderTest, MultiFileColumnEstimatesFollowFieldNames) {
   ASSERT_AND_ASSIGN(auto ordered_format_reader,
                     FormatReader::create(ordered_schema, format, ordered_groups->front()->files.front(),
                                          std::make_shared<const api::Properties>(properties_), {}, nullptr));
-  ASSERT_AND_ASSIGN(auto ordered_row_groups, ordered_format_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto ordered_row_groups, ordered_format_reader->get_chunk_metadatas());
   ASSERT_AND_ASSIGN(auto reordered_format_reader,
                     FormatReader::create(reordered_schema, format, reordered_groups->front()->files.front(),
                                          std::make_shared<const api::Properties>(properties_), {}, nullptr));
-  ASSERT_AND_ASSIGN(auto reordered_row_groups, reordered_format_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto reordered_row_groups, reordered_format_reader->get_chunk_metadatas());
   ASSERT_AND_ASSIGN(auto id_only_format_reader,
                     FormatReader::create(id_only_schema, format, id_only_groups->front()->files.front(),
                                          std::make_shared<const api::Properties>(properties_), {}, nullptr));
-  ASSERT_AND_ASSIGN(auto id_only_row_groups, id_only_format_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto id_only_row_groups, id_only_format_reader->get_chunk_metadatas());
   ASSERT_AND_ASSIGN(auto extra_column_format_reader,
                     FormatReader::create(extra_column_schema, format, extra_column_groups->front()->files.front(),
                                          std::make_shared<const api::Properties>(properties_), {}, nullptr));
-  ASSERT_AND_ASSIGN(auto extra_column_row_groups, extra_column_format_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto extra_column_row_groups, extra_column_format_reader->get_chunk_metadatas());
 
   std::vector<uint64_t> expected_id_sizes;
   std::vector<uint64_t> expected_name_sizes;
@@ -714,7 +894,7 @@ TEST_P(FormatReaderTest, ReadParquetWithoutMeta) {
               .path = base_path_ + "/test.parquet", .start_index = 0, .end_index = test_batch_->num_rows() * 10},
           std::make_shared<const api::Properties>(properties_), std::vector<std::string>{"id"}, nullptr));
 
-  ASSERT_AND_ASSIGN(auto row_group_infos, format_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_group_infos, format_reader->get_chunk_metadatas());
   ASSERT_EQ(row_group_infos.size(), 10);
 
   for (size_t i = 0; i < row_group_infos.size(); i++) {
@@ -848,7 +1028,7 @@ TEST_P(FormatReaderTest, ParquetByteTasksProgressWhileEarlierReadsArePending) {
                                                                  std::make_shared<const api::Properties>(properties),
                                                                  std::vector<std::string>{"vector"}, nullptr);
     ASSERT_STATUS_OK(reader->open());
-    ASSERT_AND_ASSIGN(auto row_groups, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto row_groups, reader->get_chunk_metadatas());
     ASSERT_EQ(row_groups.size(), 4);
 
     auto first = arrow::Future<>::Make();
@@ -1241,7 +1421,7 @@ TEST_P(FormatReaderTest, ParquetOpenAsyncReadsMetadataAgainWhenFooterHintIsTooSm
   EXPECT_EQ(stats->first_async_read_position.load(std::memory_order_relaxed),
             file.Get<uint64_t>(api::kPropertyFileSize) - 8);
   EXPECT_EQ(stats->first_async_read_size.load(std::memory_order_relaxed), 8);
-  ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_chunk_metadatas());
   EXPECT_FALSE(row_group_infos.empty());
 }
 
@@ -1272,7 +1452,7 @@ TEST_P(FormatReaderTest, ParquetOpenAsyncWithoutFooterHintUsesNativeAsyncOpen) {
   const auto native_footer_read_size = std::min<uint64_t>(file_size, 64 * 1024);
   EXPECT_EQ(stats->first_async_read_position.load(std::memory_order_relaxed), file_size - native_footer_read_size);
   EXPECT_EQ(stats->first_async_read_size.load(std::memory_order_relaxed), native_footer_read_size);
-  ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_chunk_metadatas());
   EXPECT_FALSE(row_group_infos.empty());
 }
 
@@ -1300,7 +1480,7 @@ TEST_P(FormatReaderTest, ParquetOpenAsyncGetsMissingFileSizeAsynchronously) {
 
   EXPECT_EQ(stats->async_get_size_count.load(std::memory_order_relaxed), 1);
   EXPECT_EQ(stats->async_read_into_count.load(std::memory_order_relaxed), 1);
-  ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_chunk_metadatas());
   EXPECT_FALSE(row_group_infos.empty());
 }
 
@@ -1482,6 +1662,7 @@ TEST_P(FormatReaderTest, VortexOpenAsyncUsesTokioRuntime) {
   if (format != LOON_FORMAT_VORTEX) {
     GTEST_SKIP() << "Test vortex only.";
   }
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "false"), std::nullopt);
 
   const auto file_path = base_path_ + "/async_open.vortex";
   ASSERT_AND_ASSIGN(auto writer, vortex::VortexFileWriter::Open(fs_, schema_, file_path,
@@ -1504,8 +1685,61 @@ TEST_P(FormatReaderTest, VortexOpenAsyncUsesTokioRuntime) {
   EXPECT_EQ(executor.add_count(), 0);
   ASSERT_NE(reader->get_schema(), nullptr);
   EXPECT_EQ(reader->get_schema()->num_fields(), schema_->num_fields());
-  ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_chunk_metadatas());
   EXPECT_FALSE(row_group_infos.empty());
+}
+
+TEST_P(FormatReaderTest, VortexOpenAsyncReadsUncachedZoneMaps) {
+  if (GetParam() != LOON_FORMAT_VORTEX) {
+    GTEST_SKIP() << "Test vortex only.";
+  }
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS, "true"), std::nullopt);
+
+  // Make the footer larger than the default tail read without writing a large data file.
+  auto names = schema_->field_names();
+  for (auto& name : names) {
+    name.append(32 * 1024, 'x');
+  }
+  ASSERT_AND_ASSIGN(auto batch, test_batch_->RenameColumns(names));
+  const auto path = base_path_ + "/async_zones.vortex";
+  ASSERT_AND_ASSIGN(auto writer, vortex::VortexFileWriter::Open(fs_, batch->schema(), path,
+                                                                std::make_shared<const api::Properties>(properties_)));
+  ASSERT_STATUS_OK(writer->Write(batch));
+  ASSERT_AND_ASSIGN(auto file, writer->Close());
+  const auto full_tail_size = file.Get<uint64_t>(api::kPropertyFooterSize);
+  ASSERT_GT(full_tail_size, 64 * 1024);
+
+  CountingExecutor executor;
+  int footer_only_reads = 0;
+  for (const auto& [tail_size, load_statistics] :
+       {std::pair{full_tail_size, true}, std::pair{uint64_t{0}, false}, std::pair{uint64_t{0}, true}}) {
+    ASSERT_EQ(
+        api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, load_statistics ? "true" : "false"),
+        std::nullopt);
+    auto reads = std::make_shared<FileSystemReadStats>();
+    auto reader = std::make_shared<vortex::VortexFormatReader>(
+        std::make_shared<AsyncCountingFileSystem>(fs_, reads), batch->schema(), path,
+        std::make_shared<const api::Properties>(properties_), std::vector<std::string>{names.front()},
+        file.Get<uint64_t>(api::kPropertyFileSize), tail_size);
+    ASSERT_STATUS_OK(reader->open_async().via(&executor).get());
+    ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_metadatas());
+    ASSERT_FALSE(chunks.empty());
+    const auto read_count = reads->async_read_into_count.load();
+    if (load_statistics) {
+      ASSERT_NE(chunks.front().column_statistics, nullptr);
+      EXPECT_TRUE(chunks.front().column_statistics->contains(names.front()));
+      EXPECT_TRUE(chunks.front().column_statistics->contains(names[1]));
+      EXPECT_TRUE(chunks.front().column_statistics->contains(names[2]));
+      if (tail_size == full_tail_size) {
+        EXPECT_EQ(read_count, 1);
+      } else {
+        EXPECT_GT(read_count, footer_only_reads);
+      }
+    } else {
+      EXPECT_EQ(chunks.front().column_statistics, nullptr);
+      footer_only_reads = read_count;
+    }
+  }
 }
 
 TEST_P(FormatReaderTest, VortexReadWithRangeAsyncCreatesLargeWindowViewSynchronously) {
@@ -1793,6 +2027,7 @@ TEST_P(FormatReaderTest, ParquetLoadMetadataAsyncUsesCallerExecutor) {
   if (GetParam() != LOON_FORMAT_PARQUET) {
     GTEST_SKIP() << "Test parquet only.";
   }
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
 
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(LOON_FORMAT_PARQUET, schema_));
   auto writer =
@@ -1809,7 +2044,8 @@ TEST_P(FormatReaderTest, ParquetLoadMetadataAsyncUsesCallerExecutor) {
   ASSERT_AND_ASSIGN(auto metadata, std::move(future).via(&executor).get());
   ASSERT_NE(metadata, nullptr);
   ASSERT_NE(metadata->file_schema, nullptr);
-  EXPECT_FALSE(metadata->row_group_infos.empty());
+  ASSERT_FALSE(metadata->row_group_infos.empty());
+  EXPECT_NE(metadata->row_group_infos.front().column_statistics, nullptr);
   EXPECT_GT(executor.add_count(), 0);
 }
 
@@ -1817,6 +2053,7 @@ TEST_P(FormatReaderTest, VortexLoadMetadataAsyncUsesTokioOpen) {
   if (GetParam() != LOON_FORMAT_VORTEX) {
     GTEST_SKIP() << "Test vortex only.";
   }
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
 
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(LOON_FORMAT_VORTEX, schema_));
   auto writer =
@@ -1833,7 +2070,8 @@ TEST_P(FormatReaderTest, VortexLoadMetadataAsyncUsesTokioOpen) {
   ASSERT_AND_ASSIGN(auto metadata, std::move(future).via(&executor).get());
   ASSERT_NE(metadata, nullptr);
   ASSERT_NE(metadata->file_schema, nullptr);
-  EXPECT_FALSE(metadata->row_group_infos.empty());
+  ASSERT_FALSE(metadata->row_group_infos.empty());
+  EXPECT_NE(metadata->row_group_infos.front().column_statistics, nullptr);
   EXPECT_GT(executor.add_count(), 0);
 }
 
@@ -1841,6 +2079,7 @@ TEST_P(FormatReaderTest, VortexCreateFromMetadataAsyncDefersAndAppliesReadState)
   if (GetParam() != LOON_FORMAT_VORTEX) {
     GTEST_SKIP() << "Test vortex only.";
   }
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
 
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(LOON_FORMAT_VORTEX, schema_));
   auto writer =
@@ -1850,6 +2089,11 @@ TEST_P(FormatReaderTest, VortexCreateFromMetadataAsyncDefersAndAppliesReadState)
   const auto& file = column_groups->front()->files.front();
   ASSERT_AND_ASSIGN(auto metadata, FormatReader::load_metadata<vortex::VortexFormatReader>(
                                        file, std::make_shared<const api::Properties>(properties_), nullptr));
+  ASSERT_FALSE(metadata->row_group_infos.empty());
+  const auto cached_statistics = metadata->row_group_infos.front().column_statistics;
+  ASSERT_NE(cached_statistics, nullptr);
+  ASSERT_TRUE(cached_statistics->contains("id"));
+  ASSERT_NE(cached_statistics->at("id").min, nullptr);
 
   auto id_schema = arrow::schema({schema_->field(0)});
   auto future = vortex::VortexFormatReader::MetaTrait::create_from_metadata_async(std::move(metadata), file, id_schema,
@@ -1859,6 +2103,10 @@ TEST_P(FormatReaderTest, VortexCreateFromMetadataAsyncDefersAndAppliesReadState)
   CountingExecutor executor;
   ASSERT_AND_ASSIGN(auto reader, std::move(future).via(&executor).get());
   EXPECT_GT(executor.add_count(), 0);
+
+  ASSERT_AND_ASSIGN(auto chunk_metadatas, reader->get_chunk_metadatas());
+  ASSERT_FALSE(chunk_metadatas.empty());
+  EXPECT_EQ(chunk_metadatas.front().column_statistics, cached_statistics);
 
   ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(0));
   EXPECT_EQ(batch->num_rows(), 0);
@@ -2071,6 +2319,7 @@ TEST_P(FormatReaderTest, ParquetCreateFromMetadataReappliesProjection) {
   if (format != LOON_FORMAT_PARQUET) {
     GTEST_SKIP() << "Test parquet only.";
   }
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
 
   ASSERT_AND_ASSIGN(auto two_cols_schema, CreateTestSchema(std::array<bool, 4>{true, false, true, false}));
   ASSERT_AND_ASSIGN(auto two_cols_batch, CreateTestData(two_cols_schema, 0, false, 10, 4, 50,
@@ -2093,6 +2342,11 @@ TEST_P(FormatReaderTest, ParquetCreateFromMetadataReappliesProjection) {
   ASSERT_EQ(id_metadata.get(), value_metadata.get());
   ASSERT_EQ(metadata->row_group_infos.size(), 1);
   EXPECT_FALSE(metadata->row_group_infos[0].read_size.has_value());
+  const auto& cached_statistics = metadata->row_group_infos[0].column_statistics;
+  ASSERT_NE(cached_statistics, nullptr);
+  ASSERT_EQ(cached_statistics->size(), 2);
+  ASSERT_NE(cached_statistics->at("id").min, nullptr);
+  ASSERT_NE(cached_statistics->at("value").min, nullptr);
 
   ASSERT_AND_ASSIGN(auto id_reader, FormatReader::create_from_metadata<parquet::ParquetFormatReader>(
                                         id_metadata, file, two_cols_schema, {"id"}, ""));
@@ -2112,19 +2366,21 @@ TEST_P(FormatReaderTest, ParquetCreateFromMetadataReappliesProjection) {
   ASSERT_EQ(value_batch->num_rows(), two_cols_batch->num_rows());
   ASSERT_EQ(value_batch->num_columns(), 1);
   ASSERT_EQ(value_batch->schema()->field(0)->name(), "value");
-  ASSERT_AND_ASSIGN(auto id_infos, id_reader->get_row_group_infos());
-  ASSERT_AND_ASSIGN(auto value_infos, value_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto id_infos, id_reader->get_chunk_metadatas());
+  ASSERT_AND_ASSIGN(auto value_infos, value_reader->get_chunk_metadatas());
   ASSERT_EQ(id_infos.size(), 1);
   ASSERT_EQ(value_infos.size(), 1);
+  EXPECT_EQ(id_infos[0].column_statistics, cached_statistics);
+  EXPECT_EQ(value_infos[0].column_statistics, cached_statistics);
   const auto row_group = metadata->payload.parquet_metadata->RowGroup(0);
   EXPECT_EQ(id_infos[0].read_size, row_group->ColumnChunk(0)->total_compressed_size());
   EXPECT_EQ(value_infos[0].read_size, row_group->ColumnChunk(1)->total_compressed_size());
   // Readers with another projection must not overwrite this reader's sizes.
-  ASSERT_AND_ASSIGN(auto id_infos_again, id_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto id_infos_again, id_reader->get_chunk_metadatas());
   EXPECT_EQ(id_infos_again[0].read_size, id_infos[0].read_size);
   EXPECT_FALSE(metadata->row_group_infos[0].read_size.has_value());
   ASSERT_AND_ASSIGN(auto cloned_reader, id_reader->clone_reader());
-  ASSERT_AND_ASSIGN(auto cloned_infos, cloned_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto cloned_infos, cloned_reader->get_chunk_metadatas());
   ASSERT_EQ(cloned_infos.size(), id_infos.size());
   EXPECT_EQ(cloned_infos[0].read_size, id_infos[0].read_size);
   auto value_array = std::dynamic_pointer_cast<arrow::DoubleArray>(value_batch->column(0));

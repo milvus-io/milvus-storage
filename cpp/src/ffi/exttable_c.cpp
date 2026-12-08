@@ -150,7 +150,7 @@ LoonFFIResult loon_exttable_get_file_info(const char* format,
     auto reader_res = fmt_res.ValueOrDie()->create_reader(nullptr, cg_file, properties_map, {}, nullptr);
     RETURN_ARROW_ERROR_IF(reader_res.status(), LOON_ARROW_ERROR, reader_res.status().ToString());
 
-    auto rg_infos_res = reader_res.ValueOrDie()->get_row_group_infos();
+    auto rg_infos_res = reader_res.ValueOrDie()->get_chunk_metadatas();
     RETURN_ARROW_ERROR_IF(rg_infos_res.status(), LOON_ARROW_ERROR, rg_infos_res.status().ToString());
     auto& rg_infos = rg_infos_res.ValueOrDie();
     *out_num_of_rows = rg_infos.empty() ? 0 : rg_infos.back().end_offset;

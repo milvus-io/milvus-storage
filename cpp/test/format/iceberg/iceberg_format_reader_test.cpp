@@ -22,6 +22,7 @@
 
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/format/format_reader_cache.h"
+#include "milvus-storage/format/format_statistics.h"
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
 #include "milvus-storage/common/config.h"
 #include "test_env.h"
@@ -121,13 +122,13 @@ TEST_F(IcebergFormatReaderTest, NoDeletes) {
   ASSERT_AND_ASSIGN(auto parquet_reader,
                     FormatReader::create(nullptr, LOON_FORMAT_PARQUET, file,
                                          std::make_shared<const api::Properties>(properties_), {}, nullptr));
-  ASSERT_AND_ASSIGN(auto parquet_rg_infos, parquet_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto parquet_rg_infos, parquet_reader->get_chunk_metadatas());
   ASSERT_FALSE(parquet_rg_infos.empty());
   ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, file,
                                                       std::make_shared<const api::Properties>(properties_),
                                                       std::vector<std::string>{"id"}, nullptr));
 
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ASSERT_EQ(rg_infos.size(), parquet_rg_infos.size());
   for (size_t i = 0; i < rg_infos.size(); ++i) {
     EXPECT_EQ(rg_infos[i].start_offset, parquet_rg_infos[i].start_offset);
@@ -207,7 +208,7 @@ TEST_F(IcebergFormatReaderTest, PartialDeletesScaleRowGroupMemorySizes) {
   ASSERT_AND_ASSIGN(auto parquet_reader,
                     FormatReader::create(nullptr, LOON_FORMAT_PARQUET, parquet_file,
                                          std::make_shared<const api::Properties>(properties_), {}, nullptr));
-  ASSERT_AND_ASSIGN(auto physical_infos, parquet_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto physical_infos, parquet_reader->get_chunk_metadatas());
   ASSERT_EQ(physical_infos.size(), 1);
   ASSERT_AND_ASSIGN(auto physical_memory_sizes, parquet_reader->get_rg_column_memsz(0));
   ASSERT_FALSE(physical_memory_sizes.empty());
@@ -218,7 +219,7 @@ TEST_F(IcebergFormatReaderTest, PartialDeletesScaleRowGroupMemorySizes) {
   ASSERT_AND_ASSIGN(auto iceberg_reader,
                     FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, iceberg_file,
                                          std::make_shared<const api::Properties>(properties_), {}, nullptr));
-  ASSERT_AND_ASSIGN(auto logical_infos, iceberg_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto logical_infos, iceberg_reader->get_chunk_metadatas());
   ASSERT_EQ(logical_infos.size(), 1);
 
   const auto& physical = physical_infos[0];
@@ -247,7 +248,7 @@ TEST_F(IcebergFormatReaderTest, FullDeletesZeroRowGroupMemorySizes) {
   ASSERT_AND_ASSIGN(auto parquet_reader,
                     FormatReader::create(nullptr, LOON_FORMAT_PARQUET, parquet_file,
                                          std::make_shared<const api::Properties>(properties_), {}, nullptr));
-  ASSERT_AND_ASSIGN(auto physical_infos, parquet_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto physical_infos, parquet_reader->get_chunk_metadatas());
   ASSERT_EQ(physical_infos.size(), 1);
   ASSERT_AND_ASSIGN(auto physical_memory_sizes, parquet_reader->get_rg_column_memsz(0));
   ASSERT_FALSE(physical_memory_sizes.empty());
@@ -258,7 +259,7 @@ TEST_F(IcebergFormatReaderTest, FullDeletesZeroRowGroupMemorySizes) {
   ASSERT_AND_ASSIGN(auto iceberg_reader,
                     FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, iceberg_file,
                                          std::make_shared<const api::Properties>(properties_), {}, nullptr));
-  ASSERT_AND_ASSIGN(auto logical_infos, iceberg_reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto logical_infos, iceberg_reader->get_chunk_metadatas());
   ASSERT_EQ(logical_infos.size(), 1);
 
   const auto& logical = logical_infos[0];

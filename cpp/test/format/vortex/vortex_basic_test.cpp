@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -568,7 +569,7 @@ TEST_P(VortexBasicTest, RowGroupColumnMemorySizesUseFullFileSchema) {
       std::vector<std::string>{"id"}, cgfile.Get<uint64_t>(api::kPropertyFileSize),
       cgfile.Get<uint64_t>(api::kPropertyFooterSize));
   ASSERT_STATUS_OK(vx_reader.open());
-  ASSERT_AND_ASSIGN(auto row_group_infos, vx_reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_group_infos, vx_reader.get_chunk_metadatas());
 
   ASSERT_GT(row_group_infos.size(), 1u);
   for (size_t row_group_index = 0; row_group_index < row_group_infos.size(); ++row_group_index) {
@@ -587,7 +588,7 @@ TEST_P(VortexBasicTest, MemorySizeUnavailableDoesNotBlockOpen) {
   const auto file_size = cgfile.Get<uint64_t>(api::kPropertyFileSize);
   const auto footer_size = cgfile.Get<uint64_t>(api::kPropertyFooterSize);
 
-  auto assert_memory_size_unavailable = [](const std::vector<RowGroupInfo>& row_group_infos) {
+  auto assert_memory_size_unavailable = [](const std::vector<ChunkMetadata>& row_group_infos) {
     ASSERT_FALSE(row_group_infos.empty());
     for (const auto& row_group_info : row_group_infos) {
       EXPECT_FALSE(row_group_info.memory_size_available);
@@ -603,7 +604,7 @@ TEST_P(VortexBasicTest, MemorySizeUnavailableDoesNotBlockOpen) {
                                              std::make_shared<const api::Properties>(properties_), data_columns(),
                                              file_size, footer_size);
     ASSERT_STATUS_OK(reader.open());
-    ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_chunk_metadatas());
     assert_memory_size_unavailable(row_group_infos);
     EXPECT_TRUE(reader.get_rg_column_memsz(0).status().IsNotImplemented());
     ASSERT_AND_ASSIGN(auto chunked_array, reader.blocking_read(0, recordBatchsRows(), kSmallCoalescingWindow));
@@ -1477,13 +1478,19 @@ TEST_P(VortexBasicTest, FooterSizeMatchesActualFile) {
   ASSERT_AND_ASSIGN(auto footer_range, vxfile.FooterByteRange(vx_file_size));
   ASSERT_EQ(footer_range.size(), 2u);
   ASSERT_LE(footer_range[0], vx_file_size);
-  ASSERT_LE(footer_range[1], vx_file_size - footer_range[0]);
-
+  ASSERT_EQ(footer_range[1], vx_file_size - footer_range[0]);
   ASSERT_GT(footer_range[1], eof_size);
-  const auto actual_footer_body_size = footer_range[1] - eof_size;
 
-  EXPECT_EQ(vx_footer_size, actual_footer_body_size)
-      << "cached footer_size should match the actual Vortex footer body; normal open adds EOF_SIZE";
+  auto tail_start = footer_range[0];
+  if (vxfile.RootLayoutEncoding() == "milvus.v2_zoned_row_group") {
+    ASSERT_AND_ASSIGN(auto zone_map_segment_ids, vxfile.ZoneMapSegmentIds());
+    for (const auto segment_id : zone_map_segment_ids) {
+      ASSERT_AND_ASSIGN(auto range, vxfile.SegmentBytes(segment_id));
+      tail_start = std::min(tail_start, range[0]);
+    }
+  }
+  EXPECT_EQ(vx_footer_size, vx_file_size - tail_start - eof_size)
+      << "cached footer_size should cover the Vortex tail read excluding EOF_SIZE";
 }
 
 TEST_P(VortexBasicTest, FooterSizeNotMatch) {

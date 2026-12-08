@@ -206,6 +206,14 @@ pub mod lance_ffi {
             storage_options_keys: Vec<String>,
             storage_options_values: Vec<String>,
         ) -> Result<()>;
+        pub fn create_scalar_index(
+            uri: &str,
+            column: &str,
+            index_type: &str,
+            index_params_json: &str,
+            storage_options_keys: Vec<String>,
+            storage_options_values: Vec<String>,
+        ) -> Result<()>;
 
         pub fn externalize_row_ids_for_testing(uri: &str) -> Result<()>;
 
@@ -253,6 +261,13 @@ pub mod lance_ffi {
 
         // BlockingFragmentReader functions
         pub fn get_files_metadata(self: &BlockingFragmentReader) -> Box<FragmentFilesMetadata>;
+        pub unsafe fn read_fragment_zone_maps_async(
+            self: &BlockingFragmentReader,
+            dataset: &BlockingDataset,
+            chunk_ends: &[u64],
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
         // Top-level dataset columns in schema order, using retained footers.
         pub fn estimate_fragment_column_memory(
             self: &BlockingFragmentReader,
@@ -364,6 +379,11 @@ pub mod deltalake_ffi {
         row_count: u64,
     }
 
+    struct DeltaStatisticsColumn {
+        physical_name: String,
+        logical_name: String,
+    }
+
     struct GeneratedDeltaDv {
         bytes: Vec<u8>,
         offset: i32,
@@ -447,6 +467,7 @@ pub mod deltalake_ffi {
         ) -> Result<Box<DeltaReadPlan>>;
         type DeltaReadPlan;
         fn delta_plan_columns(self: &DeltaReadPlan) -> &[String];
+        fn delta_plan_statistics_columns(self: &DeltaReadPlan) -> Vec<DeltaStatisticsColumn>;
         unsafe fn delta_plan_export_schema(self: &DeltaReadPlan, output: usize) -> Result<()>;
         unsafe fn delta_plan_apply(
             self: &DeltaReadPlan,
@@ -647,6 +668,12 @@ pub mod vortex_ffi {
         fn uncompressed_sizes(self: &VortexFile) -> Vec<u64>;
         fn root_layout_encoding(self: &VortexFile) -> String;
         fn row_group_zone_map_count(self: &VortexFile) -> Result<u64>;
+        unsafe fn read_row_group_zone_maps_async(
+            self: &VortexFile,
+            out_stream: *mut u8,
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
         fn row_group_zone_map_data_before_zones(self: &VortexFile) -> Result<bool>;
         fn zone_map_segment_ids(self: &VortexFile) -> Result<Vec<u64>>;
         fn footer_byte_range(self: &VortexFile, file_size: u64) -> Result<Vec<u64>>;
