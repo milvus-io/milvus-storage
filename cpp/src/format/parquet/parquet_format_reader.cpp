@@ -351,6 +351,18 @@ static arrow::Result<std::vector<ChunkMetadata>> create_row_group_infos_from_met
   }
   for (size_t i = 0; i < row_group_infos.size(); ++i) {
     const auto row_group = metadata->RowGroup(static_cast<int>(i));
+    // Private row-group metadata drives chunk planning, so its row counts must
+    // agree with the real Parquet row groups. Otherwise reads either run past the
+    // decoded batches or silently return wrong/missing rows.
+    const int64_t actual_rows = row_group->num_rows();
+    const auto& info = row_group_infos[i];
+    if (actual_rows < 0 || info.end_offset < info.start_offset ||
+        info.end_offset - info.start_offset != static_cast<uint64_t>(actual_rows)) {
+      return arrow::Status::Invalid(
+          fmt::format("Parquet row-group metadata row count does not match the footer. "
+                      "[path={}, row_group={}, metadata_rows={}, footer_rows={}]",
+                      path, i, info.end_offset - info.start_offset, actual_rows));
+    }
     uint64_t bytes = 0;
     for (int column_index : column_indices) {
       const auto size = row_group->ColumnChunk(column_index)->total_compressed_size();
