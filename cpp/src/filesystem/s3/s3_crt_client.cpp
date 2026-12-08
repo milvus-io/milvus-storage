@@ -26,25 +26,26 @@
 #include <arrow/status.h>
 #include <arrow/util/logging.h>
 #include <arrow/util/thread_pool.h>
+#include <aws/common/error.h>
 #include <aws/io/io.h>
 #include <aws/s3/s3_client.h>
 
 #include <aws/core/Aws.h>
 #include <aws/core/auth/signer/AWSAuthV4Signer.h>
 #include <aws/core/client/RetryStrategy.h>
+#include <aws/crt/Api.h>
+#include <aws/crt/io/TlsOptions.h>
 #include <aws/s3-crt/S3CrtClient.h>
 #include <aws/s3-crt/S3CrtClientConfiguration.h>
 
 #include "milvus-storage/filesystem/s3/s3_internal.h"
+#include "milvus-storage/filesystem/tls_http_client.h"
 
 namespace milvus_storage {
 
 namespace fs::internal {
 
-// WrappedRetryStrategy is implemented in s3_client_builder.cpp with the client
-// construction glue. CRT only needs this factory to preserve
-// S3Options::retry_strategy without exposing a private adapter through another
-// header.
+// Retain the adapter declaration for the disabled SDK HTTP override below.
 std::shared_ptr<Aws::Client::RetryStrategy> MakeWrappedRetryStrategy(
     const std::shared_ptr<S3RetryStrategy>& s3_retry_strategy);
 
@@ -409,11 +410,49 @@ arrow::Result<std::shared_ptr<S3CrtClientHolder>> ClientBuilder<Aws::S3Crt::S3Cr
       [this, io_context = std::move(io_context)]() mutable -> arrow::Result<std::shared_ptr<Aws::S3Crt::S3CrtClient>> {
         ARROW_RETURN_NOT_OK(PrepareClientConfig(std::move(io_context)));
 
+        // CRT sets up its own TLS connections independently of the libcurl factory.
+        // Set the minimum only for HTTPS with an explicit value. An empty value
+        // lets the SDK use its default TLS settings.
+        if (client_config_.scheme == Aws::Http::Scheme::HTTPS && !options_.tls_min_version.empty()) {
+          ARROW_ASSIGN_OR_RAISE(const auto minimum_version, TlsVersionToCrtOpt(options_.tls_min_version));
+
+          const auto tls_error = [](const char* operation, int error) {
+            auto code = arrow::StatusCode::IOError;
+            if (error == AWS_ERROR_OOM) {
+              code = arrow::StatusCode::OutOfMemory;
+            } else if (error == AWS_IO_TLS_VERSION_UNSUPPORTED) {
+              code = arrow::StatusCode::NotImplemented;
+            }
+            return arrow::Status::FromArgs(code, operation, ": ", Aws::Crt::ErrorDebugString(error));
+          };
+
+          auto tls_options = Aws::Crt::Io::TlsContextOptions::InitDefaultClient();
+          tls_options.SetMinimumTlsVersion(minimum_version);
+          // The SDK ignores caPath and caFile for an explicit TLS context.
+          const auto* ca_path = client_config_.caPath.empty() ? nullptr : client_config_.caPath.c_str();
+          const auto* ca_file = client_config_.caFile.empty() ? nullptr : client_config_.caFile.c_str();
+          if ((ca_path || ca_file) && !tls_options.OverrideDefaultTrustStore(ca_path, ca_file)) {
+            return tls_error("Configure S3 CRT TLS trust store", tls_options.LastError());
+          }
+
+          const Aws::Crt::Io::TlsContext tls_context(tls_options, Aws::Crt::Io::TlsMode::CLIENT);
+          if (!tls_context) {
+            return tls_error("Create S3 CRT TLS context", tls_context.GetInitializationError());
+          }
+          client_config_.tlsConnectionOptions =
+              std::make_shared<Aws::Crt::Io::TlsConnectionOptions>(tls_context.NewConnectionOptions());
+        }
+
+    // Keep the SDK-configured retry policy for HTTP fallback operations.
+    // CRT transfers use an aws-c-s3 retry policy. The SDK factory can
+    // select it by name, but cannot forward the C++ retry callbacks.
+#if 0
         if (options_.retry_strategy) {
           client_config_.retryStrategy = fs::internal::MakeWrappedRetryStrategy(options_.retry_strategy);
         } else {
           client_config_.retryStrategy = std::make_shared<fs::internal::ConnectRetryStrategy>();
         }
+#endif
 
         const bool use_virtual_addressing = options_.endpoint_override.empty() || options_.force_virtual_addressing;
         client_config_.useVirtualAddressing = use_virtual_addressing;

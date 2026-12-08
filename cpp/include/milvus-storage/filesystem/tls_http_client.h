@@ -16,8 +16,10 @@
 
 #include <string>
 
+#include <arrow/result.h>
 #include <aws/core/Aws.h>
 #include <aws/core/http/curl/CurlHttpClient.h>
+#include <aws/io/tls_channel_handler.h>
 #include <curl/curl.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -54,6 +56,25 @@ inline long TlsVersionToCurlOpt(const std::string& tls_min_version) {
   }
 
   return CURL_SSLVERSION_DEFAULT;
+}
+
+// The global httpClientFactory_create_fn supplies the libcurl client, where
+// CURLOPT_SSLVERSION applies. S3 CRT sends requests through aws_s3_client, so
+// its TLS minimum must be set through tlsConnectionOptions.
+inline arrow::Result<aws_tls_versions> TlsVersionToCrtOpt(const std::string& tls_min_version) {
+  if (tls_min_version == "1.0" || tls_min_version == "1.1") {
+    if (OpenSSLFipsEnabled()) {
+      return AWS_IO_TLSv1_2;
+    }
+    return tls_min_version == "1.0" ? AWS_IO_TLSv1 : AWS_IO_TLSv1_1;
+  }
+  if (tls_min_version == "1.2") {
+    return AWS_IO_TLSv1_2;
+  }
+  if (tls_min_version == "1.3") {
+    return AWS_IO_TLSv1_3;
+  }
+  return arrow::Status::Invalid("Unsupported S3 CRT minimum TLS version: ", tls_min_version);
 }
 
 // CurlHttpClient subclass that enforces a minimum TLS version via CURLOPT_SSLVERSION.

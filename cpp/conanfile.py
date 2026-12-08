@@ -163,6 +163,8 @@ class StorageConan(ConanFile):
         self.requires("aws-c-io/1.1.1#2dd777871cf93ce4f35ba714a1ba87ef")
         self.requires("aws-c-http/1.1.1#4ebd9cad4c949ed136f95419ce0ceee3")
         self.requires("aws-c-s3/1.5.1#41f018ea69dd13668a2ffe76d0731742")
+        # Use the s2n recipe with working libcrypto feature probes.
+        self.requires("s2n/1.7.13@milvus/dev#a2e265cdf6cf858bcf836fabc4f86d9a", override=True)
         self.requires("xz_utils/5.4.5#fc4e36861e0a47ecd4a40a00e6d29ac8")
         self.requires("glog/0.7.1#a306e61d7b8311db8cb148ad62c48030")
         self.requires("zstd/1.5.5#70dc5eb8ea16708fc946fbac884c507e")
