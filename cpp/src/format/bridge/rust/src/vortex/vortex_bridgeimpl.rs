@@ -1202,6 +1202,7 @@ impl VortexWriter {
 
 pub(crate) struct VortexFile {
     inner: vortex::file::VortexFile,
+    read_source: Arc<ObjectStoreReadSourceCpp>,
     fswrapper: crate::filesystem_c::ThreadSafePtr<c_void>,
     path: String,
     file_size: u64,
@@ -1454,10 +1455,14 @@ impl VortexFile {
 
         let callback: VortexAsyncCallback = unsafe { std::mem::transmute(callback) };
         let inner = self.inner.clone();
+        let read_source = self.read_source.clone();
         let out_stream = out_stream as usize;
 
         crate::TOKIO_RT.spawn(async move {
             let read = async move {
+                // The C++ opener waits for this stage before sharing the file.
+                // Clear the source's capture when this future exits, before the callback.
+                let _trace = read_source.trace_open_statistics();
                 let session = inner.session();
                 let zones = crate::vortex_layout_strategy_v2::read_row_group_zone_maps(
                     inner.footer().layout(),
@@ -1809,6 +1814,7 @@ async fn open_file_impl(
 
     Ok(Box::new(VortexFile {
         inner: file,
+        read_source,
         fswrapper: crate::filesystem_c::ThreadSafePtr::new(fswrapper_addr as *mut c_void),
         path,
         file_size,

@@ -39,6 +39,8 @@
 #include "milvus-storage/format/parquet/folly_arrow_executor.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
 #include "milvus-storage/format/format_reader_cache.h"
+#include "milvus-storage/format/vortex/vortex_format_reader.h"
+#include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/filesystem/s3/s3_filesystem.h"
 #include "milvus-storage/filesystem/s3/s3_filesystem_producer.h"
 #include "vortex/vortex_bridge.h"
@@ -1912,6 +1914,202 @@ TEST_F(StorageTracingTest, VortexSharedDefaultAndAlternateDriversReadDataWithout
     EXPECT_EQ(read[0]->GetName(), "storage.format.read");
   }
   ASSERT_STATUS_OK(DeleteTestDir(fs, path));
+}
+
+TEST_F(StorageTracingTest, VortexMetadataLeaderTracesPendingUncachedZoneMapsUntilPublication) {
+  using namespace milvus_storage::api;
+  using Cache = FormatReaderMetadataCache<vortex::VortexFormatReader>;
+  struct PhysicalReads {
+    std::atomic<int64_t> requests{0}, requested{0}, returned{0}, traced{0}, data_requests{0};
+    std::promise<std::function<void()>> pending_data_read;
+  };
+  class RecordingFile final : public arrow::io::RandomAccessFile,
+                              public NonBlockingRandomAccessFile,
+                              public ReadIntoProducer {
+    public:
+    RecordingFile(std::shared_ptr<arrow::io::RandomAccessFile> file, std::shared_ptr<PhysicalReads> reads)
+        : file_(std::move(file)), reads_(std::move(reads)) {}
+
+    arrow::Status Close() override { return file_->Close(); }
+    bool closed() const override { return file_->closed(); }
+    arrow::Result<int64_t> Tell() const override { return file_->Tell(); }
+    arrow::Status Seek(int64_t position) override { return file_->Seek(position); }
+    arrow::Result<int64_t> GetSize() override { return file_->GetSize(); }
+    arrow::Result<int64_t> Read(int64_t size, void* out) override { return file_->Read(size, out); }
+    arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t size) override { return file_->Read(size); }
+    arrow::Future<int64_t> GetSizeAsync() override { return arrow::Future<int64_t>::MakeFinished(GetSize()); }
+
+    arrow::Future<int64_t> ReadAtAsyncInto(int64_t offset, int64_t size, uint8_t* out) override {
+      auto completion = arrow::Future<int64_t>::Make();
+      SubmitReadInto(offset, size, out, false, completion, {});
+      return completion;
+    }
+
+    void SubmitReadInto(int64_t offset,
+                        int64_t size,
+                        uint8_t* out,
+                        bool exact,
+                        arrow::Future<int64_t> completion,
+                        ReadTrace trace) override {
+      ++reads_->requests;
+      reads_->requested += size;
+      if (trace.enabled())
+        ++reads_->traced;
+      auto finish = [this, offset, size, out, completion = std::move(completion), trace = std::move(trace)]() mutable {
+        auto result = file_->ReadAt(offset, size, out);
+        if (result.ok())
+          reads_->returned += *result;
+        trace.Finish(result);
+        completion.MarkFinished(std::move(result));
+      };
+      // The non-exact requests begin after the footer opens and include the ZoneMaps.
+      if (!exact && ++reads_->data_requests == 1) {
+        reads_->pending_data_read.set_value(std::move(finish));
+        return;
+      }
+      finish();
+    }
+
+    private:
+    std::shared_ptr<arrow::io::RandomAccessFile> file_;
+    std::shared_ptr<PhysicalReads> reads_;
+  };
+  class RecordingFS final : public arrow::fs::LocalFileSystem {
+    public:
+    arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(const arrow::fs::FileInfo& info) override {
+      ARROW_ASSIGN_OR_RAISE(auto file, arrow::fs::LocalFileSystem::OpenInputFile(info.path()));
+      return WrapFile(std::make_shared<RecordingFile>(std::move(file), reads), "test-vortex");
+    }
+    std::shared_ptr<PhysicalReads> reads = std::make_shared<PhysicalReads>();
+  };
+
+  Properties options;
+  ASSERT_EQ(SetValue(options, PROPERTY_WRITER_VORTEX_FORMAT_VERSION, "2"), std::nullopt);
+  ASSERT_EQ(SetValue(options, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS, "true"), std::nullopt);
+  ASSERT_EQ(SetValue(options, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
+  auto properties = std::make_shared<const Properties>(std::move(options));
+  auto fs = std::make_shared<arrow::fs::LocalFileSystem>();
+  auto dir = GetTestBasePath("storage-tracing-vortex-zones");
+  ASSERT_STATUS_OK(fs->CreateDir(dir));
+  const auto path = dir + "/zones.vortex";
+  ASSERT_AND_ASSIGN(auto schema, CreateTestSchema());
+  ASSERT_AND_ASSIGN(auto values, CreateTestData(schema));
+  // A large footer keeps ZoneMap segments outside the default tail read.
+  auto names = schema->field_names();
+  for (auto& name : names)
+    name.append(32 * 1024, 'x');
+  ASSERT_AND_ASSIGN(auto batch, values->RenameColumns(names));
+  ASSERT_AND_ASSIGN(auto writer, vortex::VortexFileWriter::Open(fs, batch->schema(), path, properties));
+  ASSERT_STATUS_OK(writer->Write(batch));
+  ASSERT_AND_ASSIGN(auto object, writer->Close());
+  ASSERT_GT(object.Get<uint64_t>(kPropertyFooterSize), 64 * 1024);
+  const auto file_size = object.Get<uint64_t>(kPropertyFileSize);
+
+  folly::CPUThreadPoolExecutor executor(1);
+  for (uint64_t hint : {0, 1}) {
+    SCOPED_TRACE(hint);
+    object.Set(kPropertyFooterSize, hint);
+    const auto key = Cache::Trait::cache_key(object);
+    auto cache = Cache::Make();
+    auto recording_fs = std::make_shared<RecordingFS>();
+    auto reads = recording_fs->reads;
+    auto pending = reads->pending_data_read.get_future();
+    auto reader = std::make_shared<vortex::VortexFormatReader>(
+        recording_fs, batch->schema(), path, properties, std::vector<std::string>{}, file_size, hint);
+    auto new_metadata = std::make_shared<Cache::Trait::Metadata>();
+    auto hooks = std::make_shared<std::atomic<int>>(0);
+    auto processor = std::make_unique<CallbackProcessor>();
+    auto reenter = [cache, key, new_metadata, hooks](const sdk::SpanData& span) {
+      if ((span.GetName() != "storage.format.read" && span.GetName() != "storage.fs.read") ||
+          span.GetTraceId() != ExpectedTrace(1))
+        return;
+      EXPECT_EQ(cache->get(key), new_metadata);
+      auto cached = cache->get_or_open(key, []() -> Cache::MetadataResult {
+        ADD_FAILURE() << "ZoneMap span hook must see the published metadata";
+        return arrow::Status::Invalid("duplicate load");
+      });
+      EXPECT_TRUE(cached.ok()) << cached.status();
+      if (cached.ok())
+        EXPECT_EQ(*cached, new_metadata);
+      ++*hooks;
+    };
+    processor->start = reenter;
+    processor->end = reenter;
+    auto exporter = std::make_unique<opentelemetry::exporter::memory::InMemorySpanExporter>(128);
+    data = exporter->GetData();
+    std::vector<std::unique_ptr<sdk::SpanProcessor>> processors;
+    processors.push_back(std::move(processor));
+    processors.push_back(std::make_unique<sdk::SimpleSpanProcessor>(std::move(exporter)));
+    ASSERT_STATUS_OK(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processors)))));
+    auto open = [&] {
+      auto scope = AttachTestParent(Parent(1));
+      return cache->get_or_open_async(key, [reader, new_metadata] {
+        return reader->open_async().deferValue([reader, new_metadata](arrow::Status status) -> Cache::MetadataResult {
+          ARROW_RETURN_NOT_OK(status);
+          ARROW_ASSIGN_OR_RAISE(new_metadata->row_group_infos, reader->get_chunk_metadatas());
+          return new_metadata;
+        });
+      });
+    }();
+    auto foreign = AttachTestParent(Parent(2));
+    auto loading = std::move(open).via(&executor);
+    ASSERT_EQ(pending.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_FALSE(loading.isReady());
+    EXPECT_FALSE(cache->get(key).has_value());
+    EXPECT_EQ(hooks->load(), 0);
+    pending.get()();
+    ASSERT_AND_ASSIGN(auto metadata, std::move(loading).get());
+    ASSERT_FALSE(metadata->row_group_infos.empty());
+    EXPECT_NE(metadata->row_group_infos.front().column_statistics, nullptr);
+    auto spans = CollectedSpans(data);
+    const sdk::SpanData* leader = nullptr;
+    const sdk::SpanData* consume = nullptr;
+    std::vector<const sdk::SpanData*> physical;
+    for (const auto& span : spans) {
+      if (span->GetName() == "storage.metadata.load")
+        leader = span.get();
+      else if (span->GetName() == "storage.format.read")
+        consume = span.get();
+      else if (span->GetName() == "storage.fs.read")
+        physical.push_back(span.get());
+    }
+    ASSERT_NE(leader, nullptr);
+    ASSERT_NE(consume, nullptr);
+    EXPECT_EQ(leader->GetTraceId(), ExpectedTrace(1));
+    EXPECT_EQ(leader->GetParentSpanId(), ExpectedSpan(1));
+    EXPECT_EQ(consume->GetTraceId(), ExpectedTrace(1));
+    EXPECT_EQ(consume->GetParentSpanId(), leader->GetSpanId());
+    EXPECT_EQ(physical.size(), reads->requests.load());
+    EXPECT_EQ(hooks->load(), 2 * (physical.size() + 1));
+    for (const auto* span : physical) {
+      EXPECT_EQ(span->GetTraceId(), ExpectedTrace(1));
+      EXPECT_EQ(span->GetParentSpanId(), leader->GetSpanId());
+    }
+    EXPECT_EQ(opentelemetry::nostd::get<int64_t>(leader->GetAttributes().at("storage.io.reads")), reads->requests.load());
+    EXPECT_EQ(opentelemetry::nostd::get<int64_t>(leader->GetAttributes().at("storage.io.requested_bytes")),
+              reads->requested.load());
+    EXPECT_EQ(opentelemetry::nostd::get<int64_t>(leader->GetAttributes().at("storage.io.returned_bytes")),
+              reads->returned.load());
+    EXPECT_FALSE(leader->GetAttributes().contains("storage.io.incomplete"));
+    EXPECT_GT(reads->data_requests.load(), 0);
+    EXPECT_EQ(reads->traced.load(), reads->requests.load());
+
+    // A subscriber reuses the opened file and must cause a neutral segment read.
+    ASSERT_AND_ASSIGN(auto hit, cache->get_or_open(key, [] {
+      return Cache::MetadataResult(arrow::Status::Invalid("expected cache hit"));
+    }));
+    EXPECT_EQ(hit, metadata);
+    const auto requests = reads->requests.load();
+    const auto traced = reads->traced.load();
+    ASSERT_AND_ASSIGN(auto cached_reader, reader->clone_reader());
+    ASSERT_AND_ASSIGN(auto result, cached_reader->take({0, 3, 7}));
+    EXPECT_EQ(result->num_rows(), 3);
+    EXPECT_GT(reads->requests.load(), requests);
+    EXPECT_EQ(reads->traced.load(), traced);
+    for (auto& span : CollectedSpans(data))
+      EXPECT_EQ(span->GetTraceId(), ExpectedTrace(2));
+  }
+  ASSERT_STATUS_OK(fs->DeleteDir(dir));
 }
 
 TEST_F(StorageTracingTest, CachedReaderMetadataIOBelongsToSingleLeaderSpan) {
