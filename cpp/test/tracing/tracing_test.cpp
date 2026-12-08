@@ -1621,9 +1621,14 @@ TEST_F(StorageTracingTest, MetadataFollowerLinksLeaderAndCacheDoesNotRetainParen
   ASSERT_EQ(entered->get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
   // Drive the follower synchronously until it has subscribed to the active flight.
   folly::ManualExecutor follower_executor;
+  auto subscriber_context = [] {
+    auto scope = AttachTestParent(Parent(2));
+    return Capture();
+  }();
   auto follower =
       [&] {
-        auto scope = AttachTestParent(Parent(2));
+        auto ambient = AttachTestParent(Parent(3));
+        ContextScope subscriber(subscriber_context, true);
         return cache->get_or_open_async("key", []() -> folly::SemiFuture<Cache::MetadataResult> {
           ADD_FAILURE() << "follower must not load";
           return folly::makeSemiFuture(Cache::MetadataResult(arrow::Status::Invalid("unexpected loader")));
@@ -1661,6 +1666,7 @@ TEST_F(StorageTracingTest, MetadataFollowerLinksLeaderAndCacheDoesNotRetainParen
   EXPECT_EQ(wait->GetTraceId(), ExpectedTrace(2));
   ASSERT_EQ(wait->GetLinks().size(), 1);
   EXPECT_EQ(wait->GetLinks()[0].GetSpanContext().span_id(), load->GetSpanId());
+  EXPECT_EQ(wait->GetLinks()[0].GetSpanContext().trace_id(), load->GetTraceId());
 }
 TEST_F(StorageTracingTest, MetadataFlightSupportsMixedTracedAndUntracedCallers) {
   using Cache = FormatReaderMetadataCache<parquet::ParquetFormatReader>;
@@ -1716,6 +1722,42 @@ TEST_F(StorageTracingTest, MetadataFlightSupportsMixedTracedAndUntracedCallers) 
     EXPECT_EQ(waits, trace_leader ? 0 : 1);
   }
 }
+#ifdef BUILD_WITH_FIU
+TEST_F(StorageTracingTest, TakeAssemblyKeepsNegativeSnapshotAfterShallowCopyFailure) {
+  using namespace milvus_storage::api;
+  Properties options;
+  ASSERT_STATUS_OK(InitTestProperties(options));
+  auto properties = std::make_shared<const Properties>(std::move(options));
+  ASSERT_AND_ASSIGN(auto fs, GetFileSystem(properties));
+  const auto path = GetTestBasePath("storage-tracing-negative-assembly");
+  ASSERT_STATUS_OK(CreateTestDir(fs, path));
+  const auto cleanup = folly::makeGuard([&] { EXPECT_TRUE(DeleteTestDir(fs, path).ok()); });
+  ASSERT_AND_ASSIGN(auto schema, CreateTestSchema());
+  ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema));
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy("parquet", schema));
+  auto writer = Writer::create(path, schema, std::move(policy), properties);
+  ASSERT_STATUS_OK(writer->write(batch));
+  ASSERT_AND_ASSIGN(auto groups, writer->close());
+  auto reader = Reader::create(groups, schema, nullptr, properties);
+  auto ambient = AttachTestParent(Parent(1));
+  auto read = [&] {
+    ScopedFiuFault fault(FIUKEY_TRACING_CONTEXT_COPY_FAIL, false);
+    EXPECT_EQ(fault.enable_result(), 0);
+    auto failed = AttachTestParent(Parent(2));
+    EXPECT_FALSE(HasContext());
+    return reader->take_async({0, 3, 7}, 2);
+  }();
+  ASSERT_FALSE(read.isReady());
+  EXPECT_TRUE(HasContext());
+  folly::CPUThreadPoolExecutor executor(2);
+  ASSERT_AND_ASSIGN(auto table, std::move(read).via(&executor).get());
+  EXPECT_EQ(table->num_rows(), 3);
+  for (const auto& span : CollectedSpans(data)) {
+    EXPECT_NE(span->GetName(), "storage.assemble");
+  }
+}
+#endif
+
 TEST_F(StorageTracingTest, SharedReaderConcurrentReadsKeepTheirOwnTrace) {
   using namespace milvus_storage::api;
   for (const std::string format : {"parquet", "vortex"}) {

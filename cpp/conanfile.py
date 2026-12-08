@@ -104,6 +104,7 @@ class StorageConan(ConanFile):
         "include/*",
         "thirdparty/*",
         "test/*",
+        "tools/*",
         "benchmark/*",
         "CMakeLists.txt",
         "ExtendS3CrtClient.cmake",
@@ -382,14 +383,29 @@ class StorageConan(ConanFile):
         copy(self, "*_c.h", src=self.source_folder, dst=os.path.join(self.package_folder, "include"))
 
     def package_info(self):
+        otel_stl_version = self._otel_stl_version()
         self.cpp_info.set_property("cmake_file_name", "storage")
         self.cpp_info.set_property("cmake_target_name", "storage::storage")
         self.cpp_info.set_property("pkg_config_name", "libstorage")
         self.cpp_info.set_property("cmake_build_modules", ["lib/cmake/storage/StorageTracingFeatures.cmake"])
 
-        self.cpp_info.libs = ["milvus-storage"]
-        self.cpp_info.defines = [
-            "HAVE_CPP_STDLIB", "OPENTELEMETRY_STL_VERSION={}".format(self._otel_stl_version())
+        component = self.cpp_info.components["libstorage"]
+        component.set_property("cmake_target_name", "storage::libstorage")
+        component.set_property("pkg_config_name", "libstorage")
+        component.set_property("pkg_config_custom_content", {
+            "cxx_standard": "23" if otel_stl_version >= 2023 else str(self._minimum_cpp_standard)
+        })
+        component.libs = ["milvus-storage"]
+        component.defines = [
+            "HAVE_CPP_STDLIB", "OPENTELEMETRY_STL_VERSION={}".format(otel_stl_version)
+        ]
+        # Keep the package target's dependency surface when restoring the
+        # legacy component. Conan validates coverage of every direct host
+        # requirement, including the optional test and benchmark dependencies.
+        component.requires = [
+            "{0}::{0}".format(require.ref.name)
+            for require, _ in self.dependencies.direct_host.items()
+            if require.visible and not require.override
         ]
 
         if self.options.with_jni:

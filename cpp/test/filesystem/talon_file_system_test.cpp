@@ -1151,9 +1151,7 @@ class RejectingMemoryPool final : public arrow::ProxyMemoryPool {
   int64_t last_requested_size = -1;
 };
 
-class AsyncOriginInputFile final : public arrow::io::RandomAccessFile,
-                                   public NonBlockingRandomAccessFile,
-                                   public tracing::ReadIntoProducer {
+class LegacyAsyncOriginInputFile : public arrow::io::RandomAccessFile, public NonBlockingRandomAccessFile {
   public:
   arrow::Status Close() override { return data_.Close(); }
   bool closed() const override { return data_.closed(); }
@@ -1183,33 +1181,20 @@ class AsyncOriginInputFile final : public arrow::io::RandomAccessFile,
   }
 
   arrow::Result<int64_t> ReadAt(int64_t, int64_t, void*) override {
+    ++blocking_reads;
     return arrow::Status::Invalid("Unexpected blocking ReadAt");
   }
 
   arrow::Future<int64_t> GetSizeAsync() override { return arrow::Future<int64_t>::MakeFinished(data_.GetSize()); }
 
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
-    auto result = arrow::Future<int64_t>::Make();
-    SubmitReadInto(position, nbytes, out, false, result, {});
-    return result;
-  }
-
-  void SubmitReadInto(int64_t position,
-                      int64_t nbytes,
-                      uint8_t* out,
-                      bool,
-                      arrow::Future<int64_t> result,
-                      tracing::ReadTrace trace) override {
     auto read = data_.ReadAt(position, nbytes, out);
     EXPECT_TRUE(read.ok()) << read.status();
     if (on_read)
       on_read(position);
     if (reads.fetch_add(1) == 0)
       started.MarkFinished();
-    completion.AddCallback([result, trace](const arrow::Result<int64_t>& value) mutable {
-      trace.Finish(value);
-      result.MarkFinished(value);
-    });
+    return completion;
   }
 
   arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsync(const arrow::io::IOContext& io_context,
@@ -1231,6 +1216,7 @@ class AsyncOriginInputFile final : public arrow::io::RandomAccessFile,
 
   std::function<void(int64_t)> on_read;
   std::atomic<int> reads{0};
+  std::atomic<int> blocking_reads{0};
   arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>> pending_metadata;
   arrow::Future<> started = arrow::Future<>::Make();
   arrow::Future<int64_t> completion = arrow::Future<int64_t>::Make();
@@ -1238,6 +1224,21 @@ class AsyncOriginInputFile final : public arrow::io::RandomAccessFile,
 
   private:
   arrow::io::BufferReader data_{arrow::Buffer::FromString("payload")};
+};
+
+class AsyncOriginInputFile final : public LegacyAsyncOriginInputFile, public tracing::ReadIntoProducer {
+  public:
+  void SubmitReadInto(int64_t position,
+                      int64_t nbytes,
+                      uint8_t* out,
+                      bool,
+                      arrow::Future<int64_t> result,
+                      tracing::ReadTrace trace) override {
+    ReadAtAsyncInto(position, nbytes, out).AddCallback([result, trace](const arrow::Result<int64_t>& value) mutable {
+      trace.Finish(value);
+      result.MarkFinished(value);
+    });
+  }
 };
 
 class RecordingFileSystem final : public arrow::fs::LocalFileSystem, public Observable {
@@ -2128,6 +2129,105 @@ TEST_F(TalonFileSystemServiceFreeTest, LazyMetadataIsSharedByConcurrentSizeAndRe
   EXPECT_EQ(origin_file->async_metadata_read_calls.load(), 1);
   ASSERT_STATUS_OK(file->Close());
 }
+
+TEST_F(TalonFileSystemServiceFreeTest, ThrowingColdCompletionPreservesPublishedResult) {
+  for (const auto position : {7, 8, 0}) {
+    SCOPED_TRACE(position);
+    auto origin = std::make_shared<RecordingFileSystem>("origin");
+    auto raw = std::make_shared<MetadataInputFile>();
+    raw->async_result = decltype(raw->async_result)::Make();
+    origin->fallback_file = raw;
+    ASSERT_AND_ASSIGN(auto fs, Wrap(Config(), origin));
+    ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile("prefix/object"));
+    auto* native = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
+    ASSERT_NE(native, nullptr);
+    uint8_t out = 0;
+    auto read = native->ReadAtAsyncInto(position, 1, &out);
+    ASSERT_FALSE(read.is_finished());
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    read.AddCallback([calls](const arrow::Result<int64_t>&) {
+      if (calls->fetch_add(1) == 0)
+        throw std::runtime_error("consumer failed");
+    });
+    // This subscriber observes the same initialization after the read callback
+    // returns, so checking the read result cannot race a second publication.
+    auto size = native->GetSizeAsync();
+    const auto metadata_error = arrow::Status::IOError("original metadata error");
+    raw->async_result.MarkFinished(position == 0 ? metadata_error : raw->metadata_result);
+    ASSERT_TRUE(size.Wait(5));
+    ASSERT_TRUE(read.Wait(5));
+    EXPECT_EQ(calls->load(), 1);
+    if (position == 7) {
+      ASSERT_AND_ASSIGN(auto count, read.result());
+      EXPECT_EQ(count, 0);
+    } else if (position == 8) {
+      EXPECT_EQ(read.result().status().message(), "Cannot read past end of file");
+    } else {
+      EXPECT_EQ(read.result().status(), metadata_error);
+    }
+    EXPECT_EQ(out, 0);
+  }
+}
+
+TEST_F(TalonFileSystemServiceFreeTest, LegacyAsyncOriginCompletesBypassAndFallback) {
+  for (const bool bypass : {true, false}) {
+    SCOPED_TRACE(bypass);
+    auto origin = std::make_shared<RecordingFileSystem>("origin");
+    auto raw = std::make_shared<LegacyAsyncOriginInputFile>();
+    ASSERT_EQ(tracing::GetReadIntoProducer(raw.get()), nullptr);
+    origin->fallback_file = raw;
+    auto config = Config();
+    config.talon_coordinator = "127.0.0.1:1";
+    config.talon_mode = bypass ? TalonMode::SmallReads : TalonMode::Full;
+    config.talon_small_read_threshold = 1;
+    ASSERT_AND_ASSIGN(auto fs, Wrap(config, origin));
+    ASSERT_AND_ASSIGN(auto underlying, fs->OpenInputFile("prefix/object"));
+    auto file = tracing::WrapFile(std::move(underlying), "talon");
+    auto* native = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
+    ASSERT_NE(native, nullptr);
+    std::array<uint8_t, 2> out{};
+    auto read = native->ReadAtAsyncInto(0, out.size(), out.data());
+    ASSERT_TRUE(raw->started.Wait(5));
+    EXPECT_FALSE(read.is_finished());
+    raw->completion.MarkFinished(out.size());
+    ASSERT_TRUE(read.Wait(5));
+    ASSERT_AND_ASSIGN(auto count, read.result());
+    EXPECT_EQ(count, out.size());
+    EXPECT_EQ(out[0], 'p');
+    EXPECT_EQ(out[1], 'a');
+    EXPECT_EQ(raw->reads.load(), 1);
+    EXPECT_EQ(raw->blocking_reads.load(), 0);
+  }
+}
+
+#ifdef BUILD_WITH_FIU
+TEST_F(TalonFileSystemServiceFreeTest, LegacyAsyncOriginSurvivesCallbackRegistrationFailure) {
+  auto origin = std::make_shared<RecordingFileSystem>("origin");
+  auto raw = std::make_shared<LegacyAsyncOriginInputFile>();
+  origin->fallback_file = raw;
+  auto config = Config();
+  config.talon_mode = TalonMode::SmallReads;
+  config.talon_small_read_threshold = 1;
+  ASSERT_AND_ASSIGN(auto fs, Wrap(config, origin));
+  ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile("prefix/object"));
+  auto* native = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
+  ASSERT_NE(native, nullptr);
+  std::array<uint8_t, 2> out{};
+  auto read = [&] {
+    ScopedFiuFault fault(FIUKEY_TALON_LEGACY_CALLBACK_FAIL);
+    EXPECT_EQ(fault.enable_result(), 0);
+    return native->ReadAtAsyncInto(0, out.size(), out.data());
+  }();
+  EXPECT_FALSE(read.is_finished());
+  raw->completion.MarkFinished(out.size());
+  ASSERT_TRUE(read.Wait(5));
+  ASSERT_AND_ASSIGN(auto count, read.result());
+  EXPECT_EQ(count, out.size());
+  EXPECT_EQ(out[0], 'p');
+  EXPECT_EQ(out[1], 'a');
+  EXPECT_EQ(raw->blocking_reads.load(), 0);
+}
+#endif
 
 TEST_F(TalonFileSystemServiceFreeTest, ColdReadSubscribersBindTheirOwnNativeOriginFallback) {
   namespace ot = opentelemetry::trace;
