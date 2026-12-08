@@ -902,26 +902,25 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
     }
 
     if (native_) {
-      auto trace = tracing::OperationTrace::Native("storage.backend.request", true);
+      auto trace =
+          tracing::OperationTrace::Native("storage.backend.request", true, {.operation = "head", .backend = "s3-crt"});
       tracing::ContextScope trace_scope(trace.context());
-      trace.Attribute("storage.backend", "s3-crt");
-      trace.Attribute("storage.operation", "head");
       try {
         return native_->ReadMetadataAsync(path_.full_path, io_context)
-            .Then([state = read_state_, trace](const NativeS3ObjectMetadata& result) {
-                    {
-                      std::lock_guard lock(state->metadata_mutex);
-                      state->content_length.store(result.content_length, std::memory_order_release);
-                      state->metadata = result.metadata;
-                    }
-                    trace.Finish(arrow::Status::OK());
-                    return result.metadata;
-                  },
-                  [trace](const arrow::Status& status)
-                      -> arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>> {
-                    trace.Finish(status);
-                    return status;
-                  });
+            .Then(
+                [state = read_state_, trace](const NativeS3ObjectMetadata& result) {
+                  {
+                    std::lock_guard lock(state->metadata_mutex);
+                    state->content_length.store(result.content_length, std::memory_order_release);
+                    state->metadata = result.metadata;
+                  }
+                  trace.Finish(arrow::Status::OK());
+                  return result.metadata;
+                },
+                [trace](const arrow::Status& status) -> arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>> {
+                  trace.Finish(status);
+                  return status;
+                });
       } catch (const std::exception& e) {
         auto error = detail::ExceptionStatus("HeadObject submission exception", &e);
         trace.Finish(error);
@@ -947,8 +946,6 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
     ctx->request.SetBucket(ToAwsString(path_.bucket));
     ctx->request.SetKey(ToAwsString(path_.key));
 
-    ctx->trace.Attribute("storage.backend", "s3-crt");
-    ctx->trace.Attribute("storage.operation", "head");
     try {
       ctx->client_lease->HeadObjectAsync(
           ctx->request, [ctx](const Aws::S3Crt::S3CrtClient*, const S3CrtModel::HeadObjectRequest&,
@@ -960,10 +957,9 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
                 ctx->Complete(WithS3RequestId(PathNotFound(ctx->path), outcome.GetError()));
                 return;
               }
-              ctx->Complete(
-                  ErrorToStatus(std::forward_as_tuple("When reading information for key '", ctx->path.key,
-                                                      "' in bucket '", ctx->path.bucket, "': "),
-                                "HeadObject", outcome.GetError()));
+              ctx->Complete(ErrorToStatus(std::forward_as_tuple("When reading information for key '", ctx->path.key,
+                                                                "' in bucket '", ctx->path.bucket, "': "),
+                                          "HeadObject", outcome.GetError()));
               return;
             }
 
@@ -1090,7 +1086,8 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
       return ctx->Complete(maybe_client_lease.status());
     }
 
-    ctx->trace = tracing::OperationTrace::Native("storage.backend.request", true);
+    ctx->trace =
+        tracing::OperationTrace::Native("storage.backend.request", true, {.operation = "get", .backend = "s3-crt"});
     ctx->client_lease = std::move(maybe_client_lease).ValueOrDie();
     ctx->read_state = read_state_;
     ctx->metrics = holder_->GetMetrics();
@@ -1104,16 +1101,14 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
     if (gcp_bearer_) {
       auto endpoint =
           ctx->client_lease->accessEndpointProvider()->ResolveEndpoint(ctx->request.GetEndpointContextParams());
-      auto authorization = GcpCredentialProvider::AuthorizeRead(ctx->client_lease->GetCredentialsProvider(),
-                                                                ctx->request, std::move(endpoint), path_.key,
-                                                                Aws::Http::HttpMethod::HTTP_GET);
+      auto authorization =
+          GcpCredentialProvider::AuthorizeRead(ctx->client_lease->GetCredentialsProvider(), ctx->request,
+                                               std::move(endpoint), path_.key, Aws::Http::HttpMethod::HTTP_GET);
       if (!authorization.ok()) {
         return ctx->Complete(authorization.status());
       }
     }
     ctx->metrics->IncrementReadCount();
-    ctx->trace.Attribute("storage.backend", "s3-crt");
-    ctx->trace.Attribute("storage.operation", "get");
     try {
       ctx->client_lease->GetObjectAsync(
           ctx->request, [ctx](const Aws::S3Crt::S3CrtClient*, const S3CrtModel::GetObjectRequest&,
@@ -1211,9 +1206,9 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
   }
 
   Future<std::shared_ptr<Buffer>> ReadAsyncObserved(const arrow::io::IOContext& io_context,
-                                                     int64_t position,
-                                                     int64_t nbytes,
-                                                     tracing::ReadTrace trace) override {
+                                                    int64_t position,
+                                                    int64_t nbytes,
+                                                    tracing::ReadTrace trace) override {
     auto completion = Future<std::shared_ptr<Buffer>>::Make();
     SubmitRead(position, nbytes, nullptr, io_context.pool(), std::move(trace), completion);
     return completion;
@@ -1335,7 +1330,8 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
   };
 
   struct AsyncHeadContext {
-    tracing::OperationTrace trace = tracing::OperationTrace::Native("storage.backend.request", true);
+    tracing::OperationTrace trace =
+        tracing::OperationTrace::Native("storage.backend.request", true, {.operation = "head", .backend = "s3-crt"});
     void Complete(arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>> result) {
       trace.Finish(result.status());
       future.MarkFinished(std::move(result));

@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "tracing/runtime.h"
-
 #include "milvus-storage/format/format_reader_cache.h"
+#include "tracing/runtime.h"
 
 #include <exception>
 #include <utility>
@@ -31,50 +30,6 @@
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 
 namespace milvus_storage {
-namespace {
-std::shared_ptr<tracing::OperationTrace> MetadataLoadTrace(
-    const std::shared_ptr<tracing::MetadataTraceBatch>& batch) noexcept {
-  if (!batch)
-    return nullptr;
-  try {
-    auto load = std::make_shared<tracing::OperationTrace>("storage.metadata.load", true);
-    if (!load->NeedsCompletion())
-      return nullptr;
-    load->DeferMetadata(batch);
-    load->Start();
-    return load;
-  } catch (const std::exception& error) {
-    tracing::RecordFailure(tracing::TraceFailure::Metadata, &error);
-    return nullptr;
-  } catch (...) {
-    tracing::RecordFailure(tracing::TraceFailure::Metadata);
-    return nullptr;
-  }
-}
-void FinishLookup(const tracing::OperationTrace& lookup,
-                  const char* outcome,
-                  tracing::TraceTime start,
-                  tracing::TraceTime end,
-                  const std::shared_ptr<tracing::MetadataTraceBatch>& batch = nullptr) noexcept {
-  lookup.DeferMetadata(batch);
-  lookup.StartAt(start);
-  lookup.Attribute("storage.cache", outcome);
-  lookup.FinishAt(arrow::Status::OK(), end);
-}
-
-void FinishWait(const arrow::Status& status,
-                tracing::TraceTime start,
-                const std::shared_ptr<tracing::MetadataTraceBatch>& batch,
-                const std::shared_ptr<tracing::OperationTrace>& load) noexcept {
-  const auto end = std::chrono::steady_clock::now();
-  tracing::OperationTrace wait("storage.metadata.wait", true);
-  wait.DeferMetadata(batch);
-  if (load)
-    wait.LinkTo(*load);
-  wait.StartAt(start);
-  wait.FinishAt(status, end);
-}
-}  // namespace
 
 MetadataCache::MetadataCache(bool enabled) : enabled_(enabled) {}
 
@@ -104,94 +59,94 @@ arrow::Status FormatReaderMetadataCache<ReaderT>::add(
 template <typename ReaderT>
 arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatReaderMetadataCache<ReaderT>::get_or_open(
     const std::string& key, const typename FormatReaderMetadataCache<ReaderT>::MetadataLoader& load_fn) {
-  const auto lookup_start = std::chrono::steady_clock::now();
-  tracing::OperationTrace lookup("storage.metadata.lookup", true);
-  std::shared_ptr<InFlightLoad> flight;
-  std::shared_ptr<tracing::MetadataTraceBatch> traces;
-  MetadataPtr cached;
-  bool leader = false;
-  bool wait_for_sync = false;
-  tracing::TraceTime lookup_end;
+  auto caller = tracing::Capture();
+  const char* role = nullptr;
+  bool hit = false;
+  auto annotate = folly::makeGuard([&] {
+    if (role)
+      tracing::AnnotateCache(caller, hit, role);
+  });
+  std::shared_ptr<InFlightLoad> in_flight_load;
+  bool owns_in_flight_load = false;
   {
-    std::lock_guard lock(mutex_);
-    auto entry = entries_.find(key);
-    if (entry != entries_.end()) {
-      cached = entry->second.metadata;
-    } else {
-      auto active = in_flight_loads_.find(key);
-      if (active == in_flight_loads_.end()) {
-        flight = std::make_shared<InFlightLoad>(InFlightLoad::kSync);
-        in_flight_loads_.emplace(key, flight);
-        leader = true;
-      } else {
-        flight = active->second;
-        wait_for_sync = flight->leader_type == InFlightLoad::kSync;
+    std::unique_lock<std::mutex> lock(mutex_);
+
+    // Return cached immutable metadata without entering the singleflight path.
+    auto cached = entries_.find(key);
+    if (cached != entries_.end()) {
+      hit = true;
+      role = "hit";
+      return cached->second.metadata;
+    }
+
+    // The first caller for a key becomes the sync leader. A sync follower may
+    // wait for another sync leader because that leader is actively loading on
+    // a different thread. It must not block behind an async leader: doing so can
+    // occupy the executor thread required to finish that async load.
+    auto [it, inserted] = in_flight_loads_.try_emplace(key, std::make_shared<InFlightLoad>(InFlightLoad::kSync));
+    in_flight_load = it->second;
+    owns_in_flight_load = inserted;
+    if (!inserted && in_flight_load->leader_type == InFlightLoad::kSync) {
+      // condition_variable::wait releases mutex_ while sleeping, so other keys
+      // and the leader can still update the cache. The current thread remains blocked.
+      in_flight_load->cv.wait(lock, [&in_flight_load]() { return in_flight_load->done; });
+      role = "follower";
+      if (!in_flight_load->status.ok()) {
+        return in_flight_load->status;
       }
-      if (leader || wait_for_sync) {
-        if (!flight->traces && lookup.NeedsCompletion())
-          flight->traces = tracing::MakeMetadataTraceBatch();
-        traces = flight->traces;
+      return in_flight_load->metadata;
+    }
+
+    // If the existing leader is async, fall through and load independently on
+    // this thread. This intentionally trades a rare duplicate metadata read for
+    // executor-independent progress of the synchronous API.
+  }
+
+  // Run the loader outside mutex_ so unrelated cache operations are not serialized
+  // behind metadata I/O. The leader publishes both success and failure below.
+  auto status = arrow::Status::OK();
+  MetadataPtr metadata;
+  try {
+    // SDK hooks for I/O performed by the loader must run independently of the flight.
+    tracing::ContextScope load_scope(tracing::BackgroundContext(caller), true);
+    auto load_result = load_fn();
+    status = load_result.status();
+    if (load_result.ok()) {
+      metadata = load_result.ValueOrDie();
+      if (!metadata) {
+        status = arrow::Status::Invalid("Format reader metadata loader returned null metadata");
       }
     }
-    lookup_end = std::chrono::steady_clock::now();
+  } catch (const std::exception& e) {
+    status = arrow::Status::UnknownError("Exception while loading format reader metadata: ", e.what());
+  } catch (...) {
+    status = arrow::Status::UnknownError("Unknown exception while loading format reader metadata");
   }
 
-  if (cached) {
-    FinishLookup(lookup, "hit", lookup_start, lookup_end);
-    return cached;
-  }
-  // A synchronous caller must be able to progress independently of an
-  // async leader that might need this caller's executor to finish.
-  if (!leader && !wait_for_sync && lookup.NeedsCompletion())
-    traces = tracing::MakeMetadataTraceBatch();
-  if (traces)
-    FinishLookup(lookup, leader ? "miss" : "in_flight", lookup_start, lookup_end, traces);
-
-  if (wait_for_sync) {
-    MetadataResult result;
-    {
-      std::unique_lock lock(mutex_);
-      flight->cv.wait(lock, [&flight] { return flight->done; });
-      result = flight->status.ok() ? MetadataResult(flight->metadata) : MetadataResult(flight->status);
+  // The sync leader owns the InFlightLoad and must publish its result to all
+  // followers. An independent sync load must leave the async leader's marker
+  // and promise untouched, otherwise that leader could complete them twice.
+  if (owns_in_flight_load) {
+    role = "leader";
+    if (!status.ok()) {
+      return complete_load(key, in_flight_load, status);
     }
-    if (traces)
-      FinishWait(result.status(), lookup_end, traces, flight->trace);
-    return result;
+    return complete_load(key, in_flight_load, std::move(metadata));
   }
 
-  auto load = MetadataLoadTrace(traces);
-  if (!load) {
-    lookup.BeginReadObservation();
-    lookup.EndReadObservation(0, 0, false);
+  role = "independent";
+  if (!status.ok()) {
+    // This bypass is intentionally independent of the async flight. Return its
+    // own load error without waiting for or completing the async leader.
+    return status;
   }
-  if (leader)
-    flight->trace = load;
-  auto result = [&]() -> MetadataResult {
-    tracing::ContextScope load_scope(load ? load->context() : nullptr, true);
-    try {
-      auto value = load_fn();
-      if (value.ok() && !*value)
-        return arrow::Status::Invalid("Format reader metadata loader returned null metadata");
-      return value;
-    } catch (const std::exception& e) {
-      return arrow::Status::UnknownError("Exception while loading format reader metadata: ", e.what());
-    } catch (...) {
-      return arrow::Status::UnknownError("Unknown exception while loading format reader metadata");
-    }
-  }();
 
-  if (leader)
-    return complete_load(key, flight, std::move(result));
-
-  if (result.ok()) {
-    std::lock_guard lock(mutex_);
-    auto it = entries_.try_emplace(key, Entry{*result}).first;
-    result = it->second.metadata;
-  }
-  if (load)
-    load->Finish(result.status());
-  tracing::PublishMetadataTraces(traces, load.get());
-  return result;
+  // The async leader may have populated the cache while this independent load
+  // was running. Preserve the first successful cached value so both paths
+  // converge on one immutable metadata instance when both loads succeed.
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = entries_.try_emplace(key, Entry{std::move(metadata)}).first;
+  return it->second.metadata;
 }
 
 template <typename ReaderT>
@@ -202,68 +157,54 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
   // not start until the returned SemiFuture is consumed.
   auto self = this->shared_from_this();
 
-  return folly::makeSemiFuture().deferValue([self = std::move(self), key, load_fn,
-                                               context = tracing::Capture()](folly::Unit)
-                                              -> folly::SemiFuture<MetadataResult> {
-    tracing::ContextScope lookup_scope(context, true);
-    tracing::StartCurrent();
-    const auto lookup_start = std::chrono::steady_clock::now();
-    tracing::OperationTrace lookup("storage.metadata.lookup", true);
+  return folly::makeSemiFuture().deferValue([self = std::move(self), key, load_fn, caller = tracing::Capture()](
+                                                folly::Unit) -> folly::SemiFuture<MetadataResult> {
     std::shared_ptr<InFlightLoad> in_flight_load;
-    std::shared_ptr<tracing::MetadataTraceBatch> traces;
-    MetadataPtr cached;
+    MetadataPtr metadata;
     bool leader = false;
-    tracing::TraceTime lookup_end;
     {
-      std::lock_guard lock(self->mutex_);
-      auto entry = self->entries_.find(key);
-      if (entry != self->entries_.end()) {
-        cached = entry->second.metadata;
+      std::lock_guard<std::mutex> lock(self->mutex_);
+
+      // Recheck the cache at execution time because another caller may have
+      // populated it after get_or_open_async() returned its deferred future.
+      auto cached = self->entries_.find(key);
+      if (cached != self->entries_.end()) {
+        metadata = cached->second.metadata;
       } else {
-        auto active = self->in_flight_loads_.find(key);
-        if (active == self->in_flight_loads_.end()) {
-          in_flight_load = std::make_shared<InFlightLoad>();
-          self->in_flight_loads_.emplace(key, in_flight_load);
-          leader = true;
-        } else {
-          in_flight_load = active->second;
-        }
-        if (!in_flight_load->traces && lookup.NeedsCompletion())
-          in_flight_load->traces = tracing::MakeMetadataTraceBatch();
-        traces = in_flight_load->traces;
+        // Async followers subscribe to the leader's SharedPromise. Only the
+        // caller that inserts the marker runs load_fn.
+        auto [it, inserted] = self->in_flight_loads_.try_emplace(key, std::make_shared<InFlightLoad>());
+        in_flight_load = it->second;
+        leader = inserted;
       }
-      lookup_end = std::chrono::steady_clock::now();
     }
 
-    if (cached) {
-      FinishLookup(lookup, "hit", lookup_start, lookup_end);
-      return folly::makeSemiFuture(MetadataResult(std::move(cached)));
+    if (metadata) {
+      tracing::AnnotateCache(caller, true, "hit");
+      return folly::makeSemiFuture(MetadataResult(std::move(metadata)));
     }
-
     if (!leader) {
       auto future = in_flight_load->async_result.getSemiFuture();
-      if (!lookup.NeedsCompletion() || !traces)
+      if (!caller)
         return future;
-      return std::move(future).deferValue(tracing::Bind(
-          [in_flight_load, traces, lookup, lookup_start, lookup_end](MetadataResult result) {
-            FinishLookup(lookup, "in_flight", lookup_start, lookup_end, traces);
-            FinishWait(result.status(), lookup_end, traces, in_flight_load->trace);
-            return result;
-          }));
+      return std::move(future).deferValue([caller](MetadataResult result) {
+        tracing::AnnotateCache(caller, false, "follower");
+        return result;
+      });
     }
 
-    if (traces)
-      FinishLookup(lookup, "miss", lookup_start, lookup_end, traces);
-    in_flight_load->trace = MetadataLoadTrace(traces);
-    if (!in_flight_load->trace) {
-      lookup.BeginReadObservation();
-      lookup.EndReadObservation(0, 0, false);
-    }
-    tracing::ContextScope load_scope(in_flight_load->trace ? in_flight_load->trace->context() : nullptr, true);
+    auto publish = [&](MetadataResult result) {
+      auto completed = self->complete_load(key, in_flight_load, std::move(result));
+      tracing::AnnotateCache(caller, false, "leader");
+      return completed;
+    };
     // Start the async loader outside mutex_. Its continuation normalizes and
     // publishes the result through the same path used by the synchronous leader.
     try {
-      auto load_future = load_fn();
+      auto load_future = [&] {
+        tracing::ContextScope load_scope(tracing::BackgroundContext(caller), true);
+        return load_fn();
+      }();
       // Timed SemiFuture waits can discard their deferred continuation. Release
       // its flight and notify followers even when that continuation never runs.
       auto cleanup = folly::makeGuard([self, key, in_flight_load]() noexcept {
@@ -281,7 +222,7 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
         }
       });
       auto pending = std::move(load_future)
-                         .defer([self, key, in_flight_load, cleanup = std::move(cleanup)](
+                         .defer([self, key, in_flight_load, caller, cleanup = std::move(cleanup)](
                                     folly::Try<MetadataResult>&& load_try) mutable -> MetadataResult {
                            MetadataResult result = [&]() -> MetadataResult {
                              if (load_try.hasException()) {
@@ -294,18 +235,17 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
                            }();
                            auto completed = self->complete_load(key, in_flight_load, std::move(result));
                            cleanup.dismiss();
+                           tracing::AnnotateCache(caller, false, "leader");
                            return completed;
                          });
       // Attachment failures belong to the catch below, not to cancellation.
       in_flight_load->continuation_attached.store(true, std::memory_order_release);
       return pending;
     } catch (const std::exception& e) {
-      return folly::makeSemiFuture(self->complete_load(
-          key, in_flight_load,
+      return folly::makeSemiFuture(publish(
           arrow::Status::UnknownError("Exception while asynchronously loading format reader metadata: ", e.what())));
     } catch (...) {
-      return folly::makeSemiFuture(self->complete_load(
-          key, in_flight_load,
+      return folly::makeSemiFuture(publish(
           arrow::Status::UnknownError("Unknown exception while asynchronously loading format reader metadata")));
     }
   });
@@ -327,8 +267,6 @@ typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadata
     }
   }
 
-  const auto load_end = std::chrono::steady_clock::now();
-  std::shared_ptr<tracing::MetadataTraceBatch> traces;
   {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -364,7 +302,6 @@ typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadata
     in_flight_load->status = status;
     in_flight_load->metadata = metadata;
     in_flight_load->done = true;
-    traces = in_flight_load->traces;
 
     // Erase only this flight: a newer retry for the same key must not be removed
     // by a stale completion.
@@ -373,9 +310,6 @@ typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadata
       in_flight_loads_.erase(in_flight_it);
     }
   }
-
-  if (in_flight_load->trace)
-    in_flight_load->trace->FinishAt(status, load_end);
 
   // Notify blocking synchronous waiters only after releasing mutex_.
   in_flight_load->cv.notify_all();
@@ -386,8 +320,6 @@ typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadata
   } else {
     in_flight_load->async_result.setValue(MetadataResult(status));
   }
-
-  tracing::PublishMetadataTraces(traces, in_flight_load->trace.get());
 
   if (!status.ok()) {
     return status;

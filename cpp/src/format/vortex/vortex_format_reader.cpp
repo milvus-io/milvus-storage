@@ -609,139 +609,136 @@ VortexFormatReader::VortexFormatReader(MetaTrait::MetadataPtr metadata,
 }
 
 arrow::Status VortexFormatReader::open() {
-  return tracing::Run(
-      "storage.metadata.load",
-      [&]() -> arrow::Status {
-        assert(!vxfile_);
+  return tracing::Run("storage.format.open", [&]() { return open_impl(); }, false, "open", "vortex");
+}
 
-        ARROW_ASSIGN_OR_RAISE(logical_chunk_rows_,
-                              api::GetValue<uint64_t>(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS));
-        ARROW_ASSIGN_OR_RAISE(auto split_row_indices_mode,
-                              api::GetValue<std::string>(properties_, PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES));
-        ARROW_ASSIGN_OR_RAISE(split_row_indices_, parse_split_row_indices_override(split_row_indices_mode));
-        if (read_schema_ && read_schema_->num_fields() == 0) {
-          read_schema_ = nullptr;
-        }
-        ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
-                              api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
-        auto vxfile = VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_, file_size_,
-                                             footer_size_, cache_initial_read);
-        if (!vxfile.ok()) {
-          return MakeBridgeErrorStatus("Failed to open vortex file", vxfile.status());
-        }
-        vxfile_ = std::move(vxfile).ValueUnsafe();
+arrow::Status VortexFormatReader::open_impl() {
+  assert(!vxfile_);
 
-        // Always derive full file schema from file metadata
-        ARROW_ASSIGN_OR_RAISE(file_schema_, import_vortex_file_schema(*vxfile_));
+  ARROW_ASSIGN_OR_RAISE(logical_chunk_rows_, api::GetValue<uint64_t>(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS));
+  ARROW_ASSIGN_OR_RAISE(auto split_row_indices_mode,
+                        api::GetValue<std::string>(properties_, PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES));
+  ARROW_ASSIGN_OR_RAISE(split_row_indices_, parse_split_row_indices_override(split_row_indices_mode));
+  if (read_schema_ && read_schema_->num_fields() == 0) {
+    read_schema_ = nullptr;
+  }
+  ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
+                        api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
+  auto vxfile = VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_, file_size_, footer_size_,
+                                       cache_initial_read);
+  if (!vxfile.ok()) {
+    return MakeBridgeErrorStatus("Failed to open vortex file", vxfile.status());
+  }
+  vxfile_ = std::move(vxfile).ValueUnsafe();
 
-        ARROW_ASSIGN_OR_RAISE(auto row_ranges, get_vortex_splits(*vxfile_));
-        auto memory_size_estimate =
-            estimate_memory_sizes(*vxfile_, static_cast<size_t>(file_schema_->num_fields()), path_);
-        ARROW_ASSIGN_OR_RAISE(
-            row_group_infos_,
-            create_row_group_infos(vxfile_->RowCount(), recalc_row_ranges(row_ranges, logical_chunk_rows_),
-                                   memory_size_estimate));
-        column_memory_weights_ =
-            memory_size_estimate
-                ? std::make_shared<const std::vector<uint64_t>>(std::move(memory_size_estimate->column_sizes))
-                : nullptr;
+  // Always derive full file schema from file metadata
+  ARROW_ASSIGN_OR_RAISE(file_schema_, import_vortex_file_schema(*vxfile_));
 
-        return load_statistics();
-      },
-      false, "open", "vortex");
+  ARROW_ASSIGN_OR_RAISE(auto row_ranges, get_vortex_splits(*vxfile_));
+  auto memory_size_estimate = estimate_memory_sizes(*vxfile_, static_cast<size_t>(file_schema_->num_fields()), path_);
+  ARROW_ASSIGN_OR_RAISE(row_group_infos_,
+                        create_row_group_infos(vxfile_->RowCount(), recalc_row_ranges(row_ranges, logical_chunk_rows_),
+                                               memory_size_estimate));
+  column_memory_weights_ =
+      memory_size_estimate
+          ? std::make_shared<const std::vector<uint64_t>>(std::move(memory_size_estimate->column_sizes))
+          : nullptr;
+
+  return load_statistics();
 }
 
 folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
   return tracing::RunNativeAsync(
-      "storage.metadata.load",
-      [&](tracing::OperationTrace trace) -> folly::SemiFuture<arrow::Status> {
-        assert(!vxfile_);
-
-        // Keep the reader alive until the asynchronous open finishes.
-        auto self = shared_from_this();
-
-        // Validate configuration synchronously so no Rust task is spawned for an
-        // invalid reader setup.
-        auto logical_chunk_rows_result = api::GetValue<uint64_t>(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS);
-        if (!logical_chunk_rows_result.ok()) {
-          return folly::makeSemiFuture(logical_chunk_rows_result.status());
-        }
-        logical_chunk_rows_ = std::move(logical_chunk_rows_result).ValueUnsafe();
-
-        auto split_row_indices_mode_result =
-            api::GetValue<std::string>(properties_, PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES);
-        if (!split_row_indices_mode_result.ok()) {
-          return folly::makeSemiFuture(split_row_indices_mode_result.status());
-        }
-        auto split_row_indices_result =
-            parse_split_row_indices_override(std::move(split_row_indices_mode_result).ValueUnsafe());
-        if (!split_row_indices_result.ok()) {
-          return folly::makeSemiFuture(split_row_indices_result.status());
-        }
-        split_row_indices_ = std::move(split_row_indices_result).ValueUnsafe();
-        FOLLY_ARROW_ASSIGN_OR_RAISE(const auto enable_statistics,
-                                    api::GetValue<bool>(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC));
-        if (read_schema_ && read_schema_->num_fields() == 0) {
-          read_schema_ = nullptr;
-        }
-
-        FOLLY_ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
-                                    api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
-        auto ctx = std::make_unique<VortexOpenAsyncContext>(trace, enable_statistics);
-        auto semi_future = ctx->promise.getSemiFuture();
-        // The callback imports the owned Rust handle and publishes reader state only
-        // after schema and logical chunk metadata have both been derived successfully.
-        ctx->initialize = tracing::Bind([self](uintptr_t handle) -> arrow::Status {
-          ARROW_ASSIGN_OR_RAISE(auto vxfile_unique, VortexFile::FromRawHandle(handle));
-          auto vxfile = std::shared_ptr<VortexFile>(std::move(vxfile_unique));
-          ARROW_ASSIGN_OR_RAISE(auto file_schema, import_vortex_file_schema(*vxfile));
-          ARROW_ASSIGN_OR_RAISE(auto row_ranges, get_vortex_splits(*vxfile));
-          auto memory_size_estimate =
-              estimate_memory_sizes(*vxfile, static_cast<size_t>(file_schema->num_fields()), self->path_);
-          ARROW_ASSIGN_OR_RAISE(
-              auto row_group_infos,
-              create_row_group_infos(vxfile->RowCount(), recalc_row_ranges(row_ranges, self->logical_chunk_rows_),
-                                     memory_size_estimate));
-          auto column_memory_weights =
-              memory_size_estimate
-                  ? std::make_shared<const std::vector<uint64_t>>(std::move(memory_size_estimate->column_sizes))
-                  : nullptr;
-          self->vxfile_ = std::move(vxfile);
-          self->file_schema_ = std::move(file_schema);
-          self->column_memory_weights_ = std::move(column_memory_weights);
-          self->row_group_infos_ = std::move(row_group_infos);
-          return arrow::Status::OK();
-        });
-        // Validation failures may call back synchronously, so transfer ownership
-        // before crossing the FFI boundary.
-        auto* raw_ctx = ctx.release();
-
-        vortex_open_file_async(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_.data(), path_.size(), file_size_,
-                               footer_size_, cache_initial_read, vortex_open_async_callback, raw_ctx);
-        if (!enable_statistics) {
-          return semi_future;
-        }
-        // A successful footer open is only the first stage when statistics are requested.
-        return std::move(semi_future)
-            .deferValue(tracing::Bind([self](arrow::Status status) -> folly::SemiFuture<arrow::Status> {
-              FOLLY_ARROW_RETURN_NOT_OK(status);
-              return self->load_statistics_async();
-            }))
-            .defer([self = std::move(self), trace](folly::Try<arrow::Status>&& result) {
-              if (result.hasException()) {
-                self->vxfile_.reset();
-                trace.FinishException();
-              } else {
-                const auto& status = result.value();
-                if (!status.ok()) {
-                  self->vxfile_.reset();
-                }
-                trace.Finish(status);
-              }
-              return std::move(result);
-            });
-      },
+      "storage.format.open", [&](tracing::OperationTrace trace) { return open_async_impl(std::move(trace)); },
       "open_async", "vortex");
+}
+
+folly::SemiFuture<arrow::Status> VortexFormatReader::open_async_impl(tracing::OperationTrace trace) {
+  assert(!vxfile_);
+
+  // Keep the reader alive until the asynchronous open finishes.
+  auto self = shared_from_this();
+
+  // Validate configuration synchronously so no Rust task is spawned for an
+  // invalid reader setup.
+  auto logical_chunk_rows_result = api::GetValue<uint64_t>(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS);
+  if (!logical_chunk_rows_result.ok()) {
+    return folly::makeSemiFuture(logical_chunk_rows_result.status());
+  }
+  logical_chunk_rows_ = std::move(logical_chunk_rows_result).ValueUnsafe();
+
+  auto split_row_indices_mode_result =
+      api::GetValue<std::string>(properties_, PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES);
+  if (!split_row_indices_mode_result.ok()) {
+    return folly::makeSemiFuture(split_row_indices_mode_result.status());
+  }
+  auto split_row_indices_result =
+      parse_split_row_indices_override(std::move(split_row_indices_mode_result).ValueUnsafe());
+  if (!split_row_indices_result.ok()) {
+    return folly::makeSemiFuture(split_row_indices_result.status());
+  }
+  split_row_indices_ = std::move(split_row_indices_result).ValueUnsafe();
+  FOLLY_ARROW_ASSIGN_OR_RAISE(const auto enable_statistics,
+                              api::GetValue<bool>(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC));
+  if (read_schema_ && read_schema_->num_fields() == 0) {
+    read_schema_ = nullptr;
+  }
+
+  FOLLY_ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
+                              api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
+  auto ctx = std::make_unique<VortexOpenAsyncContext>(trace, enable_statistics);
+  auto semi_future = ctx->promise.getSemiFuture();
+  // The callback imports the owned Rust handle and publishes reader state only
+  // after schema and logical chunk metadata have both been derived successfully.
+  ctx->initialize = tracing::Bind([self](uintptr_t handle) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto vxfile_unique, VortexFile::FromRawHandle(handle));
+    auto vxfile = std::shared_ptr<VortexFile>(std::move(vxfile_unique));
+    ARROW_ASSIGN_OR_RAISE(auto file_schema, import_vortex_file_schema(*vxfile));
+    ARROW_ASSIGN_OR_RAISE(auto row_ranges, get_vortex_splits(*vxfile));
+    auto memory_size_estimate =
+        estimate_memory_sizes(*vxfile, static_cast<size_t>(file_schema->num_fields()), self->path_);
+    ARROW_ASSIGN_OR_RAISE(
+        auto row_group_infos,
+        create_row_group_infos(vxfile->RowCount(), recalc_row_ranges(row_ranges, self->logical_chunk_rows_),
+                               memory_size_estimate));
+    auto column_memory_weights =
+        memory_size_estimate
+            ? std::make_shared<const std::vector<uint64_t>>(std::move(memory_size_estimate->column_sizes))
+            : nullptr;
+    self->vxfile_ = std::move(vxfile);
+    self->file_schema_ = std::move(file_schema);
+    self->column_memory_weights_ = std::move(column_memory_weights);
+    self->row_group_infos_ = std::move(row_group_infos);
+    return arrow::Status::OK();
+  });
+  // Validation failures may call back synchronously, so transfer ownership
+  // before crossing the FFI boundary.
+  auto* raw_ctx = ctx.release();
+
+  vortex_open_file_async(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_.data(), path_.size(), file_size_,
+                         footer_size_, cache_initial_read, vortex_open_async_callback, raw_ctx);
+  if (!enable_statistics) {
+    return semi_future;
+  }
+  // A successful footer open is only the first stage when statistics are requested.
+  return std::move(semi_future)
+      .deferValue(tracing::Bind([self](arrow::Status status) -> folly::SemiFuture<arrow::Status> {
+        FOLLY_ARROW_RETURN_NOT_OK(status);
+        return self->load_statistics_async();
+      }))
+      .defer([self = std::move(self), trace](folly::Try<arrow::Status>&& result) {
+        if (result.hasException()) {
+          self->vxfile_.reset();
+          trace.FinishException();
+        } else {
+          const auto& status = result.value();
+          if (!status.ok()) {
+            self->vxfile_.reset();
+          }
+          trace.Finish(status);
+        }
+        return std::move(result);
+      });
 }
 
 std::shared_ptr<arrow::Schema> VortexFormatReader::get_schema() const { return file_schema_; }
@@ -795,88 +792,89 @@ arrow::Result<std::vector<uint64_t>> VortexFormatReader::get_rg_column_memsz(int
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> VortexFormatReader::get_chunk(const int& row_group_index) {
   return tracing::Run(
-      "storage.format.read",
-      [&]() -> arrow::Result<std::shared_ptr<arrow::RecordBatch>> {
-        assert(vxfile_);
-        if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= row_group_infos_.size()) {
-          return arrow::Status::Invalid(
-              fmt::format("Vortex row group index {} out of range {}", row_group_index, row_group_infos_.size()));
-        }
-        ARROW_ASSIGN_OR_RAISE(auto chunkedarray,
-                              blocking_read(row_group_infos_[row_group_index].start_offset,
-                                            row_group_infos_[row_group_index].end_offset, kLargeCoalescingWindow));
-        assert(chunkedarray != nullptr);
+      "storage.format.read", [&]() { return get_chunk_impl(row_group_index); }, false, "get_chunk", "vortex");
+}
 
-        if (chunkedarray->num_chunks() == 0) {
-          ARROW_ASSIGN_OR_RAISE(auto output_schema,
-                                output_schema_for_empty_batch(file_schema_, read_schema_, proj_cols_, path_));
-          return arrow::RecordBatch::MakeEmpty(output_schema);
-        }
+arrow::Result<std::shared_ptr<arrow::RecordBatch>> VortexFormatReader::get_chunk_impl(const int& row_group_index) {
+  assert(vxfile_);
+  if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= row_group_infos_.size()) {
+    return arrow::Status::Invalid(
+        fmt::format("Vortex row group index {} out of range {}", row_group_index, row_group_infos_.size()));
+  }
+  ARROW_ASSIGN_OR_RAISE(auto chunkedarray,
+                        blocking_read(row_group_infos_[row_group_index].start_offset,
+                                      row_group_infos_[row_group_index].end_offset, kLargeCoalescingWindow));
+  assert(chunkedarray != nullptr);
 
-        assert(chunkedarray->num_chunks() == 1);
-        ARROW_ASSIGN_OR_RAISE(auto rb, arrow::RecordBatch::FromStructArray(chunkedarray->chunk(0)));
-        return rb;
-      },
-      false, "get_chunk", "vortex");
+  if (chunkedarray->num_chunks() == 0) {
+    ARROW_ASSIGN_OR_RAISE(auto output_schema,
+                          output_schema_for_empty_batch(file_schema_, read_schema_, proj_cols_, path_));
+    return arrow::RecordBatch::MakeEmpty(output_schema);
+  }
+
+  assert(chunkedarray->num_chunks() == 1);
+  ARROW_ASSIGN_OR_RAISE(auto rb, arrow::RecordBatch::FromStructArray(chunkedarray->chunk(0)));
+  return rb;
 }
 
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> VortexFormatReader::get_chunks(
     const std::vector<int>& rg_indices_in_file) {
   return tracing::Run(
-      "storage.format.read",
-      [&]() -> arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> {
-        assert(vxfile_);
-        std::vector<std::shared_ptr<arrow::RecordBatch>> rbs;
-        if (rg_indices_in_file.empty()) {
-          return rbs;
-        }
+      "storage.format.read", [&]() { return get_chunks_impl(rg_indices_in_file); }, false, "get_chunks", "vortex");
+}
+
+arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> VortexFormatReader::get_chunks_impl(
+    const std::vector<int>& rg_indices_in_file) {
+  assert(vxfile_);
+  std::vector<std::shared_ptr<arrow::RecordBatch>> rbs;
+  if (rg_indices_in_file.empty()) {
+    return rbs;
+  }
 
 #ifndef NDEBUG
-        // verify rg_indices_in_file have been sorted
-        for (size_t i = 1; i < rg_indices_in_file.size(); ++i) {
-          assert(rg_indices_in_file[i] >= rg_indices_in_file[i - 1]);
-        }
+  // verify rg_indices_in_file have been sorted
+  for (size_t i = 1; i < rg_indices_in_file.size(); ++i) {
+    assert(rg_indices_in_file[i] >= rg_indices_in_file[i - 1]);
+  }
 #endif
 
-        std::vector<std::pair<uint64_t, uint64_t>> rg_idx_ranges;
-        for (const auto row_group_index : rg_indices_in_file) {
-          if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= row_group_infos_.size()) {
-            return arrow::Status::Invalid(
-                fmt::format("Vortex row group index {} out of range {}", row_group_index, row_group_infos_.size()));
-          }
-        }
+  std::vector<std::pair<uint64_t, uint64_t>> rg_idx_ranges;
+  for (const auto row_group_index : rg_indices_in_file) {
+    if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= row_group_infos_.size()) {
+      return arrow::Status::Invalid(
+          fmt::format("Vortex row group index {} out of range {}", row_group_index, row_group_infos_.size()));
+    }
+  }
 
-        // calc continuous ranges
-        // ex. [1, 2, 3, 5] -> [(1, 3), (5, 5)]
-        size_t start_idx = 0;
-        for (size_t i = 1; i < rg_indices_in_file.size(); ++i) {
-          if (rg_indices_in_file[i] != rg_indices_in_file[i - 1] + 1) {
-            rg_idx_ranges.emplace_back(rg_indices_in_file[start_idx], rg_indices_in_file[i - 1]);
-            start_idx = i;
-          }
-        }
+  // calc continuous ranges
+  // ex. [1, 2, 3, 5] -> [(1, 3), (5, 5)]
+  size_t start_idx = 0;
+  for (size_t i = 1; i < rg_indices_in_file.size(); ++i) {
+    if (rg_indices_in_file[i] != rg_indices_in_file[i - 1] + 1) {
+      rg_idx_ranges.emplace_back(rg_indices_in_file[start_idx], rg_indices_in_file[i - 1]);
+      start_idx = i;
+    }
+  }
 
-        if (start_idx < rg_indices_in_file.size()) {
-          rg_idx_ranges.emplace_back(rg_indices_in_file[start_idx], rg_indices_in_file.back());
-        }
+  if (start_idx < rg_indices_in_file.size()) {
+    rg_idx_ranges.emplace_back(rg_indices_in_file[start_idx], rg_indices_in_file.back());
+  }
 
-        for (const auto& rg_range : rg_idx_ranges) {
-          // load continuous chunks in one read
-          const auto& start_rg_info = row_group_infos_[rg_range.first];
-          const auto& end_rg_info = row_group_infos_[rg_range.second];
+  for (const auto& rg_range : rg_idx_ranges) {
+    // load continuous chunks in one read
+    const auto& start_rg_info = row_group_infos_[rg_range.first];
+    const auto& end_rg_info = row_group_infos_[rg_range.second];
 
-          ARROW_ASSIGN_OR_RAISE(auto chunked_array, blocking_read(start_rg_info.start_offset, end_rg_info.end_offset,
-                                                                  kLargeCoalescingWindow));
-          // assign to rbs
-          for (size_t j = 0; j < chunked_array->num_chunks(); ++j) {
-            ARROW_ASSIGN_OR_RAISE(auto rb, arrow::RecordBatch::FromStructArray(chunked_array->chunk(j)));
-            rbs.emplace_back(rb);
-          }
-        }
+    ARROW_ASSIGN_OR_RAISE(auto chunked_array,
+                          blocking_read(start_rg_info.start_offset, end_rg_info.end_offset, kLargeCoalescingWindow));
+    // assign to rbs
+    for (size_t j = 0; j < chunked_array->num_chunks(); ++j) {
+      ARROW_ASSIGN_OR_RAISE(auto rb, arrow::RecordBatch::FromStructArray(chunked_array->chunk(j)));
+      rbs.emplace_back(rb);
+    }
+  }
 
-        return rbs;
-      },
-      false, "get_chunks", "vortex");
+  return rbs;
 }
 
 arrow::Result<std::shared_ptr<FormatReader>> VortexFormatReader::clone_reader() {
@@ -992,50 +990,48 @@ arrow::Result<std::shared_ptr<arrow::ChunkedArray>> VortexFormatReader::blocking
 }
 
 arrow::Result<std::shared_ptr<arrow::Table>> VortexFormatReader::take(const std::vector<int64_t>& row_indices) {
-  return tracing::Run(
-      "storage.format.read",
-      [&]() -> arrow::Result<std::shared_ptr<arrow::Table>> {
-        assert(vxfile_);
-        ARROW_ASSIGN_OR_RAISE(auto scan_builder, vxfile_->CreateScanBuilder(kSmallCoalescingWindow));
-        if (!proj_cols_.empty()) {
-          scan_builder.WithProjection(build_projection(proj_cols_));
-        }
+  return tracing::Run("storage.format.read", [&]() { return take_impl(row_indices); }, false, "take", "vortex");
+}
 
-        if (read_schema_) {
-          ARROW_ASSIGN_OR_RAISE(auto c_arrow_schema, export_c_arrow_schema(read_schema_));
-          ARROW_RETURN_NOT_OK(
-              MakeBridgeErrorStatus("Failed to take from vortex file", scan_builder.WithOutputSchema(c_arrow_schema)));
-        }
+arrow::Result<std::shared_ptr<arrow::Table>> VortexFormatReader::take_impl(const std::vector<int64_t>& row_indices) {
+  assert(vxfile_);
+  ARROW_ASSIGN_OR_RAISE(auto scan_builder, vxfile_->CreateScanBuilder(kSmallCoalescingWindow));
+  if (!proj_cols_.empty()) {
+    scan_builder.WithProjection(build_projection(proj_cols_));
+  }
 
-        ARROW_ASSIGN_OR_RAISE(auto include_indices,
-                              validate_and_cast_row_indices(row_indices, vxfile_->RowCount(), path_));
-        scan_builder.WithIncludeByIndex(include_indices.data(), include_indices.size());
+  if (read_schema_) {
+    ARROW_ASSIGN_OR_RAISE(auto c_arrow_schema, export_c_arrow_schema(read_schema_));
+    ARROW_RETURN_NOT_OK(
+        MakeBridgeErrorStatus("Failed to take from vortex file", scan_builder.WithOutputSchema(c_arrow_schema)));
+  }
 
-        auto array_stream = std::move(scan_builder).IntoStream();
-        if (!array_stream.ok()) {
-          return MakeBridgeErrorStatus("Failed to take from vortex file", array_stream.status());
-        }
-        auto stream = std::move(array_stream).ValueOrDie();
-        auto chunkedarray_result = arrow::ImportChunkedArray(&stream);
-        if (!chunkedarray_result.ok()) {
-          return MakeBridgeErrorStatus("Failed to import vortex take result", chunkedarray_result.status());
-        }
-        auto chunkedarray = chunkedarray_result.ValueOrDie();
+  ARROW_ASSIGN_OR_RAISE(auto include_indices, validate_and_cast_row_indices(row_indices, vxfile_->RowCount(), path_));
+  scan_builder.WithIncludeByIndex(include_indices.data(), include_indices.size());
 
-        // out of range
-        if (chunkedarray->num_chunks() == 0) {
-          return arrow::Status::Invalid(fmt::format("out of row range[0, {}].", vxfile_->RowCount()));
-        }
+  auto array_stream = std::move(scan_builder).IntoStream();
+  if (!array_stream.ok()) {
+    return MakeBridgeErrorStatus("Failed to take from vortex file", array_stream.status());
+  }
+  auto stream = std::move(array_stream).ValueOrDie();
+  auto chunkedarray_result = arrow::ImportChunkedArray(&stream);
+  if (!chunkedarray_result.ok()) {
+    return MakeBridgeErrorStatus("Failed to import vortex take result", chunkedarray_result.status());
+  }
+  auto chunkedarray = chunkedarray_result.ValueOrDie();
 
-        std::vector<std::shared_ptr<arrow::RecordBatch>> rbs;
-        for (size_t i = 0; i < chunkedarray->num_chunks(); ++i) {
-          ARROW_ASSIGN_OR_RAISE(auto rb, arrow::RecordBatch::FromStructArray(chunkedarray->chunk(i)));
-          rbs.emplace_back(rb);
-        }
+  // out of range
+  if (chunkedarray->num_chunks() == 0) {
+    return arrow::Status::Invalid(fmt::format("out of row range[0, {}].", vxfile_->RowCount()));
+  }
 
-        return arrow::Table::FromRecordBatches(rbs);
-      },
-      false, "take", "vortex");
+  std::vector<std::shared_ptr<arrow::RecordBatch>> rbs;
+  for (size_t i = 0; i < chunkedarray->num_chunks(); ++i) {
+    ARROW_ASSIGN_OR_RAISE(auto rb, arrow::RecordBatch::FromStructArray(chunkedarray->chunk(i)));
+    rbs.emplace_back(rb);
+  }
+
+  return arrow::Table::FromRecordBatches(rbs);
 }
 
 arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> VortexFormatReader::read_with_range(
@@ -1205,90 +1201,99 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatRead
     const std::vector<int64_t>& row_indices) {
   return tracing::RunNativeAsync(
       "storage.format.read",
-      [&](tracing::OperationTrace trace) -> folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> {
-        assert(vxfile_);
+      [&](tracing::OperationTrace trace) { return take_async_impl(row_indices, std::move(trace)); }, "take_async",
+      "vortex");
+}
 
-        // Configure one native scan from the already-open Vortex file. Actual scan
-        // execution is handed to the shared Rust Tokio runtime below.
-        FOLLY_ARROW_ASSIGN_OR_RAISE(auto scan_builder, vxfile_->CreateScanBuilder(kSmallCoalescingWindow));
-        // Projection is pushed into Vortex so unneeded columns are not materialized.
-        if (!proj_cols_.empty()) {
-          scan_builder.WithProjection(build_projection(proj_cols_));
-        }
+folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatReader::take_async_impl(
+    const std::vector<int64_t>& row_indices, tracing::OperationTrace trace) {
+  assert(vxfile_);
 
-        // read_schema_ carries logical Arrow types that may require conversion on the
-        // Rust side; it is independent of the physical column projection above.
-        if (read_schema_) {
-          FOLLY_ARROW_ASSIGN_OR_RAISE(auto c_schema, export_c_arrow_schema(read_schema_));
-          FOLLY_ARROW_RETURN_NOT_OK(
-              MakeBridgeErrorStatus("Failed to take from vortex file", scan_builder.WithOutputSchema(c_schema)));
-        }
+  // Configure one native scan from the already-open Vortex file. Actual scan
+  // execution is handed to the shared Rust Tokio runtime below.
+  FOLLY_ARROW_ASSIGN_OR_RAISE(auto scan_builder, vxfile_->CreateScanBuilder(kSmallCoalescingWindow));
+  // Projection is pushed into Vortex so unneeded columns are not materialized.
+  if (!proj_cols_.empty()) {
+    scan_builder.WithProjection(build_projection(proj_cols_));
+  }
 
-        // The bridge accepts unsigned file-local indices. Validate before the FFI
-        // handoff and attach the exact sparse-row selection to the scan.
-        FOLLY_ARROW_ASSIGN_OR_RAISE(auto include_indices,
-                                    validate_and_cast_row_indices(row_indices, vxfile_->RowCount(), path_));
-        scan_builder.WithIncludeByIndex(include_indices.data(), include_indices.size());
+  // read_schema_ carries logical Arrow types that may require conversion on the
+  // Rust side; it is independent of the physical column projection above.
+  if (read_schema_) {
+    FOLLY_ARROW_ASSIGN_OR_RAISE(auto c_schema, export_c_arrow_schema(read_schema_));
+    FOLLY_ARROW_RETURN_NOT_OK(
+        MakeBridgeErrorStatus("Failed to take from vortex file", scan_builder.WithOutputSchema(c_schema)));
+  }
 
-        auto ctx = std::make_unique<VortexAsyncContext<std::shared_ptr<arrow::Table>>>(trace);
-        auto semi_future = ctx->promise.getSemiFuture();
-        // Rust consumes the scan handle and may invoke the callback synchronously on
-        // setup failure, so hand off the callback context before the FFI call.
-        uintptr_t handle = std::move(scan_builder).IntoRawHandle();
-        auto* raw_ctx = ctx.release();
+  // The bridge accepts unsigned file-local indices. Validate before the FFI
+  // handoff and attach the exact sparse-row selection to the scan.
+  FOLLY_ARROW_ASSIGN_OR_RAISE(auto include_indices,
+                              validate_and_cast_row_indices(row_indices, vxfile_->RowCount(), path_));
+  scan_builder.WithIncludeByIndex(include_indices.data(), include_indices.size());
 
-        // This call schedules collection on Tokio. The Folly promise is only the C++
-        // completion bridge; a caller-supplied Folly executor does not run the scan.
-        vortex_scan_collect_async(handle, &raw_ctx->stream, vortex_take_async_callback, static_cast<void*>(raw_ctx));
-        return semi_future;
-      },
-      "take_async", "vortex");
+  auto ctx = std::make_unique<VortexAsyncContext<std::shared_ptr<arrow::Table>>>(trace);
+  auto semi_future = ctx->promise.getSemiFuture();
+  // Rust consumes the scan handle and may invoke the callback synchronously on
+  // setup failure, so hand off the callback context before the FFI call.
+  uintptr_t handle = std::move(scan_builder).IntoRawHandle();
+  auto* raw_ctx = ctx.release();
+
+  // This call schedules collection on Tokio. The Folly promise is only the C++
+  // completion bridge; a caller-supplied Folly executor does not run the scan.
+  vortex_scan_collect_async(handle, &raw_ctx->stream, vortex_take_async_callback, static_cast<void*>(raw_ctx));
+  return semi_future;
 }
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> VortexFormatReader::read_with_range_async(
     uint64_t start_offset, uint64_t end_offset) {
   return tracing::RunNativeAsync(
       "storage.format.read",
-      [&](tracing::OperationTrace trace)
-          -> folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> {
-        assert(vxfile_);
-
-        // Match the synchronous range path's I/O coalescing. The first call may
-        // synchronously create a cached view, but it reuses the already-loaded footer.
-        FOLLY_ARROW_ASSIGN_OR_RAISE(auto scan_builder, vxfile_->CreateScanBuilder(kLargeCoalescingWindow));
-        // Push projection, logical output conversion, predicate, and the half-open
-        // file-local row range into a single native scan before handing it to Rust.
-        if (!proj_cols_.empty()) {
-          scan_builder.WithProjection(build_projection(proj_cols_));
-        }
-
-        if (read_schema_) {
-          FOLLY_ARROW_ASSIGN_OR_RAISE(auto c_schema, export_c_arrow_schema(read_schema_));
-          FOLLY_ARROW_RETURN_NOT_OK(
-              MakeBridgeErrorStatus("Failed to read vortex file", scan_builder.WithOutputSchema(c_schema)));
-        }
-
-        if (parsed_predicate_) {
-          scan_builder.WithFilter(*parsed_predicate_);
-        }
-
-        // Vortex interprets this as the file-local interval [start_offset, end_offset).
-        scan_builder.WithRowRange(start_offset, end_offset);
-
-        auto ctx = std::make_unique<VortexAsyncContext<std::shared_ptr<arrow::RecordBatchReader>>>(trace);
-        auto semi_future = ctx->promise.getSemiFuture();
-        // Rust consumes the scan handle and may invoke the callback synchronously on
-        // setup failure, so hand off the callback context before the FFI call.
-        uintptr_t handle = std::move(scan_builder).IntoRawHandle();
-        auto* raw_ctx = ctx.release();
-
-        // Rust collects the selected batches on Tokio, writes the Arrow C stream into
-        // raw_ctx, and invokes the callback that fulfills this Folly future.
-        vortex_scan_collect_async(handle, &raw_ctx->stream, vortex_record_batch_reader_async_callback,
-                                  static_cast<void*>(raw_ctx));
-        return semi_future;
+      [&](tracing::OperationTrace trace) {
+        return read_with_range_async_impl(start_offset, end_offset, std::move(trace));
       },
       "read_with_range_async", "vortex");
+}
+
+folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>>
+VortexFormatReader::read_with_range_async_impl(uint64_t start_offset,
+                                               uint64_t end_offset,
+                                               tracing::OperationTrace trace) {
+  assert(vxfile_);
+
+  // Match the synchronous range path's I/O coalescing. The first call may
+  // synchronously create a cached view, but it reuses the already-loaded footer.
+  FOLLY_ARROW_ASSIGN_OR_RAISE(auto scan_builder, vxfile_->CreateScanBuilder(kLargeCoalescingWindow));
+  // Push projection, logical output conversion, predicate, and the half-open
+  // file-local row range into a single native scan before handing it to Rust.
+  if (!proj_cols_.empty()) {
+    scan_builder.WithProjection(build_projection(proj_cols_));
+  }
+
+  if (read_schema_) {
+    FOLLY_ARROW_ASSIGN_OR_RAISE(auto c_schema, export_c_arrow_schema(read_schema_));
+    FOLLY_ARROW_RETURN_NOT_OK(
+        MakeBridgeErrorStatus("Failed to read vortex file", scan_builder.WithOutputSchema(c_schema)));
+  }
+
+  if (parsed_predicate_) {
+    scan_builder.WithFilter(*parsed_predicate_);
+  }
+
+  // Vortex interprets this as the file-local interval [start_offset, end_offset).
+  scan_builder.WithRowRange(start_offset, end_offset);
+
+  auto ctx = std::make_unique<VortexAsyncContext<std::shared_ptr<arrow::RecordBatchReader>>>(trace);
+  auto semi_future = ctx->promise.getSemiFuture();
+  // Rust consumes the scan handle and may invoke the callback synchronously on
+  // setup failure, so hand off the callback context before the FFI call.
+  uintptr_t handle = std::move(scan_builder).IntoRawHandle();
+  auto* raw_ctx = ctx.release();
+
+  // Rust collects the selected batches on Tokio, writes the Arrow C stream into
+  // raw_ctx, and invokes the callback that fulfills this Folly future.
+  vortex_scan_collect_async(handle, &raw_ctx->stream, vortex_record_batch_reader_async_callback,
+                            static_cast<void*>(raw_ctx));
+  return semi_future;
 }
 
 }  // namespace milvus_storage::vortex

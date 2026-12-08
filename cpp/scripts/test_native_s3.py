@@ -316,7 +316,7 @@ def main():
             ["cpp/build/Release/test/milvus_test", "--gtest_filter=ParallelUploadS3Test.*"],
             ["cpp/build/Release/test/milvus_test",
              "--gtest_filter=StorageTracingTest.NativeS3HeadPreservesParentAndDefersExport:"
-             "StorageTracingTest.NativeS3ReadPublishesAccountingBeforeReady"],
+             "StorageTracingTest.NativeS3ReadCompletesWhileExporterBlocks"],
             ["cpp/build/Release/test/milvus_test", "--gtest_filter=NativeS3*"],
         ]
         for command in commands:

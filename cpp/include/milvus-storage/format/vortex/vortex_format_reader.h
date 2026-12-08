@@ -27,6 +27,10 @@
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/filesystem/ffi/filesystem_internal.h"
 
+namespace milvus_storage::tracing {
+class OperationTrace;
+}
+
 namespace milvus_storage::vortex {
 
 class VortexFile;
@@ -158,6 +162,17 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
   [[nodiscard]] arrow::Result<ArrowArrayStream> read_row_ids_with_plan(const VortexReadPlan& plan);
 
   private:
+  arrow::Status open_impl();
+  folly::SemiFuture<arrow::Status> open_async_impl(tracing::OperationTrace trace);
+  arrow::Result<std::shared_ptr<arrow::RecordBatch>> get_chunk_impl(const int& row_group_index);
+  arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> get_chunks_impl(
+      const std::vector<int>& rg_indices_in_file);
+  arrow::Result<std::shared_ptr<arrow::Table>> take_impl(const std::vector<int64_t>& row_indices);
+  folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> take_async_impl(
+      const std::vector<int64_t>& row_indices, tracing::OperationTrace trace);
+  folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> read_with_range_async_impl(
+      uint64_t start_offset, uint64_t end_offset, tracing::OperationTrace trace);
+
   [[nodiscard]] static arrow::Result<std::optional<bool>> parse_split_row_indices_override(const std::string& mode);
 
   [[nodiscard]] arrow::Result<std::shared_ptr<arrow::Schema>> output_schema() const;

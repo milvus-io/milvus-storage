@@ -502,7 +502,7 @@ LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
           }
         });
     auto completion = arrow::Future<int64_t>::Make();
-    FIU_DO_ON(FIUKEY_FFI_ASYNC_READ_CALLBACK_FAIL, { throw std::bad_alloc(); });
+    FIU_RETURN_ON(FIUKEY_FFI_ASYNC_READ_CALLBACK_FAIL, (LoonFFIResult{LOON_GOT_EXCEPTION, nullptr}));
     completion.AddCallback(std::move(complete));
     async_file->SubmitReadInto(offset, nbytes, out_data, should_exact_read, std::move(completion));
 

@@ -214,7 +214,13 @@ class StorageConan(ConanFile):
         # clang-23, see zilliztech/milvus-common#155) plus the later
         # compiler-compat fixes; latest @milvus/dev revision per the conanfiles
         # BUILD_MATRIX. force=True keeps the whole graph on this revision.
-        self.requires("folly/2026.04.20.00@milvus/dev#7af84eb7ee82c6db7a4d659999b8f586", force=True)
+        # The public Reader futures use Folly types and their inline implementations.
+        self.requires(
+            "folly/2026.04.20.00@milvus/dev#7af84eb7ee82c6db7a4d659999b8f586",
+            force=True,
+            transitive_headers=True,
+            transitive_libs=True,
+        )
         # libavrocpp revision from milvus-io/conanfiles#263 (compiler-compat
         # fix); latest @milvus/dev revision per the conanfiles BUILD_MATRIX.
         self.requires("libavrocpp/1.12.1.1@milvus/dev#ce1f01c75fd37e4d265227499d2b2677")
@@ -225,6 +231,7 @@ class StorageConan(ConanFile):
         self.requires(
             "opentelemetry-cpp/1.23.0@milvus/dev#130f7c74648bcd0cf6a3a141387e5539",
             transitive_headers=True,
+            transitive_libs=True,
             package_id_mode="full_package_mode",
         )
         # azure-sdk-for-cpp is a transitive dep of Arrow, but must be declared

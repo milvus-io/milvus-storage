@@ -17,28 +17,24 @@ namespace milvus_storage::tracing {
 class ReadTrace {
   public:
   ReadTrace() = default;
-  ReadTrace(const char* backend, int64_t position, int64_t requested) noexcept;
+  ReadTrace(std::string_view backend, int64_t position, int64_t requested) noexcept;
   ContextPtr context() const { return trace_.context(); }
-  bool enabled() const { return static_cast<bool>(settled_); }
+  bool enabled() const { return trace_.NeedsCompletion(); }
+  const OperationTrace& operation() const { return trace_; }
   void Finish(const arrow::Status& status, int64_t returned) const noexcept;
   void Finish(const arrow::Result<int64_t>& result) const noexcept;
   void Finish(const arrow::Result<std::shared_ptr<arrow::Buffer>>& result) const noexcept;
-  void Miss() const noexcept;
-  void Exception() const noexcept;
   template <typename T>
   arrow::Future<T> Observe(arrow::Future<T> future) const noexcept {
-    if (enabled() && !TryObserve(future, [trace = *this](const arrow::Result<T>& result) noexcept {
-          trace.Finish(result);
-        })) {
-      Miss();
+    if (enabled() &&
+        !TryObserve(future, [trace = *this](const arrow::Result<T>& result) noexcept { trace.Finish(result); })) {
+      trace_.Abandon();
     }
     return future;
   }
 
   private:
-  bool Settle() const noexcept;
   OperationTrace trace_;
-  std::shared_ptr<std::atomic_flag> settled_;
   int64_t requested_ = 0;
 };
 
@@ -64,9 +60,9 @@ inline ReadIntoProducer* GetReadIntoProducer(arrow::io::RandomAccessFile* file) 
 class ObservedReadProducer : public ReadIntoProducer {
   public:
   virtual arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsyncObserved(const arrow::io::IOContext& context,
-                                                                         int64_t position,
-                                                                         int64_t nbytes,
-                                                                         ReadTrace trace) = 0;
+                                                                          int64_t position,
+                                                                          int64_t nbytes,
+                                                                          ReadTrace trace) = 0;
 };
 
 // The wrapper stores the backend name only, never a request context or path.

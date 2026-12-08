@@ -66,6 +66,10 @@ class ColumnGroupLazyReaderImpl : public ColumnGroupLazyReader {
   folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> take_async(TakeTask&& task) override;
 
   private:
+  arrow::Result<std::shared_ptr<arrow::Table>> take_files_impl(std::span<const TakeTask> tasks);
+  arrow::Result<std::shared_ptr<arrow::Table>> take_impl(const std::vector<int64_t>& row_indices, size_t parallelism);
+  folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> take_async_impl(TakeTask&& task);
+
   arrow::Result<std::shared_ptr<arrow::Table>> take_files(std::span<const TakeTask> tasks);
   arrow::Result<std::shared_ptr<ReaderT>> open_reader_for_file(size_t file_index);
   folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> open_reader_for_file_async(
@@ -122,17 +126,17 @@ ColumnGroupLazyReaderImpl<ReaderT>::open_reader_for_file_async(size_t file_index
     // No cache: create a fresh reader and let the format decide whether open is native async.
     return FormatReader::create_async(schema_, column_group_->format, file, properties_, needed_columns_,
                                       key_retriever_)
-        .deferValue(tracing::Bind([format = column_group_->format](
-                                      arrow::Result<std::shared_ptr<FormatReader>>&& reader_result)
-                                      -> arrow::Result<std::shared_ptr<ReaderT>> {
-          ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
-          auto typed_reader = std::dynamic_pointer_cast<ReaderT>(reader);
-          if (!typed_reader) {
-            return arrow::Status::Invalid("FormatReader::create_async returned incompatible reader for format: ",
-                                          format);
-          }
-          return typed_reader;
-        }));
+        .deferValue(
+            tracing::Bind([format = column_group_->format](arrow::Result<std::shared_ptr<FormatReader>>&& reader_result)
+                              -> arrow::Result<std::shared_ptr<ReaderT>> {
+              ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
+              auto typed_reader = std::dynamic_pointer_cast<ReaderT>(reader);
+              if (!typed_reader) {
+                return arrow::Status::Invalid("FormatReader::create_async returned incompatible reader for format: ",
+                                              format);
+              }
+              return typed_reader;
+            }));
   }
 
   if constexpr (FormatReaderWithAsyncMetadata<ReaderT>) {
@@ -164,104 +168,109 @@ template <typename ReaderT>
 arrow::Result<std::shared_ptr<arrow::Table>> ColumnGroupLazyReaderImpl<ReaderT>::take_files(
     std::span<const TakeTask> tasks) {
   return tracing::Run(
-      "storage.read_task",
-      [&]() -> arrow::Result<std::shared_ptr<arrow::Table>> {
-        std::vector<std::shared_ptr<arrow::Table>> tables;
-        for (const auto& task : tasks) {
-          ARROW_ASSIGN_OR_RAISE(auto reader, open_reader_for_file(task.file_index));
-          ARROW_ASSIGN_OR_RAISE(auto table, reader->take(task.file_offsets));
-          tables.emplace_back(std::move(table));
-        }
-        if (tables.size() == 1) {
-          return tables.front();
-        }
-        return arrow::ConcatenateTables(tables);
-      },
-      false, "take_rows_from_files", nullptr);
+      "storage.read_task", [&]() { return take_files_impl(tasks); }, false, "take_rows_from_files", nullptr);
+}
+
+template <typename ReaderT>
+arrow::Result<std::shared_ptr<arrow::Table>> ColumnGroupLazyReaderImpl<ReaderT>::take_files_impl(
+    std::span<const TakeTask> tasks) {
+  std::vector<std::shared_ptr<arrow::Table>> tables;
+  for (const auto& task : tasks) {
+    ARROW_ASSIGN_OR_RAISE(auto reader, open_reader_for_file(task.file_index));
+    ARROW_ASSIGN_OR_RAISE(auto table, reader->take(task.file_offsets));
+    tables.emplace_back(std::move(table));
+  }
+  if (tables.size() == 1) {
+    return tables.front();
+  }
+  return arrow::ConcatenateTables(tables);
 }
 
 template <typename ReaderT>
 arrow::Result<std::shared_ptr<arrow::Table>> ColumnGroupLazyReaderImpl<ReaderT>::take(
     const std::vector<int64_t>& row_indices, size_t parallelism) {
-  return tracing::Run(
-      "storage.read",
-      [&]() -> arrow::Result<std::shared_ptr<arrow::Table>> {
-        FIU_RETURN_ON(FIUKEY_TAKE_ROWS_FAIL,
-                      arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_TAKE_ROWS_FAIL)));
+  return tracing::Run("storage.read", [&]() { return take_impl(row_indices, parallelism); }, false, "take", nullptr);
+}
 
-        auto pool = parallelism > 1 ? ThreadPoolHolder::GetThreadPool(parallelism) : nullptr;
-        const size_t workers = pool ? pool->numThreads() : 1;
-        const size_t rows_per_batch =
-            workers > 1 && row_indices.size() >= workers ? 1 + (row_indices.size() - 1) / workers : 0;
-        ARROW_ASSIGN_OR_RAISE(auto tasks, TakeTask::Build({column_group_}, row_indices, rows_per_batch));
-        if (rows_per_batch == 0) {
-          return take_files(tasks);
-        }
+template <typename ReaderT>
+arrow::Result<std::shared_ptr<arrow::Table>> ColumnGroupLazyReaderImpl<ReaderT>::take_impl(
+    const std::vector<int64_t>& row_indices, size_t parallelism) {
+  FIU_RETURN_ON(FIUKEY_TAKE_ROWS_FAIL,
+                arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_TAKE_ROWS_FAIL)));
 
-        std::vector<std::future<arrow::Result<std::shared_ptr<arrow::Table>>>> futures;
-        // Workers borrow the plan and reader. Drain outstanding work even if a read fails.
-        auto drain = folly::makeGuard([&]() noexcept {
-          for (auto& future : futures) {
-            if (future.valid()) {
-              future.wait();
-            }
-          }
-        });
-        for (size_t first = 0; first < tasks.size();) {
-          const size_t batch_number = tasks[first].original_position / rows_per_batch;
-          size_t end = first + 1;
-          while (end < tasks.size() && tasks[end].original_position / rows_per_batch == batch_number) {
-            ++end;
-          }
-          auto batch = std::span<const TakeTask>(tasks).subspan(first, end - first);
-          first = end;
-          std::packaged_task<arrow::Result<std::shared_ptr<arrow::Table>>()> work(
-              tracing::Bind([this, batch]() { return take_files(batch); }));
-          futures.emplace_back(work.get_future());
-          pool->add(std::move(work));
-        }
+  auto pool = parallelism > 1 ? ThreadPoolHolder::GetThreadPool(parallelism) : nullptr;
+  const size_t workers = pool ? pool->numThreads() : 1;
+  const size_t rows_per_batch =
+      workers > 1 && row_indices.size() >= workers ? 1 + (row_indices.size() - 1) / workers : 0;
+  ARROW_ASSIGN_OR_RAISE(auto tasks, TakeTask::Build({column_group_}, row_indices, rows_per_batch));
+  if (rows_per_batch == 0) {
+    return take_files(tasks);
+  }
 
-        std::vector<std::shared_ptr<arrow::Table>> result_tables;
-        for (auto& future : futures) {
-          ARROW_ASSIGN_OR_RAISE(auto table, future.get());
-          result_tables.emplace_back(std::move(table));
-        }
-        return arrow::ConcatenateTables(result_tables);
-      },
-      false, "take", nullptr);
+  std::vector<std::future<arrow::Result<std::shared_ptr<arrow::Table>>>> futures;
+  // Workers borrow the plan and reader. Drain outstanding work even if a read fails.
+  auto drain = folly::makeGuard([&]() noexcept {
+    for (auto& future : futures) {
+      if (future.valid()) {
+        future.wait();
+      }
+    }
+  });
+  for (size_t first = 0; first < tasks.size();) {
+    const size_t batch_number = tasks[first].original_position / rows_per_batch;
+    size_t end = first + 1;
+    while (end < tasks.size() && tasks[end].original_position / rows_per_batch == batch_number) {
+      ++end;
+    }
+    auto batch = std::span<const TakeTask>(tasks).subspan(first, end - first);
+    first = end;
+    std::packaged_task<arrow::Result<std::shared_ptr<arrow::Table>>()> work(
+        tracing::Bind([this, batch]() { return take_files(batch); }));
+    futures.emplace_back(work.get_future());
+    pool->add(std::move(work));
+  }
+
+  std::vector<std::shared_ptr<arrow::Table>> result_tables;
+  for (auto& future : futures) {
+    ARROW_ASSIGN_OR_RAISE(auto table, future.get());
+    result_tables.emplace_back(std::move(table));
+  }
+  return arrow::ConcatenateTables(result_tables);
 }
 
 template <typename ReaderT>
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ColumnGroupLazyReaderImpl<ReaderT>::take_async(
     TakeTask&& task) {
   return tracing::RunAsync(
-      "storage.read_task",
-      [&]() -> folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> {
-        FOLLY_ARROW_RETURN_IF_CANCELLED(task.cancellation);
-        FIU_RETURN_ON(FIUKEY_TAKE_ROWS_FAIL,
-                      folly::makeSemiFuture(arrow::Result<std::shared_ptr<arrow::Table>>(
-                          arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_TAKE_ROWS_FAIL)))));
+      "storage.read_task", [&]() { return take_async_impl(std::move(task)); }, "take_async", nullptr);
+}
 
-        // Open one independent reader for this file-scoped task; no mutable format
-        // reader is shared with another in-flight take.
-        return open_reader_for_file_async(task.file_index, task.cancellation)
-            .deferValue(tracing::Bind([rows_in_file = std::move(task.file_offsets), cancellation = task.cancellation](
-                                          arrow::Result<std::shared_ptr<ReaderT>>&& reader_result)
-                                          -> folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> {
-              FOLLY_ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
-              FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
-              return reader->take_async(rows_in_file)
-                  .deferValue(tracing::Bind([reader = std::move(reader), cancellation](
-                                                auto&& table_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
-                    // Lifetime-only capture: backend state must outlive the async take.
-                    (void)reader;
-                    ARROW_RETURN_NOT_OK(table_result.status());
-                    ARROW_RETURN_IF_CANCELLED(cancellation);
-                    return std::move(table_result);
-                  }));
+template <typename ReaderT>
+folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ColumnGroupLazyReaderImpl<ReaderT>::take_async_impl(
+    TakeTask&& task) {
+  FOLLY_ARROW_RETURN_IF_CANCELLED(task.cancellation);
+  FIU_RETURN_ON(FIUKEY_TAKE_ROWS_FAIL,
+                folly::makeSemiFuture(arrow::Result<std::shared_ptr<arrow::Table>>(
+                    arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_TAKE_ROWS_FAIL)))));
+
+  // Open one independent reader for this file-scoped task; no mutable format
+  // reader is shared with another in-flight take.
+  return open_reader_for_file_async(task.file_index, task.cancellation)
+      .deferValue(tracing::Bind([rows_in_file = std::move(task.file_offsets), cancellation = task.cancellation](
+                                    arrow::Result<std::shared_ptr<ReaderT>>&& reader_result)
+                                    -> folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> {
+        FOLLY_ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
+        FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
+        return reader->take_async(rows_in_file)
+            .deferValue(tracing::Bind([reader = std::move(reader), cancellation](
+                                          auto&& table_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+              // Lifetime-only capture: backend state must outlive the async take.
+              (void)reader;
+              ARROW_RETURN_NOT_OK(table_result.status());
+              ARROW_RETURN_IF_CANCELLED(cancellation);
+              return std::move(table_result);
             }));
-      },
-      "take_async", nullptr);
+      }));
 }
 
 template <typename ReaderT>

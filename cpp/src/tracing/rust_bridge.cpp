@@ -3,9 +3,7 @@
 #include "tracing_bridge.h"
 #include "tracing/runtime.h"
 namespace milvus_storage::rust_bridge::ffi {
-void record_trace_bridge_failure(bool attachment) noexcept {
-  tracing::RecordFailure(attachment ? tracing::TraceFailure::RustAttach : tracing::TraceFailure::RustCapture);
-}
+void record_trace_bridge_failure() noexcept { tracing::RecordFailure(); }
 std::shared_ptr<TraceContext> capture_trace_context() {
   auto snapshot = tracing::Capture();
   if (!snapshot)

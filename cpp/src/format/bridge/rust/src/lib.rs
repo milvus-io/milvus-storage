@@ -109,7 +109,7 @@ pub mod rust_runtime_ffi {
     unsafe extern "C++" {
         include!("tracing_bridge.h");
         type TraceContext;
-        fn record_trace_bridge_failure(attachment: bool);
+        fn record_trace_bridge_failure();
         fn capture_trace_context() -> Result<SharedPtr<TraceContext>>;
     }
     extern "Rust" {

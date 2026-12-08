@@ -81,6 +81,12 @@ class PaimonFormatReader final : public FormatReader {
   [[nodiscard]] std::shared_ptr<arrow::Schema> get_schema() const override;
 
   private:
+  arrow::Result<std::shared_ptr<arrow::RecordBatch>> get_chunk_impl(const int& row_group_index);
+  arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> get_chunks_impl(const std::vector<int>& indices);
+  arrow::Result<std::shared_ptr<arrow::Table>> take_impl(const std::vector<int64_t>& indices);
+  arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> read_with_range_impl(const uint64_t& start,
+                                                                                const uint64_t& end);
+
   PaimonFormatReader(MetaTrait::MetadataPtr metadata,
                      api::ColumnGroupFile file,
                      std::shared_ptr<arrow::Schema> read_schema,

@@ -35,6 +35,7 @@
 #include <arrow/util/key_value_metadata.h>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/trim.hpp>
+#include <folly/Try.h>
 
 #include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/common/lrucache.h"
@@ -224,23 +225,22 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
       return trace.Observe(origin->ReadAsync(io_context, position, nbytes));
     }
     auto completion = arrow::Future<std::shared_ptr<arrow::Buffer>>::Make();
-    EnsureReaderAsync().AddCallback(
-        tracing::Bind([position, nbytes, pool = io_context.pool(), state = state_, completion,
-                       trace](const arrow::Result<Reader>& ready) mutable {
-          std::shared_ptr<arrow::Buffer> empty;
-          arrow::Status status;
-          try {
-            status = [&]() -> arrow::Status {
-              ARROW_RETURN_NOT_OK(ReadSizeAfterInitialization(ready, position, nbytes));
-              ARROW_ASSIGN_OR_RAISE(auto buffer, arrow::AllocateResizableBuffer(nbytes, pool));
-              if (nbytes == 0) {
-                empty = std::move(buffer);
-                return arrow::Status::OK();
-              }
-              auto* out = buffer->mutable_data();
-              auto read = arrow::Future<int64_t>::Make();
-              read.AddCallback([buffer = std::move(buffer), nbytes, completion,
-                                trace](const arrow::Result<int64_t>& bytes) mutable {
+    EnsureReaderAsync().AddCallback(tracing::Bind([position, nbytes, pool = io_context.pool(), state = state_,
+                                                   completion, trace](const arrow::Result<Reader>& ready) mutable {
+      std::shared_ptr<arrow::Buffer> empty;
+      arrow::Status status;
+      try {
+        status = [&]() -> arrow::Status {
+          ARROW_RETURN_NOT_OK(ReadSizeAfterInitialization(ready, position, nbytes));
+          ARROW_ASSIGN_OR_RAISE(auto buffer, arrow::AllocateResizableBuffer(nbytes, pool));
+          if (nbytes == 0) {
+            empty = std::move(buffer);
+            return arrow::Status::OK();
+          }
+          auto* out = buffer->mutable_data();
+          auto read = arrow::Future<int64_t>::Make();
+          read.AddCallback(
+              [buffer = std::move(buffer), nbytes, completion, trace](const arrow::Result<int64_t>& bytes) mutable {
                 BufferResult result = [&]() -> BufferResult {
                   ARROW_ASSIGN_OR_RAISE(auto count, bytes);
                   if (count > nbytes)
@@ -251,19 +251,19 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
                 trace.Finish(result);
                 PublishRead(completion, std::move(result));
               });
-              SubmitTalonRead(*ready, state, position, nbytes, out, false, std::move(read), {});
-              return arrow::Status::OK();
-            }();
-          } catch (const std::exception& error) {
-            status = AsyncError("Talon read submission", error);
-          }
-          if (!status.ok())
-            return PublishReadError(completion, trace, std::move(status));
-          if (empty) {
-            trace.Finish(status, 0);
-            PublishRead(completion, std::move(empty));
-          }
-        }));
+          SubmitTalonRead(*ready, state, position, nbytes, out, false, std::move(read), {});
+          return arrow::Status::OK();
+        }();
+      } catch (const std::exception& error) {
+        status = AsyncError("Talon read submission", error);
+      }
+      if (!status.ok())
+        return PublishReadError(completion, trace, std::move(status));
+      if (empty) {
+        trace.Finish(status, 0);
+        PublishRead(completion, std::move(empty));
+      }
+    }));
     return completion;
   }
 
@@ -354,14 +354,10 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
 
   template <typename T, typename Value>
   static void PublishRead(arrow::Future<T>& completion, Value&& result) {
-    try {
-      completion.MarkFinished(std::forward<Value>(result));
-    } catch (...) {
-      // Arrow invokes consumers inline after publishing. Their exceptions
-      // cannot cross a native callback boundary or change the published result.
-      if (!completion.is_finished())
-        throw;
-    }
+    auto delivered = folly::makeTryWith([&] { completion.MarkFinished(std::forward<Value>(result)); });
+    // A consumer exception after publication does not change the result.
+    if (!completion.is_finished())
+      delivered.value();
   }
 
   template <typename T>
@@ -398,17 +394,17 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
       };
       auto pending = std::make_unique<PendingRead>(PendingRead{{}, std::move(completion), std::move(trace), origin});
       pending->read = native->ReadAtAsyncInto(position, length, out);
-      try {
-        FIU_DO_ON(FIUKEY_TALON_LEGACY_CALLBACK_FAIL, { throw std::bad_alloc(); });
-        if (pending->read.TryAddCallback([&] {
-              return [completion = pending->completion, trace = pending->trace,
-                      origin](const arrow::Result<int64_t>& result) {
+      auto attached = folly::makeTryWith([&]() -> std::optional<bool> {
+        FIU_RETURN_ON(FIUKEY_TALON_LEGACY_CALLBACK_FAIL, std::nullopt);
+        return pending->read.TryAddCallback([&] {
+          return
+              [completion = pending->completion, trace = pending->trace, origin](const arrow::Result<int64_t>& result) {
                 (void)origin;  // Keep the origin alive until its read finishes.
                 CompleteRead(completion, trace, result);
               };
-            }))
-          return;
-      } catch (...) {
+        });
+      });
+      if (attached.hasException() || !attached.value()) {
         talon_dispatch(
             [](void* context) {
               std::unique_ptr<PendingRead> pending(static_cast<PendingRead*>(context));
@@ -417,7 +413,9 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
             pending.release());
         return;
       }
-      return CompleteRead(pending->completion, pending->trace, pending->read.result());
+      if (!*attached.value())
+        CompleteRead(pending->completion, pending->trace, pending->read.result());
+      return;
     }
     CompleteRead(std::move(completion), trace, origin->ReadAt(position, length, out));
   }
@@ -462,7 +460,8 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
         CompleteRead(completion, trace, arrow::Status::IOError("Talon origin fallback submission: ", error.what()));
       }
     }));
-    FIU_DO_ON(FIUKEY_TALON_READ_ADMISSION_FAIL, { throw std::bad_alloc(); });
+    FIU_RETURN_ON(FIUKEY_TALON_READ_ADMISSION_FAIL,
+                  CompleteRead(completion, trace, arrow::Status::IOError("Talon read submission: injected fault")));
     state->filesystem->metrics->IncrementReadCount();
     reader->SubmitRead(position, length, out, exact, std::move(talon));
   }
@@ -498,7 +497,8 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
     // metadata so an unknown size never introduces a blocking stat here.
     if (known_size >= 0) {
       if (position > known_size) {
-        FIU_DO_ON(FIUKEY_TALON_READ_SIZE_STATUS_FAIL, { throw std::bad_alloc(); });
+        FIU_RETURN_ON(FIUKEY_TALON_READ_SIZE_STATUS_FAIL,
+                      arrow::Status::IOError("Talon read submission: injected validation fault"));
         return arrow::Status::IOError("Cannot read past end of file");
       }
       nbytes = std::min(nbytes, known_size - position);

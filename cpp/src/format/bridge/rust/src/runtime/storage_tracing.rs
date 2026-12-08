@@ -18,7 +18,7 @@ unsafe impl Sync for TraceContext {}
 
 pub(crate) fn capture() -> cxx::SharedPtr<TraceContext> {
     ffi::capture_trace_context().unwrap_or_else(|_| {
-        ffi::record_trace_bridge_failure(false);
+        ffi::record_trace_bridge_failure();
         cxx::SharedPtr::null()
     })
 }
