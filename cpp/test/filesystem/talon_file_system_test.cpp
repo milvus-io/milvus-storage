@@ -2271,10 +2271,12 @@ TEST_F(TalonFileSystemServiceFreeTest, ColdReadSubscribersBindTheirOwnNativeOrig
   namespace sdk = opentelemetry::sdk::trace;
   auto exporter = std::make_unique<opentelemetry::exporter::memory::InMemorySpanExporter>();
   auto processor = std::make_unique<sdk::SimpleSpanProcessor>(std::move(exporter));
-  ASSERT_STATUS_OK(tracing::SetTracerProvider(tracing::ProviderPtr(new sdk::TracerProvider(std::move(processor)))));
-  const auto reset_provider = folly::makeGuard([] { EXPECT_TRUE(tracing::SetTracerProvider(nullptr).ok()); });
-  auto queue = std::make_shared<tracing::TraceCompletionQueue>();
-  const auto drain = folly::makeGuard([&] { queue->Drain(); });
+  ASSERT_EQ(tracing::SetTracerProvider(tracing::ProviderPtr(new sdk::TracerProvider(std::move(processor)))),
+            tracing::TraceConfigResult::kOk);
+  const auto reset_provider = folly::makeGuard([] {
+    EXPECT_EQ(tracing::SetTracerProvider(nullptr), tracing::TraceConfigResult::kOk);
+    EXPECT_TRUE(tracing::WaitForNativeTracingForTest());
+  });
   auto origin = std::make_shared<RecordingFileSystem>("origin");
   auto raw = std::make_shared<AsyncOriginInputFile>();
   raw->pending_metadata = arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>>::Make();
@@ -2298,7 +2300,7 @@ TEST_F(TalonFileSystemServiceFreeTest, ColdReadSubscribersBindTheirOwnNativeOrig
     tracing::TraceParent parent;
     parent.trace_id[0] = parent.span_id[0] = static_cast<uint8_t>(index + 1);
     expected[index] = ot::TraceId(opentelemetry::nostd::span<const uint8_t, 16>(parent.trace_id.data(), 16));
-    auto scope = tracing::AttachParent(parent, queue);
+    auto scope = tracing::AttachParent(parent);
     return native->ReadAtAsyncInto(index, 1, &out[index]);
   };
   auto leader = submit(0);

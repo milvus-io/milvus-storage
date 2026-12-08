@@ -443,8 +443,8 @@ class LobColumnReaderImpl : public LobColumnReader {
       // Defer submission itself: exceptions become failed futures and all
       // siblings still participate in collectAll. Retain each file reader
       // through completion of its native scan.
-      futures.push_back(
-          folly::makeSemiFuture().deferValue(tracing::Bind([reader = task.reader, rows = std::move(task.rows)](folly::Unit) {
+      futures.push_back(folly::makeSemiFuture().deferValue(
+          tracing::Bind([reader = task.reader, rows = std::move(task.rows)](folly::Unit) {
             return reader->take_async(rows).deferValue([reader](TableResult result) {
               (void)reader;  // Lifetime-only capture.
               return result;

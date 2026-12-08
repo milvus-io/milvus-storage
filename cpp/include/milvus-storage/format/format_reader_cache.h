@@ -36,10 +36,6 @@
 #include "milvus-storage/format/parquet/parquet_format.h"
 
 namespace milvus_storage {
-namespace tracing {
-class OperationTrace;
-struct MetadataTraceBatch;
-}
 
 namespace deltalake {
 class DeltaLakeFormatReader;
@@ -125,8 +121,6 @@ class FormatReaderMetadataCache final : public std::enable_shared_from_this<Form
     std::condition_variable cv;
     MetadataPtr metadata;
     folly::SharedPromise<MetadataResult> async_result;
-    std::shared_ptr<tracing::OperationTrace> trace;
-    std::shared_ptr<tracing::MetadataTraceBatch> traces;
   };
 
   // Publish the leader's load result to the cache and every same-key waiter.

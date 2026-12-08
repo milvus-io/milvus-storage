@@ -12,48 +12,21 @@ namespace milvus_storage::tracing {
 int64_t Bytes(int64_t value) { return value; }
 int64_t Bytes(const std::shared_ptr<arrow::Buffer>& buffer) { return buffer ? buffer->size() : 0; }
 
-ReadTrace::ReadTrace(const char* backend, int64_t position, int64_t requested) noexcept
-    : trace_(OperationTrace::Native("storage.fs.read", true)), requested_(requested) {
-  if (trace_.IsEnabled()) {
-    trace_.BeginReadObservation();
-    try {
-      settled_ = std::make_shared<std::atomic_flag>();
-    } catch (const std::exception& error) {
-      RecordFailure(TraceFailure::Complete, &error);
-      trace_.EndReadObservation(requested_, 0, false);
-    }
-  }
-  trace_.Attribute("storage.backend", backend);
-  trace_.Attribute("storage.offset", position);
-  trace_.Attribute("storage.requested_bytes", requested);
-}
+ReadTrace::ReadTrace(std::string_view backend, int64_t position, int64_t requested) noexcept
+    : trace_(OperationTrace::Native(
+          "storage.fs.read", true, {.backend = backend, .offset = position, .requested = requested})),
+      requested_(requested) {}
 
 void ReadTrace::Finish(const arrow::Status& status, int64_t returned) const noexcept {
-  if (!Settle())
-    return;
-  trace_.EndReadObservation(requested_, returned);
-  if (status.ok()) {
-    trace_.Attribute("storage.returned_bytes", returned);
-    trace_.Attribute("storage.short_read", static_cast<int64_t>(returned < requested_));
-  }
-  trace_.Finish(status);
+  trace_.FinishRead(status, returned, returned < requested_);
 }
+
 void ReadTrace::Finish(const arrow::Result<int64_t>& result) const noexcept {
   Finish(result.status(), result.ok() ? *result : 0);
 }
+
 void ReadTrace::Finish(const arrow::Result<std::shared_ptr<arrow::Buffer>>& result) const noexcept {
   Finish(result.status(), result.ok() ? Bytes(*result) : 0);
-}
-bool ReadTrace::Settle() const noexcept {
-  return settled_ && !settled_->test_and_set(std::memory_order_relaxed);
-}
-void ReadTrace::Miss() const noexcept {
-  if (Settle())
-    trace_.EndReadObservation(requested_, 0, false);
-}
-void ReadTrace::Exception() const noexcept {
-  Miss();
-  trace_.FinishException();
 }
 
 namespace {
@@ -61,7 +34,9 @@ template <typename Interface>
 class TracedFile : public Interface {
   public:
   TracedFile(std::shared_ptr<arrow::io::RandomAccessFile> file, std::string backend)
-      : file_(std::move(file)), backend_(std::move(backend)), producer_(dynamic_cast<ObservedReadProducer*>(file_.get())) {}
+      : file_(std::move(file)),
+        backend_(std::move(backend)),
+        producer_(dynamic_cast<ObservedReadProducer*>(file_.get())) {}
   arrow::Status Close() override { return file_->Close(); }
   arrow::Future<> CloseAsync() override { return file_->CloseAsync(); }
   arrow::Status Abort() override { return file_->Abort(); }
@@ -115,23 +90,21 @@ class TracedFile : public Interface {
       // Storage producers submit these ranges independently.
       std::vector<arrow::Future<std::shared_ptr<arrow::Buffer>>> futures;
       futures.reserve(ranges.size());
-      for (const auto& range : ranges)
-        futures.push_back(ReadAsync(context, range.offset, range.length));
+      for (const auto& range : ranges) futures.push_back(ReadAsync(context, range.offset, range.length));
       return futures;
     }
-    auto trace = OperationTrace::Native("storage.fs.read", true);
-    ContextScope scope(trace.context());
-    ExceptionObserver observer(trace);
-    if (!trace.IsEnabled())
-      return file_->ReadManyAsync(context, ranges);
-    trace.Attribute("storage.backend", backend_.c_str());
-    trace.Attribute("storage.range_count", static_cast<int64_t>(ranges.size()));
     int64_t requested = 0;
     for (const auto& range : ranges) {
       auto length = std::max<int64_t>(0, range.length);
       requested += std::min(length, std::numeric_limits<int64_t>::max() - requested);
     }
-    trace.Attribute("storage.requested_bytes", requested);
+    auto trace = OperationTrace::Native(
+        "storage.fs.read", true,
+        {.backend = backend_, .requested = requested, .ranges = static_cast<int64_t>(ranges.size())});
+    ContextScope scope(trace.context());
+    ExceptionObserver observer(trace);
+    if (!trace.NeedsCompletion())
+      return file_->ReadManyAsync(context, ranges);
     using ReadResult = arrow::Result<std::shared_ptr<arrow::Buffer>>;
     struct Completion {
       std::mutex mutex;
@@ -155,32 +128,23 @@ class TracedFile : public Interface {
           if (--remaining != 0)
             return;
         }
-        trace.EndReadObservation(requested, bytes, !missed);
-        if (missed)
-          return;
-        trace.Attribute("storage.returned_bytes", bytes);
-        trace.FinishCode(code, detail);
+        if (missed) {
+          trace.Abandon();
+        } else {
+          trace.FinishRead(code, detail.get(), bytes, bytes < requested);
+        }
       }
     };
-    trace.BeginReadObservation();
     std::shared_ptr<Completion> completion;
     try {
       completion = std::make_shared<Completion>();
-    } catch (const std::exception& error) {
-      RecordFailure(TraceFailure::Complete, &error);
-      trace.EndReadObservation(requested, 0, false);
+    } catch (...) {
+      RecordFailure();
+      trace.Abandon();
       return file_->ReadManyAsync(context, ranges);
     }
-    auto futures = [&] {
-      try {
-        return file_->ReadManyAsync(context, ranges);
-      } catch (...) {
-        trace.EndReadObservation(requested, 0, false);
-        throw;
-      }
-    }();
+    auto futures = file_->ReadManyAsync(context, ranges);
     if (futures.empty()) {
-      trace.EndReadObservation(requested, 0);
       trace.Finish(arrow::Status::OK());
       return futures;
     }
@@ -201,47 +165,29 @@ class TracedFile : public Interface {
   auto ReadSync(int64_t position, int64_t nbytes, F&& fn) -> decltype(fn()) {
     if (!HasContext())
       return fn();
-    return ReadSyncTraced(position, nbytes, std::forward<F>(fn));
-  }
-  // Keep the recording path out of the common forwarding path's stack frame.
-  template <typename F>
-  FOLLY_NOINLINE auto ReadSyncTraced(int64_t position, int64_t nbytes, F&& fn) -> decltype(fn()) {
-    OperationTrace trace("storage.fs.read", false, true);
+    OperationTrace trace("storage.fs.read", false, true,
+                         {.backend = backend_, .offset = position, .requested = nbytes});
     ContextScope scope(trace.context());
-    Attributes(trace, position, nbytes);
     ExceptionObserver observer(trace);
     auto result = fn();
-    trace.AccountRead(nbytes, result.ok() ? Bytes(*result) : 0);
-    if (result.ok())
-      trace.Attribute("storage.returned_bytes", Bytes(*result));
-    trace.Finish(result.status());
+    auto bytes = result.ok() ? Bytes(*result) : 0;
+    trace.FinishRead(result.status(), bytes, bytes < nbytes);
     return result;
   }
+
   template <typename F>
   auto ReadFuture(int64_t position, int64_t nbytes, F&& fn) -> decltype(fn()) {
     if (!HasContext())
       return fn();
-    return ReadFutureTraced(position, nbytes, std::forward<F>(fn));
-  }
-  template <typename F>
-  FOLLY_NOINLINE auto ReadFutureTraced(int64_t position, int64_t nbytes, F&& fn) -> decltype(fn()) {
     return SubmitObserved(position, nbytes, [&](ReadTrace trace) { return trace.Observe(fn()); });
   }
+
   template <typename F>
   auto SubmitObserved(int64_t position, int64_t nbytes, F&& fn) -> decltype(fn(ReadTrace{})) {
-    ReadTrace trace(backend_.c_str(), position, nbytes);
+    ReadTrace trace(backend_, position, nbytes);
     ContextScope scope(trace.context());
-    try {
-      return fn(trace);
-    } catch (...) {
-      trace.Exception();
-      throw;
-    }
-  }
-  void Attributes(const OperationTrace& trace, int64_t position, int64_t nbytes) {
-    trace.Attribute("storage.backend", backend_.c_str());
-    trace.Attribute("storage.offset", position);
-    trace.Attribute("storage.requested_bytes", nbytes);
+    ExceptionObserver observer(trace.operation());
+    return fn(trace);
   }
   std::shared_ptr<arrow::io::RandomAccessFile> file_;
   std::string backend_;
@@ -319,7 +265,10 @@ class TracedTalonFile final : public TracedAsyncFile<talon::internal::TalonInput
 std::shared_ptr<arrow::io::RandomAccessFile> WrapFile(std::shared_ptr<arrow::io::RandomAccessFile> file,
                                                       std::string_view backend) noexcept {
   try {
-    FIU_DO_ON(FIUKEY_TRACING_WRAP_FILE_FAIL, { throw std::bad_alloc(); });
+    FIU_DO_ON(FIUKEY_TRACING_WRAP_FILE_FAIL, {
+      RecordFailure();
+      return file;
+    });
     if (dynamic_cast<TracedOrdinaryFile*>(file.get()) || dynamic_cast<TracedNativeFile*>(file.get()) ||
         dynamic_cast<TracedTalonFile*>(file.get()))
       return file;
@@ -328,10 +277,8 @@ std::shared_ptr<arrow::io::RandomAccessFile> WrapFile(std::shared_ptr<arrow::io:
     if (auto* async_file = dynamic_cast<NonBlockingRandomAccessFile*>(file.get()))
       return std::make_shared<TracedNativeFile>(file, std::string(backend), async_file);
     return std::make_shared<TracedOrdinaryFile>(file, std::string(backend));
-  } catch (const std::exception& error) {
-    RecordFailure(TraceFailure::Create, &error);
   } catch (...) {
-    RecordFailure(TraceFailure::Create);
+    RecordFailure();
   }
   return file;
 }
@@ -340,10 +287,8 @@ std::shared_ptr<arrow::io::RandomAccessFile> WrapFile(std::shared_ptr<arrow::io:
                                                       const arrow::fs::FileSystem& fs) noexcept {
   try {
     return WrapFile(file, fs.type_name());
-  } catch (const std::exception& error) {
-    RecordFailure(TraceFailure::Create, &error);
   } catch (...) {
-    RecordFailure(TraceFailure::Create);
+    RecordFailure();
   }
   return WrapFile(std::move(file), "unknown");
 }

@@ -10,7 +10,8 @@ else()
     pkg_check_modules(STORAGE REQUIRED IMPORTED_TARGET libstorage)
     pkg_get_variable(STORAGE_CXX_STANDARD libstorage cxx_standard)
     find_package(Arrow CONFIG REQUIRED)
-    set(STORAGE_TARGET PkgConfig::STORAGE arrow::arrow)
+    find_package(folly CONFIG REQUIRED)
+    set(STORAGE_TARGET PkgConfig::STORAGE arrow::arrow Folly::folly)
 endif()
 find_package(opentelemetry-cpp CONFIG REQUIRED)
 
@@ -20,3 +21,9 @@ if(NOT STORAGE_CONAN_PACKAGE)
 endif()
 target_link_libraries(storage_tracing_consumer PRIVATE
     ${STORAGE_TARGET} opentelemetry-cpp::opentelemetry_trace)
+
+if(STORAGE_CONAN_PACKAGE)
+    add_executable(storage_tracing_legacy_consumer consumer.cc)
+    target_link_libraries(storage_tracing_legacy_consumer PRIVATE
+        storage::libstorage opentelemetry-cpp::opentelemetry_trace)
+endif()

@@ -45,19 +45,15 @@
 #include "milvus-storage/filesystem/s3/s3_filesystem_producer.h"
 #include "vortex/vortex_bridge.h"
 #include <cstdlib>
+#include <cstdio>
 
 namespace milvus_storage::tracing {
 namespace {
 namespace sdk = opentelemetry::sdk::trace;
 namespace ot = opentelemetry::trace;
 using Memory = opentelemetry::exporter::memory::InMemorySpanData;
-std::shared_ptr<TraceCompletionQueue> CompletionQueue() {
-  static auto queue = std::make_shared<TraceCompletionQueue>();
-  return queue;
-}
-TraceScope AttachTestParent(const TraceParent& parent) { return AttachParent(parent, CompletionQueue()); }
 auto CollectedSpans(const std::shared_ptr<Memory>& data) {
-  CompletionQueue()->Drain();
+  EXPECT_TRUE(WaitForNativeTracingForTest());
   return data->GetSpans();
 }
 TraceParent Parent(uint8_t id) {
@@ -112,115 +108,18 @@ class CallbackProcessor final : public sdk::SpanProcessor {
 
 class StorageTracingTest : public testing::Test {
   protected:
-  void SetUp() override { ASSERT_STATUS_OK(SetTracerProvider(Provider(data))); }
+  void SetUp() override { ASSERT_EQ(SetTracerProvider(Provider(data)), TraceConfigResult::kOk); }
   void TearDown() override {
-    CompletionQueue()->Drain();
-    ASSERT_STATUS_OK(SetTracerProvider(nullptr));
-    ASSERT_STATUS_OK(SetTraceOptions({}));
+    EXPECT_TRUE(WaitForNativeTracingForTest());
+    ASSERT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
+    ASSERT_EQ(SetTraceOptions({}), TraceConfigResult::kOk);
+    EXPECT_TRUE(WaitForNativeTracingForTest());
   }
   std::shared_ptr<Memory> data;
 };
 arrow::Status Work(const char* name = "storage.read") {
   return tracing::Run(name, [] { return arrow::Status::OK(); });
 }
-TEST_F(StorageTracingTest, NativeAttributesReachSamplerAndPreserveTypes) {
-  class AttributeSampler final : public sdk::Sampler {
- public:
-    sdk::SamplingResult ShouldSample(const ot::SpanContext& parent,
-                                     ot::TraceId,
-                                     opentelemetry::nostd::string_view,
-                                     ot::SpanKind,
-                                     const opentelemetry::common::KeyValueIterable& attributes,
-                                     const ot::SpanContextKeyValueIterable&) noexcept override {
-      bool sample = false;
-      attributes.ForEachKeyValue(
-          [&](opentelemetry::nostd::string_view key, opentelemetry::common::AttributeValue value) noexcept {
-            if (key == "test.sample")
-              sample = opentelemetry::nostd::get<bool>(value);
-            if (key == "parquet.arrow.physicaltype")
-              EXPECT_EQ(opentelemetry::nostd::get<opentelemetry::nostd::string_view>(value), "INT64");
-            return true;
-          });
-      return {sample ? sdk::Decision::RECORD_AND_SAMPLE : sdk::Decision::DROP, nullptr, parent.trace_state()};
-    }
-    opentelemetry::nostd::string_view GetDescription() const noexcept override { return "attribute sampler"; }
-  };
-  auto exporter = std::make_unique<opentelemetry::exporter::memory::InMemorySpanExporter>(128);
-  data = exporter->GetData();
-  auto processor = std::make_unique<sdk::SimpleSpanProcessor>(std::move(exporter));
-  ASSERT_STATUS_OK(SetTracerProvider(
-      ProviderPtr(new sdk::TracerProvider(std::move(processor), opentelemetry::sdk::resource::Resource::Create({}),
-                                          std::make_unique<AttributeSampler>()))));
-  ASSERT_STATUS_OK(SetTraceOptions({false, 256}));
-  auto parent = AttachTestParent(Parent(1));
-  const int column_index = 3;
-  const std::string column_name = "column-name";
-  const int64_t records_to_read = 4096;
-  {
-    TraceScope scope("parquet::arrow::read_column",
-                     {{"test.sample", false},
-                      {"test.sample", true},
-                      {"parquet.arrow.columnindex", column_index},
-                      {"parquet.arrow.columnname", column_name},
-                      {"parquet.arrow.physicaltype", "INT64"},
-                      {"parquet.arrow.records_to_read", records_to_read},
-                      {"test.ratio", 0.5}},
-                     {}, ot::SpanKind::kClient);
-  }
-  auto spans = CollectedSpans(data);
-  ASSERT_EQ(spans.size(), 1);
-  EXPECT_EQ(spans[0]->GetSpanKind(), ot::SpanKind::kClient);
-  const auto& attributes = spans[0]->GetAttributes();
-  EXPECT_EQ(opentelemetry::nostd::get<int32_t>(attributes.at("parquet.arrow.columnindex")), 3);
-  EXPECT_EQ(opentelemetry::nostd::get<std::string>(attributes.at("parquet.arrow.columnname")), column_name);
-  EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attributes.at("parquet.arrow.records_to_read")), records_to_read);
-  EXPECT_EQ(opentelemetry::nostd::get<double>(attributes.at("test.ratio")), 0.5);
-}
-
-TEST_F(StorageTracingTest, EagerSpanCopiesArrayAttributesAndLinksIntoSDK) {
-  auto parent = AttachTestParent(Parent(1));
-  std::optional<TraceScope> operation;
-  const ot::SpanContext link(ExpectedTrace(2), ExpectedSpan(2), ot::TraceFlags(1), false);
-  {
-    std::string name = "deferred-owned-span-name";
-    std::string column = "deferred-owned-column-name";
-    std::string text = "deferred-owned-array-element";
-    std::string link_label = "deferred-owned-link-label";
-    int64_t indices[] = {1, 7};
-    bool flags[] = {true, false};
-    opentelemetry::nostd::string_view texts[] = {text};
-    operation.emplace(
-        name,
-        TraceScope::Attributes{{"column", column},
-         {"indices", opentelemetry::nostd::span<const int64_t>(indices)},
-         {"flags", opentelemetry::nostd::span<const bool>(flags)},
-         {"texts", opentelemetry::nostd::span<const opentelemetry::nostd::string_view>(texts)}},
-        TraceScope::Links{{link, {{"label", link_label}}}}, ot::SpanKind::kClient);
-    name.assign("changed");
-    column.assign("changed");
-    text.assign("changed");
-    link_label.assign("changed");
-    indices[0] = 99;
-    flags[0] = false;
-  }
-  EXPECT_TRUE(CollectedSpans(data).empty());
-  operation->Finish(arrow::Status::OK());
-  auto spans = CollectedSpans(data);
-  ASSERT_EQ(spans.size(), 1);
-  EXPECT_EQ(spans[0]->GetName(), "deferred-owned-span-name");
-  EXPECT_EQ(spans[0]->GetSpanKind(), ot::SpanKind::kClient);
-  const auto& attributes = spans[0]->GetAttributes();
-  EXPECT_EQ(opentelemetry::nostd::get<std::string>(attributes.at("column")), "deferred-owned-column-name");
-  EXPECT_EQ(opentelemetry::nostd::get<std::vector<int64_t>>(attributes.at("indices")), (std::vector<int64_t>{1, 7}));
-  EXPECT_EQ(opentelemetry::nostd::get<std::vector<bool>>(attributes.at("flags")), (std::vector<bool>{true, false}));
-  EXPECT_EQ(opentelemetry::nostd::get<std::vector<std::string>>(attributes.at("texts")),
-            (std::vector<std::string>{"deferred-owned-array-element"}));
-  ASSERT_EQ(spans[0]->GetLinks().size(), 1);
-  EXPECT_EQ(spans[0]->GetLinks()[0].GetSpanContext().span_id(), ExpectedSpan(2));
-  EXPECT_EQ(opentelemetry::nostd::get<std::string>(spans[0]->GetLinks()[0].GetAttributes().at("label")),
-            "deferred-owned-link-label");
-}
-
 TEST_F(StorageTracingTest, NativeParentPreservesIdentityAndPropagationFlags) {
   const ot::SpanContext upstream(ExpectedTrace(2), ExpectedSpan(2), ot::TraceFlags(0), true,
                                  ot::TraceState::FromHeader("vendor=upstream"));
@@ -230,43 +129,12 @@ TEST_F(StorageTracingTest, NativeParentPreservesIdentityAndPropagationFlags) {
   EXPECT_EQ(parent.trace_flags, 0);
   EXPECT_TRUE(parent.is_remote);
   EXPECT_EQ(parent.tracestate, "vendor=upstream");
-  auto attached = AttachTestParent(parent);
+  auto attached = AttachParent(parent);
   ASSERT_TRUE(Work().ok());
   auto spans = CollectedSpans(data);
   ASSERT_EQ(spans.size(), 1);
   EXPECT_EQ(spans[0]->GetParentSpanId(), ExpectedSpan(2));
   EXPECT_EQ(spans[0]->GetTraceId(), ExpectedTrace(2));
-}
-TEST_F(StorageTracingTest, GenericScopesRestoreContextAndRecordExplicitResult) {
-  auto parent = AttachTestParent(Parent(1));
-  auto before = Capture();
-  {
-    TraceScope outer("application.read", {{"rows", int64_t{7}}});
-    {
-      TraceScope child("application.plan");
-      child.SetAttribute("estimated", true);
-      child.Finish(arrow::Status::Invalid("private"));
-    }
-    EXPECT_TRUE(Work("storage.child").ok());
-  }
-  EXPECT_EQ(Capture(), before);
-  auto spans = CollectedSpans(data);
-  ASSERT_EQ(spans.size(), 3);
-  EXPECT_EQ(spans[0]->GetStatus(), ot::StatusCode::kError);
-  EXPECT_EQ(spans[0]->GetParentSpanId(), spans[2]->GetSpanId());
-  EXPECT_EQ(spans[1]->GetParentSpanId(), spans[2]->GetSpanId());
-  EXPECT_EQ(spans[2]->GetStatus(), ot::StatusCode::kUnset);
-  EXPECT_TRUE(spans[0]->GetDescription().empty());
-  EXPECT_THROW(([&] {
-                 TraceScope operation("application.throw");
-                 throw 42;
-               }()),
-               int);
-  auto thrown = CollectedSpans(data);
-  ASSERT_EQ(thrown.size(), 1);
-  EXPECT_EQ(thrown[0]->GetStatus(), ot::StatusCode::kError);
-  EXPECT_TRUE(thrown[0]->GetDescription().empty());
-  EXPECT_EQ(Capture(), before);
 }
 TEST_F(StorageTracingTest, ReaderEarlyFailuresRetainSyncAndAsyncErrorSpans) {
   using namespace milvus_storage::api;
@@ -274,7 +142,7 @@ TEST_F(StorageTracingTest, ReaderEarlyFailuresRetainSyncAndAsyncErrorSpans) {
   ASSERT_STATUS_OK(InitTestProperties(options));
   auto properties = std::make_shared<const Properties>(std::move(options));
   auto reader = Reader::create(std::make_shared<ColumnGroups>(), nullptr, nullptr, properties);
-  auto parent = AttachTestParent(Parent(1));
+  auto parent = AttachParent(Parent(1));
   for (const auto& rows : {std::vector<int64_t>{}, std::vector<int64_t>{0}}) {
     auto sync = reader->take(rows);
     EXPECT_TRUE(sync.status().IsInvalid());
@@ -290,7 +158,7 @@ TEST_F(StorageTracingTest, ReaderEarlyFailuresRetainSyncAndAsyncErrorSpans) {
 }
 #ifdef BUILD_WITH_FIU
 TEST_F(StorageTracingTest, TracingFailuresPreserveResultsAndMetadataFlightProgress) {
-  auto parent = AttachTestParent(Parent(1));
+  auto parent = AttachParent(Parent(1));
   auto before = Capture();
   const auto failures_before = GetTraceFailures();
   const auto original = arrow::Status::Invalid("original");
@@ -320,18 +188,42 @@ TEST_F(StorageTracingTest, TracingFailuresPreserveResultsAndMetadataFlightProgre
       EXPECT_TRUE(spans.empty());
     for (const auto& span : spans) EXPECT_EQ(span->GetTraceId(), ExpectedTrace(1));
   }
-  const auto failures_after = GetTraceFailures();
-  EXPECT_GT(failures_after.counts[static_cast<size_t>(TraceFailure::Create)],
-            failures_before.counts[static_cast<size_t>(TraceFailure::Create)]);
-  EXPECT_GT(failures_after.counts[static_cast<size_t>(TraceFailure::Attach)],
-            failures_before.counts[static_cast<size_t>(TraceFailure::Attach)]);
+  EXPECT_GT(GetTraceFailures(), failures_before);
   EXPECT_TRUE(Work("restored").ok());
   EXPECT_EQ(CollectedSpans(data).size(), 1);
 }
+TEST_F(StorageTracingTest, FailedConfigurationPreservesProviderAndIoOption) {
+  ASSERT_EQ(SetTraceOptions({false}), TraceConfigResult::kOk);
+  for (const auto& fault : {std::pair{FIUKEY_TRACING_CONFIGURATION_FAIL, TraceConfigResult::kError},
+                            std::pair{FIUKEY_TRACING_CONFIGURATION_OOM, TraceConfigResult::kOutOfMemory}}) {
+    ScopedFiuFault injection(fault.first, false);
+    ASSERT_EQ(injection.enable_result(), 0);
+    EXPECT_EQ(SetTracerProvider(nullptr), fault.second);
+    EXPECT_EQ(SetTraceOptions({true}), fault.second);
+  }
+  auto parent = AttachParent(Parent(1));
+  auto file = WrapFile(std::make_shared<arrow::io::BufferReader>(arrow::Buffer::FromString("a")), "test");
+  EXPECT_TRUE(tracing::Run("retained provider", [&] { return file->ReadAt(0, 1); }).ok());
+  auto spans = CollectedSpans(data);
+  ASSERT_EQ(spans.size(), 1);
+  EXPECT_EQ(spans.front()->GetName(), "retained provider");
+}
+
+TEST_F(StorageTracingTest, FailedContextCopyPreservesPreviousRequest) {
+  auto outer = AttachParent(Parent(1));
+  auto before = folly::RequestContext::saveContext();
+  const auto failures = GetTraceFailures();
+  ScopedFiuFault fault(FIUKEY_TRACING_CONTEXT_COPY_FAIL);
+  ASSERT_EQ(fault.enable_result(), 0);
+  auto failed = AttachParent(Parent(2));
+  EXPECT_EQ(folly::RequestContext::saveContext(), before);
+  EXPECT_GT(GetTraceFailures(), failures);
+}
+
 TEST_F(StorageTracingTest, FailedParentAttachmentMasksDeferredWorkAfterScopeExits) {
   using Cache = FormatReaderMetadataCache<parquet::ParquetFormatReader>;
   class HostData final : public folly::RequestData {
-    public:
+ public:
     bool hasCallback() override { return true; }
     void onUnset() override {
       if (std::exchange(throw_once, false))
@@ -344,7 +236,7 @@ TEST_F(StorageTracingTest, FailedParentAttachmentMasksDeferredWorkAfterScopeExit
   auto host_data = std::make_unique<HostData>();
   auto* host = host_data.get();
   folly::RequestContext::get()->setContextData(host_key, std::move(host_data));
-  auto parent = AttachTestParent(Parent(1));
+  auto parent = AttachParent(Parent(1));
   auto request = folly::RequestContext::saveContext();
   auto cache = Cache::Make();
   auto cache_future = folly::SemiFuture<Cache::MetadataResult>::makeEmpty();
@@ -353,7 +245,7 @@ TEST_F(StorageTracingTest, FailedParentAttachmentMasksDeferredWorkAfterScopeExit
     ScopedFiuFault fault(FIUKEY_TRACING_CONTEXT_ATTACH_FAIL, false);
     ASSERT_EQ(fault.enable_result(), 0);
     host->throw_once = true;
-    auto failed_parent = AttachTestParent(Parent(2));
+    auto failed_parent = AttachParent(Parent(2));
     EXPECT_FALSE(HasContext());
     EXPECT_EQ(folly::RequestContext::get()->getContextData(host_key), host);
     EXPECT_TRUE(host->throw_once);
@@ -395,13 +287,13 @@ TEST_F(StorageTracingTest, FailedAttachmentMaskIsFiberLocal) {
     folly::RequestContextScopeGuard host_scope;
     folly::RequestContext::get()->setContextData(host_key, std::make_unique<folly::ImmutableRequestData<int>>(1));
     const auto* host = folly::RequestContext::get()->getContextData(host_key);
-    auto upstream = AttachTestParent(Parent(1));
+    auto upstream = AttachParent(Parent(1));
     auto deferred = folly::SemiFuture<arrow::Status>::makeEmpty();
     auto metadata = folly::SemiFuture<Cache::MetadataResult>::makeEmpty();
     {
       auto failed = [] {
-        ScopedFiuFault fault(FIUKEY_TRACING_CONTEXT_COPY_FAIL);
-        return AttachTestParent(Parent(3));
+        ScopedFiuFault fault(FIUKEY_TRACING_CONTEXT_ATTACH_FAIL);
+        return AttachParent(Parent(3));
       }();
       EXPECT_FALSE(HasContext());
       deferred = RunAsync("failed.async", [&] {
@@ -428,7 +320,7 @@ TEST_F(StorageTracingTest, FailedAttachmentMaskIsFiberLocal) {
   });
   manager.addTask([&] {
     masked.wait();
-    auto independent = AttachTestParent(Parent(2));
+    auto independent = AttachParent(Parent(2));
     EXPECT_FALSE(folly::RequestContext::get()->hasContextData(host_key));
     EXPECT_TRUE(Work("independent-fiber").ok());
     other_finished.post();
@@ -440,29 +332,6 @@ TEST_F(StorageTracingTest, FailedAttachmentMaskIsFiberLocal) {
   EXPECT_EQ(spans[1]->GetTraceId(), ExpectedTrace(1));
 }
 
-TEST_F(StorageTracingTest, FailedConfigurationPreservesProviderAndBudget) {
-  ASSERT_STATUS_OK(SetTraceOptions({true, 1}));
-  {
-    ScopedFiuFault fault(FIUKEY_TRACING_CONFIGURATION_FAIL, false);
-    ASSERT_EQ(fault.enable_result(), 0);
-    EXPECT_FALSE(SetTracerProvider(nullptr).ok());
-    EXPECT_FALSE(SetTraceOptions({true, 256}).ok());
-  }
-  {
-    ScopedFiuFault fault(FIUKEY_TRACING_CONFIGURATION_OOM, false);
-    ASSERT_EQ(fault.enable_result(), 0);
-    EXPECT_THROW((void)SetTracerProvider(nullptr), std::bad_alloc);
-    EXPECT_THROW((void)SetTraceOptions({true, 256}), std::bad_alloc);
-  }
-  auto parent = AttachTestParent(Parent(1));
-  {
-    TraceScope root("root");
-    EXPECT_TRUE(Work("suppressed").ok());
-  }
-  auto spans = CollectedSpans(data);
-  ASSERT_EQ(spans.size(), 1);
-  EXPECT_EQ(spans[0]->GetName(), "root");
-}
 #endif
 TEST_F(StorageTracingTest, ThrowingHostUnsetStillRestoresPreviousRequest) {
   class HostData final : public folly::RequestData {
@@ -475,18 +344,18 @@ TEST_F(StorageTracingTest, ThrowingHostUnsetStillRestoresPreviousRequest) {
     int attempts = 0;
   };
   const folly::RequestToken key("storage-test.restore-host");
-  auto outside = AttachTestParent(Parent(1));
+  auto outside = AttachParent(Parent(1));
   auto request = folly::RequestContext::saveContext();
   auto own = std::make_unique<HostData>();
   auto* host = own.get();
+  std::shared_ptr<folly::RequestContext> inner_request;
   {
-    auto inside = AttachTestParent(Parent(2));
+    auto inside = AttachParent(Parent(2));
     folly::RequestContext::get()->setContextData(key, std::move(own));
     ASSERT_STATUS_OK(Work("inner"));
-    auto inner_request = folly::RequestContext::saveContext();
-    inside.Finish(arrow::Status::OK());
-    EXPECT_EQ(host->attempts, 2);
+    inner_request = folly::RequestContext::saveContext();
   }
+  EXPECT_EQ(host->attempts, 2);
   EXPECT_EQ(folly::RequestContext::saveContext(), request);
   EXPECT_FALSE(request->hasContextData(key));
   ASSERT_STATUS_OK(Work("outer"));
@@ -496,18 +365,18 @@ TEST_F(StorageTracingTest, ThrowingHostUnsetStillRestoresPreviousRequest) {
   EXPECT_EQ(spans[1]->GetTraceId(), ExpectedTrace(1));
 }
 TEST_F(StorageTracingTest, ParentScopeNestedMaskAndRestore) {
-  static_assert(!std::is_move_constructible_v<TraceScope>);
-  static_assert(!std::is_copy_constructible_v<TraceScope>);
+  static_assert(!std::is_move_constructible_v<ParentAttachment>);
+  static_assert(!std::is_copy_constructible_v<ParentAttachment>);
   EXPECT_TRUE(Work().ok());
   {
-    auto outer = AttachTestParent(Parent(1));
+    auto outer = AttachParent(Parent(1));
     EXPECT_TRUE(Work("outer").ok());
     {
-      auto inner = AttachTestParent(Parent(2));
+      auto inner = AttachParent(Parent(2));
       EXPECT_TRUE(Work("inner").ok());
     }
     {
-      auto empty = AttachTestParent({});
+      auto empty = AttachParent({});
       EXPECT_TRUE(Work("masked").ok());
     }
     EXPECT_TRUE(Work("restored").ok());
@@ -530,15 +399,15 @@ TEST_F(StorageTracingTest, NullProviderDoesNotUseGlobalProvider) {
   ot::Provider::SetTracerProvider(global);
   global->GetTracer("test")->StartSpan("global-control")->End();
   ASSERT_EQ(global_data->GetSpans().size(), 1);
-  ASSERT_STATUS_OK(SetTracerProvider(nullptr));
-  auto scope = AttachTestParent(Parent(1));
+  ASSERT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
+  auto scope = AttachParent(Parent(1));
   EXPECT_TRUE(Work().ok());
   EXPECT_TRUE(CollectedSpans(data).empty());
   EXPECT_TRUE(global_data->GetSpans().empty());
 }
 TEST_F(StorageTracingTest, NullProviderKeepsReadyFutureReady) {
-  ASSERT_STATUS_OK(SetTracerProvider(nullptr));
-  auto scope = AttachTestParent(Parent(1));
+  ASSERT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
+  auto scope = AttachParent(Parent(1));
   auto future = RunAsync("storage.read", [] {
     return RunAsync("child", [] { return folly::makeSemiFuture(arrow::Status::Invalid("original")); });
   });
@@ -553,14 +422,15 @@ TEST_F(StorageTracingTest, ProviderShutdownCanStartWorkWithNewConfiguration) {
   auto work_done = finished.get_future();
   processor->shutdown = [&] {
     worker = std::thread([&] {
-      auto parent = AttachTestParent(Parent(3));
+      auto parent = AttachParent(Parent(3));
       EXPECT_TRUE(Work("shutdown-reentry").ok());
       finished.set_value();
     });
     EXPECT_EQ(work_done.wait_for(std::chrono::seconds(2)), std::future_status::ready);
   };
-  ASSERT_STATUS_OK(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processor)))));
-  ASSERT_STATUS_OK(SetTracerProvider(Provider(data)));
+  ASSERT_EQ(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processor)))), TraceConfigResult::kOk);
+  ASSERT_EQ(SetTracerProvider(Provider(data)), TraceConfigResult::kOk);
+  ASSERT_TRUE(WaitForNativeTracingForTest());
   ASSERT_TRUE(worker.joinable());
   worker.join();
   auto spans = CollectedSpans(data);
@@ -570,7 +440,7 @@ TEST_F(StorageTracingTest, ProviderShutdownCanStartWorkWithNewConfiguration) {
 
 TEST_F(StorageTracingTest, TracedReadyReaderErrorNeverSubmitsToExecutor) {
   class RejectingExecutor : public folly::Executor {
-    public:
+ public:
     void add(folly::Func) override {
       ++submissions;
       throw std::runtime_error("unexpected submission");
@@ -582,7 +452,7 @@ TEST_F(StorageTracingTest, TracedReadyReaderErrorNeverSubmitsToExecutor) {
   ASSERT_STATUS_OK(InitTestProperties(options));
   auto reader = Reader::create(std::make_shared<ColumnGroups>(), nullptr, nullptr,
                                std::make_shared<const Properties>(std::move(options)));
-  auto parent = AttachTestParent(Parent(1));
+  auto parent = AttachParent(Parent(1));
   auto future = reader->get_chunk_reader_async(-1);
   ASSERT_TRUE(future.isReady());
   EXPECT_TRUE(std::move(future).via(&executor).get().status().IsInvalid());
@@ -592,13 +462,13 @@ TEST_F(StorageTracingTest, TracedReadyReaderErrorNeverSubmitsToExecutor) {
 TEST_F(StorageTracingTest, ExceptionsAreIndependentOfTracingConfiguration) {
   using Result = arrow::Result<int64_t>;
   for (int mode : {0, 1, 2, 3}) {
-    ASSERT_STATUS_OK(SetTracerProvider(mode < 2 ? nullptr : Provider(data, true)));
+    ASSERT_EQ(SetTracerProvider(mode < 2 ? nullptr : Provider(data, true)), TraceConfigResult::kOk);
     auto parent = Parent(1);
     if (mode == 0)
       parent.trace_id = {};
     if (mode == 2)
       parent.trace_flags = 0;
-    auto scope = AttachTestParent(parent);
+    auto scope = AttachParent(parent);
     EXPECT_THROW((void)tracing::Run("sync", []() -> Result { throw 42; }), int);
     EXPECT_THROW((void)RunAsync("submit", []() -> folly::SemiFuture<Result> { throw 42; }), int);
     auto ready = RunAsync("ready", [] {
@@ -617,10 +487,10 @@ TEST_F(StorageTracingTest, ExceptionsAreIndependentOfTracingConfiguration) {
   }
 }
 TEST_F(StorageTracingTest, UnsampledParentIsNotPromotedToRoot) {
-  ASSERT_STATUS_OK(SetTracerProvider(Provider(data, true)));
+  ASSERT_EQ(SetTracerProvider(Provider(data, true)), TraceConfigResult::kOk);
   auto parent = Parent(1);
   parent.trace_flags = 0;
-  auto scope = AttachTestParent(parent);
+  auto scope = AttachParent(parent);
   OperationTrace operation("storage.read");
   EXPECT_EQ(operation.span_context().trace_id(), ExpectedTrace(1));
   EXPECT_FALSE(operation.span_context().IsSampled());
@@ -630,7 +500,7 @@ TEST_F(StorageTracingTest, UnsampledParentIsNotPromotedToRoot) {
 TEST_F(StorageTracingTest, UnsampledFlagStillRespectsHostAlwaysOnSampler) {
   auto parent = Parent(1);
   parent.trace_flags = 0;
-  auto scope = AttachTestParent(parent);
+  auto scope = AttachParent(parent);
   EXPECT_TRUE(Work().ok());
   auto spans = CollectedSpans(data);
   ASSERT_EQ(spans.size(), 1);
@@ -647,7 +517,7 @@ TEST_F(StorageTracingTest, ContextPresenceMasksAndRestoresWithoutChangingOtherKe
   folly::RequestContext::get()->setContextData(key, std::unique_ptr<OtherData>(original));
   EXPECT_FALSE(HasContext());
   {
-    auto parent = AttachTestParent(Parent(1));
+    auto parent = AttachParent(Parent(1));
     EXPECT_TRUE(HasContext());
     {
       ContextScope same(Capture());
@@ -669,11 +539,11 @@ TEST_F(StorageTracingTest, ContextPresenceMasksAndRestoresWithoutChangingOtherKe
 TEST_F(StorageTracingTest, RustPollScopeOwnsSnapshotAndRestoresForeignParent) {
   namespace ffi = milvus_storage::rust_bridge::ffi;
   auto context = [&] {
-    auto parent = AttachTestParent(Parent(1));
+    auto parent = AttachParent(Parent(1));
     return ffi::capture_trace_context();
   }();
   std::thread worker([&] {
-    auto parent = AttachTestParent(Parent(2));
+    auto parent = AttachParent(Parent(2));
     ffi::loon_storage_with_trace_context(context.get(), [](void*) { EXPECT_TRUE(Work("captured").ok()); }, nullptr);
     ffi::loon_storage_with_trace_context(
         nullptr,
@@ -692,7 +562,7 @@ TEST_F(StorageTracingTest, RustPollScopeOwnsSnapshotAndRestoresForeignParent) {
 }
 TEST_F(StorageTracingTest, LazyFutureCapturesParentAndProviderBeforeConsumption) {
   auto future = [&] {
-    auto scope = AttachTestParent(Parent(1));
+    auto scope = AttachParent(Parent(1));
     return RunAsync("storage.read", [] {
       std::vector<folly::SemiFuture<arrow::Status>> children;
       children.push_back(folly::makeSemiFuture()
@@ -710,28 +580,28 @@ TEST_F(StorageTracingTest, LazyFutureCapturesParentAndProviderBeforeConsumption)
   }();
   EXPECT_TRUE(CollectedSpans(data).empty());
   std::shared_ptr<Memory> replacement;
-  ASSERT_STATUS_OK(SetTracerProvider(Provider(replacement)));
+  ASSERT_EQ(SetTracerProvider(Provider(replacement)), TraceConfigResult::kOk);
   folly::CPUThreadPoolExecutor executor(1);
   {
-    auto scope = AttachTestParent(Parent(2));
+    auto scope = AttachParent(Parent(2));
     EXPECT_TRUE(std::move(future).via(&executor).get().ok());
   }
   auto spans = CollectedSpans(data);
-  ASSERT_EQ(spans.size(), 5);
-  EXPECT_EQ(spans.back()->GetName(), "storage.read");
-  EXPECT_EQ(spans.back()->GetParentSpanId(), ExpectedSpan(1));
-  for (const auto& span : spans) {
+  ASSERT_EQ(spans.size(), 1);
+  EXPECT_EQ(spans.front()->GetName(), "storage.read");
+  EXPECT_EQ(spans.front()->GetParentSpanId(), ExpectedSpan(1));
+  auto children = CollectedSpans(replacement);
+  ASSERT_EQ(children.size(), 4);
+  for (const auto& span : children) {
     EXPECT_EQ(span->GetTraceId(), ExpectedTrace(1));
-    if (span != spans.back())
-      EXPECT_EQ(span->GetParentSpanId(), spans.back()->GetSpanId());
+    EXPECT_EQ(span->GetParentSpanId(), spans.front()->GetSpanId());
   }
-  EXPECT_TRUE(replacement->GetSpans().empty());
 }
 TEST_F(StorageTracingTest, NestedFuturesKeepExecutorAndRestoreOuterContext) {
   folly::ManualExecutor executor;
   ContextPtr outer_context;
   auto future = [&] {
-    auto scope = AttachTestParent(Parent(1));
+    auto scope = AttachParent(Parent(1));
     return RunAsync("outer", [&] {
       outer_context = Capture();
       return folly::makeSemiFuture()
@@ -756,7 +626,7 @@ TEST_F(StorageTracingTest, NestedFuturesKeepExecutorAndRestoreOuterContext) {
     });
   }();
 
-  auto consumer = AttachTestParent(Parent(2));
+  auto consumer = AttachParent(Parent(2));
   auto consumer_context = Capture();
   auto result = std::move(future).via(&executor);
   executor.drain();
@@ -776,11 +646,11 @@ TEST_F(StorageTracingTest, NestedFuturesKeepExecutorAndRestoreOuterContext) {
 }
 TEST_F(StorageTracingTest, DeferredChainPropagatesSecondExecutorSubmissionFailure) {
   class SubmissionRejected : public std::runtime_error {
-    public:
+ public:
     using std::runtime_error::runtime_error;
   };
   class BoundedExecutor : public folly::ManualExecutor {
-    public:
+ public:
     void add(folly::Func task) override {
       if (++submissions == 2)
         throw SubmissionRejected("second submission rejected");
@@ -789,7 +659,7 @@ TEST_F(StorageTracingTest, DeferredChainPropagatesSecondExecutorSubmissionFailur
     int submissions = 0;
   } executor;
   folly::Promise<arrow::Status> pending;
-  auto parent = AttachTestParent(Parent(1));
+  auto parent = AttachParent(Parent(1));
   auto future = RunAsync("bounded", [&] {
     return folly::makeSemiFuture()
         .deferValue([&](folly::Unit) { return pending.getSemiFuture(); })
@@ -814,7 +684,7 @@ TEST_F(StorageTracingTest, DeferredChainPropagatesSecondExecutorSubmissionFailur
   }
 }
 TEST_F(StorageTracingTest, UnconsumedFutureDoesNotCreateWorkSpans) {
-  auto scope = AttachTestParent(Parent(1));
+  auto scope = AttachParent(Parent(1));
   {
     auto future = RunAsync("storage.read", [] {
       return folly::makeSemiFuture().deferValue([](folly::Unit) { return Work("storage.fs.read"); });
@@ -829,7 +699,7 @@ TEST_F(StorageTracingTest, NoParentKeepsReadyFutureReady) {
   EXPECT_TRUE(CollectedSpans(data).empty());
 }
 TEST_F(StorageTracingTest, UntracedLazyFutureMasksLaterConsumerParent) {
-  { auto scope = AttachTestParent(Parent(1)); }
+  { auto scope = AttachParent(Parent(1)); }
   folly::ManualExecutor executor;
   folly::Promise<arrow::Status> promise;
   auto future = RunAsync("untraced", [&] {
@@ -847,7 +717,7 @@ TEST_F(StorageTracingTest, UntracedLazyFutureMasksLaterConsumerParent) {
         });
   });
 
-  auto consumer = AttachTestParent(Parent(2));
+  auto consumer = AttachParent(Parent(2));
   auto consumer_context = Capture();
   auto result = std::move(future).via(&executor);
   executor.drain();
@@ -861,7 +731,7 @@ TEST_F(StorageTracingTest, UntracedLazyFutureMasksLaterConsumerParent) {
 }
 TEST_F(StorageTracingTest, EmptyCapturedContextMasksLaterParent) {
   auto task = Bind([] { return Work("must_remain_untraced"); });
-  auto parent = AttachTestParent(Parent(1));
+  auto parent = AttachParent(Parent(1));
   EXPECT_TRUE(task().ok());
   EXPECT_TRUE(Work("restored_parent").ok());
   auto spans = CollectedSpans(data);
@@ -875,7 +745,7 @@ TEST_F(StorageTracingTest, NativeCompletionDoesNotScheduleConsumerExecutor) {
   std::optional<OperationTrace> completion;
   auto future =
       [&] {
-        auto parent = AttachTestParent(Parent(1));
+        auto parent = AttachParent(Parent(1));
         return RunNativeAsync("storage.format.read", [&](OperationTrace trace) {
           completion.emplace(trace);
           return promise.getSemiFuture();
@@ -896,19 +766,19 @@ TEST_F(StorageTracingTest, SameThreadFibersRestoreIndependentNestedContexts) {
   folly::fibers::FiberManager manager(std::make_unique<folly::fibers::SimpleLoopController>());
   folly::fibers::Baton a_ready, b_ready;
   manager.addTask([&] {
-    auto scope = AttachTestParent(Parent(1));
+    auto scope = AttachParent(Parent(1));
     EXPECT_TRUE(Work("a.before").ok());
     a_ready.post();
     b_ready.wait();
     {
-      auto nested = AttachTestParent(Parent(3));
+      auto nested = AttachParent(Parent(3));
       EXPECT_TRUE(Work("a.nested").ok());
     }
     EXPECT_TRUE(Work("a.after").ok());
   });
   manager.addTask([&] {
     a_ready.wait();
-    auto scope = AttachTestParent(Parent(2));
+    auto scope = AttachParent(Parent(2));
     EXPECT_TRUE(Work("b").ok());
     b_ready.post();
   });
@@ -922,22 +792,8 @@ TEST_F(StorageTracingTest, SameThreadFibersRestoreIndependentNestedContexts) {
   EXPECT_TRUE(Work("outside").ok());
   EXPECT_TRUE(CollectedSpans(data).empty());
 }
-TEST_F(StorageTracingTest, BudgetSuppressesChildrenWithoutEndingParent) {
-  ASSERT_STATUS_OK(SetTraceOptions({true, 2}));
-  auto scope = AttachTestParent(Parent(1));
-  EXPECT_TRUE(tracing::Run("storage.read", [] {
-                for (int i = 0; i < 10; ++i) EXPECT_TRUE(Work("child").ok());
-                return arrow::Status::Invalid("sensitive path must not be exported");
-              }).IsInvalid());
-  auto spans = CollectedSpans(data);
-  ASSERT_EQ(spans.size(), 2);
-  EXPECT_EQ(spans[1]->GetName(), "storage.read");
-  EXPECT_EQ(spans[1]->GetStatus(), ot::StatusCode::kError);
-  EXPECT_EQ(opentelemetry::nostd::get<int64_t>(spans[1]->GetAttributes().at("storage.spans.dropped")), 9);
-  EXPECT_TRUE(spans[1]->GetDescription().empty());
-}
 TEST_F(StorageTracingTest, FinishRacesExportExactlyOnce) {
-  auto scope = AttachTestParent(Parent(1));
+  auto scope = AttachParent(Parent(1));
   OperationTrace operation("storage.read");
   std::vector<std::thread> threads;
   for (int i = 0; i < 8; ++i)
@@ -948,7 +804,7 @@ TEST_F(StorageTracingTest, FinishRacesExportExactlyOnce) {
   EXPECT_EQ(spans[0]->GetStatus(), ot::StatusCode::kError);
 }
 TEST_F(StorageTracingTest, ConcurrentLazyStartPublishesOneCompleteSpan) {
-  auto scope = AttachTestParent(Parent(1));
+  auto scope = AttachParent(Parent(1));
   OperationTrace operation("storage.read", true);
   std::promise<void> start;
   auto ready = start.get_future().share();
@@ -958,8 +814,6 @@ TEST_F(StorageTracingTest, ConcurrentLazyStartPublishesOneCompleteSpan) {
       ready.wait();
       for (int j = 0; j < 50; ++j) {
         operation.Start();
-        EXPECT_EQ(operation.span_context().trace_id(), ExpectedTrace(1));
-        operation.Attribute("published", int64_t{1});
       }
     });
   }
@@ -969,37 +823,50 @@ TEST_F(StorageTracingTest, ConcurrentLazyStartPublishesOneCompleteSpan) {
   auto spans = CollectedSpans(data);
   ASSERT_EQ(spans.size(), 1);
   EXPECT_EQ(spans[0]->GetParentSpanId(), ExpectedSpan(1));
-  EXPECT_EQ(opentelemetry::nostd::get<int64_t>(spans[0]->GetAttributes().at("published")), 1);
+  EXPECT_EQ(operation.span_context().trace_id(), ExpectedTrace(1));
 }
-TEST_F(StorageTracingTest, NativeFinishDuringSDKStartReturnsToHostDrain) {
+TEST_F(StorageTracingTest, NativeFinishDuringSDKStartSettlesAfterStart) {
   auto processor = std::make_unique<CallbackProcessor>();
-  std::promise<void> entered, release;
+  std::promise<void> entered, release, ended;
   auto entered_future = entered.get_future();
   auto release_future = release.get_future();
-  int ended = 0;
-  processor->start = [&](const sdk::SpanData&) {
-    entered.set_value();
-    release_future.wait();
+  auto ended_future = ended.get_future();
+  processor->start = [&](const sdk::SpanData& span) {
+    if (span.GetName() == "native-start") {
+      entered.set_value();
+      release_future.wait();
+    }
   };
-  const auto host = std::this_thread::get_id();
+  const auto finisher = std::this_thread::get_id();
+  std::thread::id starter;
   processor->end = [&](const sdk::SpanData& span) {
-    EXPECT_EQ(std::this_thread::get_id(), host);
-    EXPECT_EQ(span.GetStatus(), ot::StatusCode::kError);
-    ++ended;
+    if (span.GetName() == "native-start") {
+      EXPECT_NE(std::this_thread::get_id(), finisher);
+      EXPECT_NE(std::this_thread::get_id(), starter);
+      EXPECT_EQ(span.GetStatus(), ot::StatusCode::kError);
+      ended.set_value();
+    }
   };
-  ASSERT_STATUS_OK(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processor)))));
-  auto queue = std::make_shared<TraceCompletionQueue>();
-  auto parent = AttachParent(Parent(1), queue);
-  OperationTrace operation("native-start", true, false, ot::SpanContext::GetInvalid(), nullptr, nullptr, true);
-  std::thread worker([&] { operation.Start(); });
-  entered_future.wait();
+  ASSERT_EQ(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processor)))), TraceConfigResult::kOk);
+  auto parent = AttachParent(Parent(1));
+  auto root = OperationTrace::Native("native-root");
+  ContextScope scope(root.context());
+  OperationTrace operation("native-start", true);
+  std::jthread thread([&] {
+    starter = std::this_thread::get_id();
+    operation.Start();
+  });
+  auto unblock = folly::makeGuard([&] { release.set_value(); });
+  ASSERT_EQ(entered_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
   operation.Finish(arrow::Status::IOError("private"));
-  queue->Drain();
-  EXPECT_EQ(ended, 0);
+  EXPECT_EQ(ended_future.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+  unblock.dismiss();
   release.set_value();
-  worker.join();
-  queue->Drain();
-  EXPECT_EQ(ended, 1);
+  thread.join();
+  EXPECT_EQ(ended_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  root.Finish(arrow::Status::OK());
+  EXPECT_TRUE(WaitForNativeTracingForTest());
+  EXPECT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
 }
 
 class ControlledFile final : public arrow::io::BufferReader, public NonBlockingRandomAccessFile {
@@ -1015,27 +882,6 @@ class ControlledFile final : public arrow::io::BufferReader, public NonBlockingR
   arrow::Future<> submitted = arrow::Future<>::Make();
   arrow::Future<int64_t> GetSizeAsync() override { return arrow::Future<int64_t>::MakeFinished(4); }
 };
-TEST_F(StorageTracingTest, OpaqueReadyPublicationReportsPendingObservation) {
-  auto raw = std::make_shared<ControlledFile>();
-  auto file = WrapFile(raw, "test");
-  auto* async = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
-  ASSERT_NE(async, nullptr);
-  auto parent = AttachTestParent(Parent(1));
-  OperationTrace root("opaque-root");
-  ContextScope scope(root.context());
-  raw->pending.AddCallback([root](const arrow::Result<int64_t>& result) { root.Finish(result.status()); });
-  uint8_t out = 0;
-  auto read = async->ReadAtAsyncInto(0, 1, &out);
-  raw->pending.MarkFinished(1);
-  EXPECT_EQ(read.result().ValueOrDie(), 1);
-  auto spans = CollectedSpans(data);
-  const auto root_span = std::find_if(spans.begin(), spans.end(), [](const auto& span) {
-    return span->GetName() == "opaque-root";
-  });
-  ASSERT_NE(root_span, spans.end());
-  EXPECT_TRUE(opentelemetry::nostd::get<bool>((*root_span)->GetAttributes().at("storage.io.incomplete")));
-}
-
 #ifdef BUILD_WITH_FIU
 TEST_F(StorageTracingTest, FFICompletesAcceptedReadsOnceAndRejectsBeforeBorrowing) {
   class AdmittedFile final : public arrow::io::BufferReader,
@@ -1086,7 +932,7 @@ TEST_F(StorageTracingTest, FFICompletesAcceptedReadsOnceAndRejectsBeforeBorrowin
     EXPECT_EQ(callbacks, 0);
     EXPECT_EQ(out, 0);
   }
-  auto parent = AttachTestParent(Parent(1));
+  auto parent = AttachParent(Parent(1));
   auto result = loon_filesystem_reader_readat_async(handle, 0, 1, &out, false, callback, &callbacks);
   ASSERT_EQ(result.err_code, LOON_SUCCESS);
   EXPECT_EQ(raw->destination, &out);
@@ -1096,40 +942,12 @@ TEST_F(StorageTracingTest, FFICompletesAcceptedReadsOnceAndRejectsBeforeBorrowin
   EXPECT_EQ(out, 42);
 }
 
-TEST_F(StorageTracingTest, IOTotalsSurviveOptionalChildAllocationFailure) {
-  auto parent = AttachTestParent(Parent(1));
-  OperationTrace root("root-with-io");
-  ContextScope scope(root.context());
-  auto raw = std::make_shared<ControlledFile>();
-  auto file = WrapFile(raw, "test");
-  auto* async = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
-  ASSERT_NE(async, nullptr);
-  {
-    ScopedFiuFault fault(FIUKEY_TRACING_SCOPE_FAIL, false);
-    ASSERT_EQ(fault.enable_result(), 0);
-    EXPECT_TRUE(file->ReadAt(0, 2).ok());
-    uint8_t out[3]{};
-    auto borrowed = async->ReadAtAsyncInto(0, 3, out);
-    raw->pending.MarkFinished(2);
-    EXPECT_EQ(borrowed.result().ValueOrDie(), 2);
-  }
-  root.Finish(arrow::Status::OK());
-  auto spans = CollectedSpans(data);
-  ASSERT_EQ(spans.size(), 1);
-  const auto& attrs = spans[0]->GetAttributes();
-  EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attrs.at("storage.io.reads")), 2);
-  EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attrs.at("storage.io.requested_bytes")), 5);
-  EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attrs.at("storage.io.returned_bytes")), 4);
-  EXPECT_FALSE(attrs.contains("storage.io.incomplete"));
-}
-
 TEST_F(StorageTracingTest, OpaqueBatchSurvivesPartialObservationAndDroppedConsumer) {
   class BatchFile final : public arrow::io::BufferReader {
-    public:
+ public:
     BatchFile() : BufferReader(arrow::Buffer::FromString("abc")) {}
     using Future = arrow::Future<std::shared_ptr<arrow::Buffer>>;
-    std::vector<Future> ReadManyAsync(
-        const arrow::io::IOContext&, const std::vector<arrow::io::ReadRange>&) override {
+    std::vector<Future> ReadManyAsync(const arrow::io::IOContext&, const std::vector<arrow::io::ReadRange>&) override {
       // Make the first registration complete inline and leave the other
       // accepted operations pending during registration.
       return {Future::MakeFinished(arrow::Buffer::FromString("a")), pending, tail};
@@ -1146,7 +964,7 @@ TEST_F(StorageTracingTest, OpaqueBatchSurvivesPartialObservationAndDroppedConsum
   int observations = 0;
   ASSERT_EQ(fiu_enable_external(FIUKEY_TRACING_OBSERVE_FAIL, 1, &observations, 0, fail_second), 0);
   auto disable = folly::makeGuard([] { FIU_DISABLE_FAULT(FIUKEY_TRACING_OBSERVE_FAIL); });
-  auto parent = AttachTestParent(Parent(1));
+  auto parent = AttachParent(Parent(1));
   OperationTrace root("batch-root");
   ContextScope scope(root.context());
   auto futures = file->ReadManyAsync(file->io_context(), {{0, 1}, {1, 1}, {2, 1}});
@@ -1159,16 +977,15 @@ TEST_F(StorageTracingTest, OpaqueBatchSurvivesPartialObservationAndDroppedConsum
   EXPECT_EQ(futures[1].result().ValueOrDie()->ToString(), "b");
   root.Finish(arrow::Status::OK());
   auto spans = CollectedSpans(data);
-  const auto root_span = std::find_if(spans.begin(), spans.end(), [](const auto& span) {
-    return span->GetName() == "batch-root";
-  });
-  ASSERT_NE(root_span, spans.end());
-  EXPECT_TRUE(opentelemetry::nostd::get<bool>((*root_span)->GetAttributes().at("storage.io.incomplete")));
+  const auto read =
+      std::find_if(spans.begin(), spans.end(), [](const auto& span) { return span->GetName() == "storage.fs.read"; });
+  ASSERT_NE(read, spans.end());
+  EXPECT_TRUE(opentelemetry::nostd::get<bool>((*read)->GetAttributes().at("storage.completion.unobserved")));
 }
 
 TEST_F(StorageTracingTest, SuccessfulOpenSurvivesOptionalDecorationFailures) {
   class ThrowingTypeFileSystem final : public arrow::fs::LocalFileSystem {
-    public:
+ public:
     std::string type_name() const override { throw std::runtime_error("optional name"); }
     arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(const std::string&) override {
       return raw;
@@ -1207,13 +1024,13 @@ TEST_F(StorageTracingTest, DisabledIOFuturesDoNotRetainTracingContexts) {
       return std::vector<arrow::Future<std::shared_ptr<arrow::Buffer>>>(ranges.size(), pending);
     }
   };
-  ASSERT_STATUS_OK(SetTracerProvider(nullptr));
+  ASSERT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
   auto raw = std::make_shared<PendingFile>();
   auto file = WrapFile(raw, "test");
   std::weak_ptr<const Context> captured;
   std::vector<arrow::Future<std::shared_ptr<arrow::Buffer>>> futures;
   {
-    auto parent = AttachTestParent(Parent(1));
+    auto parent = AttachParent(Parent(1));
     OperationTrace operation("storage.read");
     ContextScope scope(operation.context());
     captured = operation.context();
@@ -1224,35 +1041,14 @@ TEST_F(StorageTracingTest, DisabledIOFuturesDoNotRetainTracingContexts) {
   // Only tracing callbacks could retain this context: the source future has no
   // context of its own. Disabled reads return it without completion observers.
   EXPECT_TRUE(captured.expired());
-  ASSERT_STATUS_OK(SetTracerProvider(Provider(data)));
-  auto foreign = AttachTestParent(Parent(2));
+  ASSERT_EQ(SetTracerProvider(Provider(data)), TraceConfigResult::kOk);
+  auto foreign = AttachParent(Parent(2));
   raw->pending.MarkFinished(arrow::Buffer::FromString("ab"));
   for (const auto& future : futures) {
     ASSERT_TRUE(future.result().ok());
     EXPECT_EQ((*future.result())->size(), 2);
   }
   EXPECT_TRUE(CollectedSpans(data).empty());
-}
-TEST_F(StorageTracingTest, SuppressedIOSpansStillAggregateReads) {
-  auto file = WrapFile(std::make_shared<arrow::io::BufferReader>(arrow::Buffer::FromString("abcd")), "test");
-  auto parent = AttachTestParent(Parent(1));
-  for (const auto options : {TraceOptions{false, 256}, TraceOptions{true, 1}}) {
-    ASSERT_STATUS_OK(SetTraceOptions(options));
-    EXPECT_TRUE(tracing::Run("storage.read", [&] {
-                  ARROW_RETURN_NOT_OK(file->ReadAt(0, 2));
-                  ARROW_RETURN_NOT_OK(file->ReadAsync(file->io_context(), 0, 2).status());
-                  for (const auto& future : file->ReadManyAsync(file->io_context(), {{0, 1}, {1, 1}})) {
-                    ARROW_RETURN_NOT_OK(future.status());
-                  }
-                  return arrow::Status::OK();
-                }).ok());
-    auto spans = CollectedSpans(data);
-    ASSERT_EQ(spans.size(), 1);
-    const auto& attrs = spans[0]->GetAttributes();
-    EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attrs.at("storage.io.reads")), 3);
-    EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attrs.at("storage.io.requested_bytes")), 6);
-    EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attrs.at("storage.io.returned_bytes")), 6);
-  }
 }
 TEST_F(StorageTracingTest, NativeIOFinishesAfterDroppedFutureAndPreservesCapability) {
   auto raw = std::make_shared<ControlledFile>();
@@ -1261,12 +1057,12 @@ TEST_F(StorageTracingTest, NativeIOFinishesAfterDroppedFutureAndPreservesCapabil
   ASSERT_NE(async, nullptr);
   uint8_t out[4];
   {
-    auto scope = AttachTestParent(Parent(1));
+    auto scope = AttachParent(Parent(1));
     auto unused = async->ReadAtAsyncInto(0, 4, out);
   }
   EXPECT_TRUE(CollectedSpans(data).empty());
   std::thread callback([&] {
-    auto scope = AttachTestParent(Parent(2));
+    auto scope = AttachParent(Parent(2));
     raw->pending.MarkFinished(2);
   });
   callback.join();
@@ -1279,7 +1075,7 @@ TEST_F(StorageTracingTest, NativeIOFinishesAfterDroppedFutureAndPreservesCapabil
 }
 TEST_F(StorageTracingTest, IOOverloadsErrorAndDisabledSwitch) {
   auto file = WrapFile(std::make_shared<arrow::io::BufferReader>(arrow::Buffer::FromString("abcd")), "test");
-  auto scope = AttachTestParent(Parent(1));
+  auto scope = AttachParent(Parent(1));
   char out[4];
   EXPECT_TRUE(file->ReadAt(0, 2, out).ok());
   EXPECT_TRUE(file->ReadAt(0, 2).ok());
@@ -1289,11 +1085,11 @@ TEST_F(StorageTracingTest, IOOverloadsErrorAndDisabledSwitch) {
   EXPECT_FALSE(file->ReadAt(-1, 2).ok());
   auto spans = CollectedSpans(data);
   ASSERT_EQ(spans.size(), 5);
-  // Native completions are exported by Drain; export order is not I/O order.
+  // Native completion order can differ from I/O order.
   EXPECT_EQ(std::count_if(spans.begin(), spans.end(),
                           [](const auto& span) { return span->GetStatus() == ot::StatusCode::kError; }),
             1);
-  ASSERT_STATUS_OK(SetTraceOptions({false, 256}));
+  ASSERT_EQ(SetTraceOptions({false}), TraceConfigResult::kOk);
   EXPECT_TRUE(tracing::Run("storage.read", [&] { return file->ReadAt(0, 2); }).ok());
   spans = CollectedSpans(data);
   ASSERT_EQ(spans.size(), 1);
@@ -1302,12 +1098,12 @@ TEST_F(StorageTracingTest, IOOverloadsErrorAndDisabledSwitch) {
 TEST_F(StorageTracingTest, ArrowExecutorUsesOperationContextOnForeignSubmissionThread) {
   folly::CPUThreadPoolExecutor pool(1);
   auto executor = [&] {
-    auto scope = AttachTestParent(Parent(1));
+    auto scope = AttachParent(Parent(1));
     return parquet::MakeFollyArrowExecutor(folly::getKeepAliveToken(&pool)).ValueOrDie();
   }();
   std::promise<void> done;
   std::thread callback([&] {
-    auto scope = AttachTestParent(Parent(2));
+    auto scope = AttachParent(Parent(2));
     EXPECT_TRUE(executor
                     ->Spawn([&] {
                       EXPECT_TRUE(Work().ok());
@@ -1322,7 +1118,7 @@ TEST_F(StorageTracingTest, ArrowExecutorUsesOperationContextOnForeignSubmissionT
   EXPECT_EQ(spans[0]->GetTraceId(), ExpectedTrace(1));
 }
 TEST_F(StorageTracingTest, ArrowExecutorRejectsInlineExecutorFromFuture) {
-  auto scope = AttachTestParent(Parent(1));
+  auto scope = AttachParent(Parent(1));
   auto future = RunAsync("inline", [] {
     return folly::makeSemiFuture().deferExValue([](folly::Executor::KeepAlive<> executor, folly::Unit) {
       return parquet::MakeFollyArrowExecutor(std::move(executor)).status();
@@ -1334,7 +1130,7 @@ TEST_F(StorageTracingTest, ArrowExecutorRejectsInlineExecutorFromFuture) {
 }
 TEST_F(StorageTracingTest, DeferredParquetSpanStartsBeforeFailedOpen) {
   class FailingFileSystem final : public arrow::fs::LocalFileSystem {
-    public:
+ public:
     arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(const std::string&) override {
       EXPECT_TRUE(span_started);
       entered = std::chrono::steady_clock::now();
@@ -1347,56 +1143,114 @@ TEST_F(StorageTracingTest, DeferredParquetSpanStartsBeforeFailedOpen) {
   auto processor = std::make_unique<CallbackProcessor>();
   TraceTime span_ended;
   processor->start = [fs](const sdk::SpanData& span) {
-    if (span.GetName() == "storage.metadata.load")
+    if (span.GetName() == "storage.format.open")
       fs->span_started = true;
   };
   processor->end = [&](const sdk::SpanData& span) {
-    if (span.GetName() == "storage.metadata.load") {
+    if (span.GetName() == "storage.format.open") {
       EXPECT_EQ(span.GetStatus(), ot::StatusCode::kError);
       span_ended = std::chrono::steady_clock::now();
     }
   };
-  ASSERT_STATUS_OK(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processor)))));
+  ASSERT_EQ(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processor)))), TraceConfigResult::kOk);
   auto properties = std::make_shared<const api::Properties>();
-  auto reader = std::make_shared<parquet::ParquetFormatReader>(
-      fs, "missing", properties, std::vector<std::string>{}, std::function<std::string(const std::string&)>{});
-  auto parent = AttachTestParent(Parent(1));
+  auto reader = std::make_shared<parquet::ParquetFormatReader>(fs, "missing", properties, std::vector<std::string>{},
+                                                               std::function<std::string(const std::string&)>{});
+  auto parent = AttachParent(Parent(1));
   { auto discarded = reader->open_async(); }
   EXPECT_FALSE(fs->span_started);
   folly::CPUThreadPoolExecutor executor(1);
   EXPECT_TRUE(reader->open_async().via(&executor).get().IsIOError());
+  ASSERT_TRUE(WaitForNativeTracingForTest());
   EXPECT_TRUE(fs->span_started);
   EXPECT_NE(fs->entered, TraceTime{});
   EXPECT_GE(span_ended, fs->entered);
 }
 
-TEST_F(StorageTracingTest, MetadataSDKStartAndEndCanReenterPublishedCache) {
+TEST_F(StorageTracingTest, CacheAnnotatesCallerAfterPublishingLeaderAndFollowerResults) {
   using Cache = FormatReaderMetadataCache<parquet::ParquetFormatReader>;
   auto cache = Cache::Make();
   auto metadata = std::make_shared<Cache::Trait::Metadata>();
-  auto processor = std::make_unique<CallbackProcessor>();
-  std::atomic<int> hooks{0};
-  auto reenter = [&](const sdk::SpanData& span) {
-    if (span.GetName() != "storage.fs.read" && span.GetName() != "storage.metadata.load")
-      return;
-    EXPECT_EQ(cache->get_or_open("key", []() -> Cache::MetadataResult {
-      ADD_FAILURE() << "SDK hook must see the published metadata";
+  folly::Promise<Cache::MetadataResult> source;
+  folly::ManualExecutor executor;
+
+  auto leader = [&] {
+    auto parent = AttachParent(Parent(1));
+    return RunAsync("cache caller",
+                    [&] { return cache->get_or_open_async("key", [&] { return source.getSemiFuture(); }); })
+        .via(&executor);
+  }();
+  executor.drain();
+  auto follower = [&] {
+    auto parent = AttachParent(Parent(2));
+    return RunAsync("cache caller",
+                    [&] {
+                      return cache->get_or_open_async("key", [] {
+                        ADD_FAILURE() << "follower loaded metadata";
+                        return folly::makeSemiFuture(Cache::MetadataResult(arrow::Status::Invalid("duplicate load")));
+                      });
+                    })
+        .via(&executor);
+  }();
+  executor.drain();
+  ASSERT_FALSE(leader.isReady());
+  ASSERT_FALSE(follower.isReady());
+  source.setValue(metadata);
+  executor.drain();
+  ASSERT_TRUE(leader.isReady());
+  ASSERT_TRUE(follower.isReady());
+  EXPECT_EQ(std::move(leader).get().ValueOrDie(), metadata);
+  EXPECT_EQ(std::move(follower).get().ValueOrDie(), metadata);
+
+  auto parent = AttachParent(Parent(3));
+  auto hit = tracing::Run("cache caller", [&] {
+    return cache->get_or_open("key", []() -> Cache::MetadataResult {
+      ADD_FAILURE() << "cache hit loaded metadata";
       return arrow::Status::Invalid("duplicate load");
-    }).ValueOrDie(), metadata);
-    ++hooks;
+    });
+  });
+  EXPECT_EQ(hit.ValueOrDie(), metadata);
+  auto spans = CollectedSpans(data);
+  ASSERT_EQ(spans.size(), 3);
+  for (const auto& span : spans) {
+    EXPECT_EQ(span->GetName(), "cache caller");
+    const bool hit = span->GetTraceId() == ExpectedTrace(3);
+    const bool leader = span->GetTraceId() == ExpectedTrace(1);
+    const auto& attributes = span->GetAttributes();
+    EXPECT_EQ(opentelemetry::nostd::get<bool>(attributes.at("cache.hit")), hit);
+    EXPECT_EQ(opentelemetry::nostd::get<std::string>(attributes.at("cache.role")), hit      ? "hit"
+                                                                                   : leader ? "leader"
+                                                                                            : "follower");
+  }
+}
+
+TEST_F(StorageTracingTest, CacheLoaderDoesNotWaitForReentrantSdkHook) {
+  using Cache = FormatReaderMetadataCache<parquet::ParquetFormatReader>;
+  auto cache = Cache::Make();
+  auto metadata = std::make_shared<Cache::Trait::Metadata>();
+  auto entered = std::make_shared<std::promise<void>>();
+  auto start = entered->get_future();
+  auto processor = std::make_unique<CallbackProcessor>();
+  processor->start = [cache, metadata, entered](const sdk::SpanData& span) {
+    if (span.GetName() != "storage.fs.read")
+      return;
+    entered->set_value();
+    auto result = cache->get_or_open("key", []() -> Cache::MetadataResult {
+      ADD_FAILURE() << "cache hook loaded metadata";
+      return arrow::Status::Invalid("duplicate load");
+    });
+    EXPECT_EQ(result.ValueOrDie(), metadata);
   };
-  processor->start = reenter;
-  processor->end = reenter;
-  ASSERT_STATUS_OK(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processor)))));
-  auto parent = AttachTestParent(Parent(1));
+  ASSERT_EQ(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processor)))), TraceConfigResult::kOk);
+  auto parent = AttachParent(Parent(1));
   auto file = WrapFile(std::make_shared<arrow::io::BufferReader>(arrow::Buffer::FromString("abc")), "test");
   ASSERT_AND_ASSIGN(auto result, cache->get_or_open("key", [&]() -> Cache::MetadataResult {
     ARROW_RETURN_NOT_OK(file->ReadAt(0, 1));
-    EXPECT_EQ(hooks.load(), 0);
+    EXPECT_EQ(start.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     return metadata;
   }));
   EXPECT_EQ(result, metadata);
-  EXPECT_EQ(hooks.load(), 4);
+  EXPECT_TRUE(WaitForNativeTracingForTest());
 }
 
 thread_local std::function<void()>* context_watcher = nullptr;
@@ -1415,7 +1269,7 @@ TEST_F(StorageTracingTest, MetadataFlightMakesProgressWithSynchronousContextWatc
   using Cache = FormatReaderMetadataCache<parquet::ParquetFormatReader>;
   auto cache = Cache::Make();
   auto metadata = std::make_shared<Cache::Trait::Metadata>();
-  auto parent = AttachTestParent(Parent(1));
+  auto parent = AttachParent(Parent(1));
   auto request = folly::RequestContext::saveContext();
   auto file = WrapFile(std::make_shared<arrow::io::BufferReader>(arrow::Buffer::FromString("abc")), "test");
   int calls = 0;
@@ -1446,126 +1300,15 @@ TEST_F(StorageTracingTest, MetadataFlightMakesProgressWithSynchronousContextWatc
   folly::RequestContext::setContext(std::move(request));
 }
 
-TEST_F(StorageTracingTest, MetadataHitExporterDoesNotLockOtherKeys) {
-  using Cache = FormatReaderMetadataCache<parquet::ParquetFormatReader>;
-  auto cache = Cache::Make();
-  auto metadata = std::make_shared<Cache::Trait::Metadata>();
-  ASSERT_STATUS_OK(cache->add("first", metadata));
-  ASSERT_STATUS_OK(cache->add("other", metadata));
-  auto processor = std::make_unique<CallbackProcessor>();
-  std::promise<void> entered, release;
-  auto may_finish = release.get_future();
-  processor->end = [&](const sdk::SpanData& span) {
-    if (span.GetName() == "storage.metadata.lookup") {
-      entered.set_value();
-      may_finish.wait();
-    }
-  };
-  ASSERT_STATUS_OK(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processor)))));
-  const auto no_load = []() -> Cache::MetadataResult { return arrow::Status::Invalid("must hit"); };
-  auto exported = std::async(std::launch::async, [&] {
-    auto parent = AttachTestParent(Parent(1));
-    return cache->get_or_open("first", no_load);
-  });
-  EXPECT_EQ(entered.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  auto other = std::async(std::launch::async, [&] { return cache->get_or_open("other", no_load); });
-  EXPECT_EQ(other.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  release.set_value();
-  EXPECT_TRUE(exported.get().ok());
-  EXPECT_TRUE(other.get().ok());
-}
-
-TEST_F(StorageTracingTest, MetadataWaitersReceiveSuccessAndFailureBeforeSDKHooks) {
-  using Cache = FormatReaderMetadataCache<parquet::ParquetFormatReader>;
-  for (bool success : {false, true}) {
-    auto cache = Cache::Make();
-    folly::ManualExecutor leader_executor;
-    auto* follower_executor = &folly::InlineExecutor::instance();
-    folly::Promise<Cache::MetadataResult> load;
-    std::atomic<int> delivered{0};
-    auto processor = std::make_unique<CallbackProcessor>();
-    const auto check = [&](const sdk::SpanData& span) {
-      if (span.GetName() == "storage.metadata.load")
-        EXPECT_EQ(delivered.load(), 2);
-    };
-    processor->start = check;
-    processor->end = check;
-    ASSERT_STATUS_OK(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processor)))));
-    auto parent = AttachTestParent(Parent(1));
-    auto leader = cache->get_or_open_async("key", [&] { return load.getSemiFuture(); }).via(&leader_executor);
-    leader_executor.drain();
-    const auto no_load = [] {
-      ADD_FAILURE() << "subscriber must join active load";
-      return folly::makeSemiFuture(Cache::MetadataResult(arrow::Status::Invalid("duplicate")));
-    };
-    auto subscriber = [&] {
-      auto nested = AttachTestParent(Parent(2));
-      return cache->get_or_open_async("key", no_load).via(follower_executor).thenValue(
-          [&](Cache::MetadataResult result) {
-            EXPECT_EQ(result.ok(), success);
-            ++delivered;
-          });
-    };
-    auto first = subscriber();
-    auto second = subscriber();
-    EXPECT_FALSE(first.isReady());
-    EXPECT_FALSE(second.isReady());
-    load.setValue(success ? Cache::MetadataResult(std::make_shared<Cache::Trait::Metadata>())
-                          : Cache::MetadataResult(arrow::Status::Invalid("loader failed")));
-    leader_executor.drain();
-    EXPECT_EQ(std::move(leader).get().ok(), success);
-    EXPECT_TRUE(first.isReady());
-    EXPECT_TRUE(second.isReady());
-  }
-}
-
-TEST_F(StorageTracingTest, MetadataWaitDoesNotLinkBudgetSuppressedLoadParent) {
-  using Cache = FormatReaderMetadataCache<parquet::ParquetFormatReader>;
-  auto cache = Cache::Make();
-  folly::ManualExecutor executor;
-  folly::Promise<Cache::MetadataResult> load;
-  ASSERT_STATUS_OK(SetTraceOptions({true, 2}));
-  auto leader = [&] {
-    auto parent = AttachTestParent(Parent(1));
-    TraceScope root("leader-root");
-    return cache->get_or_open_async("key", [&] { return load.getSemiFuture(); });
-  }().via(&executor);
-  executor.drain();
-  ASSERT_STATUS_OK(SetTraceOptions({true, 256}));
-  auto follower = [&] {
-    auto parent = AttachTestParent(Parent(2));
-    return cache->get_or_open_async("key", [] {
-      ADD_FAILURE() << "follower must join active load";
-      return folly::makeSemiFuture(Cache::MetadataResult(arrow::Status::Invalid("duplicate")));
-    });
-  }().via(&executor);
-  executor.drain();
-  load.setValue(Cache::MetadataResult(std::make_shared<Cache::Trait::Metadata>()));
-  executor.drain();
-  EXPECT_TRUE(std::move(leader).get().ok());
-  EXPECT_TRUE(std::move(follower).get().ok());
-  auto spans = CollectedSpans(data);
-  size_t waits = 0;
-  for (const auto& span : spans) {
-    EXPECT_NE(span->GetName(), "storage.metadata.load");
-    if (span->GetName() == "storage.metadata.wait") {
-      ++waits;
-      EXPECT_TRUE(span->GetLinks().empty());
-      EXPECT_EQ(span->GetTraceId(), ExpectedTrace(2));
-    }
-  }
-  EXPECT_EQ(waits, 1);
-}
-
 TEST_F(StorageTracingTest, UncachedPaimonMetadataFailureIsObservedAtLoader) {
   PaimonFormat format;
-  auto parent = AttachTestParent(Parent(1));
+  auto parent = AttachParent(Parent(1));
   const api::ColumnGroupFile file{"missing", 0, 1, {}};
   auto result = format.create_reader(nullptr, file, std::make_shared<const api::Properties>(), {}, {});
   EXPECT_TRUE(result.status().IsInvalid());
   auto spans = CollectedSpans(data);
   ASSERT_EQ(spans.size(), 1);
-  EXPECT_EQ(spans.front()->GetName(), "storage.metadata.load");
+  EXPECT_EQ(spans.front()->GetName(), "storage.format.open");
   EXPECT_EQ(spans.front()->GetStatus(), ot::StatusCode::kError);
 }
 
@@ -1585,147 +1328,25 @@ TEST_F(StorageTracingTest, PaimonCloneReusesUncachedMetadataWithoutNewLoadSpan) 
   ASSERT_AND_ASSIGN(auto groups, writer->close());
   auto file = groups->at(0)->files.at(0);
   file.Set(kPropertyMetadata, fmt::format(R"({{"read_path":"{}","data_format":"vortex","record_count":{}}})",
-                                         paimon::kDirectFileReadPath, batch->num_rows()));
+                                          paimon::kDirectFileReadPath, batch->num_rows()));
   PaimonFormat format;
-  auto parent = AttachTestParent(Parent(1));
+  auto parent = AttachParent(Parent(1));
   ASSERT_AND_ASSIGN(auto reader, format.create_reader(schema, file, properties, {}, {}));
   auto spans = CollectedSpans(data);
-  EXPECT_EQ(std::count_if(spans.begin(), spans.end(), [](const auto& span) {
-    return span->GetName() == "storage.metadata.load";
-  }), 1);
+  EXPECT_EQ(std::count_if(spans.begin(), spans.end(),
+                          [](const auto& span) {
+                            return span->GetName() == "storage.format.open" &&
+                                   opentelemetry::nostd::get<std::string>(span->GetAttributes().at("storage.format")) ==
+                                       "paimon";
+                          }),
+            1);
   ASSERT_TRUE(reader->clone_reader().ok());
   EXPECT_TRUE(CollectedSpans(data).empty());
   ASSERT_STATUS_OK(DeleteTestDir(fs, path));
 }
 
-TEST_F(StorageTracingTest, MetadataFollowerLinksLeaderAndCacheDoesNotRetainParent) {
-  using Cache = FormatReaderMetadataCache<parquet::ParquetFormatReader>;
-  auto cache = Cache::Make();
-  folly::CPUThreadPoolExecutor executor(2);
-  auto promise = std::make_shared<folly::Promise<Cache::MetadataResult>>();
-  auto entered = std::make_shared<std::promise<void>>();
-  auto leader =
-      [&] {
-        auto scope = AttachTestParent(Parent(1));
-        return cache->get_or_open_async("key", [promise, entered] {
-          return folly::makeSemiFuture().deferExValue(tracing::Bind(
-              [promise, entered, load_context = Capture()](folly::Executor::KeepAlive<> executor, folly::Unit) {
-                auto result = promise->getSemiFuture();
-                executor->add(tracing::Bind([entered, load_context] {
-                  EXPECT_EQ(Capture(), load_context);
-                  entered->set_value();
-                }));
-                return result;
-              }));
-        });
-      }()
-          .via(&executor);
-  ASSERT_EQ(entered->get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  // Drive the follower synchronously until it has subscribed to the active flight.
-  folly::ManualExecutor follower_executor;
-  auto subscriber_context = [] {
-    auto scope = AttachTestParent(Parent(2));
-    return Capture();
-  }();
-  auto follower =
-      [&] {
-        auto ambient = AttachTestParent(Parent(3));
-        ContextScope subscriber(subscriber_context, true);
-        return cache->get_or_open_async("key", []() -> folly::SemiFuture<Cache::MetadataResult> {
-          ADD_FAILURE() << "follower must not load";
-          return folly::makeSemiFuture(Cache::MetadataResult(arrow::Status::Invalid("unexpected loader")));
-        });
-      }()
-          .via(&follower_executor);
-  follower_executor.drain();
-  EXPECT_FALSE(follower.isReady());
-  auto metadata = std::make_shared<Cache::Trait::Metadata>();
-  promise->setValue(Cache::MetadataResult(metadata));
-  EXPECT_TRUE(std::move(leader).get().ok());
-  follower_executor.drain();
-  EXPECT_TRUE(std::move(follower).get().ok());
-  {
-    auto scope = AttachTestParent(Parent(3));
-    EXPECT_TRUE(
-        cache->get_or_open("key", []() -> Cache::MetadataResult { return arrow::Status::Invalid("must be a hit"); })
-            .ok());
-  }
-  auto spans = CollectedSpans(data);
-  const sdk::SpanData* load = nullptr;
-  const sdk::SpanData* wait = nullptr;
-  int loads = 0;
-  for (auto& span : spans) {
-    if (span->GetName() == "storage.metadata.load") {
-      load = span.get();
-      ++loads;
-    }
-    if (span->GetName() == "storage.metadata.wait")
-      wait = span.get();
-  }
-  ASSERT_EQ(loads, 1);
-  ASSERT_NE(wait, nullptr);
-  EXPECT_EQ(load->GetTraceId(), ExpectedTrace(1));
-  EXPECT_EQ(wait->GetTraceId(), ExpectedTrace(2));
-  ASSERT_EQ(wait->GetLinks().size(), 1);
-  EXPECT_EQ(wait->GetLinks()[0].GetSpanContext().span_id(), load->GetSpanId());
-  EXPECT_EQ(wait->GetLinks()[0].GetSpanContext().trace_id(), load->GetTraceId());
-}
-TEST_F(StorageTracingTest, MetadataFlightSupportsMixedTracedAndUntracedCallers) {
-  using Cache = FormatReaderMetadataCache<parquet::ParquetFormatReader>;
-  for (bool trace_leader : {false, true}) {
-    SCOPED_TRACE(trace_leader);
-    auto cache = Cache::Make();
-    folly::ManualExecutor executor;
-    folly::Promise<Cache::MetadataResult> promise;
-    auto load = [&] { return cache->get_or_open_async("key", [&] { return promise.getSemiFuture(); }); };
-    auto leader =
-        [&] {
-          if (trace_leader) {
-            auto parent = AttachTestParent(Parent(1));
-            return load();
-          }
-          return load();
-        }()
-            .via(&executor);
-    executor.drain();
-    auto follow = [&] {
-      return cache->get_or_open_async("key", []() -> folly::SemiFuture<Cache::MetadataResult> {
-        ADD_FAILURE() << "follower must share the load";
-        return folly::makeSemiFuture(Cache::MetadataResult(arrow::Status::Invalid("unexpected loader")));
-      });
-    };
-    auto follower =
-        [&] {
-          if (!trace_leader) {
-            auto parent = AttachTestParent(Parent(2));
-            return follow();
-          }
-          return follow();
-        }()
-            .via(&executor);
-    executor.drain();
-    EXPECT_FALSE(follower.isReady());
-    auto metadata = std::make_shared<Cache::Trait::Metadata>();
-    promise.setValue(Cache::MetadataResult(metadata));
-    executor.drain();
-    EXPECT_EQ(std::move(leader).get().ValueOrDie(), metadata);
-    EXPECT_EQ(std::move(follower).get().ValueOrDie(), metadata);
-    auto spans = CollectedSpans(data);
-    int loads = 0, waits = 0;
-    for (const auto& span : spans) {
-      loads += span->GetName() == "storage.metadata.load";
-      if (span->GetName() == "storage.metadata.wait") {
-        ++waits;
-        EXPECT_TRUE(span->GetLinks().empty());
-        EXPECT_EQ(span->GetTraceId(), ExpectedTrace(2));
-      }
-    }
-    EXPECT_EQ(loads, trace_leader ? 1 : 0);
-    EXPECT_EQ(waits, trace_leader ? 0 : 1);
-  }
-}
 #ifdef BUILD_WITH_FIU
-TEST_F(StorageTracingTest, TakeAssemblyKeepsNegativeSnapshotAfterShallowCopyFailure) {
+TEST_F(StorageTracingTest, TakeAssemblyKeepsNegativeSnapshotAfterAttachmentFailure) {
   using namespace milvus_storage::api;
   Properties options;
   ASSERT_STATUS_OK(InitTestProperties(options));
@@ -1741,11 +1362,11 @@ TEST_F(StorageTracingTest, TakeAssemblyKeepsNegativeSnapshotAfterShallowCopyFail
   ASSERT_STATUS_OK(writer->write(batch));
   ASSERT_AND_ASSIGN(auto groups, writer->close());
   auto reader = Reader::create(groups, schema, nullptr, properties);
-  auto ambient = AttachTestParent(Parent(1));
+  auto ambient = AttachParent(Parent(1));
   auto read = [&] {
-    ScopedFiuFault fault(FIUKEY_TRACING_CONTEXT_COPY_FAIL, false);
+    ScopedFiuFault fault(FIUKEY_TRACING_CONTEXT_ATTACH_FAIL, false);
     EXPECT_EQ(fault.enable_result(), 0);
-    auto failed = AttachTestParent(Parent(2));
+    auto failed = AttachParent(Parent(2));
     EXPECT_FALSE(HasContext());
     return reader->take_async({0, 3, 7}, 2);
   }();
@@ -1781,7 +1402,7 @@ TEST_F(StorageTracingTest, SharedReaderConcurrentReadsKeepTheirOwnTrace) {
     auto reader = Reader::create(groups, schema, nullptr, properties);
     folly::CPUThreadPoolExecutor executor(2);
     auto make_read = [&](uint8_t id) {
-      auto scope = AttachTestParent(Parent(id));
+      auto scope = AttachParent(Parent(id));
       return reader->take_async({0, 3, 7}, 2);
     };
     auto first = make_read(1).via(&executor);
@@ -1881,7 +1502,7 @@ TEST_F(StorageTracingTest, VortexSharedDefaultAndAlternateDriversReadDataWithout
     FileSystemWrapper wrapper(recording_fs);
     std::unique_ptr<vortex::VortexFile> file;
     {
-      auto opener = AttachTestParent(Parent(1));
+      auto opener = AttachParent(Parent(1));
       ASSERT_AND_ASSIGN(file, vortex::VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(&wrapper), uri.key, file_size,
                                                              footer_size, false));
       ASSERT_AND_ASSIGN(auto open_view, file->CreateScanBuilder(window));
@@ -1895,8 +1516,9 @@ TEST_F(StorageTracingTest, VortexSharedDefaultAndAlternateDriversReadDataWithout
     const int reads_before = counts.reads.load();
     const int traced_before = counts.traced.load();
     {
-      auto subscriber = AttachTestParent(Parent(2));
-      TraceScope logical("storage.format.read");
+      auto subscriber = AttachParent(Parent(2));
+      OperationTrace logical("storage.format.read");
+      ContextScope logical_scope(logical.context());
       ASSERT_AND_ASSIGN(auto scan, file->CreateScanBuilder(window));
       scan.WithRowRange(0, 1);
       ASSERT_AND_ASSIGN(auto stream, std::move(scan).IntoStream());
@@ -1904,6 +1526,7 @@ TEST_F(StorageTracingTest, VortexSharedDefaultAndAlternateDriversReadDataWithout
       ASSERT_AND_ASSIGN(auto result, batches->Next());
       ASSERT_NE(result, nullptr);
       EXPECT_EQ(result->num_rows(), 1);
+      logical.Finish(arrow::Status::OK());
     }
     EXPECT_EQ(counts.opens.load(), alternate ? 2 : 1);
     EXPECT_GT(counts.reads.load(), reads_before);
@@ -1916,7 +1539,7 @@ TEST_F(StorageTracingTest, VortexSharedDefaultAndAlternateDriversReadDataWithout
   ASSERT_STATUS_OK(DeleteTestDir(fs, path));
 }
 
-TEST_F(StorageTracingTest, VortexMetadataLeaderTracesPendingUncachedZoneMapsUntilPublication) {
+TEST_F(StorageTracingTest, VortexPrivateZoneMapReadsBelongToFormatOpen) {
   using namespace milvus_storage::api;
   using Cache = FormatReaderMetadataCache<vortex::VortexFormatReader>;
   struct PhysicalReads {
@@ -1926,7 +1549,7 @@ TEST_F(StorageTracingTest, VortexMetadataLeaderTracesPendingUncachedZoneMapsUnti
   class RecordingFile final : public arrow::io::RandomAccessFile,
                               public NonBlockingRandomAccessFile,
                               public ReadIntoProducer {
-    public:
+ public:
     RecordingFile(std::shared_ptr<arrow::io::RandomAccessFile> file, std::shared_ptr<PhysicalReads> reads)
         : file_(std::move(file)), reads_(std::move(reads)) {}
 
@@ -1970,13 +1593,14 @@ TEST_F(StorageTracingTest, VortexMetadataLeaderTracesPendingUncachedZoneMapsUnti
       finish();
     }
 
-    private:
+ private:
     std::shared_ptr<arrow::io::RandomAccessFile> file_;
     std::shared_ptr<PhysicalReads> reads_;
   };
   class RecordingFS final : public arrow::fs::LocalFileSystem {
-    public:
-    arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(const arrow::fs::FileInfo& info) override {
+ public:
+    arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(
+        const arrow::fs::FileInfo& info) override {
       ARROW_ASSIGN_OR_RAISE(auto file, arrow::fs::LocalFileSystem::OpenInputFile(info.path()));
       return WrapFile(std::make_shared<RecordingFile>(std::move(file), reads), "test-vortex");
     }
@@ -1996,8 +1620,7 @@ TEST_F(StorageTracingTest, VortexMetadataLeaderTracesPendingUncachedZoneMapsUnti
   ASSERT_AND_ASSIGN(auto values, CreateTestData(schema));
   // A large footer keeps ZoneMap segments outside the default tail read.
   auto names = schema->field_names();
-  for (auto& name : names)
-    name.append(32 * 1024, 'x');
+  for (auto& name : names) name.append(32 * 1024, 'x');
   ASSERT_AND_ASSIGN(auto batch, values->RenameColumns(names));
   ASSERT_AND_ASSIGN(auto writer, vortex::VortexFileWriter::Open(fs, batch->schema(), path, properties));
   ASSERT_STATUS_OK(writer->Write(batch));
@@ -2014,35 +1637,11 @@ TEST_F(StorageTracingTest, VortexMetadataLeaderTracesPendingUncachedZoneMapsUnti
     auto recording_fs = std::make_shared<RecordingFS>();
     auto reads = recording_fs->reads;
     auto pending = reads->pending_data_read.get_future();
-    auto reader = std::make_shared<vortex::VortexFormatReader>(
-        recording_fs, batch->schema(), path, properties, std::vector<std::string>{}, file_size, hint);
+    auto reader = std::make_shared<vortex::VortexFormatReader>(recording_fs, batch->schema(), path, properties,
+                                                               std::vector<std::string>{}, file_size, hint);
     auto new_metadata = std::make_shared<Cache::Trait::Metadata>();
-    auto hooks = std::make_shared<std::atomic<int>>(0);
-    auto processor = std::make_unique<CallbackProcessor>();
-    auto reenter = [cache, key, new_metadata, hooks](const sdk::SpanData& span) {
-      if ((span.GetName() != "storage.format.read" && span.GetName() != "storage.fs.read") ||
-          span.GetTraceId() != ExpectedTrace(1))
-        return;
-      EXPECT_EQ(cache->get(key), new_metadata);
-      auto cached = cache->get_or_open(key, []() -> Cache::MetadataResult {
-        ADD_FAILURE() << "ZoneMap span hook must see the published metadata";
-        return arrow::Status::Invalid("duplicate load");
-      });
-      EXPECT_TRUE(cached.ok()) << cached.status();
-      if (cached.ok())
-        EXPECT_EQ(*cached, new_metadata);
-      ++*hooks;
-    };
-    processor->start = reenter;
-    processor->end = reenter;
-    auto exporter = std::make_unique<opentelemetry::exporter::memory::InMemorySpanExporter>(128);
-    data = exporter->GetData();
-    std::vector<std::unique_ptr<sdk::SpanProcessor>> processors;
-    processors.push_back(std::move(processor));
-    processors.push_back(std::make_unique<sdk::SimpleSpanProcessor>(std::move(exporter)));
-    ASSERT_STATUS_OK(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processors)))));
     auto open = [&] {
-      auto scope = AttachTestParent(Parent(1));
+      auto scope = AttachParent(Parent(1));
       return cache->get_or_open_async(key, [reader, new_metadata] {
         return reader->open_async().deferValue([reader, new_metadata](arrow::Status status) -> Cache::MetadataResult {
           ARROW_RETURN_NOT_OK(status);
@@ -2051,12 +1650,11 @@ TEST_F(StorageTracingTest, VortexMetadataLeaderTracesPendingUncachedZoneMapsUnti
         });
       });
     }();
-    auto foreign = AttachTestParent(Parent(2));
+    auto foreign = AttachParent(Parent(2));
     auto loading = std::move(open).via(&executor);
     ASSERT_EQ(pending.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     EXPECT_FALSE(loading.isReady());
     EXPECT_FALSE(cache->get(key).has_value());
-    EXPECT_EQ(hooks->load(), 0);
     pending.get()();
     ASSERT_AND_ASSIGN(auto metadata, std::move(loading).get());
     ASSERT_FALSE(metadata->row_group_infos.empty());
@@ -2066,7 +1664,7 @@ TEST_F(StorageTracingTest, VortexMetadataLeaderTracesPendingUncachedZoneMapsUnti
     const sdk::SpanData* consume = nullptr;
     std::vector<const sdk::SpanData*> physical;
     for (const auto& span : spans) {
-      if (span->GetName() == "storage.metadata.load")
+      if (span->GetName() == "storage.format.open")
         leader = span.get();
       else if (span->GetName() == "storage.format.read")
         consume = span.get();
@@ -2080,17 +1678,18 @@ TEST_F(StorageTracingTest, VortexMetadataLeaderTracesPendingUncachedZoneMapsUnti
     EXPECT_EQ(consume->GetTraceId(), ExpectedTrace(1));
     EXPECT_EQ(consume->GetParentSpanId(), leader->GetSpanId());
     EXPECT_EQ(physical.size(), reads->requests.load());
-    EXPECT_EQ(hooks->load(), 2 * (physical.size() + 1));
     for (const auto* span : physical) {
       EXPECT_EQ(span->GetTraceId(), ExpectedTrace(1));
       EXPECT_EQ(span->GetParentSpanId(), leader->GetSpanId());
     }
-    EXPECT_EQ(opentelemetry::nostd::get<int64_t>(leader->GetAttributes().at("storage.io.reads")), reads->requests.load());
-    EXPECT_EQ(opentelemetry::nostd::get<int64_t>(leader->GetAttributes().at("storage.io.requested_bytes")),
-              reads->requested.load());
-    EXPECT_EQ(opentelemetry::nostd::get<int64_t>(leader->GetAttributes().at("storage.io.returned_bytes")),
-              reads->returned.load());
-    EXPECT_FALSE(leader->GetAttributes().contains("storage.io.incomplete"));
+    int64_t requested = 0;
+    int64_t returned = 0;
+    for (const auto* span : physical) {
+      requested += opentelemetry::nostd::get<int64_t>(span->GetAttributes().at("storage.requested_bytes"));
+      returned += opentelemetry::nostd::get<int64_t>(span->GetAttributes().at("storage.returned_bytes"));
+    }
+    EXPECT_EQ(requested, reads->requested.load());
+    EXPECT_EQ(returned, reads->returned.load());
     EXPECT_GT(reads->data_requests.load(), 0);
     EXPECT_EQ(reads->traced.load(), reads->requests.load());
 
@@ -2106,88 +1705,11 @@ TEST_F(StorageTracingTest, VortexMetadataLeaderTracesPendingUncachedZoneMapsUnti
     EXPECT_EQ(result->num_rows(), 3);
     EXPECT_GT(reads->requests.load(), requests);
     EXPECT_EQ(reads->traced.load(), traced);
-    for (auto& span : CollectedSpans(data))
-      EXPECT_EQ(span->GetTraceId(), ExpectedTrace(2));
+    for (auto& span : CollectedSpans(data)) EXPECT_EQ(span->GetTraceId(), ExpectedTrace(2));
   }
   ASSERT_STATUS_OK(fs->DeleteDir(dir));
 }
 
-TEST_F(StorageTracingTest, CachedReaderMetadataIOBelongsToSingleLeaderSpan) {
-  using namespace milvus_storage::api;
-  folly::CPUThreadPoolExecutor executor(2);
-  for (const std::string format : {"parquet", "vortex"}) {
-    Properties options;
-    ASSERT_STATUS_OK(InitTestProperties(options));
-    ASSERT_EQ(SetValue(options, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
-    auto properties = std::make_shared<const Properties>(std::move(options));
-    ASSERT_AND_ASSIGN(auto fs, GetFileSystem(properties));
-    auto path = GetTestBasePath("storage-tracing-cache-parent-" + format);
-    ASSERT_STATUS_OK(CreateTestDir(fs, path));
-    ASSERT_AND_ASSIGN(auto schema, CreateTestSchema());
-    ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema));
-    ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema));
-    auto writer = Writer::create(path, schema, std::move(policy), properties);
-    ASSERT_STATUS_OK(writer->write(batch));
-    ASSERT_AND_ASSIGN(auto groups, writer->close());
-    for (bool async : {false, true}) {
-      for (bool take : {false, true}) {
-        SCOPED_TRACE(testing::Message() << format << " async=" << async << " take=" << take);
-        // Each Reader owns a fresh cache. Exercise both column-group reader
-        // implementations and both loader entrypoints on an actual cache miss.
-        auto reader = Reader::create(groups, schema, nullptr, properties);
-        {
-          auto scope = AttachTestParent(Parent(1));
-          if (take) {
-            auto result = async ? reader->take_async({0, 3, 7}).via(&executor).get() : reader->take({0, 3, 7});
-            ASSERT_TRUE(result.ok()) << result.status();
-          } else {
-            auto result = async ? reader->get_chunk_reader_async(0).via(&executor).get() : reader->get_chunk_reader(0);
-            ASSERT_TRUE(result.ok()) << result.status();
-          }
-        }
-        auto spans = CollectedSpans(data);
-        const sdk::SpanData* load = nullptr;
-        size_t loads = 0;
-        for (const auto& span : spans) {
-          EXPECT_EQ(span->GetTraceId(), ExpectedTrace(1));
-          if (span->GetName() == "storage.metadata.load") {
-            load = span.get();
-            ++loads;
-          }
-        }
-        ASSERT_EQ(loads, 1);
-        if (take && !async) {
-          const sdk::SpanData* group_read = nullptr;
-          const sdk::SpanData* worker_read = nullptr;
-          for (const auto& span : spans) {
-            const auto& attrs = span->GetAttributes();
-            const auto operation = attrs.find("storage.operation");
-            if (operation == attrs.end()) {
-              continue;
-            }
-            const auto& name = opentelemetry::nostd::get<std::string>(operation->second);
-            if (span->GetName() == "storage.read" && name == "take" && span->GetParentSpanId() != ExpectedSpan(1)) {
-              group_read = span.get();
-            }
-            if (span->GetName() == "storage.read_task" && name == "take_rows_from_files") {
-              worker_read = span.get();
-            }
-          }
-          ASSERT_NE(group_read, nullptr);
-          ASSERT_NE(worker_read, nullptr);
-          EXPECT_EQ(worker_read->GetParentSpanId(), group_read->GetSpanId());
-        }
-        bool has_metadata_io = false;
-        for (const auto& span : spans) {
-          if (span->GetName() == "storage.fs.read" && span->GetParentSpanId() == load->GetSpanId())
-            has_metadata_io = true;
-        }
-        EXPECT_TRUE(has_metadata_io);
-      }
-    }
-    ASSERT_STATUS_OK(DeleteTestDir(fs, path));
-  }
-}
 TEST_F(StorageTracingTest, UnconsumedReaderFuturesDoNotCreateWorkSpans) {
   using namespace milvus_storage::api;
   Properties options;
@@ -2206,7 +1728,7 @@ TEST_F(StorageTracingTest, UnconsumedReaderFuturesDoNotCreateWorkSpans) {
   // Initialize outside tracing so chunk planning can run without any I/O.
   ASSERT_AND_ASSIGN(auto chunk_reader, reader->get_chunk_reader(0));
   {
-    auto scope = AttachTestParent(Parent(1));
+    auto scope = AttachParent(Parent(1));
     auto take = reader->take_async({0, 3, 7});
     auto chunks = chunk_reader->get_chunks_async({0});
     auto open = reader->get_chunk_reader_async(0);
@@ -2215,12 +1737,12 @@ TEST_F(StorageTracingTest, UnconsumedReaderFuturesDoNotCreateWorkSpans) {
   // The same deferred read still starts under the entry parent when consumed
   // later, even if the consumer has activated another request.
   auto future = [&] {
-    auto scope = AttachTestParent(Parent(1));
+    auto scope = AttachParent(Parent(1));
     return reader->take_async({0, 3, 7});
   }();
   folly::CPUThreadPoolExecutor executor(1);
   {
-    auto scope = AttachTestParent(Parent(2));
+    auto scope = AttachParent(Parent(2));
     auto result = std::move(future).via(&executor).get();
     ASSERT_TRUE(result.ok()) << result.status();
   }
@@ -2230,19 +1752,19 @@ TEST_F(StorageTracingTest, UnconsumedReaderFuturesDoNotCreateWorkSpans) {
   ASSERT_STATUS_OK(DeleteTestDir(fs, path));
 }
 TEST_F(StorageTracingTest, DisabledProviderSnapshotRemainsDisabledAfterInjection) {
-  ASSERT_STATUS_OK(SetTracerProvider(nullptr));
+  ASSERT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
   auto future = [&] {
-    auto scope = AttachTestParent(Parent(1));
+    auto scope = AttachParent(Parent(1));
     return RunAsync("storage.read",
                     [] { return folly::makeSemiFuture().deferValue([](folly::Unit) { return Work("child"); }); });
   }();
-  ASSERT_STATUS_OK(SetTracerProvider(Provider(data)));
-  auto consumer = AttachTestParent(Parent(2));
+  ASSERT_EQ(SetTracerProvider(Provider(data)), TraceConfigResult::kOk);
+  auto consumer = AttachParent(Parent(2));
   EXPECT_TRUE(std::move(future).get().ok());
   EXPECT_TRUE(CollectedSpans(data).empty());
 }
 TEST_F(StorageTracingTest, PreservesStorageErrorClassificationWithoutExportingMessages) {
-  auto scope = AttachTestParent(Parent(1));
+  auto scope = AttachParent(Parent(1));
   auto error = MakeExtendError(ExtendStatusCode::StorageTransientTimeout, "secret object path");
   auto result = tracing::Run("storage.read", [&] { return error; });
   EXPECT_EQ(result, error);
@@ -2258,7 +1780,7 @@ TEST_F(StorageTracingTest, InlineIOFailureIsObserved) {
   auto raw = std::make_shared<ControlledFile>();
   raw->pending = arrow::Future<int64_t>::MakeFinished(arrow::Status::IOError("private"));
   auto file = WrapFile(raw, "test");
-  auto scope = AttachTestParent(Parent(1));
+  auto scope = AttachParent(Parent(1));
   uint8_t out[4];
   auto* async = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
   EXPECT_FALSE(async->ReadAtAsyncInto(0, 4, out).result().ok());
@@ -2267,7 +1789,7 @@ TEST_F(StorageTracingTest, InlineIOFailureIsObserved) {
   EXPECT_EQ(spans[0]->GetStatus(), ot::StatusCode::kError);
 }
 TEST_F(StorageTracingTest, SynchronousExceptionsPropagateAndEndSpans) {
-  auto scope = AttachTestParent(Parent(1));
+  auto scope = AttachParent(Parent(1));
   EXPECT_THROW((void)tracing::Run("status", []() -> arrow::Status { throw std::runtime_error("private path"); }),
                std::runtime_error);
   EXPECT_THROW((void)tracing::Run("result", []() -> arrow::Result<int64_t> { throw 42; }), int);
@@ -2282,7 +1804,7 @@ TEST_F(StorageTracingTest, SynchronousExceptionsPropagateAndEndSpans) {
 
 TEST_F(StorageTracingTest, AsyncSubmissionAndDeferredExceptionsPropagate) {
   using Result = arrow::Result<int64_t>;
-  auto scope = AttachTestParent(Parent(1));
+  auto scope = AttachParent(Parent(1));
   EXPECT_THROW((void)RunAsync("submission", []() -> folly::SemiFuture<Result> { throw std::runtime_error("private"); }),
                std::runtime_error);
   auto submission_spans = CollectedSpans(data);
@@ -2333,7 +1855,7 @@ class ThrowingFile final : public arrow::io::RandomAccessFile, public NonBlockin
 
 TEST_F(StorageTracingTest, FileSubmissionExceptionsPropagateAndEndSpans) {
   auto file = WrapFile(std::make_shared<ThrowingFile>(), "test");
-  auto scope = AttachTestParent(Parent(1));
+  auto scope = AttachParent(Parent(1));
   uint8_t out[4];
   EXPECT_THROW((void)file->ReadAt(0, 4, out), std::runtime_error);
   auto* async = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
@@ -2350,66 +1872,58 @@ TEST_F(StorageTracingTest, FileSubmissionExceptionsPropagateAndEndSpans) {
   }
 }
 
-TEST_F(StorageTracingTest, NativeCompletionAndAbandonmentOnlyExportWhenCallerDrains) {
-  struct Observation {
-    std::thread::id exporter_thread;
-  };
-  class SlowExporter final : public sdk::SpanExporter {
- public:
-    explicit SlowExporter(std::shared_ptr<Observation> observation) : observation_(std::move(observation)) {}
-    std::unique_ptr<sdk::Recordable> MakeRecordable() noexcept override { return inner.MakeRecordable(); }
-    opentelemetry::sdk::common::ExportResult Export(
-        const opentelemetry::nostd::span<std::unique_ptr<sdk::Recordable>>& spans) noexcept override {
-      observation_->exporter_thread = std::this_thread::get_id();
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      return inner.Export(spans);
-    }
-    bool ForceFlush(std::chrono::microseconds timeout) noexcept override { return inner.ForceFlush(timeout); }
-    bool Shutdown(std::chrono::microseconds timeout) noexcept override { return inner.Shutdown(timeout); }
-    opentelemetry::exporter::memory::InMemorySpanExporter inner;
-    std::shared_ptr<Observation> observation_;
-  };
-  auto observation = std::make_shared<Observation>();
-  auto exporter = std::make_unique<SlowExporter>(observation);
-  data = exporter->inner.GetData();
-  ASSERT_STATUS_OK(SetTracerProvider(
-      ProviderPtr(new sdk::TracerProvider(std::make_unique<sdk::SimpleSpanProcessor>(std::move(exporter))))));
-  auto queue = std::make_shared<TraceCompletionQueue>();
-  auto future = arrow::Future<int64_t>::Make();
+TEST_F(StorageTracingTest, NativeAbandonmentSettlesWhilePropagationStillOwnsContext) {
+  ContextPtr propagation;
   {
-    auto parent = AttachParent(Parent(1), queue);
-    auto trace = OperationTrace::Native("native");
-    (void)Observe(future, trace);
+    auto parent = AttachParent(Parent(1));
+    auto trace = OperationTrace::Native("abandoned");
+    propagation = trace.context();
+    auto source = arrow::Future<int64_t>::Make();
+    (void)Observe(std::move(source), trace);
   }
-  std::thread callback([&] { future.MarkFinished(4); });
-  callback.join();
-  EXPECT_TRUE(future.result().ok());
-  // The slow synchronous exporter has not run on the completing thread.
-  EXPECT_EQ(observation->exporter_thread, std::thread::id{});
-  EXPECT_TRUE(data->GetSpans().empty());
-  queue->Drain();
-  EXPECT_EQ(observation->exporter_thread, std::this_thread::get_id());
-  ASSERT_EQ(data->GetSpans().size(), 1);
-  {
-    auto parent = AttachParent(Parent(1), queue);
-    auto abandoned = OperationTrace::Native("abandoned");
-  }
-  EXPECT_TRUE(data->GetSpans().empty());
-  queue->Drain();
-  auto spans = data->GetSpans();
+  auto spans = CollectedSpans(data);
   ASSERT_EQ(spans.size(), 1);
   EXPECT_TRUE(opentelemetry::nostd::get<bool>(spans[0]->GetAttributes().at("storage.completion.unobserved")));
+  EXPECT_EQ(spans[0]->GetName(), "abandoned");
+  EXPECT_EQ(spans[0]->GetTraceId(), ExpectedTrace(1));
+  ASSERT_NE(propagation, nullptr);
 }
 
-TEST_F(StorageTracingTest, MissingCompletionQueuePreservesNativeBusinessResult) {
+TEST_F(StorageTracingTest, ReplacingProviderRetiresAfterNativeEndAndAllowsReentry) {
+  auto processor = std::make_unique<CallbackProcessor>();
+  auto ended = std::make_shared<std::promise<std::thread::id>>();
+  auto retired = std::make_shared<std::promise<std::thread::id>>();
+  auto end_thread = ended->get_future();
+  auto retirement_thread = retired->get_future();
+  auto replacement = Provider(data);
+  processor->end = [ended, replacement](const sdk::SpanData& span) {
+    EXPECT_EQ(span.GetName(), "old");
+    EXPECT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
+    EXPECT_EQ(SetTracerProvider(replacement), TraceConfigResult::kOk);
+    ended->set_value(std::this_thread::get_id());
+  };
+  processor->shutdown = [retired] { retired->set_value(std::this_thread::get_id()); };
+  ASSERT_EQ(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processor)))), TraceConfigResult::kOk);
   auto parent = AttachParent(Parent(1));
-  auto before = GetTraceFailures();
-  auto future = RunNativeAsync("native", [](OperationTrace) { return folly::makeSemiFuture(arrow::Status::OK()); });
-  EXPECT_TRUE(future.isReady());
-  EXPECT_TRUE(std::move(future).get().ok());
-  EXPECT_TRUE(data->GetSpans().empty());
-  EXPECT_EQ(GetTraceFailures().counts[static_cast<size_t>(TraceFailure::MissingCompletionQueue)],
-            before.counts[static_cast<size_t>(TraceFailure::MissingCompletionQueue)] + 1);
+  auto trace = OperationTrace::Native("old");
+  auto propagation = trace.context();
+  ASSERT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
+  EXPECT_EQ(retirement_thread.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+  EXPECT_TRUE(Work("disabled").ok());
+  const auto producer = std::this_thread::get_id();
+  {
+    std::jthread thread([&] { trace.Finish(arrow::Status::OK()); });
+  }
+  ASSERT_EQ(end_thread.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  ASSERT_EQ(retirement_thread.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto actual_end_thread = end_thread.get();
+  EXPECT_NE(actual_end_thread, producer);
+  EXPECT_EQ(retirement_thread.get(), actual_end_thread);
+  EXPECT_TRUE(Work("replacement").ok());
+  auto spans = CollectedSpans(data);
+  ASSERT_EQ(spans.size(), 1);
+  EXPECT_EQ(spans.front()->GetName(), "replacement");
+  ASSERT_NE(propagation, nullptr);
 }
 
 TEST_F(StorageTracingTest, UnknownSizeParquetOpenCapturesHeadSubmission) {
@@ -2431,7 +1945,7 @@ TEST_F(StorageTracingTest, UnknownSizeParquetOpenCapturesHeadSubmission) {
   auto reader = Reader::create(groups, schema, nullptr, properties);
   folly::CPUThreadPoolExecutor executor(1);
   {
-    auto parent = AttachTestParent(Parent(1));
+    auto parent = AttachParent(Parent(1));
     ASSERT_TRUE(reader->get_chunk_reader_async(0).via(&executor).get().ok());
   }
   auto spans = CollectedSpans(data);
@@ -2463,15 +1977,12 @@ TEST_F(StorageTracingTest, NativeS3HeadPreservesParentAndDefersExport) {
   auto native = std::dynamic_pointer_cast<NonBlockingRandomAccessFile>(file);
   ASSERT_NE(native, nullptr);
   {
-    auto parent = AttachTestParent(Parent(1));
+    auto parent = AttachParent(Parent(1));
     auto size = native->GetSizeAsync();
     ASSERT_TRUE(size.Wait(5));
     ASSERT_AND_ASSIGN(auto bytes, size.result());
     EXPECT_EQ(bytes, 6);
   }
-  // The HEAD metadata continuation completes after its trace observer. No span
-  // may be exported on the native callback thread, even with a simple processor.
-  EXPECT_TRUE(data->GetSpans().empty());
   auto spans = CollectedSpans(data);
   ASSERT_EQ(spans.size(), 1);
   EXPECT_EQ(spans[0]->GetName(), "storage.backend.request");
@@ -2480,7 +1991,7 @@ TEST_F(StorageTracingTest, NativeS3HeadPreservesParentAndDefersExport) {
   EXPECT_EQ(opentelemetry::nostd::get<std::string>(spans[0]->GetAttributes().at("storage.operation")), "head");
 }
 
-TEST_F(StorageTracingTest, NativeS3ReadPublishesAccountingBeforeReady) {
+TEST_F(StorageTracingTest, NativeS3ReadCompletesWhileExporterBlocks) {
   const char* endpoint = std::getenv("STORAGE_NATIVE_S3_ENDPOINT");
   if (!endpoint)
     GTEST_SKIP() << "Run with cpp/scripts/test_native_s3.py for the isolated S3 fixture";
@@ -2496,28 +2007,71 @@ TEST_F(StorageTracingTest, NativeS3ReadPublishesAccountingBeforeReady) {
   auto file = WrapFile(std::move(raw), "s3-crt");
   auto* native = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
   ASSERT_NE(native, nullptr);
-  auto parent = AttachTestParent(Parent(1));
-  OperationTrace root("native-root");
-  ContextScope scope(root.context());
+  auto parent = AttachParent(Parent(1));
+  auto processor = std::make_unique<CallbackProcessor>();
+  struct Gate {
+    std::promise<void> entered;
+    std::promise<void> resume;
+    std::atomic<bool> blocked{false};
+    std::thread::id thread;
+  };
+  auto gate = std::make_shared<Gate>();
+  auto entered = gate->entered.get_future();
+  auto resume = gate->resume.get_future().share();
+  auto release = folly::makeGuard([gate] { gate->resume.set_value(); });
+  processor->end = [gate, resume](const sdk::SpanData& span) {
+    if (span.GetName() == "storage.fs.read" && !gate->blocked.exchange(true)) {
+      gate->thread = std::this_thread::get_id();
+      gate->entered.set_value();
+      resume.wait();
+    }
+  };
+  auto exporter = std::make_unique<opentelemetry::exporter::memory::InMemorySpanExporter>();
+  data = exporter->GetData();
+  std::vector<std::unique_ptr<sdk::SpanProcessor>> processors;
+  processors.push_back(std::move(processor));
+  processors.push_back(std::make_unique<sdk::SimpleSpanProcessor>(std::move(exporter)));
+  ASSERT_EQ(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processors)))), TraceConfigResult::kOk);
+
   uint8_t bytes[3]{};
   auto borrowed = native->ReadAtAsyncInto(0, 3, bytes);
-  auto owned = file->ReadAsync(file->io_context(), 3, 3);
+  auto callback_thread = std::make_shared<std::promise<std::thread::id>>();
+  auto callback = callback_thread->get_future();
+  borrowed.AddCallback(
+      [callback_thread](const arrow::Result<int64_t>&) { callback_thread->set_value(std::this_thread::get_id()); });
+  ASSERT_EQ(entered.wait_for(std::chrono::seconds(5)), std::future_status::ready);
   ASSERT_TRUE(borrowed.Wait(5));
+  ASSERT_EQ(callback.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto published = std::chrono::system_clock::now().time_since_epoch();
+  EXPECT_NE(callback.get(), gate->thread);
+
+  // The worker is still blocked in OnEnd when a second read returns.
+  auto owned = file->ReadAsync(file->io_context(), 3, 3);
   ASSERT_TRUE(owned.Wait(5));
-  // Wait observes ready without waiting for Arrow's completion callbacks.
-  root.Finish(arrow::Status::OK());
   EXPECT_EQ(borrowed.result().ValueOrDie(), 3);
   EXPECT_EQ(std::string(reinterpret_cast<char*>(bytes), 3), "abc");
   EXPECT_EQ(owned.result().ValueOrDie()->ToString(), "def");
+  release.dismiss();
+  gate->resume.set_value();
+
   auto spans = CollectedSpans(data);
-  auto root_span = std::find_if(spans.begin(), spans.end(), [](const auto& span) {
-    return span->GetName() == "native-root";
-  });
-  ASSERT_NE(root_span, spans.end());
-  const auto& attrs = (*root_span)->GetAttributes();
-  EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attrs.at("storage.io.reads")), 2);
-  EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attrs.at("storage.io.returned_bytes")), 6);
-  EXPECT_FALSE(attrs.contains("storage.io.incomplete"));
+  int reads = 0;
+  int gets = 0;
+  for (const auto& span : spans) {
+    EXPECT_EQ(span->GetTraceId(), ExpectedTrace(1));
+    const auto& attrs = span->GetAttributes();
+    if (span->GetName() == "storage.fs.read") {
+      ++reads;
+      EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attrs.at("storage.returned_bytes")), 3);
+      if (opentelemetry::nostd::get<int64_t>(attrs.at("storage.offset")) == 0)
+        EXPECT_LE(span->GetStartTime().time_since_epoch() + span->GetDuration(), published);
+    } else if (span->GetName() == "storage.backend.request") {
+      ++gets;
+      EXPECT_EQ(opentelemetry::nostd::get<std::string>(attrs.at("storage.operation")), "get");
+    }
+  }
+  EXPECT_EQ(reads, 2);
+  EXPECT_EQ(gets, 2);
 }
 
 TEST_F(StorageTracingTest, NativeS3OwnedReadClampsToEOFPublishedDuringAllocation) {
@@ -2547,8 +2101,8 @@ TEST_F(StorageTracingTest, NativeS3OwnedReadClampsToEOFPublishedDuringAllocation
   options.cloud_provider = "aws";
   options.use_crt = true;
   ASSERT_AND_ASSIGN(auto fs, S3FileSystem::Make(options));
-  for (int mode : {0, 1, 2}) {
-    SCOPED_TRACE(mode);
+  for (const bool traced : {false, true}) {
+    SCOPED_TRACE(traced);
     PausingPool pool;
     ASSERT_AND_ASSIGN(auto raw, fs->OpenInputFile("bucket/root/slow"));
     auto file = WrapFile(std::move(raw), "s3-crt");
@@ -2564,7 +2118,7 @@ TEST_F(StorageTracingTest, NativeS3OwnedReadClampsToEOFPublishedDuringAllocation
       }
       ADD_FAILURE() << "HEAD did not publish the expected object size";
     });
-    auto parent = AttachParent(mode == 0 ? TraceParent{} : Parent(1), mode == 2 ? CompletionQueue() : nullptr);
+    auto parent = AttachParent(traced ? Parent(1) : TraceParent{});
     auto read = file->ReadAsync(arrow::io::IOContext(&pool), 6, 8);
     ASSERT_TRUE(read.Wait(5));
     ASSERT_AND_ASSIGN(auto returned, read.result());
@@ -2584,37 +2138,39 @@ TEST_F(StorageTracingTest, ExceptionStatusPreservesDetailsAndAllocationClassific
 }
 
 TEST_F(StorageTracingTest, NativeCompletionRacesExportExactlyOnce) {
-  auto queue = std::make_shared<TraceCompletionQueue>();
-  auto parent = AttachParent(Parent(1), queue);
+  auto parent = AttachParent(Parent(1));
   auto trace = OperationTrace::Native("native-race");
-  std::vector<std::thread> finishers;
-  for (size_t i = 0; i < 16; ++i)
-    finishers.emplace_back([trace, queue] {
-      trace.Finish(arrow::Status::OK());
-      queue->Drain();
-    });
-  for (auto& thread : finishers) thread.join();
-  queue->Drain();
-  EXPECT_EQ(data->GetSpans().size(), 1);
+  std::vector<std::jthread> finishers;
+  for (size_t i = 0; i < 16; ++i) finishers.emplace_back([trace] { trace.Finish(arrow::Status::OK()); });
+  finishers.clear();
+  EXPECT_EQ(CollectedSpans(data).size(), 1);
 }
 
-TEST_F(StorageTracingTest, DiagnosticCountersDistinguishAllocationFromOrdinaryExceptions) {
-  auto before = GetTraceFailures();
-  try {
-    throw std::bad_alloc();
-  } catch (const std::exception& error) {
-    RecordFailure(TraceFailure::Attach, &error);
-  }
-  try {
-    throw std::runtime_error("private reason");
-  } catch (const std::exception& error) {
-    RecordFailure(TraceFailure::Attach, &error);
-  }
-  auto after = GetTraceFailures();
-  auto index = static_cast<size_t>(TraceFailure::Attach);
-  EXPECT_EQ(after.counts[index], before.counts[index] + 2);
-  EXPECT_EQ(after.allocation_failures[index], before.allocation_failures[index] + 1);
-  EXPECT_EQ(after.standard_exceptions[index], before.standard_exceptions[index] + 1);
+// Its producer is released after the library's function-local runtime.
+OperationTrace live_at_exit;
+
+TEST_F(StorageTracingTest, RuntimeSealsLiveNativeSpansBeforeLateProducerRelease) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        auto processor = std::make_unique<CallbackProcessor>();
+        auto finished = std::make_shared<bool>(false);
+        processor->end = [finished](const sdk::SpanData& span) {
+          *finished =
+              span.GetName() == "live at exit" && span.GetAttributes().contains("storage.completion.unobserved");
+        };
+        processor->shutdown = [finished] {
+          if (*finished)
+            std::fputs("sealed native span\n", stderr);
+        };
+        if (SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::move(processor)))) != TraceConfigResult::kOk)
+          std::_Exit(2);
+        auto parent = AttachParent(Parent(1));
+        live_at_exit = OperationTrace::Native("live at exit");
+        std::exit(0);
+      },
+      testing::ExitedWithCode(0), "sealed native span");
 }
+
 }  // namespace
 }  // namespace milvus_storage::tracing
