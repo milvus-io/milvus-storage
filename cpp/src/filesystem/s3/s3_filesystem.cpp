@@ -1035,49 +1035,62 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
   }
 
   Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
-    return ReadAtAsyncObserved(position, nbytes, out, false, {});
+    auto completion = Future<int64_t>::Make();
+    SubmitReadInto(position, nbytes, out, false, completion, {});
+    return completion;
   }
 
-  Future<int64_t> ReadAtAsyncObserved(int64_t position, int64_t nbytes, uint8_t* out,
-                                       bool, tracing::ReadTrace trace) override {
-    return SubmitRead<int64_t>(position, nbytes, out, {}, std::move(trace));
+  void SubmitReadInto(int64_t position,
+                      int64_t nbytes,
+                      uint8_t* out,
+                      bool,
+                      Future<int64_t> completion,
+                      tracing::ReadTrace trace) override {
+    SubmitRead(position, nbytes, out, {}, std::move(trace), std::move(completion));
   }
 
   template <typename Value>
-  Future<Value> SubmitRead(int64_t position, int64_t nbytes, uint8_t* out, std::shared_ptr<arrow::ResizableBuffer> buffer,
-                           tracing::ReadTrace trace) {
-    auto fail = [&](arrow::Status status) {
-      trace.Finish(status, 0);
-      return Future<Value>::MakeFinished(std::move(status));
-    };
+  void SubmitRead(int64_t position,
+                  int64_t nbytes,
+                  uint8_t* out,
+                  arrow::MemoryPool* allocation_pool,
+                  tracing::ReadTrace trace,
+                  Future<Value> completion) {
+    auto ctx = std::make_shared<AsyncReadContext<Value>>();
+    ctx->future = std::move(completion);
+    ctx->read_trace = std::move(trace);
     FIU_RETURN_ON(FIUKEY_S3FS_READER_READAT_FAIL,
-                  fail(MakeExtendError(ExtendStatusCode::StorageTransientNetwork,
-                                       fmt::format("Injected fault: {}", FIUKEY_S3FS_READER_READAT_FAIL),
-                                       fmt::format("Injected fault: {}", FIUKEY_S3FS_READER_READAT_FAIL))));
+                  ctx->Complete(MakeExtendError(ExtendStatusCode::StorageTransientNetwork,
+                                                fmt::format("Injected fault: {}", FIUKEY_S3FS_READER_READAT_FAIL),
+                                                fmt::format("Injected fault: {}", FIUKEY_S3FS_READER_READAT_FAIL))));
     auto status = CheckClosed();
     if (!status.ok())
-      return fail(std::move(status));
+      return ctx->Complete(std::move(status));
     auto maybe_read_size = GetReadSize(position, nbytes);
     if (!maybe_read_size.ok())
-      return fail(maybe_read_size.status());
+      return ctx->Complete(maybe_read_size.status());
     nbytes = maybe_read_size.ValueOrDie();
-    if (nbytes == 0) {
-      trace.Finish(arrow::Status::OK(), 0);
-      if constexpr (std::is_same_v<Value, int64_t>)
-        return Future<Value>::MakeFinished(0);
-      else
-        return Future<Value>::MakeFinished(std::move(buffer));
+    if constexpr (!std::is_same_v<Value, int64_t>) {
+      auto allocated = AllocateResizableBuffer(nbytes, allocation_pool);
+      if (!allocated.ok())
+        return ctx->Complete(allocated.status());
+      ctx->buffer = std::move(allocated).ValueOrDie();
+      out = ctx->buffer->mutable_data();
+      // A concurrent HEAD can publish EOF while the pool allocates.
+      auto current_size = GetReadSize(position, nbytes);
+      if (!current_size.ok())
+        return ctx->Complete(current_size.status());
+      nbytes = *current_size;
     }
+    if (nbytes == 0)
+      return ctx->Complete(0);
 
     auto maybe_client_lease = holder_->Acquire();
     if (!maybe_client_lease.ok()) {
-      return fail(maybe_client_lease.status());
+      return ctx->Complete(maybe_client_lease.status());
     }
 
-    auto ctx = std::make_shared<AsyncReadContext<Value>>();
-    ctx->future = Future<Value>::Make();
-    ctx->read_trace = std::move(trace);
-    ctx->buffer = std::move(buffer);
+    ctx->trace = tracing::OperationTrace::Native("storage.backend.request", true);
     ctx->client_lease = std::move(maybe_client_lease).ValueOrDie();
     ctx->read_state = read_state_;
     ctx->metrics = holder_->GetMetrics();
@@ -1095,8 +1108,7 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
                                                                 ctx->request, std::move(endpoint), path_.key,
                                                                 Aws::Http::HttpMethod::HTTP_GET);
       if (!authorization.ok()) {
-        ctx->Complete(authorization.status());
-        return ctx->future;
+        return ctx->Complete(authorization.status());
       }
     }
     ctx->metrics->IncrementReadCount();
@@ -1145,8 +1157,6 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
       ctx->metrics->IncrementFailedCount();
       ctx->Complete(detail::ExceptionStatus("GetObject submission exception"));
     }
-    // Keep executor selection at the caller-owned continuation boundary.
-    return ctx->future;
   }
 
   arrow::Result<int64_t> ReadAt(int64_t position, int64_t nbytes, void* out) override {
@@ -1204,25 +1214,9 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
                                                      int64_t position,
                                                      int64_t nbytes,
                                                      tracing::ReadTrace trace) override {
-    auto fail = [&](const arrow::Status& status) {
-      trace.Finish(status, 0);
-      return FailedBufferFuture(status);
-    };
-    auto status = CheckClosed();
-    if (!status.ok())
-      return fail(status);
-
-    auto maybe_read_size = GetReadSize(position, nbytes);
-    if (!maybe_read_size.ok())
-      return fail(maybe_read_size.status());
-    nbytes = maybe_read_size.ValueOrDie();
-
-    auto maybe_buf = AllocateResizableBuffer(nbytes, io_context.pool());
-    if (!maybe_buf.ok())
-      return fail(maybe_buf.status());
-    std::shared_ptr<arrow::ResizableBuffer> buffer = std::move(maybe_buf).ValueOrDie();
-    auto* const out = buffer->mutable_data();
-    return SubmitRead<std::shared_ptr<Buffer>>(position, nbytes, out, std::move(buffer), std::move(trace));
+    auto completion = Future<std::shared_ptr<Buffer>>::Make();
+    SubmitRead(position, nbytes, nullptr, io_context.pool(), std::move(trace), completion);
+    return completion;
   }
 
   std::vector<Future<std::shared_ptr<Buffer>>> ReadManyAsync(const arrow::io::IOContext& io_context,
@@ -1308,7 +1302,7 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
 
   template <typename Value>
   struct AsyncReadContext {
-    tracing::OperationTrace trace = tracing::OperationTrace::Native("storage.backend.request", true);
+    tracing::OperationTrace trace;
     tracing::ReadTrace read_trace;
 
     void Complete(arrow::Result<int64_t> read_result) {

@@ -122,8 +122,9 @@ ColumnGroupLazyReaderImpl<ReaderT>::open_reader_for_file_async(size_t file_index
     // No cache: create a fresh reader and let the format decide whether open is native async.
     return FormatReader::create_async(schema_, column_group_->format, file, properties_, needed_columns_,
                                       key_retriever_)
-        .deferValue([format = column_group_->format](arrow::Result<std::shared_ptr<FormatReader>>&& reader_result)
-                        -> arrow::Result<std::shared_ptr<ReaderT>> {
+        .deferValue(tracing::Bind([format = column_group_->format](
+                                      arrow::Result<std::shared_ptr<FormatReader>>&& reader_result)
+                                      -> arrow::Result<std::shared_ptr<ReaderT>> {
           ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
           auto typed_reader = std::dynamic_pointer_cast<ReaderT>(reader);
           if (!typed_reader) {
@@ -131,7 +132,7 @@ ColumnGroupLazyReaderImpl<ReaderT>::open_reader_for_file_async(size_t file_index
                                           format);
           }
           return typed_reader;
-        });
+        }));
   }
 
   if constexpr (FormatReaderWithAsyncMetadata<ReaderT>) {
@@ -144,14 +145,14 @@ ColumnGroupLazyReaderImpl<ReaderT>::open_reader_for_file_async(size_t file_index
                             [file, properties = properties_, key_retriever = key_retriever_]() {
                               return ReaderT::MetaTrait::load_metadata_async(file, properties, key_retriever);
                             })
-        .deferValue([file, read_schema = schema_, needed_columns = needed_columns_,
-                     cancellation](arrow::Result<typename ReaderT::MetaTrait::MetadataPtr>&& metadata_result)
-                        -> folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> {
+        .deferValue(tracing::Bind([file, read_schema = schema_, needed_columns = needed_columns_, cancellation](
+                                      arrow::Result<typename ReaderT::MetaTrait::MetadataPtr>&& metadata_result)
+                                      -> folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> {
           FOLLY_ARROW_ASSIGN_OR_RAISE(auto metadata, std::move(metadata_result));
           FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
           return ReaderT::MetaTrait::create_from_metadata_async(std::move(metadata), file, read_schema, needed_columns,
                                                                 "");
-        });
+        }));
   }
 
   // Formats without a complete async metadata path may block here before
@@ -244,21 +245,21 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ColumnGroupLazyR
         // Open one independent reader for this file-scoped task; no mutable format
         // reader is shared with another in-flight take.
         return open_reader_for_file_async(task.file_index, task.cancellation)
-            .deferValue([rows_in_file = std::move(task.file_offsets),
-                         cancellation = task.cancellation](arrow::Result<std::shared_ptr<ReaderT>>&& reader_result)
-                            -> folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> {
+            .deferValue(tracing::Bind([rows_in_file = std::move(task.file_offsets), cancellation = task.cancellation](
+                                          arrow::Result<std::shared_ptr<ReaderT>>&& reader_result)
+                                          -> folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> {
               FOLLY_ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
               FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
               return reader->take_async(rows_in_file)
-                  .deferValue([reader = std::move(reader),
-                               cancellation](auto&& table_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+                  .deferValue(tracing::Bind([reader = std::move(reader), cancellation](
+                                                auto&& table_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
                     // Lifetime-only capture: backend state must outlive the async take.
                     (void)reader;
                     ARROW_RETURN_NOT_OK(table_result.status());
                     ARROW_RETURN_IF_CANCELLED(cancellation);
                     return std::move(table_result);
-                  });
-            });
+                  }));
+            }));
       },
       "take_async", nullptr);
 }

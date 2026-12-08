@@ -74,6 +74,7 @@
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "test_env.h"
+#include "tracing/filesystem.h"
 
 namespace milvus_storage::test {
 
@@ -172,7 +173,7 @@ struct FileSystemReadStats {
 
 struct PendingAsyncOpenState {
   arrow::Future<int64_t> size_future = arrow::Future<int64_t>::Make();
-  arrow::Future<int64_t> read_future = arrow::Future<int64_t>::Make();
+  arrow::Future<int64_t> read_future;
   folly::Baton<> size_requested;
   folly::Baton<> read_requested;
   folly::Baton<> second_read_requested;
@@ -189,19 +190,20 @@ struct PendingAsyncOpenState {
     int64_t position = 0;
     int64_t nbytes = 0;
     uint8_t* out = nullptr;
+    arrow::Future<int64_t> completion;
     {
       std::lock_guard<std::mutex> lock(read_mutex);
       file = read_file;
       position = read_position;
       nbytes = read_size;
       out = read_out;
+      completion = read_future;
     }
 
     if (!file || !out) {
-      read_future.MarkFinished(arrow::Status::Invalid("Async footer read was not requested"));
       return;
     }
-    read_future.MarkFinished(file->ReadAt(position, nbytes, out));
+    completion.MarkFinished(file->ReadAt(position, nbytes, out));
   }
 
   std::mutex read_mutex;
@@ -242,7 +244,8 @@ class RejectOnceExecutor final : public folly::Executor {
 };
 
 class AsyncCountingRandomAccessFile final : public arrow::io::RandomAccessFile,
-                                            public milvus_storage::NonBlockingRandomAccessFile {
+                                            public milvus_storage::NonBlockingRandomAccessFile,
+                                            public milvus_storage::tracing::ReadIntoProducer {
   public:
   AsyncCountingRandomAccessFile(std::shared_ptr<arrow::io::RandomAccessFile> file,
                                 std::shared_ptr<FileSystemReadStats> stats,
@@ -285,6 +288,16 @@ class AsyncCountingRandomAccessFile final : public arrow::io::RandomAccessFile,
     return file_->ReadAt(position, nbytes);
   }
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
+    auto future = arrow::Future<int64_t>::Make();
+    SubmitReadInto(position, nbytes, out, false, future, {});
+    return future;
+  }
+  void SubmitReadInto(int64_t position,
+                      int64_t nbytes,
+                      uint8_t* out,
+                      bool,
+                      arrow::Future<int64_t> future,
+                      milvus_storage::tracing::ReadTrace) override {
     const auto read_index = stats_->record_async_read(position, nbytes);
     if (pending_open_ && read_index == 0) {
       {
@@ -293,14 +306,15 @@ class AsyncCountingRandomAccessFile final : public arrow::io::RandomAccessFile,
         pending_open_->read_position = position;
         pending_open_->read_size = nbytes;
         pending_open_->read_out = out;
+        pending_open_->read_future = std::move(future);
       }
       pending_open_->read_requested.post();
-      return pending_open_->read_future;
+      return;
     }
     if (pending_open_) {
       pending_open_->second_read_requested.post();
     }
-    return arrow::Future<int64_t>::MakeFinished(file_->ReadAt(position, nbytes, out));
+    future.MarkFinished(file_->ReadAt(position, nbytes, out));
   }
   arrow::Future<int64_t> GetSizeAsync() override {
     stats_->async_get_size_count.fetch_add(1, std::memory_order_relaxed);
@@ -979,7 +993,7 @@ TEST_P(FormatReaderTest, ParquetOpenRejectsMismatchedRowGroupMetadataRowCounts) 
     auto reader = std::make_shared<parquet::ParquetFormatReader>(
         fs_, path, std::make_shared<const api::Properties>(properties_), std::vector<std::string>{"id"}, nullptr);
     ASSERT_STATUS_OK(reader->open());
-    ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_chunk_metadatas());
     ASSERT_EQ(row_group_infos.size(), kNumRowGroups);
     for (const auto& info : row_group_infos) {
       EXPECT_EQ(info.memory_size, kForgedMemorySize);

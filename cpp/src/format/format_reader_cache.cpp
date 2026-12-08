@@ -167,7 +167,7 @@ arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
   if (leader)
     flight->trace = load;
   auto result = [&]() -> MetadataResult {
-    tracing::ContextScope load_scope(load ? load->context() : nullptr);
+    tracing::ContextScope load_scope(load ? load->context() : nullptr, true);
     try {
       auto value = load_fn();
       if (value.ok() && !*value)
@@ -202,8 +202,11 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
   // not start until the returned SemiFuture is consumed.
   auto self = this->shared_from_this();
 
-  return folly::makeSemiFuture().deferValue([self = std::move(self), key, load_fn](folly::Unit)
-                                               -> folly::SemiFuture<MetadataResult> {
+  return folly::makeSemiFuture().deferValue([self = std::move(self), key, load_fn,
+                                               context = tracing::Capture()](folly::Unit)
+                                              -> folly::SemiFuture<MetadataResult> {
+    tracing::ContextScope lookup_scope(context, true);
+    tracing::StartCurrent();
     const auto lookup_start = std::chrono::steady_clock::now();
     tracing::OperationTrace lookup("storage.metadata.lookup", true);
     std::shared_ptr<InFlightLoad> in_flight_load;
@@ -256,7 +259,7 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
       lookup.BeginReadObservation();
       lookup.EndReadObservation(0, 0, false);
     }
-    tracing::ContextScope load_scope(in_flight_load->trace ? in_flight_load->trace->context() : nullptr);
+    tracing::ContextScope load_scope(in_flight_load->trace ? in_flight_load->trace->context() : nullptr, true);
     // Start the async loader outside mutex_. Its continuation normalizes and
     // publishes the result through the same path used by the synchronous leader.
     try {

@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-#include "tracing/runtime.h"
+#include "tracing/filesystem.h"
 
 #include "milvus-storage/ffi_filesystem_c.h"
 
@@ -432,7 +432,8 @@ LoonFFIResult loon_filesystem_reader_readat(FileSystemReaderHandle handle,
 // Internal read policy hook. The Rust owner keeps the handle alive during the transition.
 extern "C" bool loon_filesystem_reader_control_talon(FileSystemReaderHandle handle, bool enable) noexcept {
   auto input_file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
-  return talon::internal::ControlTalonForFile(input_file.get(), enable);
+  return talon::internal::ControlTalonForFile(input_file.get(), enable) &&
+         tracing::GetReadIntoProducer(input_file.get()) != nullptr;
 }
 
 LoonFFIResult loon_filesystem_reader_supports_async(FileSystemReaderHandle handle, bool* out_supported) {
@@ -442,7 +443,7 @@ LoonFFIResult loon_filesystem_reader_supports_async(FileSystemReaderHandle handl
     }
 
     auto input_file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
-    *out_supported = dynamic_cast<milvus_storage::NonBlockingRandomAccessFile*>(input_file.get()) != nullptr;
+    *out_supported = tracing::GetReadIntoProducer(input_file.get()) != nullptr;
 
     RETURN_SUCCESS();
   } catch (const std::exception& e) {
@@ -466,12 +467,11 @@ LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
     }
 
     auto input_file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
-    auto* async_file = dynamic_cast<milvus_storage::NonBlockingRandomAccessFile*>(input_file.get());
+    auto* async_file = tracing::GetReadIntoProducer(input_file.get());
     if (!async_file) {
       RETURN_ERROR(LOON_NOT_SUPPORT, "Reader does not support async read-at");
     }
 
-    auto* talon_file = should_exact_read ? dynamic_cast<talon::internal::TalonInputFile*>(async_file) : nullptr;
     auto complete = tracing::Bind(
         [input_file, callback, user_data, nbytes, offset](const arrow::Result<int64_t>& read_result) noexcept {
           (void)input_file;
@@ -501,18 +501,14 @@ LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
             // The caller owns the result and user data once invoked.
           }
         });
-    auto future = talon_file ? talon_file->ReadExactAtAsync(offset, nbytes, out_data)
-                             : async_file->ReadAtAsyncInto(offset, nbytes, out_data);
-    try {
-      FIU_DO_ON(FIUKEY_FFI_ASYNC_READ_CALLBACK_FAIL, { throw std::bad_alloc(); });
-      future.AddCallback(complete);
-    } catch (...) {
-      // Arrow failed to install the callback. The read already owns access to
-      // the caller's buffer, so keep the accepted contract even under OOM.
-      complete(future.result());
-    }
+    auto completion = arrow::Future<int64_t>::Make();
+    FIU_DO_ON(FIUKEY_FFI_ASYNC_READ_CALLBACK_FAIL, { throw std::bad_alloc(); });
+    completion.AddCallback(std::move(complete));
+    async_file->SubmitReadInto(offset, nbytes, out_data, should_exact_read, std::move(completion));
 
     RETURN_SUCCESS();
+  } catch (const std::bad_alloc&) {
+    return {LOON_GOT_EXCEPTION, nullptr};
   } catch (const std::exception& e) {
     RETURN_EXCEPTION(e.what());
   }

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "tracing/runtime.h"
+
 #include "milvus-storage/format/format.h"
 
 #include <arrow/filesystem/filesystem.h>
@@ -144,8 +146,8 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> PlainFormat::cre
     const std::function<std::string(const std::string&)>& key_retriever) {
   // Delay filesystem lookup and reader construction until the future is consumed.
   return folly::makeSemiFuture().deferValue(
-      [this, read_schema, file, properties, needed_columns,
-       key_retriever](folly::Unit) -> folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> {
+      tracing::Bind([this, read_schema, file, properties, needed_columns,
+                     key_retriever](folly::Unit) -> folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> {
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, file.path));
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(file.path));
 
@@ -153,12 +155,12 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> PlainFormat::cre
             make_reader(std::move(fs), read_schema, uri.key, properties, needed_columns, key_retriever,
                         file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize));
         // Retain the stateful reader until open_async() completes successfully.
-        return reader->open_async().deferValue(
+        return reader->open_async().deferValue(tracing::Bind(
             [reader = std::move(reader)](arrow::Status status) -> arrow::Result<std::shared_ptr<FormatReader>> {
               ARROW_RETURN_NOT_OK(status);
               return reader;
-            });
-      });
+            }));
+      }));
 }
 
 arrow::Result<std::unique_ptr<FormatWriter>> PlainFormat::create_writer(

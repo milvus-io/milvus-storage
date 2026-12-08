@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "tracing/runtime.h"
+
 #include "milvus-storage/format/lance/lance_format.h"
 
 #include "milvus-storage/common/arrow_util.h"
@@ -98,8 +100,8 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> LanceFormat::cre
   // Match PlainFormat's async factory: prepare the reader on the caller's
   // executor, then let the native Rust runtime perform the open I/O.
   return folly::makeSemiFuture().deferValue(
-      [read_schema, file, properties,
-       needed_columns](folly::Unit) -> folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> {
+      tracing::Bind([read_schema, file, properties,
+                     needed_columns](folly::Unit) -> folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> {
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto parsed_uri, lance::ParseLanceUri(file.path));
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, parsed_uri.first));
         uint64_t dataset_version = 0;
@@ -114,12 +116,12 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> LanceFormat::cre
         }
         auto reader = std::make_shared<lance::LanceTableReader>(fs, parsed_uri.first, parsed_uri.second, read_schema,
                                                                 properties, needed_columns, dataset_version);
-        return reader->open_async().deferValue(
+        return reader->open_async().deferValue(tracing::Bind(
             [reader = std::move(reader)](arrow::Status status) -> arrow::Result<std::shared_ptr<FormatReader>> {
               ARROW_RETURN_NOT_OK(status);
               return reader;
-            });
-      });
+            }));
+      }));
 }
 
 arrow::Result<std::unique_ptr<FormatWriter>> LanceFormat::create_writer(

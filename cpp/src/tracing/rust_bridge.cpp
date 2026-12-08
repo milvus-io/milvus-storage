@@ -3,16 +3,9 @@
 #include "tracing_bridge.h"
 #include "tracing/runtime.h"
 namespace milvus_storage::rust_bridge::ffi {
-namespace {
-struct ScopedAttachment final : TraceAttachment {
-  explicit ScopedAttachment(tracing::ContextPtr context) : scope(std::move(context)) {}
-  tracing::ContextScope scope;
-};
-}  // namespace
 void record_trace_bridge_failure(bool attachment) noexcept {
   tracing::RecordFailure(attachment ? tracing::TraceFailure::RustAttach : tracing::TraceFailure::RustCapture);
 }
-TraceAttachment::~TraceAttachment() = default;
 std::shared_ptr<TraceContext> capture_trace_context() {
   auto snapshot = tracing::Capture();
   if (!snapshot)
@@ -21,13 +14,13 @@ std::shared_ptr<TraceContext> capture_trace_context() {
   context->context = std::move(snapshot);
   return context;
 }
-std::unique_ptr<TraceAttachment> attach_trace_context(const std::shared_ptr<TraceContext>& context) {
-  // No allocation for the usual disabled path. A captured empty context still
-  // masks any unrelated Storage parent on the worker executing this poll.
-  if (!context && !tracing::HasContext())
-    return nullptr;
-  auto attachment = std::make_unique<ScopedAttachment>(context ? context->context : nullptr);
+extern "C" void loon_storage_with_trace_context(const TraceContext* context,
+                                                void (*call)(void*),
+                                                void* state) noexcept {
+  // The scope lives on the C++ stack for one Rust poll or task. It can mask
+  // foreign Storage state even when a RequestContext copy cannot be allocated.
+  tracing::ContextScope scope(context ? context->context : nullptr, true);
   tracing::StartCurrent();
-  return attachment;
+  call(state);
 }
 }  // namespace milvus_storage::rust_bridge::ffi
