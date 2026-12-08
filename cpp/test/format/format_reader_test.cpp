@@ -129,6 +129,7 @@ struct FileSystemReadStats {
   std::atomic<int> open_path_count{0};
   std::atomic<int> open_info_count{0};
   std::atomic<int> async_read_into_count{0};
+  std::atomic<int> fail_async_read_from{-1};
   std::atomic<int> async_get_size_count{0};
   std::atomic<int64_t> first_async_read_position{-1};
   std::atomic<int64_t> first_async_read_size{-1};
@@ -299,6 +300,11 @@ class AsyncCountingRandomAccessFile final : public arrow::io::RandomAccessFile,
                       arrow::Future<int64_t> future,
                       milvus_storage::tracing::ReadTrace) override {
     const auto read_index = stats_->record_async_read(position, nbytes);
+    const auto fail_from = stats_->fail_async_read_from.load();
+    if (fail_from >= 0 && read_index >= fail_from) {
+      future.MarkFinished(arrow::Status::IOError("Injected async range read failure"));
+      return;
+    }
     if (pending_open_ && read_index == 0) {
       {
         std::lock_guard<std::mutex> lock(pending_open_->read_mutex);
@@ -1840,6 +1846,23 @@ TEST_P(FormatReaderTest, VortexOpenAsyncReadsUncachedZoneMaps) {
       footer_only_reads = read_count;
     }
   }
+
+  // Fail the first read beyond the footer reads. A failed ZoneMap load must
+  // leave the reader available for a subsequent open.
+  auto reads = std::make_shared<FileSystemReadStats>();
+  reads->fail_async_read_from = footer_only_reads;
+  auto reader = std::make_shared<vortex::VortexFormatReader>(
+      std::make_shared<AsyncCountingFileSystem>(fs_, reads), batch->schema(), path,
+      std::make_shared<const api::Properties>(properties_), std::vector<std::string>{names.front()},
+      file.Get<uint64_t>(api::kPropertyFileSize), /*footer_size=*/0);
+  const auto failed = reader->open_async().via(&executor).get();
+  EXPECT_TRUE(failed.IsIOError()) << failed.ToString();
+  EXPECT_NE(failed.message().find("Injected async range read failure"), std::string::npos);
+  reads->fail_async_read_from = -1;
+  ASSERT_STATUS_OK(reader->open_async().via(&executor).get());
+  ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_metadatas());
+  ASSERT_FALSE(chunks.empty());
+  EXPECT_NE(chunks.front().column_statistics, nullptr);
 }
 
 TEST_P(FormatReaderTest, VortexReadWithRangeAsyncCreatesLargeWindowViewSynchronously) {
