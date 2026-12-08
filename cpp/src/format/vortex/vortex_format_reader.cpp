@@ -1189,15 +1189,16 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::load_statistics_async() {
     failed->promise.setValue(std::move(submitted));
   }
 
-  return std::move(future).deferValue([this](arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> result) {
-    ARROW_ASSIGN_OR_RAISE(auto reader, std::move(result));
-    std::shared_ptr<arrow::RecordBatch> zones;
-    ARROW_RETURN_NOT_OK(reader->ReadNext(&zones));
-    if (!zones || zones->num_rows() == 0) {
-      return arrow::Status::OK();
-    }
-    return ApplyZoneMapStatistics(*zones, row_group_infos_);
-  });
+  return std::move(future).deferValue(
+      tracing::Bind([this](arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> result) {
+        ARROW_ASSIGN_OR_RAISE(auto reader, std::move(result));
+        std::shared_ptr<arrow::RecordBatch> zones;
+        ARROW_RETURN_NOT_OK(reader->ReadNext(&zones));
+        if (!zones || zones->num_rows() == 0) {
+          return arrow::Status::OK();
+        }
+        return ApplyZoneMapStatistics(*zones, row_group_infos_);
+      }));
 }
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatReader::take_async(
