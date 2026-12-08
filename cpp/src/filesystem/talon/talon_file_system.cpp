@@ -136,19 +136,19 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
     if (!out)
       return CompleteRead(completion, trace, arrow::Status::Invalid("Talon read destination is null"));
     if (!ShouldUseTalon(nbytes))
-      return SubmitOriginRead(*state_->origin_file, position, *size, out, completion, trace);
+      return SubmitOriginRead(state_->origin_file, position, *size, out, completion, trace);
 
     EnsureReaderAsync().AddCallback(
         tracing::Bind([position, nbytes = *size, out, exact = exact && ShouldUseExactRead(nbytes), state = state_,
                        completion, trace](const arrow::Result<Reader>& ready) {
+          if (!ready.ok())
+            return CompleteRead(completion, trace, ready.status());
+          auto length = GetReadSize(position, nbytes, (*ready)->KnownSize());
+          if (!length.ok())
+            return CompleteRead(completion, trace, length.status());
+          if (*length == 0)
+            return CompleteRead(completion, trace, 0);
           try {
-            if (!ready.ok())
-              return CompleteRead(completion, trace, ready.status());
-            auto length = GetReadSize(position, nbytes, (*ready)->KnownSize());
-            if (!length.ok())
-              return CompleteRead(completion, trace, length.status());
-            if (*length == 0)
-              return CompleteRead(completion, trace, 0);
             SubmitTalonRead(*ready, state, position, *length, out, exact, completion, trace);
           } catch (const std::exception& error) {
             CompleteRead(completion, trace, arrow::Status::IOError("Talon read submission: ", error.what()));
@@ -223,7 +223,7 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
     auto completion = arrow::Future<std::shared_ptr<arrow::Buffer>>::Make();
     auto fail = [completion, trace](const arrow::Status& status) mutable {
       trace.Finish(status, 0);
-      completion.MarkFinished(status);
+      PublishRead(completion, BufferResult(status));
     };
     EnsureReaderAsync().AddCallback(
         tracing::Bind([position, nbytes, pool = io_context.pool(), state = state_, completion, trace,
@@ -250,7 +250,7 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
                 return std::move(buffer);
               }();
               trace.Finish(result);
-              completion.MarkFinished(std::move(result));
+              PublishRead(completion, std::move(result));
             });
             if (*length == 0)
               return read.MarkFinished(0);
@@ -339,23 +339,68 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
 
   struct ReaderState;
 
+  template <typename T>
+  static void PublishRead(arrow::Future<T>& completion, arrow::Result<T> result) {
+    try {
+      completion.MarkFinished(std::move(result));
+    } catch (...) {
+      // Arrow invokes consumers inline after publishing. Their exceptions
+      // cannot cross a native callback boundary or change the published result.
+      if (!completion.is_finished())
+        throw;
+    }
+  }
+
   static void CompleteRead(arrow::Future<int64_t> completion,
                            const tracing::ReadTrace& trace,
                            arrow::Result<int64_t> result) {
     trace.Finish(result);
-    completion.MarkFinished(std::move(result));
+    PublishRead(completion, std::move(result));
   }
 
-  static void SubmitOriginRead(arrow::io::RandomAccessFile& origin,
+  static void SubmitOriginRead(const std::shared_ptr<arrow::io::RandomAccessFile>& origin,
                                int64_t position,
                                int64_t length,
                                uint8_t* out,
                                arrow::Future<int64_t> completion,
                                tracing::ReadTrace trace) {
-    if (auto* producer = tracing::GetReadIntoProducer(&origin)) {
+    if (auto* producer = tracing::GetReadIntoProducer(origin.get())) {
       return producer->SubmitReadInto(position, length, out, false, std::move(completion), std::move(trace));
     }
-    CompleteRead(std::move(completion), trace, origin.ReadAt(position, length, out));
+    if (auto* native = dynamic_cast<NonBlockingRandomAccessFile*>(origin.get())) {
+      // The legacy API returns its Future after borrowing the destination.
+      // Reserve an off-thread delivery path before submitting in case Arrow
+      // cannot register the callback. The submitter never waits for the origin.
+      struct PendingRead {
+        arrow::Future<int64_t> read;
+        arrow::Future<int64_t> completion;
+        tracing::ReadTrace trace;
+        std::shared_ptr<arrow::io::RandomAccessFile> origin;
+      };
+      auto pending = std::make_unique<PendingRead>(PendingRead{{}, std::move(completion), std::move(trace), origin});
+      pending->read = native->ReadAtAsyncInto(position, length, out);
+      try {
+        FIU_DO_ON(FIUKEY_TALON_LEGACY_CALLBACK_FAIL, { throw std::bad_alloc(); });
+        if (pending->read.TryAddCallback([&] {
+              return [completion = pending->completion, trace = pending->trace,
+                      origin](const arrow::Result<int64_t>& result) {
+                (void)origin;  // Keep the origin alive until its read finishes.
+                CompleteRead(completion, trace, result);
+              };
+            }))
+          return;
+      } catch (...) {
+        talon_dispatch(
+            [](void* context) {
+              std::unique_ptr<PendingRead> pending(static_cast<PendingRead*>(context));
+              CompleteRead(pending->completion, pending->trace, pending->read.result());
+            },
+            pending.release());
+        return;
+      }
+      return CompleteRead(pending->completion, pending->trace, pending->read.result());
+    }
+    CompleteRead(std::move(completion), trace, origin->ReadAt(position, length, out));
   }
 
   static void SubmitTalonRead(const Reader& reader,
@@ -393,7 +438,7 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
           }
           CompleteRead(completion, trace, std::move(status));
         });
-        SubmitOriginRead(*state->origin_file, position, length, out, std::move(origin), {});
+        SubmitOriginRead(state->origin_file, position, length, out, std::move(origin), {});
       } catch (const std::exception& error) {
         CompleteRead(completion, trace, arrow::Status::IOError("Talon origin fallback submission: ", error.what()));
       }

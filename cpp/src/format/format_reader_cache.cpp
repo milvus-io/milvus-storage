@@ -244,12 +244,12 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
       auto future = in_flight_load->async_result.getSemiFuture();
       if (!lookup.NeedsCompletion() || !traces)
         return future;
-      return std::move(future).deferValue(
+      return std::move(future).deferValue(tracing::Bind(
           [in_flight_load, traces, lookup, lookup_start, lookup_end](MetadataResult result) {
             FinishLookup(lookup, "in_flight", lookup_start, lookup_end, traces);
             FinishWait(result.status(), lookup_end, traces, in_flight_load->trace);
             return result;
-          });
+          }));
     }
 
     if (traces)

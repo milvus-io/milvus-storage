@@ -171,6 +171,8 @@ class LanceTableReader::MetaTrait::FragmentMetadataCache final
     auto status = arrow::Status::OK();
     FragmentMetadataPtr metadata;
     try {
+      // The synchronous loader also drives deferred footer continuations.
+      tracing::ContextScope load_scope(tracing::Capture(), true);
       auto load_result = load_fn();
       status = load_result.status();
       if (load_result.ok()) {
@@ -204,8 +206,8 @@ class LanceTableReader::MetaTrait::FragmentMetadataCache final
                                                                           FragmentMetadataLoader load_fn) {
     auto self = shared_from_this();
     return folly::makeSemiFuture().deferValue(
-        tracing::Bind([self = std::move(self), fragment_id, load_fn = std::move(load_fn)](
-                          folly::Unit) -> folly::SemiFuture<arrow::Result<FragmentMetadataPtr>> {
+        [self = std::move(self), fragment_id, load_fn = std::move(load_fn), context = tracing::Capture()](
+            folly::Unit) -> folly::SemiFuture<arrow::Result<FragmentMetadataPtr>> {
           std::shared_ptr<InFlightLoad> flight;
           {
             std::lock_guard<std::mutex> lock(self->mutex_);
@@ -221,6 +223,9 @@ class LanceTableReader::MetaTrait::FragmentMetadataCache final
             flight->async_leader = true;
           }
           try {
+            // Keep Storage propagation off the Folly carrier until publication.
+            tracing::ContextScope load_scope(context, true);
+            tracing::StartCurrent();
             auto future = load_fn();
             auto abandoned = folly::makeGuard([self, fragment_id, flight]() noexcept {
               if (!flight->continuation_attached.load(std::memory_order_acquire)) {
@@ -237,7 +242,7 @@ class LanceTableReader::MetaTrait::FragmentMetadataCache final
               }
             });
             auto pending = std::move(future).defer(
-                tracing::Bind([self, fragment_id, flight, abandoned = std::move(abandoned)](
+                [self, fragment_id, flight, abandoned = std::move(abandoned)](
                                   folly::Try<arrow::Result<FragmentMetadataPtr>>&& result) mutable {
                   auto loaded = result.hasException()
                                     ? arrow::Result<FragmentMetadataPtr>(arrow::Status::UnknownError(
@@ -247,7 +252,7 @@ class LanceTableReader::MetaTrait::FragmentMetadataCache final
                   auto completed = self->complete_load(fragment_id, flight, std::move(loaded));
                   abandoned.dismiss();
                   return completed;
-                }));
+                });
             // Attachment failures belong to the catch below, not to cancellation.
             flight->continuation_attached.store(true, std::memory_order_release);
             return pending;
@@ -260,7 +265,7 @@ class LanceTableReader::MetaTrait::FragmentMetadataCache final
                 fragment_id, flight,
                 arrow::Status::UnknownError("Unknown exception submitting Lance fragment metadata load")));
           }
-        }));
+        });
   }
 
   private:
@@ -352,12 +357,13 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<BlockingDataset>>> LanceTableRea
                 })
           : folly::makeSemiFuture(arrow::Result<uint64_t>(version));
   return std::move(resolved_version)
-      .deferValue(tracing::Bind(
-          [base_uri, filesystem, options, filesystem_key = fs_config.GetCacheKey()](
+      .deferValue(
+          [base_uri, filesystem, options, filesystem_key = fs_config.GetCacheKey(), context = tracing::Capture()](
               arrow::Result<uint64_t> result) -> folly::SemiFuture<arrow::Result<std::shared_ptr<BlockingDataset>>> {
             FOLLY_ARROW_ASSIGN_OR_RAISE(const auto version, std::move(result));
+            tracing::ContextScope scope(context, true);
             return get_or_open_dataset_async(base_uri, filesystem, options, filesystem_key, version);
-          }));
+          });
 }
 
 LanceTableReader::LanceTableReader(MetaTrait::MetadataPtr metadata,
@@ -810,10 +816,10 @@ LanceTableReader::MetaTrait::create_from_metadata_async(MetadataPtr metadata,
                                                         const std::shared_ptr<arrow::Schema>& read_schema,
                                                         const std::vector<std::string>& needed_columns,
                                                         const std::string& /*predicate*/) {
-  return folly::makeSemiFuture().deferValue(tracing::Bind([metadata = std::move(metadata), file, read_schema,
-                                                           needed_columns](folly::Unit)
-                                                              -> folly::SemiFuture<
-                                                                  arrow::Result<std::shared_ptr<LanceTableReader>>> {
+  return folly::makeSemiFuture().deferValue([metadata = std::move(metadata), file, read_schema, needed_columns,
+                                               context = tracing::Capture()](folly::Unit)
+                                              -> folly::SemiFuture<arrow::Result<std::shared_ptr<LanceTableReader>>> {
+    tracing::ContextScope scope(context, true);
     if (!metadata || !metadata->payload.filesystem || !metadata->payload.dataset ||
         !metadata->payload.fragment_metadata_cache) {
       return folly::makeSemiFuture(arrow::Result<std::shared_ptr<LanceTableReader>>(
@@ -855,7 +861,7 @@ LanceTableReader::MetaTrait::create_from_metadata_async(MetadataPtr metadata,
                 return reader;
               }));
         }));
-  }));
+  });
 }
 
 folly::SemiFuture<arrow::Status> LanceTableReader::open_fragment_async(

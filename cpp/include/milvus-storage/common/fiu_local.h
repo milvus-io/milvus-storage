@@ -53,6 +53,7 @@
 // Read admission fault points
 #define FIUKEY_FFI_ASYNC_READ_CALLBACK_FAIL "ffi.async_read.callback.fail"
 #define FIUKEY_TALON_READ_ADMISSION_FAIL "talon.read.admission.fail"
+#define FIUKEY_TALON_LEGACY_CALLBACK_FAIL "talon.read.legacy_callback.fail"
 // Optional tracing must never replace the business operation's result.
 #define FIUKEY_TRACING_SCOPE_FAIL "tracing.scope.fail"
 #define FIUKEY_TRACING_OBSERVE_FAIL "tracing.observe.fail"
