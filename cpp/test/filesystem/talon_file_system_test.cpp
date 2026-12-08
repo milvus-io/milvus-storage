@@ -83,6 +83,8 @@
 #include "recording_talon_server.h"
 #include "test_env.h"
 
+extern "C" bool loon_filesystem_reader_control_talon(FileSystemReaderHandle handle, bool enable) noexcept;
+
 #if defined(__SANITIZE_ADDRESS__)
 #define MILVUS_TEST_WITH_ASAN 1
 #elif defined(__has_feature)
@@ -2169,6 +2171,41 @@ TEST_F(TalonFileSystemServiceFreeTest, ThrowingColdCompletionPreservesPublishedR
   }
 }
 
+#ifdef BUILD_WITH_FIU
+TEST_F(TalonFileSystemServiceFreeTest, ColdReadValidationAllocationFailureSettlesOnlyThatRead) {
+  auto origin = std::make_shared<RecordingFileSystem>("origin");
+  auto raw = origin->input_file;
+  raw->async_result = decltype(raw->async_result)::Make();
+  ASSERT_AND_ASSIGN(auto fs, Wrap(Config(), origin));
+  ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile("prefix/object"));
+  auto* native = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
+  ASSERT_NE(native, nullptr);
+
+  uint8_t out = 0;
+  auto read = native->ReadAtAsyncInto(8, 1, &out);
+  ASSERT_FALSE(read.is_finished());
+  auto calls = std::make_shared<std::atomic<int>>(0);
+  read.AddCallback([calls](const arrow::Result<int64_t>&) { ++*calls; });
+  auto size = native->GetSizeAsync();
+  {
+    ScopedFiuFault fault(FIUKEY_TALON_READ_SIZE_STATUS_FAIL);
+    ASSERT_EQ(fault.enable_result(), 0);
+    raw->async_result.MarkFinished(raw->metadata_result);
+    ASSERT_TRUE(size.Wait(5));
+  }
+  ASSERT_TRUE(read.is_finished());
+  EXPECT_TRUE(read.result().status().IsIOError()) << read.result().status();
+  EXPECT_NE(read.result().status().message().find("Talon read submission"), std::string::npos);
+  EXPECT_EQ(calls->load(), 1);
+  EXPECT_EQ(size.result().ValueOrDie(), 7);
+  auto next = native->ReadAtAsyncInto(7, 1, &out);
+  ASSERT_TRUE(next.Wait(5));
+  EXPECT_EQ(next.result().ValueOrDie(), 0);
+  EXPECT_EQ(out, 0);
+  EXPECT_EQ(raw->async_metadata_read_calls.load(), 1);
+}
+#endif
+
 TEST_F(TalonFileSystemServiceFreeTest, LegacyAsyncOriginCompletesBypassAndFallback) {
   for (const bool bypass : {true, false}) {
     SCOPED_TRACE(bypass);
@@ -3190,6 +3227,74 @@ TEST_F(TalonFileSystemServiceFreeTest, ControlTalonPreservesSizeAndNativeAsyncOr
   ASSERT_AND_ASSIGN(auto metrics, FindMetricsSource(fs, kTalonMetricsSource));
   ASSERT_NE(metrics, nullptr);
   EXPECT_EQ(metrics->GetReadCount(), 0);
+}
+
+TEST_F(TalonFileSystemServiceFreeTest, FfiControlTalonKeepsLegacyOriginAsync) {
+  const bool sole_worker = std::getenv("STORAGE_TEST_TALON_SINGLE_WORKER") != nullptr;
+  if (sole_worker)
+    ASSERT_EQ(ConfigureRustRuntime(1, 2), std::nullopt);
+  auto config = Config();
+  config.talon_open_only = true;
+  auto origin = std::make_shared<RecordingFileSystem>("origin");
+  auto raw = std::make_shared<LegacyAsyncOriginInputFile>();
+  ASSERT_EQ(tracing::GetReadIntoProducer(raw.get()), nullptr);
+  origin->fallback_file = raw;
+  ASSERT_AND_ASSIGN(auto fs, Wrap(config, origin));
+  ASSERT_AND_ASSIGN(auto underlying, fs->OpenInputFile("prefix/object"));
+  RandomAccessFileWrapper wrapper(tracing::WrapFile(std::move(underlying), "talon"));
+  const auto handle = reinterpret_cast<FileSystemReaderHandle>(&wrapper);
+  ASSERT_TRUE(loon_filesystem_reader_control_talon(handle, false));
+  bool supports_async = false;
+  auto capability = loon_filesystem_reader_supports_async(handle, &supports_async);
+  EXPECT_EQ(capability.err_code, LOON_SUCCESS);
+  loon_ffi_free_result(&capability);
+  EXPECT_TRUE(supports_async);
+
+  struct ReadCompletion {
+    std::atomic<int> calls{0};
+    arrow::Future<std::pair<int, uint64_t>> result = arrow::Future<std::pair<int, uint64_t>>::Make();
+  } read;
+  auto callback = [](void* data, LoonFFIResult result, uint64_t bytes) {
+    auto& read = *static_cast<ReadCompletion*>(data);
+    const auto code = result.err_code;
+    loon_ffi_free_result(&result);
+    if (read.calls.fetch_add(1) == 0)
+      read.result.MarkFinished(std::make_pair(code, bytes));
+  };
+  std::array<uint8_t, 3> out{};
+  auto returned = arrow::Future<>::Make();
+  ASSERT_AND_ASSIGN(auto client, talon::TalonClient::Make(config));
+  ASSERT_AND_ASSIGN(auto seed,
+                    client->OpenObject("aws", "test-bucket", "prefix/object", talon::TalonObjectStat{7, "etag"}));
+  auto seed_read = arrow::Future<int64_t>::Make();
+  seed_read.AddCallback([&](const arrow::Result<int64_t>&) {
+#ifdef BUILD_WITH_FIU
+    std::optional<ScopedFiuFault> fault;
+    if (sole_worker) {
+      fault.emplace(FIUKEY_TALON_LEGACY_CALLBACK_FAIL);
+      EXPECT_EQ(fault->enable_result(), 0);
+    }
+#endif
+    auto result = loon_filesystem_reader_readat_async(handle, 1, out.size(), out.data(), true, callback, &read);
+    EXPECT_EQ(result.err_code, LOON_SUCCESS);
+    loon_ffi_free_result(&result);
+    returned.MarkFinished();
+  });
+  seed.SubmitRead(0, 0, nullptr, false, std::move(seed_read));
+  EXPECT_TRUE(returned.Wait(5));
+  EXPECT_TRUE(raw->started.is_finished());
+  EXPECT_FALSE(read.result.is_finished());
+  // This probe must run on Tokio while the legacy read still holds its destination.
+  auto probe = seed.ReadAtAsync(0, 0, nullptr);
+  EXPECT_TRUE(probe.Wait(5));
+  raw->completion.MarkFinished(out.size());
+  ASSERT_TRUE(returned.Wait(5));
+  ASSERT_TRUE(read.result.Wait(5));
+  EXPECT_EQ(read.result.result().ValueOrDie(), std::make_pair(static_cast<int>(LOON_SUCCESS), uint64_t{3}));
+  EXPECT_EQ(read.calls.load(), 1);
+  EXPECT_EQ(std::string(out.begin(), out.end()), "ayl");
+  EXPECT_EQ(raw->reads.load(), 1);
+  EXPECT_EQ(raw->blocking_reads.load(), 0);
 }
 
 TEST_F(TalonFileSystemServiceFreeTest, TalonReadFailureFallsBackForEveryReadApi) {
