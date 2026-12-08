@@ -21,6 +21,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -31,6 +32,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <cstdint>
 
@@ -54,6 +56,8 @@
 
 #include <boost/filesystem/path.hpp>
 #include <boost/filesystem/operations.hpp>
+#include <folly/ScopeGuard.h>
+#include <folly/executors/ManualExecutor.h>
 
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/extend_status.h"
@@ -72,6 +76,7 @@
 #include "milvus-storage/reader.h"
 #include "test_env.h"
 #include "tracing/filesystem.h"
+#include "tracing/runtime.h"
 
 namespace milvus_storage {
 
@@ -403,6 +408,93 @@ class CallbackThreadFileSystem final : public arrow::fs::SubTreeFileSystem {
   private:
   std::shared_ptr<AsyncReaderLifecycleState> state_;
 };
+
+thread_local std::function<void()>* lance_context_watcher = nullptr;
+
+void WatchLanceContext(const std::shared_ptr<folly::RequestContext>&, const std::shared_ptr<folly::RequestContext>&) {
+  if (auto* watcher = std::exchange(lance_context_watcher, nullptr)) {
+    auto restore = folly::makeGuard([watcher] { lance_context_watcher = watcher; });
+    (*watcher)();
+  }
+}
+
+void RegisterLanceContextWatcher() {
+  static const bool registered = [] {
+    folly::RequestContext::addSetContextWatcher(WatchLanceContext);
+    return true;
+  }();
+  (void)registered;
+}
+
+template <typename Open>
+void CheckContextWatcherDuringLanceFlight(const Open& open, AsyncReaderLifecycleState& lifecycle) {
+  using namespace std::chrono_literals;
+  RegisterLanceContextWatcher();
+
+  tracing::TraceParent parent;
+  parent.trace_id[0] = parent.span_id[0] = 1;
+  auto trace = tracing::AttachParent(parent);
+  auto carrier = folly::RequestContext::saveContext();
+  folly::ManualExecutor leader_executor, follower_executor;
+  const auto before = lifecycle.PauseCompletions();
+  auto release = folly::makeGuard([&] { lifecycle.AllowCompletions(); });
+  auto leader = open().via(&leader_executor);
+  leader_executor.drain();
+  ASSERT_TRUE(lifecycle.WaitForSubmitted(5s, before));
+  EXPECT_FALSE(leader.isReady());
+
+  auto follower = decltype(leader)::makeEmpty();
+  int subscriptions = 0;
+  std::function<void()> subscribe = [&] {
+    ++subscriptions;
+    follower = open().via(&follower_executor);
+    follower_executor.drain();
+  };
+  lance_context_watcher = &subscribe;
+  folly::RequestContext::setContext(folly::RequestContext::copyAsChild(*carrier));
+  lance_context_watcher = nullptr;
+  folly::RequestContext::setContext(carrier);
+  ASSERT_EQ(subscriptions, 1);
+  EXPECT_FALSE(follower.isReady());
+  // While the first load's initial I/O is gated, the same-key subscriber
+  // must not issue another read.
+  EXPECT_FALSE(lifecycle.WaitForSubmitted(1s, before + 1));
+
+  int reopens = 0;
+  std::function<void()> reopen = [&] {
+    ++reopens;
+    try {
+      const auto status = open().get(2s);
+      EXPECT_TRUE(status.ok()) << status;
+    } catch (const folly::FutureTimeout&) {
+      ADD_FAILURE() << "Context watcher waited on the flight it interrupted";
+    }
+  };
+  lance_context_watcher = &reopen;
+  auto disarm = folly::makeGuard([] { lance_context_watcher = nullptr; });
+  const auto finish = [](folly::Future<arrow::Status>& future, folly::ManualExecutor& executor) {
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (!future.isReady() && std::chrono::steady_clock::now() < deadline) {
+      if (executor.run() == 0)
+        std::this_thread::sleep_for(1ms);
+    }
+    return future.isReady() ? std::move(future).get() : arrow::Status::IOError("Lance flight did not finish");
+  };
+  lifecycle.AllowCompletions();
+  const auto leader_status = finish(leader, leader_executor);
+  EXPECT_TRUE(leader_status.ok()) << leader_status;
+  lance_context_watcher = nullptr;
+  const auto follower_status = finish(follower, follower_executor);
+  ASSERT_STATUS_OK(follower_status);
+  // Verify that the same synchronous reopen also runs on a host context swap.
+  const auto previous_reopens = reopens;
+  lance_context_watcher = &reopen;
+  folly::RequestContext::setContext(folly::RequestContext::copyAsChild(*carrier));
+  lance_context_watcher = nullptr;
+  folly::RequestContext::setContext(std::move(carrier));
+  EXPECT_EQ(reopens, previous_reopens + 1);
+  lifecycle.JoinWorkers();
+}
 
 }  // namespace
 
@@ -823,6 +915,77 @@ TEST_F(LanceBasicTest, AsyncTakeRetainsReaderUntilCompletion) {
   ASSERT_TRUE(result.ok()) << result.status().ToString();
   ASSERT_AND_ASSIGN(auto actual, result.ValueOrDie()->CombineChunksToBatch());
   EXPECT_TRUE(actual->Equals(*batch->Slice(0, 3), true));
+}
+
+TEST_F(LanceBasicTest, DatasetFlightPublishesBeforeContextWatcherReopensSameKey) {
+  if (IsCloudEnv()) {
+    GTEST_SKIP() << "This regression uses an injected local filesystem.";
+  }
+  auto properties = std::make_shared<const api::Properties>(properties_);
+  LanceTableWriter writer(base_path_, schema_, properties);
+  ASSERT_STATUS_OK(writer.Write(test_batch_));
+  ASSERT_AND_ASSIGN(auto file, writer.Close());
+  ASSERT_AND_ASSIGN(auto parsed, ParseLanceUri(file.path));
+  auto lifecycle = std::make_shared<AsyncReaderLifecycleState>();
+  auto filesystem = std::make_shared<CallbackThreadFileSystem>(fs_, lifecycle);
+  CheckContextWatcherDuringLanceFlight(
+      [&] {
+        auto reader = std::make_shared<LanceTableReader>(filesystem, parsed.first, parsed.second, schema_, properties,
+                                                         std::vector<std::string>{}, 1);
+        return reader->open_async();
+      },
+      *lifecycle);
+}
+
+TEST_F(LanceBasicTest, FragmentFlightPublishesBeforeContextWatcherReopensSameKey) {
+  if (IsCloudEnv()) {
+    GTEST_SKIP() << "This regression uses an injected local filesystem.";
+  }
+  using Trait = LanceTableReader::MetaTrait;
+  auto properties = std::make_shared<const api::Properties>(properties_);
+  LanceTableWriter first_writer(base_path_, schema_, properties);
+  ASSERT_STATUS_OK(first_writer.Write(test_batch_));
+  ASSERT_AND_ASSIGN(auto first, first_writer.Close());
+  LanceTableWriter second_writer(base_path_, schema_, properties);
+  ASSERT_STATUS_OK(second_writer.Write(test_batch_));
+  ASSERT_AND_ASSIGN(auto second, second_writer.Close());
+  ASSERT_NE(first.path, second.path);
+  first.properties[kDatasetVersionProperty] = "2";
+  second.properties[kDatasetVersionProperty] = "2";
+
+  ASSERT_AND_ASSIGN(auto loaded, Trait::load_metadata(first, properties, {}));
+  auto metadata = std::make_shared<Trait::Metadata>(*loaded);
+  auto lifecycle = std::make_shared<AsyncReaderLifecycleState>();
+  lifecycle->AllowCompletions();
+  auto filesystem = std::make_shared<CallbackThreadFileSystem>(fs_, lifecycle);
+  ASSERT_AND_ASSIGN(auto config, FilesystemCache::resolve_config(properties, metadata->payload.base_uri));
+  auto options = ToReaderOptions(config);
+  // The V2 scheduler shares the first store registered for a filesystem key.
+  // Give the gated filesystem its own key so fragment I/O uses the gate.
+  options["milvus_fs_cache_key"] =
+      "fs:" + std::to_string(std::hash<std::string>{}(metadata->payload.base_uri + "/fragment-watcher"));
+  ASSERT_AND_ASSIGN(metadata->payload.dataset,
+                    BlockingDataset::Open(ToStandardLanceUri(metadata->payload.base_uri), filesystem, options, 2));
+  metadata->payload.filesystem = filesystem;
+  lifecycle->JoinWorkers();
+  CheckContextWatcherDuringLanceFlight(
+      [&] {
+        return Trait::create_from_metadata_async(metadata, second, schema_, {}, "").deferValue(
+            [](const arrow::Result<std::shared_ptr<LanceTableReader>>& reader) { return reader.status(); });
+      },
+      *lifecycle);
+
+  ASSERT_AND_ASSIGN(auto sync_metadata, Trait::load_metadata(first, properties, {}));
+  tracing::TraceParent parent;
+  parent.trace_id[0] = parent.span_id[0] = 1;
+  auto trace = tracing::AttachParent(parent);
+  std::function<void()> reopen = [&] {
+    ADD_FAILURE() << "Synchronous fragment loader switched the host context before publishing";
+  };
+  lance_context_watcher = &reopen;
+  auto disarm = folly::makeGuard([] { lance_context_watcher = nullptr; });
+  const auto opened = Trait::create_from_metadata(sync_metadata, second, schema_, {}, "");
+  ASSERT_STATUS_OK(opened.status());
 }
 
 TEST_F(LanceBasicTest, TimedOutAsyncOpenDoesNotStrandDatasetCache) {

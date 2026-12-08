@@ -58,7 +58,7 @@ return result;
 
 ### 故障隔离和兼容性
 
-配置函数返回 Arrow Status，`std::bad_alloc` 直接传播，失败时保留原配置。替换 provider 在配置锁外释放旧快照，SDK 可以在关闭处理时重新进入 Storage。Scope 挂载失败时优先保留宿主 RequestData，只屏蔽 Storage key。若持续内存不足且 Folly 无法构造浅拷贝，保留当前宿主上下文，此时 Storage parent 也可能保留。该限制也适用于要求 Folly 捕获当前上下文的外部 continuation。
+配置函数返回 Arrow Status，`std::bad_alloc` 直接传播，失败时保留原配置。替换 provider 在配置锁外释放旧快照，SDK 可以在关闭处理时重新进入 Storage。Scope 挂载失败时优先保留宿主 RequestData，只屏蔽 Storage key。宿主自行注册的 Folly continuation 只继承 Folly 的 RequestContext，详细边界见下文。
 
 早期开发版曾使用 void 配置函数。引入 tracing 之前的基线没有公共 tracing API。C++ 宿主须使用与 Storage 链接的 SDK 相同的 OTel ABI 和编译选项。Conan 将所选 SDK 的 package ID 纳入 Storage 二进制标识，并通过 `find_package(storage)` 的 `storage::storage` target 传递 ABI 和 C++ 标准要求。pkg-config 使用 `libstorage` 获取 ABI 宏，并通过 `pkg-config --variable=cxx_standard libstorage` 查询编译标准。宿主须提供兼容的 Arrow 和 OTel SDK。Linux 的安装包可用 `cpp/scripts/test_installed_tracing.sh` 验证数组属性跨 SDK 调用。
 
@@ -115,7 +115,9 @@ Storage 当前不选择调用方 Folly executor；tracing 不创建调度 execut
 
 没有传入队列时，native async span 被抑制并累计 `MissingCompletionQueue`；业务结果和同步/Folly instrumentation 保持原语义。即使当前业务入口是同步调用，它内部也可能使用 native I/O；需要完整 I/O tracing 时同样应传入队列。
 
-`GetTraceFailures()` 返回按阶段区分的单调累计计数：Create、Attach、Attributes、Complete、Metadata、RustCapture、RustAttach、MissingCompletionQueue。每个阶段同时保留 allocation_failures 和 standard_exceptions 分类计数，避免把内存不足与普通异常混为一谈。计数更新只使用原子加法，不写日志、不调用宿主代码；宿主可采集差值。Rust 中正常的空 parent 不计为失败。Attach 计数覆盖 ContextScope 和两个 TraceScope 构造入口。挂载失败时优先安装只移除 Storage key 的私有浅拷贝。浅拷贝无法分配时，Storage 用当前执行流的栈作用域记录空快照。受 Storage 控制的延迟操作显式传递该快照，并保留宿主键。持续内存不足期间，任意外部 Folly continuation 仍只能捕获 Folly 当前持有的 RequestContext。退出时恢复原上下文。若宿主的 onUnset 在交换前抛出一次，恢复会再次切换。业务状态保留原异常诊断，span 只记录脱敏分类。
+`GetTraceFailures()` 按 Create、Attach、Attributes、Complete、Metadata、RustCapture、RustAttach 和 MissingCompletionQueue 阶段返回单调累计计数。每个阶段同时保留 allocation_failures 和 standard_exceptions 分类计数。计数更新只执行原子加法，宿主可采集差值。Rust 中正常的空 parent 不计为失败。Attach 计数覆盖 ContextScope 和两个 TraceScope 构造入口。挂载失败时优先安装只移除 Storage key 的私有浅拷贝。浅拷贝无法分配时，Storage 在当前执行流的栈上屏蔽 parent。退出时恢复原上下文。若宿主的 onUnset 在交换前抛出一次，恢复会再次切换。业务状态保留原异常诊断，span 只记录脱敏分类。
+
+跨异步边界的 Storage 工作在注册时捕获自己的快照，例如 `take_async` 的结果组装和元数据 follower 的 wait span。快照可以为空，执行时保留宿主的其他 RequestData。缓存加载使用栈作用域，进入和退出均保持 Folly carrier 不变。宿主自行注册的 Folly continuation 按 Folly carrier 传播，因此可能继承栈作用域之外的 parent。持续内存不足导致浅拷贝失败时，该 continuation 仍可能在内存恢复后继承原 parent。
 
 ### RequestContext 与 fiber
 

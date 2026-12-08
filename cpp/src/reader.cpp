@@ -1150,15 +1150,16 @@ class ReaderImpl : public Reader {
           // Fan out file-aware tasks across all required column groups, then combine
           // the reordered per-group tables into the requested logical column order.
           return take_tables_async(row_indices, needed_column_groups, lazy_readers, parallelism, cancellation)
-              .deferValue([row_indices, resolved_columns = std::move(resolved_columns), schema = schema_, lazy_readers,
-                           cancellation = std::move(cancellation)](
-                              auto&& tables_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
-                ARROW_ASSIGN_OR_RAISE(auto tables, std::move(tables_result));
-                auto result = build_take_table(tables, row_indices, resolved_columns, schema);
-                ARROW_RETURN_NOT_OK(result.status());
-                ARROW_RETURN_IF_CANCELLED(cancellation);
-                return result;
-              });
+              .deferValue(tracing::Bind(
+                  [row_indices, resolved_columns = std::move(resolved_columns), schema = schema_, lazy_readers,
+                   cancellation = std::move(cancellation)](
+                      auto&& tables_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+                    ARROW_ASSIGN_OR_RAISE(auto tables, std::move(tables_result));
+                    auto result = build_take_table(tables, row_indices, resolved_columns, schema);
+                    ARROW_RETURN_NOT_OK(result.status());
+                    ARROW_RETURN_IF_CANCELLED(cancellation);
+                    return result;
+                  }));
         },
         "take_async", nullptr);
   }
