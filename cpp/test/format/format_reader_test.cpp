@@ -979,7 +979,7 @@ TEST_P(FormatReaderTest, ParquetOpenRejectsMismatchedRowGroupMetadataRowCounts) 
     auto reader = std::make_shared<parquet::ParquetFormatReader>(
         fs_, path, std::make_shared<const api::Properties>(properties_), std::vector<std::string>{"id"}, nullptr);
     ASSERT_STATUS_OK(reader->open());
-    ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto row_group_infos, reader->get_chunk_metadatas());
     ASSERT_EQ(row_group_infos.size(), kNumRowGroups);
     for (const auto& info : row_group_infos) {
       EXPECT_EQ(info.memory_size, kForgedMemorySize);
