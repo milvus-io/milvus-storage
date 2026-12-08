@@ -251,19 +251,31 @@ class TracedFile : public Interface {
 // Only expose this capability when the underlying file implements it. Never
 // fall back to blocking I/O from a NonBlockingRandomAccessFile method.
 template <typename Interface>
-class TracedAsyncFile : public TracedFile<Interface> {
+class TracedAsyncFile : public TracedFile<Interface>, public ReadIntoProducer {
   public:
   TracedAsyncFile(std::shared_ptr<arrow::io::RandomAccessFile> file,
                   std::string backend,
                   NonBlockingRandomAccessFile* async)
-      : TracedFile<Interface>(std::move(file), std::move(backend)), async_(async) {}
+      : TracedFile<Interface>(std::move(file), std::move(backend)),
+        async_(async),
+        admission_(GetReadIntoProducer(this->file_.get())) {}
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
-    if (this->producer_ && HasContext()) {
-      return this->SubmitObserved(position, nbytes, [&](ReadTrace trace) {
-        return this->producer_->ReadAtAsyncObserved(position, nbytes, out, false, std::move(trace));
-      });
-    }
+    if (admission_)
+      return ReadAdmitted(position, nbytes, out, false);
     return this->ReadFuture(position, nbytes, [&] { return async_->ReadAtAsyncInto(position, nbytes, out); });
+  }
+  bool CanSubmitRead() const override { return admission_ != nullptr; }
+  void SubmitReadInto(int64_t position,
+                      int64_t nbytes,
+                      uint8_t* out,
+                      bool exact,
+                      arrow::Future<int64_t> completion,
+                      ReadTrace trace) override {
+    if (trace.enabled() || !HasContext())
+      return admission_->SubmitReadInto(position, nbytes, out, exact, std::move(completion), std::move(trace));
+    this->SubmitObserved(position, nbytes, [&](ReadTrace observed) {
+      admission_->SubmitReadInto(position, nbytes, out, exact, std::move(completion), std::move(observed));
+    });
   }
   arrow::Future<int64_t> GetSizeAsync() override {
     auto trace = OperationTrace::Native("storage.fs.head", true);
@@ -273,7 +285,13 @@ class TracedAsyncFile : public TracedFile<Interface> {
   }
 
   protected:
+  arrow::Future<int64_t> ReadAdmitted(int64_t position, int64_t nbytes, uint8_t* out, bool exact) {
+    auto completion = arrow::Future<int64_t>::Make();
+    SubmitReadInto(position, nbytes, out, exact, completion, {});
+    return completion;
+  }
   NonBlockingRandomAccessFile* async_;
+  ReadIntoProducer* admission_;
 };
 
 class AsyncFile : public arrow::io::RandomAccessFile, public NonBlockingRandomAccessFile {};
@@ -289,11 +307,8 @@ class TracedTalonFile final : public TracedAsyncFile<talon::internal::TalonInput
     return ReadSync(position, nbytes, [&] { return TalonFile().ReadExact(position, nbytes); });
   }
   arrow::Future<int64_t> ReadExactAtAsync(int64_t position, int64_t nbytes, uint8_t* out) override {
-    if (producer_ && HasContext()) {
-      return SubmitObserved(position, nbytes, [&](ReadTrace trace) {
-        return producer_->ReadAtAsyncObserved(position, nbytes, out, true, std::move(trace));
-      });
-    }
+    if (admission_)
+      return ReadAdmitted(position, nbytes, out, true);
     return ReadFuture(position, nbytes, [&] { return TalonFile().ReadExactAtAsync(position, nbytes, out); });
   }
 

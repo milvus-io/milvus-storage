@@ -109,12 +109,8 @@ pub mod rust_runtime_ffi {
     unsafe extern "C++" {
         include!("tracing_bridge.h");
         type TraceContext;
-        type TraceAttachment;
         fn record_trace_bridge_failure(attachment: bool);
         fn capture_trace_context() -> Result<SharedPtr<TraceContext>>;
-        fn attach_trace_context(
-            context: &SharedPtr<TraceContext>,
-        ) -> Result<UniquePtr<TraceAttachment>>;
     }
     extern "Rust" {
         fn configure_rust_runtime(worker_threads: u32, max_blocking_threads: u32) -> Result<()>;

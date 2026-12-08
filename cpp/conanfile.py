@@ -106,9 +106,10 @@ class StorageConan(ConanFile):
         "test/*",
         "benchmark/*",
         "CMakeLists.txt",
-        "*.cmake",
+        "ExtendS3CrtClient.cmake",
+        "cmake/*",
         "conanfile.py",
-        "ffi_exports.map",
+        "ffi_exports*.map",
     )
 
     @property
@@ -188,7 +189,7 @@ class StorageConan(ConanFile):
         # operators vs libc++'s C++20 std::chrono operator<< (clang-17),
         # thrift's missing TEnumIterator operator== (new libc++), and
         # apache/arrow#35692 (PR #50271) nullable FixedSizeList parquet reads.
-        self.requires("arrow/17.0.0@milvus/dev#468ab7fc880f40c4a57ad7d5dad80729")
+        self.requires("arrow/17.0.0@milvus/dev#468ab7fc880f40c4a57ad7d5dad80729", transitive_headers=True)
         # thrift recipe revision from milvus-io/conanfiles#273: TEnumIterator
         # only defined operator!=; new libc++ (llvm 21+/clang-23) std::map
         # range-insert requires operator==, breaking arrow's generated
@@ -220,7 +221,11 @@ class StorageConan(ConanFile):
         # opentelemetry-cpp revision from milvus-io/conanfiles#307: no longer
         # propagates OPENTELEMETRY_STL_VERSION to consumers; published on the
         # @milvus/dev channel.
-        self.requires("opentelemetry-cpp/1.23.0@milvus/dev#130f7c74648bcd0cf6a3a141387e5539", transitive_headers=True)
+        self.requires(
+            "opentelemetry-cpp/1.23.0@milvus/dev#130f7c74648bcd0cf6a3a141387e5539",
+            transitive_headers=True,
+            package_id_mode="full_package_mode",
+        )
         # azure-sdk-for-cpp is a transitive dep of Arrow, but must be declared
         # as a direct dep so CMakeDeps generates standalone cmake config files.
         # Without this, find_package(Azure) can't find include directories.
@@ -290,7 +295,7 @@ class StorageConan(ConanFile):
         if not otel.options.with_stl:
             raise ConanInvalidConfiguration("Storage's embedded milvus-common requires OpenTelemetry WITH_STL")
         cppstd = str(otel.settings.get_safe("compiler.cppstd") or "")
-        return {"14": 2014, "17": 2017, "20": 2020, "23": 2023}.get(cppstd.removeprefix("gnu"), 2017)
+        return {"14": 2014, "17": 2017, "20": 2020, "23": 2023}.get(cppstd.replace("gnu", ""), 2017)
 
     def generate(self):
         tc = CMakeToolchain(self)
@@ -382,21 +387,10 @@ class StorageConan(ConanFile):
         self.cpp_info.set_property("pkg_config_name", "libstorage")
         self.cpp_info.set_property("cmake_build_modules", ["lib/cmake/storage/StorageTracingFeatures.cmake"])
 
-        self.cpp_info.components["libstorage"].libs = ["milvus-storage"]
-        self.cpp_info.components["libstorage"].defines = [
+        self.cpp_info.libs = ["milvus-storage"]
+        self.cpp_info.defines = [
             "HAVE_CPP_STDLIB", "OPENTELEMETRY_STL_VERSION={}".format(self._otel_stl_version())
         ]
-        self.cpp_info.components["libstorage"].requires.append("opentelemetry-cpp::opentelemetry_common")
-
-        if self.options.with_ut:
-            self.cpp_info.components["libstorage"].requires.append("gtest::gtest")
-
-        self.cpp_info.components["libstorage"].set_property(
-            "cmake_target_name", "storage::storage"
-        )
-        self.cpp_info.components["libstorage"].set_property(
-            "pkg_config_name", "libstorage"
-        )
 
         if self.options.with_jni:
             self.cpp_info.builddirs = ["build"]
