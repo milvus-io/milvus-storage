@@ -1,6 +1,6 @@
-prefix=${pcfiledir}/../..
-libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
-includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+prefix=${pcfiledir}/@STORAGE_PC_PREFIX@
+libdir=${pcfiledir}/..
+includedir=${pcfiledir}/@STORAGE_PC_INCLUDEDIR@
 cxx_standard=@CMAKE_CXX_STANDARD@
 
 Name: Milvus Storage

@@ -534,20 +534,22 @@ arrow::Future<int64_t> TalonObjectReader::StatAsync() const {
 
 arrow::Future<int64_t> TalonObjectReader::ReadAtAsync(uint64_t offset, uint64_t length, uint8_t* dst) const {
   auto future = arrow::Future<int64_t>::Make();
-  auto completion = std::make_unique<TalonIoCompletion>(future, "Failed to read Talon object");
-  auto* const raw_completion = completion.release();
-  talon_object_read_async(static_cast<const void*>(&*impl_), offset, length, dst, TalonIoCallbackImpl,
-                          static_cast<void*>(raw_completion));
+  SubmitRead(offset, length, dst, false, future);
   return future;
 }
 
 arrow::Future<int64_t> TalonObjectReader::ReadExactAtAsync(uint64_t offset, uint64_t length, uint8_t* dst) const {
   auto future = arrow::Future<int64_t>::Make();
-  auto completion = std::make_unique<TalonIoCompletion>(future, "Failed to exact-read Talon object");
-  auto* const raw_completion = completion.release();
-  talon_object_read_exact_async(static_cast<const void*>(&*impl_), offset, length, dst, TalonIoCallbackImpl,
-                                static_cast<void*>(raw_completion));
+  SubmitRead(offset, length, dst, true, future);
   return future;
+}
+
+void TalonObjectReader::SubmitRead(
+    uint64_t offset, uint64_t length, uint8_t* dst, bool exact, arrow::Future<int64_t> future) const {
+  auto completion = std::make_unique<TalonIoCompletion>(
+      std::move(future), exact ? "Failed to exact-read Talon object" : "Failed to read Talon object");
+  auto submit = exact ? talon_object_read_exact_async : talon_object_read_async;
+  submit(static_cast<const void*>(&*impl_), offset, length, dst, TalonIoCallbackImpl, completion.release());
 }
 
 }  // namespace milvus_storage::talon

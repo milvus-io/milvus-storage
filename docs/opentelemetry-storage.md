@@ -60,7 +60,7 @@ return result;
 
 配置函数返回 Arrow Status，`std::bad_alloc` 直接传播，失败时保留原配置。替换 provider 在配置锁外释放旧快照，SDK 可以在关闭处理时重新进入 Storage。Scope 挂载失败时优先保留宿主 RequestData，只屏蔽 Storage key。若持续内存不足且 Folly 无法构造浅拷贝，保留当前宿主上下文，此时 Storage parent 也可能保留。该限制也适用于要求 Folly 捕获当前上下文的外部 continuation。
 
-早期开发版曾使用 void 配置函数。引入 tracing 之前的基线没有公共 tracing API。C++ 宿主须使用与 Storage 链接的 SDK 相同的 OTel ABI 和编译选项。Conan 向 CMake consumer 传递 ABI 和 C++ 标准要求。pkg-config 使用 `libstorage` 获取 ABI 宏，并通过 `pkg-config --variable=cxx_standard libstorage` 查询编译标准。宿主须提供兼容的 Arrow 和 OTel SDK。Linux 的安装包可用 `cpp/scripts/test_installed_tracing.sh` 验证数组属性跨 SDK 调用。
+早期开发版曾使用 void 配置函数。引入 tracing 之前的基线没有公共 tracing API。C++ 宿主须使用与 Storage 链接的 SDK 相同的 OTel ABI 和编译选项。Conan 将所选 SDK 的 package ID 纳入 Storage 二进制标识，并通过 `find_package(storage)` 的 `storage::storage` target 传递 ABI 和 C++ 标准要求。pkg-config 使用 `libstorage` 获取 ABI 宏，并通过 `pkg-config --variable=cxx_standard libstorage` 查询编译标准。宿主须提供兼容的 Arrow 和 OTel SDK。Linux 的安装包可用 `cpp/scripts/test_installed_tracing.sh` 验证数组属性跨 SDK 调用。
 
 ### Provider
 
@@ -115,11 +115,11 @@ Storage 当前不选择调用方 Folly executor；tracing 不创建调度 execut
 
 没有传入队列时，native async span 被抑制并累计 `MissingCompletionQueue`；业务结果和同步/Folly instrumentation 保持原语义。即使当前业务入口是同步调用，它内部也可能使用 native I/O；需要完整 I/O tracing 时同样应传入队列。
 
-`GetTraceFailures()` 返回按阶段区分的单调累计计数：Create、Attach、Attributes、Complete、Metadata、RustCapture、RustAttach、MissingCompletionQueue。每个阶段同时保留 allocation_failures 和 standard_exceptions 分类计数，避免把内存不足与普通异常混为一谈。计数更新只使用原子加法，不写日志、不调用宿主代码；宿主可采集差值。Rust 中正常的空 parent 不计为失败。Attach 计数覆盖 ContextScope 和两个 TraceScope 构造入口。失败时安装仅移除 Storage key 的浅拷贝，该 scope 注册的 continuation 仍可捕获宿主键。退出 scope 时恢复原上下文。业务状态保留原异常诊断，span 只记录脱敏分类。
+`GetTraceFailures()` 返回按阶段区分的单调累计计数：Create、Attach、Attributes、Complete、Metadata、RustCapture、RustAttach、MissingCompletionQueue。每个阶段同时保留 allocation_failures 和 standard_exceptions 分类计数，避免把内存不足与普通异常混为一谈。计数更新只使用原子加法，不写日志、不调用宿主代码；宿主可采集差值。Rust 中正常的空 parent 不计为失败。Attach 计数覆盖 ContextScope 和两个 TraceScope 构造入口。挂载失败时优先安装只移除 Storage key 的私有浅拷贝。浅拷贝无法分配时，Storage 用当前执行流的栈作用域记录空快照。受 Storage 控制的延迟操作显式传递该快照，并保留宿主键。持续内存不足期间，任意外部 Folly continuation 仍只能捕获 Folly 当前持有的 RequestContext。退出时恢复原上下文。若宿主的 onUnset 在交换前抛出一次，恢复会再次切换。业务状态保留原异常诊断，span 只记录脱敏分类。
 
 ### RequestContext 与 fiber
 
-普通 TLS 在 Fiber A 挂起时不会自动清除；Fiber B 可能读到 A，A 恢复后又可能读到 B。RAII guard 留在各自 fiber 栈上不能修复线程局部状态。
+普通 TLS 在 Fiber A 挂起时不会自动清除；Fiber B 可能读到 A，A 恢复后又可能读到 B。Storage 的栈覆盖按 Folly 当前 fiber 匹配，包含使用自定义 fiber local 类型的宿主。
 
 本地 Folly 源码的 `FiberManagerInternal-inl.h` 在运行 fiber 时恢复 `rcontext_`，在相应挂起/切换路径保存 RequestContext；`Request.h` 提供浅拷贝 scope。实现必须针对实际锁定版本验证该行为。
 
@@ -136,7 +136,7 @@ Fiber A：恢复 RequestContext A → Storage 读取 A
 | 边界 | 捕获位置 | 恢复位置与限制 |
 |---|---|---|
 | ThreadPoolHolder / 自定义 executor | 提交前捕获操作 context | 闭包执行内建立新 context scope |
-| Folly `SemiFuture` | Folly 在注册每个 continuation 时保存 `RequestContext` | Folly 在执行 continuation 时恢复保存的上下文 |
+| Folly `SemiFuture` | Folly 保存宿主 `RequestContext`，Storage-owned continuation 同时捕获 Storage 快照 | 执行时恢复各自的数据 |
 | Folly fiber | 入口 AttachParent 创建隔离 RequestContext | runtime 挂起/恢复切换；嵌套不可共享修改 |
 | Arrow executor | 操作专属 executor/任务适配器保存 context | SpawnReal 包装任务；不能只读取 CRT 提交线程 TLS |
 | Arrow/CRT callback | 提交请求时保存 context 和完成状态 | 回调内恢复；成功、失败、同步完成都处理 |
@@ -149,11 +149,10 @@ Fiber A：恢复 RequestContext A → Storage 读取 A
 
 ### Rust 内部桥接
 
-私有 CXX 桥接提供 `capture_trace_context` 与 `attach_trace_context`。`SharedPtr<TraceContext>` 拥有不可变上下文，`UniquePtr<TraceAttachment>` 在析构时恢复作用域；没有公开稳定 C 业务 ABI。
+私有 CXX 桥接的 `capture_trace_context` 返回不可变快照。每次 Rust poll 或任务通过同步回调在 C++ 栈上进入该快照的作用域。
 
 - handle 指向 C++ 拥有、不可变且可跨线程引用的上下文；Rust wrapper 的 Clone/Drop 对应 retain/release。
-- attach 返回的 token 只在本次执行片段有效，同一次 poll/闭包内按栈顺序 detach；token 不能保留到下一次 poll，也不能跨线程转交。
-- future wrapper 在进入 poll 时 attach，Ready/Pending/错误退出时 detach。panic 路径必须恢复；已有跨 FFI panic/异常隔离保持不变。
+- Ready、Pending 和错误返回时释放同一个 C++ 栈作用域。Rust 捕获 panic，等作用域恢复后继续展开。
 - Vortex 的 footer I/O 绑定 opener。共享文件和 coalescing view 的 segment driver 以空 Storage 上下文启动，scan/read 保留各自逻辑请求。锁定版 Vortex 的 segment 消息没有请求 token，共享数据读取可以合并多个订阅者的范围，因此该物理 I/O 不挂到任一请求。Talon 共享初始化的每个 read continuation 绑定自己的快照，origin fallback 继承该订阅者。
 - C++ 反向 FFI 不能抛异常穿过边界；使用现有 `LoonFFIResult` 约定。内部桥接和公共符号导出范围要区分；需要公开的新符号按 binding 构建更新 exports map。
 
@@ -163,7 +162,7 @@ Rust `tracing-opentelemetry` 不是第一版依赖。后续若需要现有引擎
 
 | 范围 | 实现 |
 | --- | --- |
-| Reader | `storage.open`、`storage.read`、`storage.read_task`；同步线程池闭包使用 `Bind`，Folly 链使用原生 `RequestContext` 传播 |
+| Reader | `storage.open`、`storage.read`、`storage.read_task`；同步线程池闭包使用 `Bind`，Folly 链保存宿主 `RequestContext`，受控制的工作入口显式捕获 Storage 快照 |
 | 结果组装 | `storage.assemble` 覆盖 take 的最终列投影、补空列和 Table 组装 |
 | metadata | `storage.metadata.lookup` 的 hit/miss/in_flight，leader 的 `storage.metadata.load`，follower 的 `storage.metadata.wait` 和 leader link；长期条目仅存 metadata |
 | 格式 | Parquet、Vortex、Iceberg、Paimon 的 `storage.format.read`；含 I/O 等待，不能当作 codec CPU 时间 |
@@ -173,15 +172,15 @@ Rust `tracing-opentelemetry` 不是第一版依赖。后续若需要现有引擎
 | Rust | CXX 私有 owning handle；共享 Tokio runtime 的 block_on/spawn/spawn_blocking；future 每 poll attach/detach；Vortex Executor 的 async、CPU、blocking I/O 子任务委托原执行器，保留其调度和 profiling labels |
 | 反向 FFI | Rust 在 poll/闭包内调用 C++ 文件系统；异步完成 callback 重新激活提交时上下文 |
 
-惰性 Future 在实际工作开始时创建 span。未消费且未开始工作的 Future 不导出虚假工作 span。Storage 控制的 native read 在发布 ready 之前记账和入队。对通用 Arrow Future eager 注册观测并返回源 Future，消费者丢弃 Future 也可观察完成。观测注册失败或根 span 在回调之前结束时，`storage.io.incomplete=true` 表示聚合值不完整。Vortex 完成 callback 提交 Finish，宿主 drain 执行 End。已 ready 的 Folly 结果直接观察并返回原 Future，pending 操作在完成 continuation 观测最终结果；若消费者丢弃已开始的操作，最后一个工作上下文释放时结束尚未完成的 span，并设置 `storage.completion.unobserved=true`，不把它当作真实取消。
+惰性 Future 在实际工作开始时创建 span。未消费且未开始工作的 Future 不导出虚假工作 span。Storage 控制的 native read 在发布 ready 之前记账和入队。父操作 I/O 聚合独立于可选的子 span 分配。借用调用方缓冲区前，native read 安装必要的完成通知，Talon 和 origin fallback 均遵循同一约定。提交报错时调用方可立即回收缓冲区。对通用 Arrow Future eager 注册观测并返回源 Future，消费者丢弃 Future 也可观察完成。观测注册失败或根 span 在回调之前结束时，`storage.io.incomplete=true` 表示聚合值不完整。Vortex 完成 callback 提交 Finish，宿主 drain 执行 End。已 ready 的 Folly 结果直接观察并返回原 Future，pending 操作在完成 continuation 观测最终结果；若消费者丢弃已开始的操作，最后一个工作上下文释放时结束尚未完成的 span，并设置 `storage.completion.unobserved=true`，不把它当作真实取消。
 
 tracing 的 `Run`、`RunAsync`、`RunNativeAsync` 与文件装饰器只观测业务结果，不转换业务异常。同步调用或提交抛出的异常原样传播，Folly continuation 保留原始 Try/异常；已存在的业务边界（例如 CRT 提交、CXX/FFI）继续负责自己的错误转换。是否有 parent、是否配置 provider、是否采样都不改变该契约。异常 span 仅记录 `UnknownError` 分类，不导出异常原文。
 
 同步结果（包括宏早返回）统一传给 `Finish(status)`；Folly 返回的失败 ready future 当场记录结果。已经开始的操作在异常展开时由只读异常观测 guard 结束 span；它不捕获业务异常。不要为了埋点在各个 Reader 返回分支复制完成逻辑，也不要让通用 scope 析构猜测 Status。
 
-Metadata cache 在持锁期间选定 loader 或订阅者。singleflight 先发布结果并通知同步和异步订阅者，然后执行延迟的 SDK Start/End。时长使用工作边界的时间戳，follower link 只指向已创建的 load span。被 loader 调用的公共 eager span 在发布前只传播 loader 上下文，避免在 SDK 回调期间等待同一个 flight。同步 caller 遇到 async leader 时可独立加载，以避免等待自己的 executor。
+Metadata cache 在持锁期间选定 loader 或订阅者。加载期间 Storage 用栈作用域传播上下文，进入和退出均避免触发 Folly set-context watcher。singleflight 先发布结果并通知同步和异步订阅者，然后执行延迟的 SDK Start/End。时长使用工作边界的时间戳，follower link 只指向已创建的 load span。被 loader 调用的公共 eager span 在发布前只传播 loader 上下文，避免在 SDK 回调期间等待同一个 flight。同步 caller 遇到 async leader 时可独立加载，以避免等待自己的 executor。
 
-CXX 将异常转换为 Result；Rust guard 在 Pending、Ready 和 panic unwind 时析构。attach token 不跨 poll/线程保留。桥接没有引入 Rust OTel SDK 或 exporter，也未新增公开 C 业务 ABI，FFI 导出表保持现有范围。
+CXX 将捕获快照时的异常转换为 Result。Rust 仍使用现有的 C++ provider 和宿主完成队列。
 
 格式层使用 `storage.format.read` 表示包含 I/O 等待的操作 wall time。只有能隔离真实解码/物化边界时才适合命名 `decode_materialize`；当前未提供精确 codec CPU 时间。并行 spans 会重叠，不能将 duration 相加作为端到端延迟，也不能用总耗时减 I/O 时长推导解码 CPU。
 

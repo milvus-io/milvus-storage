@@ -42,14 +42,27 @@ class ReadTrace {
   int64_t requested_ = 0;
 };
 
-class ObservedReadProducer {
+// The caller installs mandatory completion on the pending future before
+// submitting. A submission that throws has not borrowed the destination.
+class ReadIntoProducer {
   public:
-  virtual ~ObservedReadProducer() = default;
-  virtual arrow::Future<int64_t> ReadAtAsyncObserved(int64_t position,
-                                                     int64_t nbytes,
-                                                     uint8_t* out,
-                                                     bool exact,
-                                                     ReadTrace trace) = 0;
+  virtual ~ReadIntoProducer() = default;
+  virtual bool CanSubmitRead() const { return true; }
+  virtual void SubmitReadInto(int64_t position,
+                              int64_t nbytes,
+                              uint8_t* out,
+                              bool exact,
+                              arrow::Future<int64_t> completion,
+                              ReadTrace trace = {}) = 0;
+};
+
+inline ReadIntoProducer* GetReadIntoProducer(arrow::io::RandomAccessFile* file) {
+  auto* producer = dynamic_cast<ReadIntoProducer*>(file);
+  return producer && producer->CanSubmitRead() ? producer : nullptr;
+}
+
+class ObservedReadProducer : public ReadIntoProducer {
+  public:
   virtual arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsyncObserved(const arrow::io::IOContext& context,
                                                                          int64_t position,
                                                                          int64_t nbytes,

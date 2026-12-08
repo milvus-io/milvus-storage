@@ -50,9 +50,10 @@ int main() {
   parent.trace_flags = 1;
   auto attachment = tracing::AttachParent(parent);
   std::array<int64_t, 3> initial{2, 3, 5};
-  tracing::TraceScope span("installed-consumer", {{"initial", nostd::span<const int64_t>(initial)}});
+  tracing::TraceScope span("installed-consumer",
+                          {{"initial", nostd::span<const int64_t>(initial.data(), initial.size())}});
   std::array<int32_t, 2> late{7, 11};
-  span.SetAttribute("late", nostd::span<const int32_t>(late));
+  span.SetAttribute("late", nostd::span<const int32_t>(late.data(), late.size()));
   initial.fill(0);
   late.fill(0);
   span.Finish(arrow::Status::OK());

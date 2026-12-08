@@ -89,6 +89,9 @@ class TalonObjectReader final {
   /// `dst` must remain valid until the returned future completes.
   arrow::Future<int64_t> ReadExactAtAsync(uint64_t offset, uint64_t length, uint8_t* dst) const;
 
+  // All completion callbacks must be installed before Rust may borrow dst.
+  void SubmitRead(uint64_t offset, uint64_t length, uint8_t* dst, bool exact, arrow::Future<int64_t> completion) const;
+
   private:
   friend class TalonClient;
 

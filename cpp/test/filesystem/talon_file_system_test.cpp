@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "tracing/runtime.h"
+#include "tracing/filesystem.h"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -61,6 +61,7 @@
 
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/common/extend_status.h"
+#include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/talon/talon_file_system_producer.h"
@@ -72,8 +73,10 @@
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/filesystem/ffi/filesystem_internal.h"
 #include "milvus-storage/ffi_filesystem_metrics_c.h"
+#include "milvus-storage/ffi_filesystem_c.h"
 #include "milvus-storage/ffi_talon_c.h"
 #include "talon/talon_bridge.h"
+#include "runtime/rust_runtime.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/reader.h"
 #include "milvus-storage/writer.h"
@@ -1148,7 +1151,9 @@ class RejectingMemoryPool final : public arrow::ProxyMemoryPool {
   int64_t last_requested_size = -1;
 };
 
-class AsyncOriginInputFile final : public arrow::io::RandomAccessFile, public NonBlockingRandomAccessFile {
+class AsyncOriginInputFile final : public arrow::io::RandomAccessFile,
+                                   public NonBlockingRandomAccessFile,
+                                   public tracing::ReadIntoProducer {
   public:
   arrow::Status Close() override { return data_.Close(); }
   bool closed() const override { return data_.closed(); }
@@ -1184,13 +1189,27 @@ class AsyncOriginInputFile final : public arrow::io::RandomAccessFile, public No
   arrow::Future<int64_t> GetSizeAsync() override { return arrow::Future<int64_t>::MakeFinished(data_.GetSize()); }
 
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
-    const auto result = data_.ReadAt(position, nbytes, out);
-    EXPECT_TRUE(result.ok()) << result.status();
+    auto result = arrow::Future<int64_t>::Make();
+    SubmitReadInto(position, nbytes, out, false, result, {});
+    return result;
+  }
+
+  void SubmitReadInto(int64_t position,
+                      int64_t nbytes,
+                      uint8_t* out,
+                      bool,
+                      arrow::Future<int64_t> result,
+                      tracing::ReadTrace trace) override {
+    auto read = data_.ReadAt(position, nbytes, out);
+    EXPECT_TRUE(read.ok()) << read.status();
     if (on_read)
       on_read(position);
     if (reads.fetch_add(1) == 0)
       started.MarkFinished();
-    return completion;
+    completion.AddCallback([result, trace](const arrow::Result<int64_t>& value) mutable {
+      trace.Finish(value);
+      result.MarkFinished(value);
+    });
   }
 
   arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsync(const arrow::io::IOContext& io_context,
@@ -2158,6 +2177,87 @@ TEST_F(TalonFileSystemServiceFreeTest, ColdReadSubscribersBindTheirOwnNativeOrig
   EXPECT_EQ(out[0], 'p');
   EXPECT_EQ(out[1], 'a');
 }
+
+#ifdef BUILD_WITH_FIU
+TEST_F(TalonFileSystemServiceFreeTest, ReadAdmissionKeepsSoleTokioWorkerAvailableForCompletion) {
+  if (!std::getenv("STORAGE_TEST_TALON_SINGLE_WORKER"))
+    GTEST_SKIP() << "Run alone with STORAGE_TEST_TALON_SINGLE_WORKER=1";
+  ASSERT_EQ(ConfigureRustRuntime(1, 2), std::nullopt);
+  auto origin = std::make_shared<RecordingFileSystem>("origin");
+  auto raw = std::make_shared<AsyncOriginInputFile>();
+  raw->completion = arrow::Future<int64_t>::MakeFinished(
+      MakeExtendError(ExtendStatusCode::StorageTransientNetwork, "origin read failed", "origin diagnostic"));
+  origin->fallback_file = raw;
+  auto config = Config();
+  config.talon_coordinator = "127.0.0.1:1";
+  ASSERT_AND_ASSIGN(auto fs, Wrap(config, origin));
+  ASSERT_AND_ASSIGN(auto underlying, fs->OpenInputFile("prefix/object"));
+  auto file = tracing::WrapFile(std::move(underlying), "talon");
+  auto* native = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
+  ASSERT_NE(native, nullptr);
+  auto warm = native->GetSizeAsync();
+  ASSERT_TRUE(warm.Wait(5));
+  ASSERT_EQ(warm.result().ValueOrDie(), 7);
+
+  RandomAccessFileWrapper wrapper(file);
+  const auto handle = reinterpret_cast<FileSystemReaderHandle>(&wrapper);
+  using FFIRead = arrow::Future<std::pair<int, uint64_t>>;
+  auto callback = [](void* data, LoonFFIResult result, uint64_t bytes) {
+    auto code = result.err_code;
+    loon_ffi_free_result(&result);
+    static_cast<FFIRead*>(data)->MarkFinished(std::make_pair(code, bytes));
+  };
+  uint8_t rejected = 0, fallback = 0, eof = 0, seed_out = 0;
+  auto unexpected = FFIRead::Make();
+  auto delivered = FFIRead::Make();
+  auto eof_result = FFIRead::Make();
+  auto returned = arrow::Future<>::Make();
+  auto direct = arrow::Future<int64_t>::Make();
+  ASSERT_AND_ASSIGN(auto client, talon::TalonClient::Make(config));
+  ASSERT_AND_ASSIGN(auto seed,
+                    client->OpenObject("aws", "test-bucket", "prefix/object", talon::TalonObjectStat{7, "etag"}));
+  auto seed_read = arrow::Future<int64_t>::Make();
+  seed_read.AddCallback([&](const arrow::Result<int64_t>&) {
+    // This callback runs on the sole async worker. Both the fallback and its
+    // consumer can only make progress once submission returns to Tokio.
+    {
+      ScopedFiuFault fault(FIUKEY_FFI_ASYNC_READ_CALLBACK_FAIL, false);
+      EXPECT_EQ(fault.enable_result(), 0);
+      auto result = loon_filesystem_reader_readat_async(handle, 0, 1, &rejected, false, callback, &unexpected);
+      EXPECT_EQ(result.err_code, LOON_GOT_EXCEPTION);
+      loon_ffi_free_result(&result);
+    }
+    {
+      ScopedFiuFault fault(FIUKEY_TALON_READ_ADMISSION_FAIL, false);
+      EXPECT_EQ(fault.enable_result(), 0);
+      auto unsuccessful = native->ReadAtAsyncInto(0, 1, &rejected);
+      EXPECT_TRUE(unsuccessful.is_finished());
+      EXPECT_TRUE(unsuccessful.result().status().IsIOError());
+    }
+    auto result = loon_filesystem_reader_readat_async(handle, 0, 1, &fallback, true, callback, &delivered);
+    EXPECT_EQ(result.err_code, LOON_SUCCESS);
+    loon_ffi_free_result(&result);
+    EXPECT_FALSE(delivered.is_finished());
+    result = loon_filesystem_reader_readat_async(handle, 7, 1, &eof, false, callback, &eof_result);
+    EXPECT_EQ(result.err_code, LOON_SUCCESS);
+    loon_ffi_free_result(&result);
+    direct = native->ReadAtAsyncInto(7, 1, &eof);
+    returned.MarkFinished();
+  });
+  seed.SubmitRead(0, 1, &seed_out, false, std::move(seed_read));
+  ASSERT_TRUE(returned.Wait(10));
+  ASSERT_TRUE(delivered.Wait(10));
+  ASSERT_TRUE(eof_result.Wait(10));
+  EXPECT_EQ(delivered.result().ValueOrDie(), std::make_pair(static_cast<int>(LOON_TRANSIENT_NETWORK), uint64_t{0}));
+  EXPECT_EQ(eof_result.result().ValueOrDie(), std::make_pair(static_cast<int>(LOON_LOGICAL_ERROR), uint64_t{0}));
+  EXPECT_EQ(direct.result().ValueOrDie(), 0);
+  EXPECT_FALSE(unexpected.is_finished());
+  EXPECT_EQ(rejected, 0);
+  EXPECT_EQ(fallback, 'p');
+  EXPECT_EQ(eof, 0);
+  EXPECT_EQ(raw->reads.load(), 1);
+}
+#endif
 
 TEST_F(TalonFileSystemServiceFreeTest, PendingLazyInitializationOutlivesClosedFileAndFilesystem) {
   auto origin = std::make_shared<RecordingFileSystem>("origin");

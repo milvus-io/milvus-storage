@@ -300,6 +300,9 @@ if (WITH_ASAN)
 endif()
 
 function(add_pkg_config module)
+  set(pc_install_dir "${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig")
+  file(RELATIVE_PATH STORAGE_PC_PREFIX "${pc_install_dir}" "${CMAKE_INSTALL_PREFIX}")
+  file(RELATIVE_PATH STORAGE_PC_INCLUDEDIR "${pc_install_dir}" "${CMAKE_INSTALL_FULL_INCLUDEDIR}")
   configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/src/${module}.pc.in
     ${CMAKE_CURRENT_BINARY_DIR}/${module}.pc

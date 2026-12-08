@@ -21,6 +21,7 @@
 #include <arrow/util/io_util.h>
 
 #include "runtime/bridge_util.h"
+#include "tracing/filesystem.h"
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/ffi_filesystem_c.h"
 #include "milvus-storage/ffi_internal/result.h"
@@ -39,7 +40,9 @@ LoonFFIResult ReturnArrowError(const arrow::Status& status, int fallback) {
   RETURN_ARROW_ERROR(status, fallback, status.ToString());
 }
 
-class FailingAsyncRandomAccessFile final : public arrow::io::RandomAccessFile, public NonBlockingRandomAccessFile {
+class FailingAsyncRandomAccessFile final : public arrow::io::RandomAccessFile,
+                                           public NonBlockingRandomAccessFile,
+                                           public tracing::ReadIntoProducer {
   public:
   explicit FailingAsyncRandomAccessFile(arrow::Status status)
       : file_(std::make_shared<arrow::io::BufferReader>("test payload")), status_(std::move(status)) {}
@@ -70,6 +73,11 @@ class FailingAsyncRandomAccessFile final : public arrow::io::RandomAccessFile, p
   }
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t, int64_t, uint8_t*) override {
     return arrow::Future<int64_t>::MakeFinished(status_);
+  }
+  void SubmitReadInto(
+      int64_t, int64_t, uint8_t*, bool, arrow::Future<int64_t> completion, tracing::ReadTrace trace) override {
+    trace.Finish(status_, 0);
+    completion.MarkFinished(status_);
   }
   arrow::Future<int64_t> GetSizeAsync() override { return arrow::Future<int64_t>::MakeFinished(file_->GetSize()); }
   arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsync(const arrow::io::IOContext& io_context,

@@ -24,22 +24,13 @@ using ContextPtr = std::shared_ptr<const Context>;
 ContextPtr Capture() noexcept;
 // Check the active flow without copying an owning context snapshot.
 bool HasContext() noexcept;
+bool InHooklessContext() noexcept;
 void StartCurrent() noexcept;
 using TraceTime = std::chrono::steady_clock::time_point;
 struct MetadataTraceBatch;
 std::shared_ptr<MetadataTraceBatch> MakeMetadataTraceBatch() noexcept;
 void PublishMetadataTraces(const std::shared_ptr<MetadataTraceBatch>& batch,
                            const class OperationTrace* load = nullptr) noexcept;
-
-class ContextScope {
-  public:
-  explicit ContextScope(ContextPtr context) noexcept;
-  ~ContextScope();
-
-  private:
-  bool installed_ = false;
-  std::shared_ptr<folly::RequestContext> previous_request_;
-};
 
 class OperationTrace {
   public:
@@ -119,9 +110,9 @@ const arrow::Status& StatusOf(const arrow::Result<T>& result) {
 // ordinary lambdas; only genuinely generic callables need the variadic wrapper.
 template <typename F, size_t... I>
 auto BindTyped(F&& fn, std::index_sequence<I...>) {
-  return [context = Capture(), fn = std::forward<F>(fn)](
+  return [context = Capture(), hookless = InHooklessContext(), fn = std::forward<F>(fn)](
              arrow::internal::call_traits::argument_type<I, F>... args) mutable -> decltype(auto) {
-    ContextScope scope(context);
+    ContextScope scope(context, hookless);
     StartCurrent();
     return fn(std::forward<arrow::internal::call_traits::argument_type<I, F>>(args)...);
   };
@@ -133,9 +124,9 @@ auto Bind(F&& fn) {
     return BindTyped(std::forward<F>(fn),
                      std::make_index_sequence<arrow::internal::call_traits::argument_count<F>::value>{});
   } else {
-    return [context = Capture(), fn = std::forward<F>(fn)](
+    return [context = Capture(), hookless = InHooklessContext(), fn = std::forward<F>(fn)](
                auto&&... args) mutable -> std::invoke_result_t<std::decay_t<F>&, decltype(args)...> {
-      ContextScope scope(context);
+      ContextScope scope(context, hookless);
       StartCurrent();
       return fn(std::forward<decltype(args)>(args)...);
     };
@@ -158,8 +149,10 @@ auto Run(const char* name, F&& fn, bool io = false, const char* operation = null
 template <typename F>
 auto RunAsync(const char* name, F&& fn, const char* operation = nullptr, const char* format = nullptr)
     -> decltype(fn()) {
-  if (!HasContext())
+  if (!HasContext()) {
+    ContextScope scope(nullptr);
     return fn();
+  }
   OperationTrace trace(name, true, false, opentelemetry::trace::SpanContext::GetInvalid(), operation, format);
   ContextScope scope(trace.context());
   ExceptionObserver observer(trace);

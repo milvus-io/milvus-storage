@@ -4,6 +4,7 @@
 #include "common/exception.h"
 #include "milvus-storage/common/extend_status.h"
 #include <opentelemetry/trace/trace_state.h>
+#include <folly/fibers/FiberManager.h>
 #include <string_view>
 #include <algorithm>
 #include <vector>
@@ -301,21 +302,11 @@ std::shared_ptr<folly::RequestContext> WithoutStorage(const folly::RequestContex
   return copy;
 }
 
-std::shared_ptr<folly::RequestContext> MaskStorage() noexcept {
-  auto previous = folly::RequestContext::saveContext();
-  if (!previous || !previous->getContextData(storage_key))
-    return nullptr;
-  try {
-    SetRequestContext(WithoutStorage(*previous));
-    if (folly::RequestContext::try_get() != previous.get())
-      return previous;
-  } catch (const std::exception& error) {
-    RecordFailure(TraceFailure::Attach, &error);
-  } catch (...) {
-    RecordFailure(TraceFailure::Attach);
-  }
-  // Folly cannot copy arbitrary host keys under sustained allocation failure.
-  return nullptr;
+thread_local ContextScope* overrides = nullptr;
+
+const void* CurrentFiber() noexcept {
+  auto* manager = folly::fibers::FiberManager::getFiberManagerUnsafe();
+  return manager ? manager->currentFiber() : nullptr;
 }
 }  // namespace
 
@@ -338,9 +329,27 @@ TraceFailures GetTraceFailures() noexcept {
   }
   return result;
 }
+ContextScope* ContextScope::CurrentOverride() noexcept {
+  if (!overrides)
+    return nullptr;
+  const auto* fiber = CurrentFiber();
+  for (auto* scope = overrides; scope; scope = scope->next_override_) {
+    if (scope->fiber_ == fiber)
+      return scope;
+  }
+  return nullptr;
+}
+
+bool InHooklessContext() noexcept {
+  const auto* scope = ContextScope::CurrentOverride();
+  return scope && scope->hookless_;
+}
+
 ContextPtr Capture() noexcept {
   if (!contexts_seen.load(std::memory_order_relaxed))
     return nullptr;
+  if (const auto* scope = ContextScope::CurrentOverride())
+    return scope->override_context_;
   const auto* request = folly::RequestContext::try_get();
   const auto* data = request ? static_cast<const Data*>(request->getContextData(storage_key)) : nullptr;
   return data ? data->context : nullptr;
@@ -348,6 +357,8 @@ ContextPtr Capture() noexcept {
 bool HasContext() noexcept {
   if (!contexts_seen.load(std::memory_order_relaxed))
     return false;
+  if (const auto* scope = ContextScope::CurrentOverride())
+    return static_cast<bool>(scope->override_context_);
   const auto* request = folly::RequestContext::try_get();
   const auto* data = request ? static_cast<const Data*>(request->getContextData(storage_key)) : nullptr;
   return data && data->context;
@@ -357,57 +368,81 @@ void StartCurrent() noexcept {
   if (context && context->operation)
     context->operation->Start();
 }
-ContextScope::ContextScope(ContextPtr context) noexcept {
+
+ContextScope::ContextScope(ContextPtr context, bool hookless) noexcept { Attach(std::move(context), hookless); }
+
+void ContextScope::Override(ContextPtr context, bool hookless) noexcept {
+  fiber_ = CurrentFiber();
+  next_override_ = overrides;
+  overrides = this;
+  override_context_ = std::move(context);
+  hookless_ = hookless;
+  overriding_ = true;
+}
+
+void ContextScope::Attach(ContextPtr context, bool hookless) noexcept {
   if (!context && !contexts_seen.load(std::memory_order_relaxed))
     return;
+  auto* outer = CurrentOverride();
+  if (hookless || (outer && outer->hookless_)) {
+    Override(std::move(context), true);
+    return;
+  }
   auto previous = folly::RequestContext::saveContext();
   const auto* data = previous ? static_cast<const Data*>(previous->getContextData(storage_key)) : nullptr;
-  if (!context && !data)
+  if (!context && !data && !outer)
     return;
   std::shared_ptr<folly::RequestContext> request;
   try {
+    FIU_DO_ON(FIUKEY_TRACING_CONTEXT_COPY_FAIL, { throw std::bad_alloc(); });
     request = previous ? WithoutStorage(*previous) : std::make_shared<folly::RequestContext>();
-    FIU_DO_ON(FIUKEY_TRACING_CONTEXT_ATTACH_FAIL, {
-      RecordFailure(TraceFailure::Attach);
-      context.reset();
-    });
+    FIU_DO_ON(FIUKEY_TRACING_CONTEXT_ATTACH_FAIL, { throw std::bad_alloc(); });
     if (context)
-      request->setContextData(storage_key, std::make_unique<Data>(std::move(context)));
-    SetRequestContext(request);
-    installed_ = folly::RequestContext::try_get() != previous.get();
-    if (installed_) {
-      previous_request_ = std::move(previous);
-      return;
-    }
+      request->setContextData(storage_key, std::make_unique<Data>(context));
   } catch (const std::exception& error) {
     RecordFailure(TraceFailure::Attach, &error);
+    context.reset();
   } catch (...) {
     RecordFailure(TraceFailure::Attach);
+    context.reset();
   }
-  // Reuse the private mask if creating the new Storage entry failed. The
-  // original RequestData remains shared with the host in either case.
-  if (request && !request->getContextData(storage_key)) {
-    SetRequestContext(std::move(request));
-    installed_ = folly::RequestContext::try_get() != previous.get();
-    if (installed_) {
+  if (request) {
+    SetRequestContext(request);
+    installed_ = folly::RequestContext::try_get() == request.get();
+    if (installed_)
       previous_request_ = std::move(previous);
-      return;
-    }
   }
-  previous_request_ = MaskStorage();
-  installed_ = static_cast<bool>(previous_request_);
+  // Controlled continuations capture this negative value even if a Folly
+  // carrier could not be made. Arbitrary Folly callbacks need a carrier.
+  if (!installed_ || outer)
+    Override(installed_ ? std::move(context) : nullptr, false);
 }
-ContextScope::~ContextScope() {
-  if (installed_)
-    SetRequestContext(std::move(previous_request_));
+
+ContextScope::~ContextScope() { Reset(); }
+
+void ContextScope::Reset() noexcept {
+  if (overriding_) {
+    auto** link = &overrides;
+    while (*link != this) link = &(*link)->next_override_;
+    *link = next_override_;
+    overriding_ = false;
+    override_context_.reset();
+  }
+  if (installed_) {
+    SetRequestContext(previous_request_);
+    // Folly calls onUnset before swapping the pointer. An exception after the
+    // swap (including a watcher) needs no second transition.
+    if (folly::RequestContext::try_get() != previous_request_.get())
+      SetRequestContext(previous_request_);
+    installed_ = false;
+    previous_request_.reset();
+  }
 }
 
 struct TraceScope::Impl {
-  explicit Impl(ContextPtr context) : scope(std::move(context)) {}
   Impl(opentelemetry::nostd::string_view name, Attributes attributes, Links links, ot::SpanKind kind)
-      : trace(OperationTrace::WithAttributes(name, attributes, links, kind)), scope(trace.context()) {}
+      : trace(OperationTrace::WithAttributes(name, attributes, links, kind)) {}
   OperationTrace trace;
-  ContextScope scope;
   int exceptions = std::uncaught_exceptions();
 };
 TraceParent::TraceParent(const ot::SpanContext& upstream)
@@ -422,7 +457,7 @@ TraceParent::TraceParent(const ot::SpanContext& upstream)
 TraceScope::TraceScope(const TraceParent& parent, std::shared_ptr<TraceCompletionQueue> completions) noexcept {
   contexts_seen.store(true, std::memory_order_relaxed);
   try {
-    impl_ = std::make_unique<Impl>(std::make_shared<Context>(Context{
+    scope_.Attach(std::make_shared<Context>(Context{
         ot::SpanContext(ot::TraceId(parent.trace_id), ot::SpanId(parent.span_id), ot::TraceFlags(parent.trace_flags),
                         parent.is_remote, ot::TraceState::FromHeader(parent.tracestate)),
         nullptr, false, std::move(completions)}));
@@ -432,7 +467,7 @@ TraceScope::TraceScope(const TraceParent& parent, std::shared_ptr<TraceCompletio
   } catch (...) {
     RecordFailure(TraceFailure::Attach);
   }
-  previous_request_ = MaskStorage();
+  scope_.Attach(nullptr);
 }
 TraceScope::TraceScope(opentelemetry::nostd::string_view name,
                        Attributes attributes,
@@ -442,13 +477,14 @@ TraceScope::TraceScope(opentelemetry::nostd::string_view name,
     return;
   try {
     impl_ = std::make_unique<Impl>(name, attributes, links, kind);
+    scope_.Attach(impl_->trace.context());
     return;
   } catch (const std::exception& error) {
     RecordFailure(TraceFailure::Attach, &error);
   } catch (...) {
     RecordFailure(TraceFailure::Attach);
   }
-  previous_request_ = MaskStorage();
+  scope_.Attach(nullptr);
 }
 TraceScope::~TraceScope() noexcept {
   if (impl_) {
@@ -457,15 +493,12 @@ TraceScope::~TraceScope() noexcept {
     else
       impl_->trace.FinishScope();
   }
-  if (previous_request_)
-    SetRequestContext(std::move(previous_request_));
 }
 void TraceScope::Finish(const arrow::Status& status) noexcept {
   if (impl_)
     impl_->trace.Finish(status);
+  scope_.Reset();
   impl_.reset();
-  if (previous_request_)
-    SetRequestContext(std::move(previous_request_));
 }
 void TraceScope::SetAttribute(opentelemetry::nostd::string_view key,
                               const opentelemetry::common::AttributeValue& value) noexcept {
@@ -522,12 +555,12 @@ OperationTrace::OperationTrace(const char* name,
                                const char* operation,
                                const char* format,
                                bool native_completion) noexcept {
+  context_ = Capture();
   try {
     FIU_DO_ON(FIUKEY_TRACING_SCOPE_FAIL, {
       RecordFailure(TraceFailure::Create);
       return;
     });
-    context_ = Capture();
     if (!context_ || context_->disabled)
       return;
     // The cache leader already owns the physical metadata load. A format open
@@ -593,12 +626,8 @@ OperationTrace::OperationTrace(const char* name,
       Start();
   } catch (const std::exception& error) {
     RecordFailure(TraceFailure::Create, &error);
-    context_.reset();
-    owns_state_ = false;
   } catch (...) {
     RecordFailure(TraceFailure::Create);
-    context_.reset();
-    owns_state_ = false;
   }
 }
 OperationTrace OperationTrace::WithAttributes(opentelemetry::nostd::string_view name,

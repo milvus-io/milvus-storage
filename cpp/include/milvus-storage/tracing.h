@@ -85,6 +85,34 @@ class TraceCompletionQueue {
   std::atomic<TraceCompletionNode*> pending_{nullptr};
 };
 
+struct Context;
+class ContextScope {
+  public:
+  ContextScope() = default;
+  explicit ContextScope(std::shared_ptr<const Context> context, bool hookless = false) noexcept;
+  ~ContextScope();
+  ContextScope(const ContextScope&) = delete;
+  ContextScope& operator=(const ContextScope&) = delete;
+
+  private:
+  friend class TraceScope;
+  friend std::shared_ptr<const Context> Capture() noexcept;
+  friend bool HasContext() noexcept;
+  friend bool InHooklessContext() noexcept;
+  static ContextScope* CurrentOverride() noexcept;
+  void Attach(std::shared_ptr<const Context> context, bool hookless = false) noexcept;
+  void Override(std::shared_ptr<const Context> context, bool hookless) noexcept;
+  void Reset() noexcept;
+
+  std::shared_ptr<folly::RequestContext> previous_request_;
+  std::shared_ptr<const Context> override_context_;
+  ContextScope* next_override_ = nullptr;
+  const void* fiber_ = nullptr;
+  bool overriding_ = false;
+  bool hookless_ = false;
+  bool installed_ = false;
+};
+
 class TraceScope {
   public:
   using Attributes =
@@ -108,7 +136,7 @@ class TraceScope {
   struct Impl;
   explicit TraceScope(const TraceParent& parent, std::shared_ptr<TraceCompletionQueue> completions) noexcept;
   std::unique_ptr<Impl> impl_;
-  std::shared_ptr<folly::RequestContext> previous_request_;
+  ContextScope scope_;
   friend TraceScope AttachParent(const TraceParent& parent, std::shared_ptr<TraceCompletionQueue> completions) noexcept;
 };
 
