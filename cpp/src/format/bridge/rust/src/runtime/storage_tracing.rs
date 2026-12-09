@@ -1,27 +1,21 @@
 // Copyright 2026 Zilliz
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::rust_runtime_ffi::{self as ffi, TraceContext};
-use futures::{Stream, future::BoxFuture};
+use crate::rust_runtime_ffi::TraceContext;
+pub(crate) use crate::rust_runtime_ffi::capture_trace_context as capture;
+use futures::future::BoxFuture;
 use std::ffi::c_void;
 use std::future::Future;
 use std::mem::MaybeUninit;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
-use vortex::io::runtime::tokio::{TokioBlockingIterator, TokioRuntime};
-use vortex::io::runtime::{AbortHandleRef, BlockingRuntime, Executor, Handle};
+use std::sync::{Arc, LazyLock};
+use vortex::io::runtime::{AbortHandleRef, Executor, Handle};
 
 // C++ owns immutable context snapshots. shared_ptr Clone/Drop performs the
 // retain/release; no OTel provider or ABI value crosses into Rust.
 unsafe impl Send for TraceContext {}
 unsafe impl Sync for TraceContext {}
 
-pub(crate) fn capture() -> cxx::SharedPtr<TraceContext> {
-    ffi::capture_trace_context().unwrap_or_else(|_| {
-        ffi::record_trace_bridge_failure();
-        cxx::SharedPtr::null()
-    })
-}
 unsafe extern "C" {
     fn loon_storage_with_trace_context(
         context: *const c_void,
@@ -121,36 +115,9 @@ impl Executor for TracedExecutor {
         Box::new(self.0.spawn_blocking(task).abort_handle())
     }
 }
-pub(crate) struct TracedRuntime {
-    inner: TokioRuntime,
-    executor: Arc<dyn Executor>,
-}
-impl TracedRuntime {
-    pub(crate) fn new(handle: tokio::runtime::Handle) -> Self {
-        Self {
-            inner: TokioRuntime::new(handle.clone()),
-            executor: Arc::new(TracedExecutor(handle)),
-        }
-    }
-}
-impl BlockingRuntime for TracedRuntime {
-    type BlockingIterator<'a, R: 'a> = TokioBlockingIterator<'a, R>;
-    fn handle(&self) -> Handle {
-        Handle::new(Arc::downgrade(&self.executor))
-    }
-    fn block_on<F, R>(&self, future: F) -> R
-    where
-        F: Future<Output = R>,
-    {
-        self.inner.block_on(instrument(future))
-    }
-    fn block_on_stream<'a, S, R>(&self, stream: S) -> Self::BlockingIterator<'a, R>
-    where
-        S: Stream<Item = R> + Send + 'a,
-        R: Send + 'a,
-    {
-        // Each synchronous next() polls on the calling execution flow, where
-        // Storage's ReadNext scope is active. Child spawns capture at that poll.
-        self.inner.block_on_stream(stream)
-    }
+static VORTEX_EXECUTOR: LazyLock<Arc<dyn Executor>> =
+    LazyLock::new(|| Arc::new(TracedExecutor(crate::TOKIO_RT.handle().clone())));
+
+pub(crate) fn vortex_task_handle() -> Handle {
+    Handle::new(Arc::downgrade(&VORTEX_EXECUTOR))
 }

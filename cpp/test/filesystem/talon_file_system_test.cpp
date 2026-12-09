@@ -56,7 +56,7 @@
 #include <folly/ScopeGuard.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <opentelemetry/exporters/memory/in_memory_span_exporter.h>
-#include <opentelemetry/sdk/trace/simple_processor.h>
+#include <opentelemetry/sdk/trace/batch_span_processor.h>
 #include <opentelemetry/sdk/trace/tracer_provider.h>
 
 #include "milvus-storage/common/config.h"
@@ -2270,13 +2270,12 @@ TEST_F(TalonFileSystemServiceFreeTest, ColdReadSubscribersBindTheirOwnNativeOrig
   namespace ot = opentelemetry::trace;
   namespace sdk = opentelemetry::sdk::trace;
   auto exporter = std::make_unique<opentelemetry::exporter::memory::InMemorySpanExporter>();
-  auto processor = std::make_unique<sdk::SimpleSpanProcessor>(std::move(exporter));
-  ASSERT_EQ(tracing::SetTracerProvider(tracing::ProviderPtr(new sdk::TracerProvider(std::move(processor)))),
-            tracing::TraceConfigResult::kOk);
-  const auto reset_provider = folly::makeGuard([] {
-    EXPECT_EQ(tracing::SetTracerProvider(nullptr), tracing::TraceConfigResult::kOk);
-    EXPECT_TRUE(tracing::WaitForNativeTracingForTest());
-  });
+  auto data = exporter->GetData();
+  auto processor = std::make_unique<sdk::BatchSpanProcessor>(std::move(exporter), sdk::BatchSpanProcessorOptions{});
+  tracing::ProviderPtr provider(new sdk::TracerProvider(std::move(processor)));
+  ASSERT_EQ(tracing::SetTracerProvider(provider), tracing::TraceConfigResult::kOk);
+  const auto reset_provider =
+      folly::makeGuard([] { EXPECT_EQ(tracing::SetTracerProvider(nullptr), tracing::TraceConfigResult::kOk); });
   auto origin = std::make_shared<RecordingFileSystem>("origin");
   auto raw = std::make_shared<AsyncOriginInputFile>();
   raw->pending_metadata = arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>>::Make();
@@ -2291,9 +2290,8 @@ TEST_F(TalonFileSystemServiceFreeTest, ColdReadSubscribersBindTheirOwnNativeOrig
   std::array<ot::TraceId, 2> expected;
   raw->on_read = [&](int64_t position) {
     ASSERT_LT(static_cast<size_t>(position), expected.size());
-    tracing::OperationTrace probe("storage.test.talon.origin");
-    EXPECT_EQ(probe.span_context().trace_id(), expected[position]);
-    probe.Finish(arrow::Status::OK());
+    EXPECT_TRUE(
+        tracing::Run(position == 0 ? "leader origin" : "follower origin", [] { return arrow::Status::OK(); }).ok());
   };
   std::array<uint8_t, 2> out{};
   auto submit = [&](size_t index) {
@@ -2315,6 +2313,16 @@ TEST_F(TalonFileSystemServiceFreeTest, ColdReadSubscribersBindTheirOwnNativeOrig
   EXPECT_EQ(raw->reads.load(), 2);
   EXPECT_EQ(out[0], 'p');
   EXPECT_EQ(out[1], 'a');
+  ASSERT_TRUE(static_cast<sdk::TracerProvider*>(provider.get())->ForceFlush(std::chrono::seconds(5)));
+  std::array<int, 2> origin_spans{};
+  for (const auto& span : data->GetSpans()) {
+    if (span->GetName() == "leader origin" || span->GetName() == "follower origin") {
+      const auto index = span->GetName() == "leader origin" ? 0 : 1;
+      EXPECT_EQ(span->GetTraceId(), expected[index]);
+      ++origin_spans[index];
+    }
+  }
+  EXPECT_EQ(origin_spans, (std::array{1, 1}));
 }
 
 #ifdef BUILD_WITH_FIU

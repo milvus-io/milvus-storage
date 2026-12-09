@@ -5,7 +5,7 @@
 #include <milvus-storage/reader.h>
 #include <milvus-storage/tracing.h>
 #include <opentelemetry/exporters/memory/in_memory_span_exporter.h>
-#include <opentelemetry/sdk/trace/simple_processor.h>
+#include <opentelemetry/sdk/trace/batch_span_processor.h>
 #include <opentelemetry/sdk/trace/tracer_provider.h>
 
 namespace sdk = opentelemetry::sdk::trace;
@@ -38,10 +38,10 @@ class ReaderSampler final : public sdk::Sampler {
 int main() {
   auto exporter = std::make_unique<opentelemetry::exporter::memory::InMemorySpanExporter>();
   auto data = exporter->GetData();
-  auto processor = std::make_unique<sdk::SimpleSpanProcessor>(std::move(exporter));
-  if (tracing::SetTracerProvider(tracing::ProviderPtr(
-          new sdk::TracerProvider(std::move(processor), opentelemetry::sdk::resource::Resource::Create({}),
-                                  std::make_unique<ReaderSampler>()))) != tracing::TraceConfigResult::kOk)
+  auto processor = std::make_unique<sdk::BatchSpanProcessor>(std::move(exporter), sdk::BatchSpanProcessorOptions{});
+  tracing::ProviderPtr provider(new sdk::TracerProvider(
+      std::move(processor), opentelemetry::sdk::resource::Resource::Create({}), std::make_unique<ReaderSampler>()));
+  if (tracing::SetTracerProvider(provider) != tracing::TraceConfigResult::kOk)
     return 1;
 
   tracing::TraceParent parent;
@@ -56,6 +56,8 @@ int main() {
       return 2;
   }
 
+  if (!static_cast<sdk::TracerProvider*>(provider.get())->ForceFlush(std::chrono::seconds(5)))
+    return 3;
   const auto spans = data->GetSpans();
   if (spans.size() != 1 || spans[0]->GetName() != "storage.open" ||
       spans[0]->GetTraceId() != ot::TraceId(parent.trace_id) ||

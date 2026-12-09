@@ -30,10 +30,7 @@ namespace {
 class FollyArrowExecutor final : public arrow::internal::Executor {
   public:
   FollyArrowExecutor(folly::Executor::KeepAlive<> executor, int capacity)
-      : executor_(std::move(executor)),
-        capacity_(capacity),
-        context_(tracing::Capture()),
-        hookless_(tracing::InHooklessContext()) {}
+      : executor_(std::move(executor)), capacity_(capacity), context_(tracing::Capture()) {}
 
   // Folly's base Executor has no worker-count API. Capacity is a caller-provided
   // Arrow scheduling hint; it does not create additional workers.
@@ -54,10 +51,9 @@ class FollyArrowExecutor final : public arrow::internal::Executor {
     }
 
     try {
-      executor_->add([context = context_, hookless = hookless_, task = std::move(task),
-                      stop_token = std::move(stop_token), stop_callback = std::move(stop_callback)]() mutable {
-        tracing::ContextScope scope(context, hookless);
-        tracing::StartCurrent();
+      executor_->add([context = context_, task = std::move(task), stop_token = std::move(stop_token),
+                      stop_callback = std::move(stop_callback)]() mutable {
+        tracing::ContextScope scope(context);
         if (!stop_token.IsStopRequested()) {
           std::move(task)();
         } else if (stop_callback) {
@@ -79,7 +75,6 @@ class FollyArrowExecutor final : public arrow::internal::Executor {
   int capacity_;
   // Operation-specific executor, including submissions from foreign completion threads.
   tracing::ContextPtr context_;
-  bool hookless_;
 };
 
 }  // namespace
