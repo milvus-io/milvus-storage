@@ -14,9 +14,7 @@
 
 #pragma once
 
-#include <atomic>
 #include <concepts>
-#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -30,7 +28,6 @@
 #include <arrow/result.h>
 #include <arrow/status.h>
 #include <folly/futures/Future.h>
-#include <folly/futures/SharedPromise.h>
 
 #include "milvus-storage/format/format_reader.h"
 
@@ -103,23 +100,7 @@ class FormatReaderMetadataCache final : public std::enable_shared_from_this<Form
   // Per-key singleflight state shared by synchronous and asynchronous callers.
   // Async followers always receive a future. Sync followers block only behind
   // sync leaders; waiting behind an async leader could starve its executor.
-  struct InFlightLoad {
-    enum LeaderType {
-      kAsync,
-      kSync,
-    };
-
-    // Record whether synchronous followers may safely block on this flight.
-    explicit InFlightLoad(LeaderType leader_type = kAsync) : leader_type(leader_type) {}
-
-    bool done = false;
-    std::atomic<bool> continuation_attached{false};
-    arrow::Status status = arrow::Status::OK();
-    LeaderType leader_type;
-    std::condition_variable cv;
-    MetadataPtr metadata;
-    folly::SharedPromise<MetadataResult> async_result;
-  };
+  struct InFlightLoad;
 
   // Publish the leader's load result to the cache and every same-key waiter.
   // Successful metadata is cached; failures are left uncached so a later call

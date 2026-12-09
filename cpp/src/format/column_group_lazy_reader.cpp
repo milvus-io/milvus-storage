@@ -68,7 +68,8 @@ class ColumnGroupLazyReaderImpl : public ColumnGroupLazyReader {
   private:
   arrow::Result<std::shared_ptr<arrow::Table>> take_files_impl(std::span<const TakeTask> tasks);
   arrow::Result<std::shared_ptr<arrow::Table>> take_impl(const std::vector<int64_t>& row_indices, size_t parallelism);
-  folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> take_async_impl(TakeTask&& task);
+  folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> take_async_impl(TakeTask&& task,
+                                                                                  const tracing::OperationTrace& trace);
 
   arrow::Result<std::shared_ptr<arrow::Table>> take_files(std::span<const TakeTask> tasks);
   arrow::Result<std::shared_ptr<ReaderT>> open_reader_for_file(size_t file_index);
@@ -242,12 +243,13 @@ template <typename ReaderT>
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ColumnGroupLazyReaderImpl<ReaderT>::take_async(
     TakeTask&& task) {
   return tracing::RunAsync(
-      "storage.read_task", [&]() { return take_async_impl(std::move(task)); }, "take_async", nullptr);
+      "storage.read_task",
+      [&](const tracing::OperationTrace& trace) { return take_async_impl(std::move(task), trace); }, "take_async");
 }
 
 template <typename ReaderT>
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ColumnGroupLazyReaderImpl<ReaderT>::take_async_impl(
-    TakeTask&& task) {
+    TakeTask&& task, const tracing::OperationTrace& trace) {
   FOLLY_ARROW_RETURN_IF_CANCELLED(task.cancellation);
   FIU_RETURN_ON(FIUKEY_TAKE_ROWS_FAIL,
                 folly::makeSemiFuture(arrow::Result<std::shared_ptr<arrow::Table>>(
@@ -256,21 +258,23 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ColumnGroupLazyR
   // Open one independent reader for this file-scoped task; no mutable format
   // reader is shared with another in-flight take.
   return open_reader_for_file_async(task.file_index, task.cancellation)
-      .deferValue(tracing::Bind([rows_in_file = std::move(task.file_offsets), cancellation = task.cancellation](
-                                    arrow::Result<std::shared_ptr<ReaderT>>&& reader_result)
-                                    -> folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> {
-        FOLLY_ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
-        FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
-        return reader->take_async(rows_in_file)
-            .deferValue(tracing::Bind([reader = std::move(reader), cancellation](
-                                          auto&& table_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
-              // Lifetime-only capture: backend state must outlive the async take.
-              (void)reader;
-              ARROW_RETURN_NOT_OK(table_result.status());
-              ARROW_RETURN_IF_CANCELLED(cancellation);
-              return std::move(table_result);
-            }));
-      }));
+      .defer(tracing::CompleteAsync(
+          trace, tracing::Bind([trace, rows_in_file = std::move(task.file_offsets), cancellation = task.cancellation](
+                                   arrow::Result<std::shared_ptr<ReaderT>>&& reader_result)
+                                   -> folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> {
+            FOLLY_ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
+            FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
+            return reader->take_async(rows_in_file)
+                .defer(tracing::CompleteAsync(
+                    trace, tracing::Bind([reader = std::move(reader), cancellation](
+                                             auto&& table_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+                      // Lifetime-only capture: backend state must outlive the async take.
+                      (void)reader;
+                      ARROW_RETURN_NOT_OK(table_result.status());
+                      ARROW_RETURN_IF_CANCELLED(cancellation);
+                      return std::move(table_result);
+                    })));
+          })));
 }
 
 template <typename ReaderT>

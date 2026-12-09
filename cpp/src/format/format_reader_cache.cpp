@@ -15,8 +15,11 @@
 #include "milvus-storage/format/format_reader_cache.h"
 #include "tracing/runtime.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <exception>
 #include <utility>
+#include <vector>
 
 #include <folly/ScopeGuard.h>
 #include <folly/Try.h>
@@ -32,6 +35,29 @@
 namespace milvus_storage {
 
 MetadataCache::MetadataCache(bool enabled) : enabled_(enabled) {}
+
+template <typename ReaderT>
+struct FormatReaderMetadataCache<ReaderT>::InFlightLoad {
+  enum LeaderType {
+    kAsync,
+    kSync,
+  };
+
+  explicit InFlightLoad(LeaderType leader_type = kAsync) : leader_type(leader_type) {}
+
+  struct AsyncWaiter {
+    tracing::ContextPtr caller;
+    folly::Promise<MetadataResult> promise;
+  };
+
+  bool done = false;
+  std::atomic<bool> continuation_attached{false};
+  arrow::Status status = arrow::Status::OK();
+  LeaderType leader_type;
+  std::condition_variable cv;
+  MetadataPtr metadata;
+  std::vector<AsyncWaiter> async_waiters;
+};
 
 template <typename ReaderT>
 std::optional<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatReaderMetadataCache<ReaderT>::get(
@@ -159,9 +185,14 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
 
   return folly::makeSemiFuture().deferValue([self = std::move(self), key, load_fn, caller = tracing::Capture()](
                                                 folly::Unit) -> folly::SemiFuture<MetadataResult> {
+    {
+      // A synchronous SDK OnStart hook can open this key and wait. Start the
+      // caller before any flight is visible to that hook.
+      tracing::ContextScope caller_scope(caller, true);
+      tracing::StartCurrent();
+    }
     std::shared_ptr<InFlightLoad> in_flight_load;
     MetadataPtr metadata;
-    bool leader = false;
     {
       std::lock_guard<std::mutex> lock(self->mutex_);
 
@@ -171,11 +202,13 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
       if (cached != self->entries_.end()) {
         metadata = cached->second.metadata;
       } else {
-        // Async followers subscribe to the leader's SharedPromise. Only the
-        // caller that inserts the marker runs load_fn.
         auto [it, inserted] = self->in_flight_loads_.try_emplace(key, std::make_shared<InFlightLoad>());
         in_flight_load = it->second;
-        leader = inserted;
+        if (!inserted) {
+          // Register while holding the same mutex used to retire the flight.
+          auto& waiter = in_flight_load->async_waiters.emplace_back(caller, folly::Promise<MetadataResult>());
+          return waiter.promise.getSemiFuture();
+        }
       }
     }
 
@@ -183,16 +216,6 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
       tracing::AnnotateCache(caller, true, "hit");
       return folly::makeSemiFuture(MetadataResult(std::move(metadata)));
     }
-    if (!leader) {
-      auto future = in_flight_load->async_result.getSemiFuture();
-      if (!caller)
-        return future;
-      return std::move(future).deferValue([caller](MetadataResult result) {
-        tracing::AnnotateCache(caller, false, "follower");
-        return result;
-      });
-    }
-
     auto publish = [&](MetadataResult result) {
       auto completed = self->complete_load(key, in_flight_load, std::move(result));
       tracing::AnnotateCache(caller, false, "leader");
@@ -260,6 +283,7 @@ typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadata
   // it to the cache or any waiter.
   auto status = load_result.status();
   MetadataPtr metadata;
+  std::vector<typename InFlightLoad::AsyncWaiter> waiters;
   if (load_result.ok()) {
     metadata = std::move(load_result).ValueOrDie();
     if (!metadata) {
@@ -302,6 +326,7 @@ typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadata
     in_flight_load->status = status;
     in_flight_load->metadata = metadata;
     in_flight_load->done = true;
+    waiters.swap(in_flight_load->async_waiters);
 
     // Erase only this flight: a newer retry for the same key must not be removed
     // by a stale completion.
@@ -314,11 +339,11 @@ typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadata
   // Notify blocking synchronous waiters only after releasing mutex_.
   in_flight_load->cv.notify_all();
 
-  // Fulfill the shared result consumed by every asynchronous follower.
-  if (status.ok()) {
-    in_flight_load->async_result.setValue(MetadataResult(metadata));
-  } else {
-    in_flight_load->async_result.setValue(MetadataResult(status));
+  // The cache result is visible and the flight is retired. Annotate each
+  // caller before handing off its result, which may finish the caller's span.
+  for (auto& waiter : waiters) {
+    tracing::AnnotateCache(waiter.caller, false, "follower");
+    waiter.promise.setWith([&] { return status.ok() ? MetadataResult(metadata) : MetadataResult(status); });
   }
 
   if (!status.ok()) {

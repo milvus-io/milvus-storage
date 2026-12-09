@@ -222,18 +222,21 @@ static arrow::Result<std::vector<int>> get_leaf_column_indices(const arrow::Sche
                                                                const std::string& path);
 
 template <typename ArrowFuture, typename T = typename ArrowFuture::SyncType>
-static folly::SemiFuture<T> bridge_arrow_future(
-    ArrowFuture arrow_future, std::shared_ptr<arrow::internal::Executor> executor_keep_alive = nullptr) {
+static folly::SemiFuture<T> bridge_arrow_future(ArrowFuture arrow_future,
+                                                std::shared_ptr<arrow::internal::Executor> executor_keep_alive,
+                                                tracing::OperationTrace trace = {}) {
   // Arrow defines SyncType as Status for Future<> and Result<V> for Future<V>.
   // The optional executor is retained only for callers whose Arrow work uses
   // a short-lived adapter; it does not affect continuation scheduling here.
   folly::Promise<T> promise;
   auto semi_future = promise.getSemiFuture();
-  arrow_future.AddCallback(tracing::Bind(
-      [promise = std::move(promise), executor_keep_alive = std::move(executor_keep_alive)](const T& result) mutable {
-        (void)executor_keep_alive;
-        promise.setValue(result);
-      }));
+  arrow_future.AddCallback([promise = std::move(promise), executor_keep_alive = std::move(executor_keep_alive),
+                            trace = std::move(trace)](const T& result) mutable {
+    (void)executor_keep_alive;
+    if (trace.NeedsCompletion())
+      trace.Finish(tracing::StatusOf(result));
+    promise.setValue(result);
+  });
   return semi_future;
 }
 
@@ -1126,17 +1129,19 @@ static arrow::Future<std::shared_ptr<::parquet::arrow::FileReader>> create_file_
 //                                                       |
 //                                          finish_open [Folly, owns self]
 folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async() {
-  return tracing::RunAsync("storage.format.open", [&]() { return open_async_impl(); }, "open_async", "parquet");
+  return tracing::RunAsync(
+      "storage.format.open", [&](const tracing::OperationTrace& trace) { return open_async_impl(trace); }, "open_async",
+      "parquet");
 }
 
-folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async_impl() {
+folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async_impl(const tracing::OperationTrace& trace) {
   // Keep filesystem setup lazy: constructing the SemiFuture only retains the
   // reader. OpenInputFile and all I/O start when the future is consumed. The
   // storage layer never selects an executor: deferExValue receives the one
   // supplied by the consumer and only transfers open-time CPU continuations.
   auto self = shared_from_this();
-  auto start_open = [self = std::move(self)](folly::Executor::KeepAlive<> executor,
-                                             folly::Unit) mutable -> folly::SemiFuture<arrow::Status> {
+  auto start_open = [self = std::move(self), trace](folly::Executor::KeepAlive<> executor,
+                                                    folly::Unit) mutable -> folly::SemiFuture<arrow::Status> {
     assert(self->file_reader_ == nullptr);
 
     if (self->file_size_ > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
@@ -1198,9 +1203,10 @@ folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async_impl() {
     // retains self until the provider callback has returned, so reader and
     // filesystem destruction cannot be triggered by the CRT callback.
     return bridge_arrow_future(std::move(file_reader_future), std::move(arrow_executor))
-        .deferValue(tracing::Bind(
-            [self, footer_stream = std::move(footer_stream)](
-                arrow::Result<std::shared_ptr<::parquet::arrow::FileReader>>&& file_reader_result) -> arrow::Status {
+        .defer(tracing::CompleteAsync(
+            trace, tracing::Bind([self, footer_stream = std::move(footer_stream)](
+                                     arrow::Result<std::shared_ptr<::parquet::arrow::FileReader>>&& file_reader_result)
+                                     -> arrow::Status {
               if (!file_reader_result.ok()) {
                 const auto& status = file_reader_result.status();
                 return status.WithMessage(status.message(), " [path=", self->path_, "]");
@@ -1211,9 +1217,9 @@ folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async_impl() {
               // FIXME: Load Bloom filters asynchronously. finish_open() can issue
               // synchronous Bloom filter reads on the caller's executor.
               return self->finish_open(std::move(file_reader));
-            }));
+            })));
   };
-  return folly::makeSemiFuture().deferExValue(tracing::Bind(std::move(start_open)));
+  return folly::makeSemiFuture().deferExValue(tracing::StartAsync(trace, tracing::Bind(std::move(start_open))));
 }
 
 arrow::Result<std::vector<ChunkMetadata>> ParquetFormatReader::get_chunk_metadatas() { return row_group_infos_; }
@@ -1713,12 +1719,15 @@ ParquetFormatReader::ParquetFormatReader(const ParquetFormatReader& other,
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> ParquetFormatReader::read_with_range_async(
     uint64_t start_offset, uint64_t end_offset) {
   return tracing::RunAsync(
-      "storage.format.read", [&]() { return read_with_range_async_impl(start_offset, end_offset); },
+      "storage.format.read",
+      [&](const tracing::OperationTrace& trace) { return read_with_range_async_impl(start_offset, end_offset, trace); },
       "read_with_range_async", "parquet");
 }
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>>
-ParquetFormatReader::read_with_range_async_impl(uint64_t start_offset, uint64_t end_offset) {
+ParquetFormatReader::read_with_range_async_impl(uint64_t start_offset,
+                                                uint64_t end_offset,
+                                                const tracing::OperationTrace& trace) {
   using ResultType = arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>;
 
   if (row_group_infos_.empty()) {
@@ -1774,7 +1783,7 @@ ParquetFormatReader::read_with_range_async_impl(uint64_t start_offset, uint64_t 
   // Defer both generator work and executor binding until the future is consumed.
   // Building this SemiFuture does not create or select a thread pool: Folly keeps
   // a DeferredExecutor placeholder until via() or get() supplies the executor.
-  auto start_range_read = [file_reader = file_reader_, rg_indices = std::move(rg_indices),
+  auto start_range_read = [trace, file_reader = file_reader_, rg_indices = std::move(rg_indices),
                            projected_leaf_column_indices = projected_leaf_column_indices_, first_rg_slice_offset,
                            total_rows, projected_schema = std::move(projected_schema)](
                               folly::Executor::KeepAlive<> executor,
@@ -1820,19 +1829,20 @@ ParquetFormatReader::read_with_range_async_impl(uint64_t start_offset, uint64_t 
 
                                      return arrow::RecordBatchReader::Make(std::move(batches), projected_schema);
                                    })),
-                               std::move(arrow_executor));
+                               std::move(arrow_executor), trace);
   };
-  return folly::makeSemiFuture().deferExValue(tracing::Bind(std::move(start_range_read)));
+  return folly::makeSemiFuture().deferExValue(tracing::StartAsync(trace, tracing::Bind(std::move(start_range_read))));
 }
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ParquetFormatReader::take_async(
     const std::vector<int64_t>& row_indices) {
   return tracing::RunAsync(
-      "storage.format.read", [&]() { return take_async_impl(row_indices); }, "take_async", "parquet");
+      "storage.format.read", [&](const tracing::OperationTrace& trace) { return take_async_impl(row_indices, trace); },
+      "take_async", "parquet");
 }
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ParquetFormatReader::take_async_impl(
-    const std::vector<int64_t>& row_indices) {
+    const std::vector<int64_t>& row_indices, const tracing::OperationTrace& trace) {
   // Keep one row-group id per requested row for final remapping.
   FOLLY_ARROW_ASSIGN_OR_RAISE(auto chunk_indices, get_chunk_indices(row_indices));
 
@@ -1845,7 +1855,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ParquetFormatRea
   // As with range reads, keep the executor unbound while constructing the
   // SemiFuture. Folly binds its DeferredExecutor placeholder only when the
   // consumer drives the future with via() or get().
-  auto start_take = [file_reader = file_reader_, row_indices, chunk_indices = std::move(chunk_indices),
+  auto start_take = [trace, file_reader = file_reader_, row_indices, chunk_indices = std::move(chunk_indices),
                      unique_chunk_indices = std::move(unique_chunk_indices),
                      projected_leaf_column_indices = projected_leaf_column_indices_,
                      row_group_infos = row_group_infos_](
@@ -1891,9 +1901,9 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ParquetFormatRea
               // Materialize exactly the requested rows in caller order.
               return CopySelectedRows(table, table_take_indices);
             })),
-        std::move(arrow_executor));
+        std::move(arrow_executor), trace);
   };
-  return folly::makeSemiFuture().deferExValue(tracing::Bind(std::move(start_take)));
+  return folly::makeSemiFuture().deferExValue(tracing::StartAsync(trace, tracing::Bind(std::move(start_take))));
 }
 
 }  // namespace milvus_storage::parquet

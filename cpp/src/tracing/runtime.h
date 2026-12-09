@@ -157,23 +157,52 @@ void FinishFuture(const OperationTrace& trace, const folly::Try<T>& result) noex
   }
 }
 
+// Finish at a business result boundary. A pending future's own producer or
+// continuation carries the trace to its result, without an extra observer.
 template <typename F>
-auto RunAsync(const char* name, F&& fn, const char* operation = nullptr, const char* format = nullptr)
-    -> decltype(fn()) {
+auto FinishOnReturn(const OperationTrace& trace, F&& fn) {
+  ExceptionObserver observer(trace);
+  auto result = fn();
+  if (trace.NeedsCompletion()) {
+    if constexpr (folly::isFutureOrSemiFuture<decltype(result)>::value) {
+      if (result.isReady())
+        FinishFuture(trace, result.result());
+    } else {
+      trace.Finish(StatusOf(result));
+    }
+  }
+  return result;
+}
+
+// Wrap an existing Folly continuation so it sees both incoming failures and
+// the result of its own business logic.
+template <typename F>
+auto CompleteAsync(const OperationTrace& trace, F&& fn) {
+  return [trace, fn = std::forward<F>(fn)](auto&& input) mutable {
+    auto complete = [&] { return FinishOnReturn(trace, [&] { return fn(std::move(input).value()); }); };
+    using Result = decltype(complete());
+    using Carrier = std::conditional_t<folly::isFutureOrSemiFuture<Result>::value, Result, folly::Try<Result>>;
+    if (input.hasException()) {
+      trace.FinishException();
+      return Carrier(std::move(input).exception());
+    }
+    return Carrier(complete());
+  };
+}
+
+// Track early results from the executor-bound start of a deferred operation.
+template <typename F>
+auto StartAsync(const OperationTrace& trace, F&& fn) {
+  return [trace, fn = std::forward<F>(fn)](folly::Executor::KeepAlive<> executor, folly::Unit input) mutable {
+    return FinishOnReturn(trace, [&] { return fn(std::move(executor), input); });
+  };
+}
+
+template <typename F>
+auto RunAsync(const char* name, F&& fn, const char* operation = nullptr, const char* format = nullptr) {
   OperationTrace trace(name, true, false, {.operation = operation, .format = format});
   ContextScope scope(trace.context());
-  ExceptionObserver observer(trace);
-  auto future = fn();
-  if (!trace.NeedsCompletion())
-    return future;
-  if (future.isReady()) {
-    FinishFuture(trace, future.result());
-    return future;
-  }
-  return std::move(future).defer([trace](auto&& result) {
-    FinishFuture(trace, result);
-    return std::move(result);
-  });
+  return FinishOnReturn(trace, [&] { return fn(trace); });
 }
 
 template <typename F>
