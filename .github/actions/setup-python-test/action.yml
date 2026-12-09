@@ -35,13 +35,26 @@ runs:
         sudo apt-get install -y cmake libaio-dev
         pip install conan==${{ inputs.conan-version }}
 
+    - name: Resolve compiler version
+      id: compiler
+      shell: bash
+      run: echo "version=$(gcc -dumpfullversion)" >> "$GITHUB_OUTPUT"
+
     - name: Restore Conan packages
       id: conan-cache
       uses: actions/cache/restore@v4
       with:
         path: ~/.conan2
-        key: conan-cpp-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('./cpp/conanfile.py') }}
+        # The toolchain is part of the Conan package id, so the cache must be
+        # keyed on the compiler version too. Otherwise a runner image compiler
+        # bump restores a stale cache whose packages no longer match, forcing
+        # a full rebuild that is never re-saved because the restore still hits.
+        key: conan-cpp-${{ runner.os }}-${{ runner.arch }}-gcc${{ steps.compiler.outputs.version }}-${{ hashFiles('./cpp/conanfile.py') }}
         restore-keys: |
+          conan-cpp-${{ runner.os }}-${{ runner.arch }}-gcc${{ steps.compiler.outputs.version }}-
+          # Fallback to the toolchain-agnostic cache so a key-format change or
+          # a conanfile-only edit does not force a full dependency rebuild when
+          # the toolchain still matches.
           conan-cpp-${{ runner.os }}-${{ runner.arch }}-
 
     - name: Setup Conan remote
@@ -76,7 +89,10 @@ runs:
       run: test -x cpp/build/Release/tools/loon
 
     - name: Save Conan packages
-      if: github.ref == 'refs/heads/main' && steps.conan-cache.outputs.cache-hit != 'true'
+      # Refresh the cache whenever the primary key did not match exactly (a
+      # miss, or a fallback restore from an older toolchain), so main always
+      # leaves a cache built with the current toolchain behind.
+      if: github.ref == 'refs/heads/main' && steps.conan-cache.outputs.cache-matched-key != steps.conan-cache.outputs.cache-primary-key
       uses: actions/cache/save@v4
       continue-on-error: true
       with:

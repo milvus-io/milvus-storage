@@ -46,13 +46,25 @@ jobs:
           restore-keys: |
             storage-bridge-rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-toolchain.outputs.cachekey }}-
 
+      - name: Resolve compiler version
+        id: compiler
+        run: echo "version=$(gcc -dumpfullversion)" >> "$GITHUB_OUTPUT"
+
       - name: Restore conan package cache
         id: conan-cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.conan2
-          key: conan-cpp-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('./cpp/conanfile.py') }}
+          # The toolchain is part of the Conan package id, so the cache must be
+          # keyed on the compiler version too. Otherwise a runner image compiler
+          # bump restores a stale cache whose packages no longer match, forcing
+          # a full rebuild that is never re-saved because the restore still hits.
+          key: conan-cpp-${{ runner.os }}-${{ runner.arch }}-gcc${{ steps.compiler.outputs.version }}-${{ hashFiles('./cpp/conanfile.py') }}
           restore-keys: |
+            conan-cpp-${{ runner.os }}-${{ runner.arch }}-gcc${{ steps.compiler.outputs.version }}-
+            # Fallback to the toolchain-agnostic cache so a key-format change or
+            # a conanfile-only edit does not force a full dependency rebuild when
+            # the toolchain still matches.
             conan-cpp-${{ runner.os }}-${{ runner.arch }}-
 
       - name: setup conan
@@ -77,7 +89,10 @@ jobs:
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
       - name: Save conan package cache
-        if: github.ref == 'refs/heads/main' && steps.conan-cache.outputs.cache-hit != 'true'
+        # Refresh the cache whenever the primary key did not match exactly (a
+        # miss, or a fallback restore from an older toolchain), so main always
+        # leaves a cache built with the current toolchain behind.
+        if: github.ref == 'refs/heads/main' && steps.conan-cache.outputs.cache-matched-key != steps.conan-cache.outputs.cache-primary-key
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
@@ -100,7 +115,11 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     steps:
+      # Full history is required so the PR base sha is present to diff the
+      # changed files for the scoped clang-tidy run below.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install dependencies
         uses: aminya/setup-cpp@v1
@@ -127,13 +146,25 @@ jobs:
           restore-keys: |
             storage-bridge-rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-toolchain.outputs.cachekey }}-
 
+      - name: Resolve compiler version
+        id: compiler
+        run: echo "version=$(gcc -dumpfullversion)" >> "$GITHUB_OUTPUT"
+
       - name: Restore conan package cache
         id: conan-cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.conan2
-          key: conan-cpp-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('./cpp/conanfile.py') }}
+          # The toolchain is part of the Conan package id, so the cache must be
+          # keyed on the compiler version too. Otherwise a runner image compiler
+          # bump restores a stale cache whose packages no longer match, forcing
+          # a full rebuild that is never re-saved because the restore still hits.
+          key: conan-cpp-${{ runner.os }}-${{ runner.arch }}-gcc${{ steps.compiler.outputs.version }}-${{ hashFiles('./cpp/conanfile.py') }}
           restore-keys: |
+            conan-cpp-${{ runner.os }}-${{ runner.arch }}-gcc${{ steps.compiler.outputs.version }}-
+            # Fallback to the toolchain-agnostic cache so a key-format change or
+            # a conanfile-only edit does not force a full dependency rebuild when
+            # the toolchain still matches.
             conan-cpp-${{ runner.os }}-${{ runner.arch }}-
 
       - name: setup conan
@@ -158,7 +189,10 @@ jobs:
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
       - name: Save conan package cache
-        if: github.ref == 'refs/heads/main' && steps.conan-cache.outputs.cache-hit != 'true'
+        # Refresh the cache whenever the primary key did not match exactly (a
+        # miss, or a fallback restore from an older toolchain), so main always
+        # leaves a cache built with the current toolchain behind.
+        if: github.ref == 'refs/heads/main' && steps.conan-cache.outputs.cache-matched-key != steps.conan-cache.outputs.cache-primary-key
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
@@ -168,7 +202,35 @@ jobs:
       - name: check-tidy
         working-directory: ./cpp
         run: |
-          make check-tidy
+          # On PRs only analyze the translation units the PR touches; a full
+          # clang-tidy pass over the whole codebase takes ~40-60 minutes while
+          # the diff-scoped pass finishes in minutes. Push builds to main keep
+          # the full scan as a safety net.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            mapfile -t changed < <(git diff --name-only "${base}...HEAD" -- 'cpp/**')
+            cpp_files=()
+            header_files=()
+            for f in "${changed[@]}"; do
+              case "$f" in
+                *.cpp|*.cc|*.c) cpp_files+=("$f") ;;
+                *.h|*.hh|*.hpp|*.hxx) header_files+=("$f") ;;
+              esac
+            done
+            if [ ${#cpp_files[@]} -gt 0 ]; then
+              make check-tidy TIDY_FILES="$(printf '%s ' "${cpp_files[@]}")"
+            elif [ ${#header_files[@]} -gt 0 ]; then
+              # Header-only change: headers are not compilation units, so run the
+              # full scan to also analyze the translation units that include the
+              # changed headers.
+              echo "Header-only change; running full clang-tidy"
+              make check-tidy
+            else
+              echo "No changed C++ files in this PR; skipping clang-tidy"
+            fi
+          else
+            make check-tidy
+          fi
 
   unittest:
     name: ${{ matrix.s3_use_crt == 'true' && 'unittest-crt' || 'unittest' }}
