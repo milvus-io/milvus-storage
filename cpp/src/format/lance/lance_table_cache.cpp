@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "tracing/runtime.h"
+
 #include "milvus-storage/format/lance/lance_table_reader.h"
 
 #include <atomic>
@@ -165,7 +167,8 @@ class LanceDatasetCache final {
   template <typename DatasetLoader>
   folly::SemiFuture<arrow::Result<DatasetPtr>> GetOrOpenAsync(const Key& key, DatasetLoader load_fn) {
     return folly::makeSemiFuture().deferValue(
-        [this, key, load_fn = std::move(load_fn)](folly::Unit) -> folly::SemiFuture<arrow::Result<DatasetPtr>> {
+        [this, key, load_fn = std::move(load_fn), context = tracing::Capture()](folly::Unit)
+            -> folly::SemiFuture<arrow::Result<DatasetPtr>> {
           // 1. Reuse a cached dataset or subscribe to an existing open.
           std::shared_ptr<InFlightOpen> flight;
           {
@@ -186,6 +189,9 @@ class LanceDatasetCache final {
           }
           // 2. Start the async open outside the lock, with cleanup if abandoned.
           try {
+            // Keep Storage propagation off the Folly carrier until publication.
+            tracing::ContextScope load_scope(context, true);
+            tracing::StartCurrent();
             auto future = load_fn();
             // A timed SemiFuture::get() can discard the deferred continuation.
             // Release its singleflight marker even when completion is abandoned.
@@ -202,16 +208,17 @@ class LanceDatasetCache final {
               }
             });
             // 3. Publish the result and notify all waiters.
-            auto pending = std::move(future).defer([this, key, flight, abandoned = std::move(abandoned)](
-                                                       folly::Try<arrow::Result<DatasetPtr>>&& result) mutable {
-              auto loaded = result.hasException() ? arrow::Result<DatasetPtr>(arrow::Status::UnknownError(
-                                                        "Exception while asynchronously opening Lance dataset: ",
-                                                        result.exception().what().toStdString()))
-                                                  : std::move(result).value();
-              auto completed = CompleteOpen(key, flight, std::move(loaded));
-              abandoned.dismiss();
-              return completed;
-            });
+            auto pending = std::move(future).defer(
+                [this, key, flight, abandoned = std::move(abandoned)](
+                    folly::Try<arrow::Result<DatasetPtr>>&& result) mutable {
+                  auto loaded = result.hasException() ? arrow::Result<DatasetPtr>(arrow::Status::UnknownError(
+                                                            "Exception while asynchronously opening Lance dataset: ",
+                                                            result.exception().what().toStdString()))
+                                                      : std::move(result).value();
+                  auto completed = CompleteOpen(key, flight, std::move(loaded));
+                  abandoned.dismiss();
+                  return completed;
+                });
             // Attachment failures belong to the catch below, not to cancellation.
             flight->continuation_attached.store(true, std::memory_order_release);
             return pending;

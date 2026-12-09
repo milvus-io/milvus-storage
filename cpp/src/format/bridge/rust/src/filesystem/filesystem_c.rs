@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "io-trace")]
 use std::time::Instant;
 
+use crate::rust_runtime_ffi::TraceContext;
+use crate::storage_tracing;
 use async_compat::Compat;
 use futures::FutureExt;
 use futures::channel::oneshot;
@@ -826,12 +828,21 @@ impl Drop for ReaderHandle {
 
 pub struct ObjectStoreReadSourceCpp {
     data_read_supports_async: OnceLock<bool>,
+    read_trace: Mutex<cxx::SharedPtr<TraceContext>>,
     inner: ThreadSafePtr<std::ffi::c_void>,
     reader: Arc<ReaderHandle>,
     path: String,
     uri: Arc<str>,
     coalesce_config: Option<CoalesceConfig>,
     handle: Handle,
+}
+
+pub(crate) struct OpenStatisticsTrace<'a>(&'a ObjectStoreReadSourceCpp);
+
+impl Drop for OpenStatisticsTrace<'_> {
+    fn drop(&mut self) {
+        *self.0.read_trace.lock().unwrap() = cxx::SharedPtr::null();
+    }
 }
 
 impl ObjectStoreReadSourceCpp {
@@ -874,6 +885,7 @@ impl ObjectStoreReadSourceCpp {
 
         Ok(Self {
             data_read_supports_async: OnceLock::new(),
+            read_trace: Mutex::new(storage_tracing::capture()),
             inner: ThreadSafePtr::new(fs_rawptr),
             reader: Arc::new(ReaderHandle {
                 ptr: reader_raw,
@@ -890,6 +902,15 @@ impl ObjectStoreReadSourceCpp {
         self.data_read_supports_async.get_or_init(|| unsafe {
             loon_filesystem_reader_control_talon(self.reader.as_ptr(), false)
         });
+        *self.read_trace.lock().unwrap() = cxx::SharedPtr::null();
+    }
+
+    pub(crate) fn trace_open_statistics(&self) -> OpenStatisticsTrace<'_> {
+        // The file is still private to its opener. The shared segment driver
+        // stays neutral and borrows this context only at physical I/O submission.
+        let trace = storage_tracing::capture();
+        *self.read_trace.lock().unwrap() = trace;
+        OpenStatisticsTrace(self)
     }
 }
 
@@ -913,7 +934,8 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
         let inner = self.inner.clone();
         let path = self.path.clone();
         let handle = self.handle.clone();
-        Compat::new(async move {
+        let trace = self.read_trace.lock().unwrap().clone();
+        Compat::new(storage_tracing::instrument_with(trace, async move {
             // Pass path as bytes to FFI (no allocation across FFI boundaries)
             let path_bytes = path.into_bytes();
             // Return Result from blocking task to propagate errors cleanly
@@ -935,7 +957,7 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
             });
             let size: u64 = Compat::new(task).await.map_err(|e| vortex_err!("{}", e))?;
             Ok(size)
-        })
+        }))
         .boxed()
     }
 
@@ -947,13 +969,14 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
         let reader = self.reader.clone();
         let handle = self.handle.clone();
-        // Vortex reads only the footer during open. The segment source retains
-        // this reader and starts issuing data reads after open returns.
+        // The segment source uses the data route after footer parsing, including
+        // for any uncached ZoneMap reads during the rest of the private open.
         let data_read_supports_async = self.data_read_supports_async.get().copied();
         let is_footer_read = data_read_supports_async.is_none();
         let supports_async = data_read_supports_async.unwrap_or(reader.supports_async);
 
-        async move {
+        let trace = self.read_trace.lock().unwrap().clone();
+        storage_tracing::instrument_with(trace, async move {
             let len = u64::try_from(length)
                 .map_err(|_| vortex_err!("read length does not fit in u64"))?;
 
@@ -986,7 +1009,7 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
 
             let buffer: ByteBuffer = Compat::new(blocking).await?;
             Ok(BufferHandle::new_host(buffer))
-        }
+        })
         .boxed()
     }
 }

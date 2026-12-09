@@ -36,6 +36,16 @@ find_package(Azure REQUIRED CONFIG)
 find_package(Protobuf REQUIRED CONFIG)
 find_package(nlohmann_json REQUIRED CONFIG)
 find_package(opentelemetry-cpp REQUIRED)
+# The Conan component omits the STL ABI definition used by its own SDK.
+if(NOT STORAGE_OTEL_STL_VERSION MATCHES "^20(14|17|20|23)$")
+  message(FATAL_ERROR "Set STORAGE_OTEL_STL_VERSION to the STL ABI of the selected OpenTelemetry SDK (normally set by Conan)")
+endif()
+if(STORAGE_OTEL_STL_VERSION GREATER_EQUAL 2023)
+  set(CMAKE_CXX_STANDARD 23)
+endif()
+target_compile_definitions(opentelemetry-cpp::opentelemetry_common INTERFACE
+    OPENTELEMETRY_STL_VERSION=${STORAGE_OTEL_STL_VERSION})
+target_compile_features(opentelemetry-cpp::opentelemetry_common INTERFACE cxx_std_${CMAKE_CXX_STANDARD})
 find_package(google-cloud-cpp REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(CURL REQUIRED)
@@ -107,14 +117,9 @@ list(APPEND LINK_LIBS
   OpenSSL::Crypto
   CURL::libcurl
   prometheus-cpp::core
+  opentelemetry-cpp::opentelemetry_common
   opentelemetry-cpp::opentelemetry_proto
 )
-
-# folly depends on libaio for Linux AIO; Conan 2.x CMakeDeps doesn't
-# propagate this system library automatically.
-if(NOT APPLE)
-  list(APPEND LINK_LIBS aio)
-endif()
 
 list(APPEND INCLUDE_PATHS ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(CURL_INCLUDE_DIRS)
@@ -154,8 +159,14 @@ endif()
 
 
 target_link_libraries(milvus-storage PUBLIC ${LINK_LIBS})
+if(NOT APPLE)
+  # The Conan Folly shared library leaves its AIO symbols unresolved. Keep
+  # libaio as a runtime dependency even for callers that only use the C API.
+  target_link_libraries(milvus-storage PRIVATE "-Wl,--push-state,--no-as-needed" aio "-Wl,--pop-state")
+endif()
 target_include_directories(milvus-storage PUBLIC ${INCLUDE_PATHS})
 target_compile_options(milvus-storage PRIVATE -fPIC)
+target_compile_definitions(milvus-storage PRIVATE MILVUS_STORAGE_VERSION="${PROJECT_VERSION}")
 
 # On macOS, folly's static archive dead-strips IOThreadPoolExecutor.cpp,
 # losing the FLAGS_folly_iothreadpoolexecutor_max_read_at_once definition.
@@ -289,6 +300,9 @@ if (WITH_ASAN)
 endif()
 
 function(add_pkg_config module)
+  set(pc_install_dir "${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig")
+  file(RELATIVE_PATH STORAGE_PC_PREFIX "${pc_install_dir}" "${CMAKE_INSTALL_PREFIX}")
+  file(RELATIVE_PATH STORAGE_PC_INCLUDEDIR "${pc_install_dir}" "${CMAKE_INSTALL_FULL_INCLUDEDIR}")
   configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/src/${module}.pc.in
     ${CMAKE_CURRENT_BINARY_DIR}/${module}.pc
@@ -302,12 +316,16 @@ endfunction()
 
 add_pkg_config(libstorage)
 
+configure_file(cmake/StorageTracingFeatures.cmake.in StorageTracingFeatures.cmake @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/StorageTracingFeatures.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/storage")
+
 install(TARGETS milvus-storage
-    DESTINATION ${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/milvus-storage"
-        DESTINATION "${CMAKE_INSTALL_PREFIX}/include")
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 

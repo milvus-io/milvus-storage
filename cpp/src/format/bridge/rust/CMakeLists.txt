@@ -46,4 +46,7 @@ target_include_directories(prsbridge PUBLIC ${Arrow_INCLUDE_DIRS}
     ${PROJECT_SOURCE_DIR}/include
 )
 
-target_link_libraries(prsbridge PUBLIC rust-bridge PRIVATE milvus-common nlohmann_json::nlohmann_json)
+target_include_directories(prsbridge PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(prsbridge PUBLIC rust-bridge PRIVATE
+    milvus-common nlohmann_json::nlohmann_json Folly::folly opentelemetry-cpp::opentelemetry_common
+)

@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include "tracing/filesystem.h"
+
 #include "milvus-storage/ffi_filesystem_c.h"
 
 #include <chrono>
@@ -430,7 +432,8 @@ LoonFFIResult loon_filesystem_reader_readat(FileSystemReaderHandle handle,
 // Internal read policy hook. The Rust owner keeps the handle alive during the transition.
 extern "C" bool loon_filesystem_reader_control_talon(FileSystemReaderHandle handle, bool enable) noexcept {
   auto input_file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
-  return talon::internal::ControlTalonForFile(input_file.get(), enable);
+  return talon::internal::ControlTalonForFile(input_file.get(), enable) &&
+         tracing::GetReadIntoProducer(input_file.get()) != nullptr;
 }
 
 LoonFFIResult loon_filesystem_reader_supports_async(FileSystemReaderHandle handle, bool* out_supported) {
@@ -440,7 +443,7 @@ LoonFFIResult loon_filesystem_reader_supports_async(FileSystemReaderHandle handl
     }
 
     auto input_file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
-    *out_supported = dynamic_cast<milvus_storage::NonBlockingRandomAccessFile*>(input_file.get()) != nullptr;
+    *out_supported = tracing::GetReadIntoProducer(input_file.get()) != nullptr;
 
     RETURN_SUCCESS();
   } catch (const std::exception& e) {
@@ -464,38 +467,48 @@ LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
     }
 
     auto input_file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
-    auto* async_file = dynamic_cast<milvus_storage::NonBlockingRandomAccessFile*>(input_file.get());
+    auto* async_file = tracing::GetReadIntoProducer(input_file.get());
     if (!async_file) {
       RETURN_ERROR(LOON_NOT_SUPPORT, "Reader does not support async read-at");
     }
 
-    auto* talon_file = should_exact_read ? dynamic_cast<talon::internal::TalonInputFile*>(async_file) : nullptr;
-    auto future = talon_file ? talon_file->ReadExactAtAsync(offset, nbytes, out_data)
-                             : async_file->ReadAtAsyncInto(offset, nbytes, out_data);
-    future.AddCallback(
-        [input_file, callback, user_data, nbytes, offset](const arrow::Result<int64_t>& read_result) mutable {
+    auto complete = tracing::Bind(
+        [input_file, callback, user_data, nbytes, offset](const arrow::Result<int64_t>& read_result) noexcept {
           (void)input_file;
-          if (read_result.ok()) {
-            auto bytes_read = read_result.ValueOrDie();
-            if (bytes_read != nbytes) {
-              auto result = CreateFFIResult(LOON_LOGICAL_ERROR, "Read size mismatch, expected size=", nbytes,
-                                            ", actual size=", bytes_read, ", [offset=", offset, "]");
-              callback(user_data, result, 0);
-              return;
+          LoonFFIResult result{LOON_GOT_EXCEPTION, nullptr};
+          uint64_t bytes = 0;
+          try {
+            if (read_result.ok()) {
+              const auto actual = read_result.ValueOrDie();
+              if (static_cast<uint64_t>(actual) == nbytes) {
+                result = {LOON_SUCCESS, nullptr};
+                bytes = nbytes;
+              } else {
+                result = CreateFFIResult(LOON_LOGICAL_ERROR, "Read size mismatch, expected size=", nbytes,
+                                         ", actual size=", actual, ", [offset=", offset, "]");
+              }
+            } else {
+              const auto& status = read_result.status();
+              result = CreateFFIResult(FFIErrorCodeFromExtendStatus(status, LOON_ARROW_ERROR),
+                                       "Fail to read object data asynchronously, details: ", status.ToString());
             }
-
-            callback(user_data, LoonFFIResult{LOON_SUCCESS, nullptr}, static_cast<uint64_t>(bytes_read));
-            return;
+          } catch (...) {
+            // Keep the allocation-free fallback result.
           }
-
-          auto status = read_result.status();
-          auto result = CreateFFIResult(FFIErrorCodeFromExtendStatus(status, LOON_ARROW_ERROR),
-                                        "Fail to read object data asynchronously, details: ", status.ToString());
-          callback(user_data, result, 0);
-          return;
+          try {
+            callback(user_data, result, bytes);
+          } catch (...) {
+            // The caller owns the result and user data once invoked.
+          }
         });
+    auto completion = arrow::Future<int64_t>::Make();
+    FIU_DO_ON(FIUKEY_FFI_ASYNC_READ_CALLBACK_FAIL, { throw std::bad_alloc(); });
+    completion.AddCallback(std::move(complete));
+    async_file->SubmitReadInto(offset, nbytes, out_data, should_exact_read, std::move(completion));
 
     RETURN_SUCCESS();
+  } catch (const std::bad_alloc&) {
+    return {LOON_GOT_EXCEPTION, nullptr};
   } catch (const std::exception& e) {
     RETURN_EXCEPTION(e.what());
   }

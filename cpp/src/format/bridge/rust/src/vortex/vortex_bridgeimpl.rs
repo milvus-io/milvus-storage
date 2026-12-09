@@ -41,6 +41,7 @@ use vortex_compressor::estimate::{CompressionEstimate, EstimateVerdict};
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteStrategyBuilder;
 
+use crate::storage_tracing;
 use crate::VORTEX_RT;
 use crate::VORTEX_SESSION;
 use crate::filesystem_c::*;
@@ -1201,6 +1202,7 @@ impl VortexWriter {
 
 pub(crate) struct VortexFile {
     inner: vortex::file::VortexFile,
+    read_source: Arc<ObjectStoreReadSourceCpp>,
     fswrapper: crate::filesystem_c::ThreadSafePtr<c_void>,
     path: String,
     file_size: u64,
@@ -1302,14 +1304,14 @@ impl VortexFile {
         // Other coalescing views already have the parsed footer and only read data.
         read_source.start_data_reads();
         let footer = self.inner.footer().clone();
-        let file = VORTEX_RT.block_on(async move {
+        let file = VORTEX_RT.block_on(storage_tracing::neutral(async move {
             VORTEX_SESSION
                 .open_options()
                 .with_footer(footer)
                 .open(Arc::new(read_source))
                 .await
                 .map_err(VortexError::from)
-        })?;
+        }))?;
 
         Ok(file)
     }
@@ -1453,10 +1455,14 @@ impl VortexFile {
 
         let callback: VortexAsyncCallback = unsafe { std::mem::transmute(callback) };
         let inner = self.inner.clone();
+        let read_source = self.read_source.clone();
         let out_stream = out_stream as usize;
 
         crate::TOKIO_RT.spawn(async move {
             let read = async move {
+                // The C++ opener waits for this stage before sharing the file.
+                // Clear the source's capture when this future exits, before the callback.
+                let _trace = read_source.trace_open_statistics();
                 let session = inner.session();
                 let zones = crate::vortex_layout_strategy_v2::read_row_group_zone_maps(
                     inner.footer().layout(),
@@ -1798,8 +1804,9 @@ async fn open_file_impl(
             open_options.with_initial_read_size(footer_size as usize + vortex::file::EOF_SIZE);
     }
     let read_source = Arc::new(read_source);
-    let file = open_options
-        .open(read_source.clone())
+    // The pinned Vortex open spawns a long-lived segment driver from its
+    // session. Give that spawn a neutral context; the source binds footer I/O.
+    let file = storage_tracing::neutral(open_options.open(read_source.clone()))
         .await
         .map_err(VortexError::from)?;
 
@@ -1807,6 +1814,7 @@ async fn open_file_impl(
 
     Ok(Box::new(VortexFile {
         inner: file,
+        read_source,
         fswrapper: crate::filesystem_c::ThreadSafePtr::new(fswrapper_addr as *mut c_void),
         path,
         file_size,

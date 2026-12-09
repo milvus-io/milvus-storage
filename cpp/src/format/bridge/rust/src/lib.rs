@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "filesystem/filesystem_opendal.rs"]
-mod filesystem_opendal;
 #[path = "deltalake/deltalake_bridgeimpl.rs"]
 mod deltalake_bridgeimpl;
 #[path = "deltalake/deltalake_engine.rs"]
@@ -26,6 +24,8 @@ mod deltalake_projection;
 mod deltalake_reader;
 #[path = "deltalake/deltalake_testutil.rs"]
 mod deltalake_testutil;
+#[path = "filesystem/filesystem_opendal.rs"]
+mod filesystem_opendal;
 #[path = "iceberg/iceberg_bridgeimpl.rs"]
 mod iceberg_bridgeimpl;
 #[path = "iceberg/iceberg_opendal.rs"]
@@ -50,6 +50,8 @@ mod paimon_testutil;
 mod predicate_parser;
 #[path = "runtime/rust_runtime.rs"]
 mod rust_runtime;
+#[path = "runtime/storage_tracing.rs"]
+mod storage_tracing;
 #[cfg(feature = "talon")]
 #[path = "talon/talon_bridge.rs"]
 mod talon_bridge;
@@ -75,9 +77,9 @@ use vortex_bridgeimpl::*;
 
 use std::sync::LazyLock;
 
+use storage_tracing::TracedRuntime;
 use vortex::VortexSessionDefault;
 use vortex::io::runtime::BlockingRuntime;
-use vortex::io::runtime::tokio::TokioRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::LayoutEncodingRef;
 use vortex::layout::session::LayoutSessionExt;
@@ -91,8 +93,8 @@ pub(crate) use rust_runtime::TOKIO_RT;
 ///
 /// This is not a second Tokio runtime; it only gives Vortex APIs a
 /// `BlockingRuntime` view over `TOKIO_RT`.
-static VORTEX_RT: LazyLock<TokioRuntime> =
-    LazyLock::new(|| TokioRuntime::new(TOKIO_RT.handle().clone()));
+static VORTEX_RT: LazyLock<TracedRuntime> =
+    LazyLock::new(|| TracedRuntime::new(TOKIO_RT.handle().clone()));
 
 static VORTEX_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
     let session = VortexSession::default().with_handle(VORTEX_RT.handle());
@@ -104,6 +106,12 @@ static VORTEX_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 
 #[cxx::bridge(namespace = "milvus_storage::rust_bridge::ffi")]
 pub mod rust_runtime_ffi {
+    unsafe extern "C++" {
+        include!("tracing_bridge.h");
+        type TraceContext;
+        fn record_trace_bridge_failure(attachment: bool);
+        fn capture_trace_context() -> Result<SharedPtr<TraceContext>>;
+    }
     extern "Rust" {
         fn configure_rust_runtime(worker_threads: u32, max_blocking_threads: u32) -> Result<()>;
     }
