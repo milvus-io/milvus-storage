@@ -169,6 +169,16 @@ class Transaction:
         result = self._lib.loon_transaction_drop_column(self._handle, column_name.encode("utf-8"))
         check_result(result)
 
+    def drop_voe_field(self, field_id: int) -> None:
+        """Revoke VOE coverage for a field without dropping the column."""
+        if self._closed:
+            raise ResourceError("Transaction is closed")
+        if self._committed:
+            raise ResourceError("Transaction is already committed")
+
+        result = self._lib.loon_transaction_drop_voe_field(self._handle, field_id)
+        check_result(result)
+
     def add_column_group(self, column_group: ColumnGroup) -> None:
         """
         Add a new column group to the transaction.
@@ -197,6 +207,7 @@ class Transaction:
     def append_files(self, column_groups: ColumnGroups) -> None:
         """
         Append files to existing column groups.
+        Call drop_voe_field for each affected field with VOE coverage before committing.
 
         Args:
             column_groups: ColumnGroups instance (from Writer.close or

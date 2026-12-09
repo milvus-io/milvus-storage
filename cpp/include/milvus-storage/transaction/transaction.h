@@ -21,6 +21,7 @@
 #include <vector>
 #include <utility>
 #include <map>
+#include <unordered_set>
 
 #include <arrow/status.h>
 #include <folly/futures/Future.h>
@@ -60,6 +61,8 @@ class Updates {
   void DropColumn(const std::string& column_name);
   void DropIndex(int64_t index_id);
   void AddLobFile(const LobFileInfo& lob_file);
+  void DropVoeField(int64_t field_id);
+  void AddVoeGroup(VoeGroup group);
   [[nodiscard]] const std::vector<std::shared_ptr<ColumnGroup>>& GetAddedColumnGroups() const;
   [[nodiscard]] const std::vector<std::vector<std::shared_ptr<ColumnGroup>>>& GetAppendedFiles() const;
   [[nodiscard]] const std::vector<DeltaLog>& GetAddedDeltaLogs() const;
@@ -68,6 +71,8 @@ class Updates {
   [[nodiscard]] const std::vector<std::string>& GetDroppedColumns() const;
   [[nodiscard]] const std::vector<int64_t>& GetDroppedIndexes() const;
   [[nodiscard]] const std::vector<LobFileInfo>& GetAddedLobFiles() const;
+  [[nodiscard]] const std::unordered_set<int64_t>& GetDroppedVoeFields() const;
+  [[nodiscard]] const std::vector<VoeGroup>& GetAddedVoeGroups() const;
 
   private:
   // Column changes
@@ -86,6 +91,10 @@ class Updates {
   // Index changes
   std::vector<Index> added_indexes_;      // Indexes to add or replace
   std::vector<int64_t> dropped_indexes_;  // index_id to drop
+
+  // VOE group changes
+  std::unordered_set<int64_t> dropped_voe_fields_;
+  std::vector<VoeGroup> added_voe_groups_;
 
   // LOB file changes
   std::vector<LobFileInfo> added_lob_files_;  // New LOB files to add
@@ -319,6 +328,12 @@ class Transaction {
    * @return Reference to this transaction for method chaining
    */
   Transaction& AddLobFile(const LobFileInfo& lob_file);
+
+  // Data updates leave VOE untouched. Drop stale coverage explicitly before replacing it.
+  Transaction& DropVoeField(int64_t field_id);
+
+  // Commit assigns the next group ID. Supply coverage for all final rows.
+  Transaction& AddVoeGroup(std::vector<int64_t> fields, std::vector<std::string> files);
 
   private:
   friend struct AsyncManifestOperation;

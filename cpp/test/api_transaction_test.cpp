@@ -1317,6 +1317,77 @@ TEST_F(TransactionTest, IndexMultipleColumnsDeprecationTest) {
   }
 }
 
+TEST_F(TransactionTest, VoeGroupPublication) {
+  ASSERT_AND_ASSIGN(auto initial, Transaction::Open(fs_, base_path_));
+  ASSERT_AND_ASSIGN(auto v1, initial->AddVoeGroup({101, 102}, {"a", "b"}).Commit());
+  ASSERT_AND_ASSIGN(auto move, Transaction::Open(fs_, base_path_, v1));
+  ASSERT_AND_ASSIGN(auto old, move->GetManifest());
+  move->DropVoeField(101).AddVoeGroup({101}, {"json"}).UpdateStat("json", Statistics{});
+  ASSERT_AND_ASSIGN(auto v2, move->Commit());
+  EXPECT_EQ(old->voeGroups().at(0).fields, (std::vector<int64_t>{101, 102}));
+
+  Manifest::CleanCache();
+  ASSERT_AND_ASSIGN(auto next, Transaction::Open(fs_, base_path_, v2));
+  ASSERT_AND_ASSIGN(auto current, next->GetManifest());
+  const auto& groups = current->voeGroups();
+  ASSERT_EQ(groups.size(), 2);
+  EXPECT_EQ(groups[0].fields, std::vector<int64_t>{102});
+  EXPECT_EQ(groups[0].files, old->voeGroups()[0].files);
+  EXPECT_EQ(groups[1].group_id, 1);
+  EXPECT_EQ(groups[1].fields, std::vector<int64_t>{101});
+  EXPECT_TRUE(groups[1].properties.empty());
+  EXPECT_EQ(groups[1].files, std::vector<std::string>{base_path_ + kSep + kVoePath + "json"});
+
+  // Conflicting coverage fails atomically, including conflicts with another staged group.
+  for (int64_t field : {101, 103, 104}) {
+    ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_, v2));
+    txn->AddVoeGroup({103}, {"c"}).AddVoeGroup({104, field}, {"d"});
+    EXPECT_TRUE(txn->Commit().status().IsInvalid());
+  }
+  ASSERT_AND_ASSIGN(auto v3, next->DropVoeField(101).Commit());
+  ASSERT_AND_ASSIGN(auto latest, Manifest::ReadFrom(fs_, get_manifest_filepath(base_path_, v3)));
+  const auto& retired = latest->voeGroups().at(1);
+  EXPECT_EQ(retired.group_id, 1);
+  EXPECT_TRUE(retired.fields.empty());
+  EXPECT_TRUE(retired.files.empty());
+
+  const VoeGroup group{0, {101}, {"new"}, {{"key", "value"}}};
+  Updates add;
+  add.AddVoeGroup(group);
+  ASSERT_AND_ASSIGN(auto updated, applyUpdates(latest, add));
+  EXPECT_EQ(updated->voeGroups().at(2).properties, group.properties);
+}
+
+TEST_F(TransactionTest, DataUpdatesPreserveVoeUnlessExplicitlyDropped) {
+  ASSERT_AND_ASSIGN(auto original, CreateSampleManifest("/original.parquet", {"100", "101"}));
+  original->columnGroups()[0]->files[0].end_index = 5;
+  ASSERT_AND_ASSIGN(auto first, Transaction::Open(fs_, base_path_));
+  first->AppendFiles(original->columnGroups()).AddVoeGroup({100, 101, 200}, {"shared"});
+  ASSERT_AND_ASSIGN(auto version, first->Commit());
+  ASSERT_AND_ASSIGN(auto before, Manifest::ReadFrom(fs_, get_manifest_filepath(base_path_, version)));
+  const auto& group = before->voeGroups().at(0);
+
+  Updates append;
+  append.AppendFiles(original->columnGroups());
+  ASSERT_AND_ASSIGN(auto appended, applyUpdates(before, append));
+  EXPECT_EQ(appended->voeGroups().at(0).fields, group.fields);
+  EXPECT_EQ(appended->voeGroups()[0].files, group.files);
+
+  ASSERT_AND_ASSIGN(auto replacement, CreateSampleManifest("/after.parquet", {"100", "200"}));
+  replacement->columnGroups()[0]->files[0].end_index = 5;
+  Updates replace;
+  replace.DropColumn("100");
+  replace.AddColumnGroup(replacement->columnGroups()[0]);
+  ASSERT_AND_ASSIGN(auto replaced, applyUpdates(before, replace));
+  EXPECT_EQ(replaced->voeGroups().at(0).fields, group.fields);
+
+  replace.DropVoeField(100);
+  ASSERT_AND_ASSIGN(auto revoked, applyUpdates(before, replace));
+  EXPECT_EQ(revoked->voeGroups().at(0).fields, (std::vector<int64_t>{101, 200}));
+  EXPECT_EQ(revoked->voeGroups()[0].files, group.files);
+  EXPECT_EQ(group.fields, (std::vector<int64_t>{100, 101, 200}));
+}
+
 // ==================== LOB Files Tests ====================
 
 TEST_F(TransactionTest, AddLobFile) {

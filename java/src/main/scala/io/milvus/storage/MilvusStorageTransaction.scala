@@ -80,6 +80,7 @@ class MilvusStorageTransaction extends AutoCloseable {
 
   /**
    * Append files to existing column groups.
+   * Call dropVoeField for each affected field with VOE coverage before committing.
    *
    * @param columnGroups Column groups as raw pointer
    */
@@ -121,6 +122,12 @@ class MilvusStorageTransaction extends AutoCloseable {
     transactionDropColumn(transactionHandle, columnName)
   }
 
+  /** Revoke VOE coverage for a field without dropping the column. */
+  def dropVoeField(fieldId: Long): Unit = {
+    requireActive()
+    transactionDropVoeField(transactionHandle, fieldId)
+  }
+
   /**
    * Get column groups from current transaction
    * @return Borrowed column groups, valid until this transaction is destroyed
@@ -143,7 +150,7 @@ class MilvusStorageTransaction extends AutoCloseable {
   /**
    * Commit the transaction.
    *
-   * Updates (appendFiles / addColumnGroups / dropColumn) must be staged via their
+   * Updates (appendFiles / addColumnGroups / dropColumn / dropVoeField) must be staged via their
    * dedicated methods before calling commit. Multiple stagings can be combined
    * in a single transaction (e.g. dropColumn then addColumnGroups for column replacement).
    *
@@ -235,6 +242,7 @@ class MilvusStorageTransaction extends AutoCloseable {
   @native private def transactionAppendFiles(transactionHandle: Long, columnGroups: Long): Unit
   @native private def transactionAddColumnGroups(transactionHandle: Long, columnGroups: Long): Unit
   @native private def transactionDropColumn(transactionHandle: Long, columnName: String): Unit
+  @native private def transactionDropVoeField(transactionHandle: Long, fieldId: Long): Unit
   @native private def transactionCommit(transactionHandle: Long): Long
   @native private def transactionAbort(transactionHandle: Long): Unit
   @native private def transactionDestroy(transactionHandle: Long): Unit

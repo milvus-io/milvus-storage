@@ -40,7 +40,8 @@ namespace milvus_storage::api {
 // - Version 5: Added lob_files field for LOB (Large Object) file metadata
 // - Version 6: Bumped to supplement Index metadata for transaction publication
 // - Version 7: Added total_bytes and properties to Avro LOB file metadata
-constexpr int32_t MANIFEST_VERSION = 7;
+// - Version 8: Added optional VOE groups
+constexpr int32_t MANIFEST_VERSION = 8;
 
 /**
  * @brief Metadata for a single LOB (Large Object) file
@@ -130,6 +131,14 @@ struct Statistics {
   std::map<std::string, std::string> metadata;  ///< Arbitrary key-value metadata
 };
 
+// One snapshot-local group of validity and offset files. Retired slots keep their ordinal.
+struct VoeGroup {
+  int64_t group_id = 0;                             ///< Zero-based position in the manifest
+  std::vector<int64_t> fields;                      ///< Field IDs covered in this snapshot
+  std::vector<std::string> files;                   ///< Names on disk, full paths after ReadFrom
+  std::map<std::string, std::string> properties{};  ///< Reserved for future group metadata
+};
+
 class Manifest;
 using ManifestPtr = std::shared_ptr<Manifest>;
 
@@ -214,6 +223,10 @@ class Manifest final {
     return result;
   }
 
+  // As with columnGroups(), only modify a new manifest or a private copy.
+  [[nodiscard]] std::vector<VoeGroup>& voeGroups() { return voe_groups_; }
+  [[nodiscard]] const std::vector<VoeGroup>& voeGroups() const { return voe_groups_; }
+
   /**
    * @brief Get the manifest format version
    * After deserialization, this is the reader schema version for Avro OCF
@@ -269,6 +282,7 @@ class Manifest final {
   std::map<std::string, Statistics> stats_;  ///< Stats entries keyed by stat name
   std::vector<Index> indexes_;               ///< Index entries for columns
   std::vector<LobFileInfo> lob_files_;       ///< LOB file metadata for TEXT/BLOB columns
+  std::vector<VoeGroup> voe_groups_;         ///< Validity and offset file groups
 
   static milvus_storage::LRUCache<std::string, std::shared_ptr<Manifest>>& getCache();
 };

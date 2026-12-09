@@ -192,6 +192,23 @@ TEST_F(ManifestTest, IndexPathsRebaseWhenStoredManifestIsCopied) {
   ASSERT_STATUS_OK(Manifest::WriteTo(fs_, get_manifest_filepath(new_base, 2), *moved));
 }
 
+TEST_F(ManifestTest, VoeFilesBelongToTheCopiedSegment) {
+  Manifest original;
+  original.voeGroups().push_back({0, {101}, {base_path_ + "/_voe/a", "b.voe"}});
+  RoundTrip(original);
+
+  const auto moved_base = base_path_ + "/copy";
+  ASSERT_STATUS_OK(fs_->CreateDir(get_manifest_path(moved_base), true));
+  const auto destination = get_manifest_filepath(moved_base, 1);
+  ASSERT_STATUS_OK(fs_->CopyFile(get_manifest_filepath(base_path_, 1), destination));
+  ASSERT_AND_ASSIGN(auto copy, Manifest::ReadFrom(fs_, destination));
+  ASSERT_EQ(copy->voeGroups().size(), 1);
+  EXPECT_EQ(copy->voeGroups()[0].files, (std::vector<std::string>{moved_base + "/_voe/a", moved_base + "/_voe/b.voe"}));
+
+  original.voeGroups()[0].files = {base_path_ + "/_voe_other/a"};
+  EXPECT_TRUE(Manifest::WriteTo(fs_, get_manifest_filepath(base_path_, 2), original).IsInvalid());
+}
+
 TEST_F(ManifestTest, LocalAbsoluteIndexPathsRemainSupported) {
   if (IsCloudEnv()) {
     GTEST_SKIP() << "Local absolute paths use a local filesystem";
@@ -211,6 +228,20 @@ TEST_F(ManifestTest, LocalAbsoluteIndexPathsRemainSupported) {
   Manifest::CleanCache();
   ASSERT_AND_ASSIGN(auto external, Manifest::ReadFrom(local, get_manifest_filepath(segment, 2)));
   EXPECT_EQ(external->indexes()[0].path, segment + "/index_files/A");
+}
+
+TEST_F(ManifestTest, VoeFilenamesStayInsideSegment) {
+  Manifest manifest;
+  manifest.voeGroups().push_back({0, {101}, {"shared"}});
+  std::ostringstream output;
+  ASSERT_STATUS_OK(manifest.serialize(output));
+
+  auto bytes = output.str();
+  const auto pos = bytes.find("shared");
+  ASSERT_NE(pos, std::string::npos);
+  std::istringstream input(bytes.replace(pos, 3, "../"));
+  EXPECT_TRUE(manifest.deserialize(input).IsInvalid());
+  EXPECT_TRUE(manifest.voeGroups().empty());
 }
 
 TEST_F(ManifestTest, ColumnGroupsRoundTrip) {

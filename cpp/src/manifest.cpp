@@ -220,6 +220,23 @@ struct codec_traits<milvus_storage::api::LobFileInfo> {
 };
 
 template <>
+struct codec_traits<milvus_storage::api::VoeGroup> {
+  static void encode(Encoder& e, const milvus_storage::api::VoeGroup& group) {
+    avro::encode(e, group.group_id);
+    avro::encode(e, group.fields);
+    avro::encode(e, group.files);
+    avro::encode(e, group.properties);
+  }
+
+  static void decode(Decoder& d, milvus_storage::api::VoeGroup& group) {
+    avro::decode(d, group.group_id);
+    avro::decode(d, group.fields);
+    avro::decode(d, group.files);
+    avro::decode(d, group.properties);
+  }
+};
+
+template <>
 struct codec_traits<milvus_storage::api::Manifest> {
   static void encode(Encoder& e, const milvus_storage::api::Manifest& m) {
     avro::encode(e, m.columnGroups());
@@ -227,6 +244,7 @@ struct codec_traits<milvus_storage::api::Manifest> {
     avro::encode(e, m.stats());
     avro::encode(e, m.indexes());
     avro::encode(e, m.lobFiles());
+    avro::encode(e, m.voeGroups());
   }
 
   static void decode(Decoder& d, milvus_storage::api::Manifest& m) {
@@ -235,6 +253,7 @@ struct codec_traits<milvus_storage::api::Manifest> {
     avro::decode(d, m.stats());
     avro::decode(d, m.indexes());
     avro::decode(d, m.lobFiles());
+    avro::decode(d, m.voeGroups());
   }
 };
 
@@ -309,6 +328,14 @@ static const char* const MANIFEST_SCHEMA_JSON = R"({
         {"name": "total_bytes", "type": "long", "default": 0},
         {"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
       ]
+    }}, "default": []},
+    {"name": "voe_group", "type": {"type": "array", "items": {
+      "type": "record", "name": "VoeGroup", "fields": [
+        {"name": "group_id", "type": "long"},
+        {"name": "fields", "type": {"type": "array", "items": "long"}},
+        {"name": "files", "type": {"type": "array", "items": "string"}},
+        {"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
+      ]
     }}, "default": []}
   ]
 })";
@@ -379,22 +406,36 @@ Manifest::Manifest(const Manifest& other)
       delta_logs_(other.delta_logs_),
       stats_(other.stats_),
       indexes_(other.indexes_),
-      lob_files_(other.lob_files_) {}
+      lob_files_(other.lob_files_),
+      voe_groups_(other.voe_groups_) {}
 
 Manifest& Manifest::operator=(const Manifest& other) {
   if (this != &other) {
-    version_ = other.version_;
-    column_groups_ = copy_column_groups(other.column_groups_);
-    delta_logs_ = other.delta_logs_;
-    stats_ = other.stats_;
-    indexes_ = other.indexes_;
-    lob_files_ = other.lob_files_;
+    *this = Manifest(other);
   }
   return *this;
 }
 
+// The raw backup codec also reads and writes these names without path conversion.
+static arrow::Status CheckVoeLayout(const std::vector<VoeGroup>& groups) {
+  for (size_t i = 0; i < groups.size(); ++i) {
+    const auto& group = groups[i];
+    if (group.group_id != static_cast<int64_t>(i) || group.fields.empty() != group.files.empty()) {
+      return arrow::Status::Invalid("Invalid VOE group directory");
+    }
+    for (const auto& file : group.files) {
+      if (file.empty() || file == "." || file == ".." || file.find_first_of("/:") != std::string::npos ||
+          file.find('\\') != std::string::npos || file.find('\0') != std::string::npos) {
+        return arrow::Status::Invalid("VOE file must be a filename within the segment's _voe directory");
+      }
+    }
+  }
+  return arrow::Status::OK();
+}
+
 arrow::Status Manifest::serialize(std::ostream& output_stream) const {
   try {
+    ARROW_RETURN_NOT_OK(CheckVoeLayout(voe_groups_));
     auto avro_output = avro::ostreamOutputStream(output_stream);
     avro::DataFileWriter<Manifest> writer(std::move(avro_output), getManifestSchema());
     writer.write(*this);
@@ -418,6 +459,7 @@ arrow::Status Manifest::deserialize(std::istream& input_stream) {
     stats_.clear();
     indexes_.clear();
     lob_files_.clear();
+    voe_groups_.clear();
     return arrow::Status::Invalid(msg);
   };
 
@@ -438,8 +480,13 @@ arrow::Status Manifest::deserialize(std::istream& input_stream) {
       if (!reader.read(*this)) {
         return error("Failed to deserialize Manifest: no record in Avro file");
       }
+      const auto status = CheckVoeLayout(voe_groups_);
+      if (!status.ok()) {
+        return error(status.message());
+      }
       version_ = MANIFEST_VERSION;
     } else {
+      voe_groups_.clear();
       deserializeLegacy(input_stream);
     }
 
@@ -579,6 +626,11 @@ Manifest Manifest::toRelativePaths(const std::string& base_path) const {
     lob_file.path = ToRelative(lob_file.path, std::optional<std::string>(base_path), milvus_storage::kLobPath);
   }
 
+  for (auto& group : copy_manifest.voe_groups_) {
+    for (auto& path : group.files) {
+      path = ToRelative(path, base_path, milvus_storage::kVoePath);
+    }
+  }
   return copy_manifest;
 }
 
@@ -609,6 +661,11 @@ void Manifest::ToAbsolutePaths(const std::string& base_path) {
   // denormalize LOB file paths (convert relative to absolute)
   for (auto& lob_file : lob_files_) {
     lob_file.path = ToAbsolute(lob_file.path, std::optional<std::string>(base_path), milvus_storage::kLobPath);
+  }
+  for (auto& group : voe_groups_) {
+    for (auto& path : group.files) {
+      path = ToAbsolute(path, base_path, milvus_storage::kVoePath);
+    }
   }
 }
 
