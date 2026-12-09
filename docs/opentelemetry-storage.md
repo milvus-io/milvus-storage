@@ -61,7 +61,8 @@ private ZoneMap I/O to its format open. The temporary attribution ends when
 that stage exits, before the reader can share the opened file and its drivers.
 
 Metadata singleflight records `cache.hit` and `cache.role` on the caller's
-enclosing span after the result is published and waiters have been notified.
+enclosing span once the cache result is visible. Async follower attributes
+are recorded before handing the result to each follower's future.
 Roles include `hit`, `leader`, `follower`, and `independent` for a synchronous
 load that bypasses an active async flight. Loader I/O can still have spans.
 Their SDK hooks run on the tracing worker so a hook can reenter the cache

@@ -951,7 +951,6 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
           ctx->request, [ctx](const Aws::S3Crt::S3CrtClient*, const S3CrtModel::HeadObjectRequest&,
                               const S3CrtModel::HeadObjectOutcome& outcome,
                               const std::shared_ptr<const Aws::Client::AsyncCallerContext>&) mutable {
-            tracing::ContextScope trace_scope(ctx->trace.context());
             if (!outcome.IsSuccess()) {
               if (outcome.GetError().GetResponseCode() == Aws::Http::HttpResponseCode::NOT_FOUND) {
                 ctx->Complete(WithS3RequestId(PathNotFound(ctx->path), outcome.GetError()));
