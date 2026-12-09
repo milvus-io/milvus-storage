@@ -20,6 +20,7 @@
 #include <vector>
 #include <map>
 #include <optional>
+#include <unordered_map>
 
 #include <arrow/status.h>
 #include <istream>
@@ -38,7 +39,8 @@ namespace milvus_storage::api {
 // - Version 4: Changed ColumnGroupFile fields (metadata) to properties map
 // - Version 5: Added lob_files field for LOB (Large Object) file metadata
 // - Version 6: Bumped to supplement Index metadata for transaction publication
-constexpr int32_t MANIFEST_VERSION = 6;
+// - Version 7: Added total_bytes and properties to Avro LOB file metadata
+constexpr int32_t MANIFEST_VERSION = 7;
 
 /**
  * @brief Metadata for a single LOB (Large Object) file
@@ -48,19 +50,28 @@ constexpr int32_t MANIFEST_VERSION = 6;
  * and query optimization.
  */
 struct LobFileInfo {
-  std::string path;         ///< Relative path to the LOB file
-  int64_t field_id;         ///< Field ID this LOB file belongs to
-  int64_t total_rows;       ///< Total number of rows in the LOB file
-  int64_t valid_rows;       ///< Number of valid (non-deleted) rows
-  int64_t file_size_bytes;  ///< Size of the LOB file in bytes
+  std::string path{};           ///< Relative path to the LOB file
+  int64_t field_id = 0;         ///< Field ID this LOB file belongs to
+  int64_t total_rows = 0;       ///< Total number of rows in the LOB file
+  int64_t valid_rows = 0;       ///< Number of valid (non-deleted) rows
+  int64_t file_size_bytes = 0;  ///< Size of the LOB file in bytes
+  int64_t total_bytes = 0;      ///< Cumulative Arrow buffer bytes before encoding, or 0 if unavailable
 
-  LobFileInfo() : field_id(0), total_rows(0), valid_rows(0), file_size_bytes(0) {}
-  LobFileInfo(std::string p, int64_t fid, int64_t total, int64_t valid, int64_t size)
-      : path(std::move(p)), field_id(fid), total_rows(total), valid_rows(valid), file_size_bytes(size) {}
+  std::unordered_map<std::string, std::string> properties{};  ///< Optional file metadata for future extensions
+
+  LobFileInfo() = default;
+  LobFileInfo(std::string p, int64_t fid, int64_t total, int64_t valid, int64_t size, int64_t arrow_bytes)
+      : path(std::move(p)),
+        field_id(fid),
+        total_rows(total),
+        valid_rows(valid),
+        file_size_bytes(size),
+        total_bytes(arrow_bytes) {}
 
   bool operator==(const LobFileInfo& other) const {
     return path == other.path && field_id == other.field_id && total_rows == other.total_rows &&
-           valid_rows == other.valid_rows && file_size_bytes == other.file_size_bytes;
+           valid_rows == other.valid_rows && file_size_bytes == other.file_size_bytes &&
+           total_bytes == other.total_bytes && properties == other.properties;
   }
 };
 
@@ -205,6 +216,8 @@ class Manifest final {
 
   /**
    * @brief Get the manifest format version
+   * After deserialization, this is the reader schema version for Avro OCF
+   * or the stored format version for raw MILV.
    */
   [[nodiscard]] int32_t version() const { return version_; }
 

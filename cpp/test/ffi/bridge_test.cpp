@@ -483,7 +483,7 @@ TEST_F(BridgeTest, ManifestDebugStringValid) {
   std::map<std::string, Statistics> stats;
   stats["stat_key"] = Statistics{{"stat_file.parquet"}, {}};
 
-  std::vector<LobFileInfo> lob_files = {{"lobs/100/_data/lob.vortex", 100, 20, 18, 1024}};
+  std::vector<LobFileInfo> lob_files = {{"lobs/100/_data/lob.vortex", 100, 20, 18, 1024, 2048}};
   auto manifest = std::make_shared<Manifest>(std::move(cgs), delta_logs, stats, std::vector<Index>{}, lob_files);
 
   LoonManifest* cmanifest = nullptr;

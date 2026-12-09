@@ -24,8 +24,6 @@
 #include <arrow/type.h>
 #include <arrow/util/key_value_metadata.h>
 
-#include <cstring>
-
 using namespace milvus_storage;
 using namespace milvus_storage::api;
 using namespace milvus_storage::segment;
@@ -167,17 +165,12 @@ LoonFFIResult loon_segment_writer_close(LoonSegmentWriterHandle handle, LoonSegm
     RETURN_ARROW_ERROR_IF(export_st, LOON_LOGICAL_ERROR, export_st.ToString());
     c_output.rows_written = output.rows_written;
 
-    c_output.num_lob_files = output.lob_files.size();
-    if (!output.lob_files.empty()) {
-      c_output.lob_files = static_cast<LoonLobFileInfo*>(malloc(sizeof(LoonLobFileInfo) * output.lob_files.size()));
-      for (size_t i = 0; i < output.lob_files.size(); i++) {
-        c_output.lob_files[i].path = strdup(output.lob_files[i].path.c_str());
-        c_output.lob_files[i].field_id = output.lob_files[i].field_id;
-        c_output.lob_files[i].total_rows = output.lob_files[i].total_rows;
-        c_output.lob_files[i].valid_rows = output.lob_files[i].valid_rows;
-        c_output.lob_files[i].file_size_bytes = output.lob_files[i].file_size_bytes;
-      }
+    const auto lob_status = lob_files_export(output.lob_files, &c_output.lob_files);
+    if (!lob_status.ok()) {
+      loon_column_groups_destroy(c_output.column_groups);
     }
+    RETURN_ARROW_ERROR_IF(lob_status, LOON_LOGICAL_ERROR, lob_status.ToString());
+    c_output.num_lob_files = output.lob_files.size();
 
     c_output.text_summaries = output.text_summaries.data();
     c_output.num_text_summaries = output.text_summaries.size();
@@ -192,13 +185,9 @@ LoonFFIResult loon_segment_writer_close(LoonSegmentWriterHandle handle, LoonSegm
 
 void loon_segment_write_output_free(LoonSegmentWriteOutput* output) {
   if (output) {
-    if (output->lob_files) {
-      for (size_t i = 0; i < output->num_lob_files; i++) {
-        free(const_cast<char*>(output->lob_files[i].path));
-      }
-      free(output->lob_files);
-      output->lob_files = nullptr;
-    }
+    lob_files_destroy(output->lob_files, output->num_lob_files);
+    output->lob_files = nullptr;
+    output->num_lob_files = 0;
   }
 }
 

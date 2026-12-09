@@ -526,6 +526,10 @@ TEST_F(SegmentWriterTest, WriteWithNullText) {
   }
   const std::map<int64_t, int64_t> expected_bytes{{101, 5 + 100}, {205, 0}};
   EXPECT_EQ(bytes_by_field, expected_bytes);
+
+  ASSERT_EQ(output.lob_files.size(), 1);
+  EXPECT_EQ(output.lob_files[0].field_id, 101);
+  EXPECT_EQ(output.lob_files[0].total_bytes, 100 + 2 * sizeof(int32_t));
 }
 
 TEST_F(SegmentWriterTest, BinaryLobHasNoTextSummary) {

@@ -256,6 +256,12 @@ typedef struct LoonLobFileInfo {
   int64_t total_rows;       ///< Total number of rows in the LOB file
   int64_t valid_rows;       ///< Number of valid (non-deleted) rows
   int64_t file_size_bytes;  ///< Size of the LOB file in bytes
+  int64_t total_bytes;      ///< Cumulative Arrow buffer bytes before encoding, or 0 if unavailable
+
+  // Optional key-value metadata
+  const char** property_keys;
+  const char** property_values;
+  uint32_t num_properties;
 } LoonLobFileInfo;
 
 /**
@@ -1031,7 +1037,7 @@ typedef struct LoonTextWriteSummary {
 /// output of SegmentWriter close — caller commits column groups and LOB files via Transaction
 typedef struct LoonSegmentWriteOutput {
   LoonColumnGroups* column_groups;             // parquet column group metadata
-  LoonLobFileInfo* lob_files;                  // LOB file metadata array (caller must free)
+  LoonLobFileInfo* lob_files;                  // LOB file metadata (release with loon_segment_write_output_free)
   size_t num_lob_files;                        // number of LOB files
   int64_t rows_written;                        // number of rows written
   const LoonTextWriteSummary* text_summaries;  // borrowed until loon_segment_writer_destroy

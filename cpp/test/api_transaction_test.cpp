@@ -1328,7 +1328,7 @@ TEST_F(TransactionTest, AddLobFile) {
   // Add LOB file with absolute path (simulating real SegmentWriter behavior)
   // LOB files live at {partition}/lobs/{field_id}/_data/{uuid}.vx
   std::string lob_path = partition_path_ + "/lobs/101/_data/field101_001.vortex";
-  LobFileInfo lob1{lob_path, 101, 1000, 900, 1048576};
+  LobFileInfo lob1{lob_path, 101, 1000, 900, 1048576, 2097152};
   txn1->AddLobFile(lob1);
 
   ASSERT_AND_ASSIGN(auto version1, txn1->Commit());
@@ -1344,6 +1344,7 @@ TEST_F(TransactionTest, AddLobFile) {
   EXPECT_EQ(read_manifest->lobFiles()[0].total_rows, 1000);
   EXPECT_EQ(read_manifest->lobFiles()[0].valid_rows, 900);
   EXPECT_EQ(read_manifest->lobFiles()[0].file_size_bytes, 1048576);
+  EXPECT_EQ(read_manifest->lobFiles()[0].total_bytes, 2097152);
 }
 
 TEST_F(TransactionTest, AddMultipleLobFiles) {
@@ -1353,9 +1354,9 @@ TEST_F(TransactionTest, AddMultipleLobFiles) {
   txn1->AddColumnGroup(manifest1->columnGroups()[0]);
 
   // Add multiple LOB files with absolute paths
-  txn1->AddLobFile({partition_path_ + "/lobs/101/_data/field101_001.vortex", 101, 1000, 900, 1048576});
-  txn1->AddLobFile({partition_path_ + "/lobs/101/_data/field101_002.vortex", 101, 2000, 1800, 2097152});
-  txn1->AddLobFile({partition_path_ + "/lobs/102/_data/field102_001.vortex", 102, 500, 450, 524288});
+  txn1->AddLobFile({partition_path_ + "/lobs/101/_data/field101_001.vortex", 101, 1000, 900, 1048576, 2097152});
+  txn1->AddLobFile({partition_path_ + "/lobs/101/_data/field101_002.vortex", 101, 2000, 1800, 2097152, 4194304});
+  txn1->AddLobFile({partition_path_ + "/lobs/102/_data/field102_001.vortex", 102, 500, 450, 524288, 1048576});
 
   ASSERT_AND_ASSIGN(auto version1, txn1->Commit());
   ASSERT_EQ(version1, 1);
@@ -1383,7 +1384,7 @@ TEST_F(TransactionTest, LobFilesPreservedAcrossTransactions) {
     ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_));
     ASSERT_AND_ASSIGN(auto manifest, CreateSampleManifest("/dummy1.parquet"));
     txn->AddColumnGroup(manifest->columnGroups()[0]);
-    txn->AddLobFile({partition_path_ + "/lobs/101/_data/field101_001.vortex", 101, 1000, 900, 1048576});
+    txn->AddLobFile({partition_path_ + "/lobs/101/_data/field101_001.vortex", 101, 1000, 900, 1048576, 2097152});
     ASSERT_AND_ASSIGN(auto version, txn->Commit());
     ASSERT_EQ(version, 1);
   }
@@ -1393,7 +1394,7 @@ TEST_F(TransactionTest, LobFilesPreservedAcrossTransactions) {
     ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_));
     ASSERT_AND_ASSIGN(auto manifest, CreateSampleManifest("/dummy2.parquet"));
     txn->AppendFiles(manifest->columnGroups());
-    txn->AddLobFile({partition_path_ + "/lobs/101/_data/field101_002.vortex", 101, 2000, 1800, 2097152});
+    txn->AddLobFile({partition_path_ + "/lobs/101/_data/field101_002.vortex", 101, 2000, 1800, 2097152, 4194304});
     ASSERT_AND_ASSIGN(auto version, txn->Commit());
     ASSERT_EQ(version, 2);
   }
@@ -1426,9 +1427,9 @@ TEST_F(TransactionTest, EmptyLobFiles) {
 }
 
 TEST_F(TransactionTest, LobFileInfoEquality) {
-  LobFileInfo file1{"path.vortex", 101, 1000, 900, 1048576};
-  LobFileInfo file2{"path.vortex", 101, 1000, 900, 1048576};
-  LobFileInfo file3{"different.vortex", 101, 1000, 900, 1048576};
+  LobFileInfo file1{"path.vortex", 101, 1000, 900, 1048576, 2097152};
+  LobFileInfo file2{"path.vortex", 101, 1000, 900, 1048576, 2097152};
+  LobFileInfo file3{"different.vortex", 101, 1000, 900, 1048576, 2097152};
 
   EXPECT_EQ(file1, file2);
   EXPECT_FALSE(file1 == file3);
