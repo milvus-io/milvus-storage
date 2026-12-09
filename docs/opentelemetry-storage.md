@@ -60,10 +60,10 @@ metadata payload carries no caller context. Vortex attributes footer and
 private ZoneMap I/O to its format open. The temporary attribution ends when
 that stage exits, before the reader can share the opened file and its drivers.
 
-Metadata singleflight records `cache.hit` and `cache.role` on each caller's
-enclosing span. Roles include `hit`, `leader`, `follower`, and `independent` for
-a synchronous load that bypasses an active async flight. The loader's physical
-I/O belongs to the request that started it.
+Each metadata lookup records a `storage.cache.lookup` event with `cache.hit` and
+`cache.role` on the caller's enclosing span. Roles include `hit`, `leader`,
+`follower`, and `independent` for a synchronous load that bypasses an active
+async flight. The loader's physical I/O belongs to the request that started it.
 
 ## Completion and host shutdown
 

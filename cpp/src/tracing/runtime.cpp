@@ -22,7 +22,7 @@ struct Configuration {
   opentelemetry::nostd::shared_ptr<ot::Tracer> tracer;
 };
 
-std::atomic<std::shared_ptr<const Configuration>> configuration;
+std::shared_ptr<const Configuration> configuration;
 std::atomic<bool> io_spans{true};
 std::atomic<uint64_t> failures{0};
 const folly::RequestToken storage_key("milvus-storage.tracing.v1");
@@ -83,8 +83,7 @@ struct SpanState {
   void AnnotateCache(const char* role) noexcept {
     std::lock_guard lock(mutex);
     if (span) {
-      span->SetAttribute("cache.hit", std::string_view(role) == "hit");
-      span->SetAttribute("cache.role", role);
+      span->AddEvent("storage.cache.lookup", {{"cache.hit", std::string_view(role) == "hit"}, {"cache.role", role}});
     }
   }
 
@@ -141,7 +140,7 @@ ContextScope::~ContextScope() {
 
 TraceParent::TraceParent(const ot::SpanContext& upstream)
     : trace_flags(upstream.trace_flags().flags()),
-      tracestate(upstream.trace_state()->ToHeader()),
+      tracestate(upstream.trace_state() ? upstream.trace_state()->ToHeader() : std::string{}),
       is_remote(upstream.IsRemote()) {
   const auto trace = upstream.trace_id();
   const auto span = upstream.span_id();
@@ -178,7 +177,7 @@ TraceConfigResult SetTracerProvider(ProviderPtr provider) noexcept {
         return TraceConfigResult::kError;
       next = std::make_shared<Configuration>(Configuration{std::move(provider), std::move(tracer)});
     }
-    configuration.store(std::move(next));
+    std::atomic_store(&configuration, std::move(next));
     return TraceConfigResult::kOk;
   } catch (const std::bad_alloc&) {
     return TraceConfigResult::kOutOfMemory;
@@ -195,7 +194,7 @@ TraceConfigResult SetTraceOptions(const TraceOptions& options) noexcept {
 OperationTrace::OperationTrace(const char* name, bool io, SpanAttributes attributes) noexcept : context_(Capture()) {
   if (!context_ || (io && !io_spans.load(std::memory_order_relaxed)))
     return;
-  auto config = configuration.load();
+  auto config = std::atomic_load(&configuration);
   if (!config) {
     context_.reset();
     return;
@@ -213,7 +212,8 @@ OperationTrace::OperationTrace(const char* name, bool io, SpanAttributes attribu
     if (attributes.format)
       values[count++] = {"storage.format", attributes.format};
     if (!attributes.backend.empty())
-      values[count++] = {"storage.backend", attributes.backend};
+      values[count++] = {"storage.backend",
+                         opentelemetry::nostd::string_view(attributes.backend.data(), attributes.backend.size())};
     if (attributes.offset)
       values[count++] = {"storage.offset", *attributes.offset};
     if (attributes.requested)

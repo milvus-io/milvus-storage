@@ -14,6 +14,7 @@
 #include <aws/s3/model/HeadObjectResult.h>
 #include "milvus-storage/filesystem/s3/s3_internal.h"
 #include "milvus-storage/filesystem/util_internal.h"
+#include "tracing/runtime.h"
 #include <aws/s3/model/ListBucketsRequest.h>
 #include <aws/s3/model/ListBucketsResult.h>
 #include <aws/s3/model/ListObjectsV2Request.h>
@@ -152,17 +153,24 @@ Future<FileInfo> NativeS3Operations::GetFileInfoAsync(const std::string& path) {
   if (parsed->bucket.empty())
     return Future<FileInfo>::MakeFinished(Info(path, FileType::Directory));
   auto p = *parsed;
-  return HeadAsync(path).Then([self = shared_from_this(), p,
-                               path](const Aws::Client::XmlOutcome& response) -> Future<FileInfo> {
+  tracing::OperationTrace trace("storage.backend.request", true, {.operation = "head", .backend = "s3-crt"});
+  SCOPE_FAIL { trace.FinishException(); };
+  auto map_head = [self = shared_from_this(), p, path,
+                   trace](const Aws::Client::XmlOutcome& response) -> Future<FileInfo> {
+    SCOPE_FAIL { trace.FinishException(); };
     if (response.IsSuccess() || response.GetError().GetResponseCode() != Aws::Http::HttpResponseCode::NOT_FOUND) {
       auto status = fs::internal::OutcomeToStatus("HeadObject", response);
-      if (!status.ok())
+      if (!status.ok()) {
+        trace.Finish(status);
         return Failed<FileInfo>(status);
+      }
       auto info = Info(path, p.key.empty() ? FileType::Directory : FileType::File);
       if (!p.key.empty()) {
         auto size = ContentLength(response);
-        if (!size.ok())
+        if (!size.ok()) {
+          trace.Finish(size.status());
           return Failed<FileInfo>(size.status());
+        }
         info.set_size(*size);
         const auto& headers = response.GetResult().GetHeaderValueCollection();
         const auto modified = headers.find("last-modified");
@@ -176,8 +184,10 @@ Future<FileInfo> NativeS3Operations::GetFileInfoAsync(const std::string& path) {
           info.set_type(FileType::Directory);
         }
       }
+      trace.Finish(arrow::StatusCode::OK);
       return Future<FileInfo>::MakeFinished(std::move(info));
     }
+    trace.Finish(arrow::StatusCode::IOError);
     if (p.key.empty())
       return Future<FileInfo>::MakeFinished(Info(path, FileType::NotFound));
     // A directory marker is an object whose key ends in '/'. Prefix listing
@@ -189,6 +199,10 @@ Future<FileInfo> NativeS3Operations::GetFileInfoAsync(const std::string& path) {
       return Info(path, result.GetContents().empty() && result.GetCommonPrefixes().empty() ? FileType::NotFound
                                                                                            : FileType::Directory);
     });
+  };
+  return HeadAsync(path).Then(std::move(map_head), [trace](const Status& status) -> Future<FileInfo> {
+    trace.Finish(status);
+    return Failed<FileInfo>(status);
   });
 }
 

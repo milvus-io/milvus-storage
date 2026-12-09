@@ -15,13 +15,14 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <functional>
 
+#include <arrow/buffer.h>
 #include <arrow/io/memory.h>
 #include <arrow/status.h>
 #include <arrow/util/io_util.h>
 
 #include "runtime/bridge_util.h"
-#include "tracing/filesystem.h"
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/ffi_filesystem_c.h"
 #include "milvus-storage/ffi_internal/result.h"
@@ -40,56 +41,34 @@ LoonFFIResult ReturnArrowError(const arrow::Status& status, int fallback) {
   RETURN_ARROW_ERROR(status, fallback, status.ToString());
 }
 
-class FailingAsyncRandomAccessFile final : public arrow::io::RandomAccessFile,
-                                           public NonBlockingRandomAccessFile,
-                                           public tracing::ReadIntoProducer {
+class LegacyAsyncRandomAccessFile final : public arrow::io::BufferReader, public NonBlockingRandomAccessFile {
   public:
-  explicit FailingAsyncRandomAccessFile(arrow::Status status)
-      : file_(std::make_shared<arrow::io::BufferReader>("test payload")), status_(std::move(status)) {}
+  explicit LegacyAsyncRandomAccessFile(arrow::Status status = arrow::Status::OK(),
+                                       std::function<void()>* deferred = nullptr)
+      : BufferReader(arrow::Buffer::FromString("test payload")), status_(std::move(status)), deferred_(deferred) {}
 
-  arrow::Status Close() override { return file_->Close(); }
-  arrow::Status Abort() override { return file_->Abort(); }
-  arrow::Result<int64_t> Tell() const override { return file_->Tell(); }
-  bool closed() const override { return file_->closed(); }
-  arrow::Result<int64_t> Read(int64_t nbytes, void* out) override { return file_->Read(nbytes, out); }
-  arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t nbytes) override { return file_->Read(nbytes); }
-  const arrow::io::IOContext& io_context() const override { return file_->io_context(); }
-  arrow::Result<std::string_view> Peek(int64_t nbytes) override { return file_->Peek(nbytes); }
-  bool supports_zero_copy() const override { return file_->supports_zero_copy(); }
-  arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>> ReadMetadata() override {
-    return file_->ReadMetadata();
+  arrow::Future<int64_t> ReadAtAsyncInto(int64_t offset, int64_t length, uint8_t* out) override {
+    auto read = arrow::Future<int64_t>::Make();
+    auto finish = [this, read, offset, length, out]() mutable {
+      if (status_.ok()) {
+        read.MarkFinished(ReadAt(offset, length, out));
+      } else {
+        read.MarkFinished(status_);
+      }
+    };
+    if (deferred_) {
+      *deferred_ = std::move(finish);
+    } else {
+      finish();
+    }
+    return read;
   }
-  arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>> ReadMetadataAsync(
-      const arrow::io::IOContext& io_context) override {
-    return file_->ReadMetadataAsync(io_context);
-  }
-  arrow::Status Seek(int64_t position) override { return file_->Seek(position); }
-  arrow::Result<int64_t> GetSize() override { return file_->GetSize(); }
-  arrow::Result<int64_t> ReadAt(int64_t position, int64_t nbytes, void* out) override {
-    return file_->ReadAt(position, nbytes, out);
-  }
-  arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t nbytes) override {
-    return file_->ReadAt(position, nbytes);
-  }
-  arrow::Future<int64_t> ReadAtAsyncInto(int64_t, int64_t, uint8_t*) override {
-    return arrow::Future<int64_t>::MakeFinished(status_);
-  }
-  void SubmitReadInto(
-      int64_t, int64_t, uint8_t*, bool, arrow::Future<int64_t> completion, tracing::ReadTrace trace) override {
-    trace.Finish(status_, 0);
-    completion.MarkFinished(status_);
-  }
-  arrow::Future<int64_t> GetSizeAsync() override { return arrow::Future<int64_t>::MakeFinished(file_->GetSize()); }
-  arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsync(const arrow::io::IOContext& io_context,
-                                                          int64_t position,
-                                                          int64_t nbytes) override {
-    return file_->ReadAsync(io_context, position, nbytes);
-  }
-  arrow::Status WillNeed(const std::vector<arrow::io::ReadRange>& ranges) override { return file_->WillNeed(ranges); }
+
+  arrow::Future<int64_t> GetSizeAsync() override { return arrow::Future<int64_t>::MakeFinished(GetSize()); }
 
   private:
-  std::shared_ptr<arrow::io::RandomAccessFile> file_;
   arrow::Status status_;
+  std::function<void()>* deferred_;
 };
 
 struct AsyncReadCallbackCapture {
@@ -228,9 +207,44 @@ TEST(FFIInternalResultTest, RestoresStatusFromFFIErrorMessage) {
   EXPECT_EQ(ordinary.message(), "ordinary FFI failure");
 }
 
+TEST(FFIInternalResultTest, PublicAsyncReadsDeliverBytesAndRetainTheFileUntilCompletion) {
+  for (const bool deferred : {false, true}) {
+    SCOPED_TRACE(deferred);
+    std::function<void()> finish;
+    auto file = std::make_shared<LegacyAsyncRandomAccessFile>(arrow::Status::OK(), deferred ? &finish : nullptr);
+    std::weak_ptr<LegacyAsyncRandomAccessFile> origin = file;
+    uint8_t buffer[4]{};
+    AsyncReadCallbackCapture capture;
+    {
+      RandomAccessFileWrapper wrapper(std::move(file));
+      auto handle = reinterpret_cast<FileSystemReaderHandle>(&wrapper);
+      bool supported = false;
+      auto capability = loon_filesystem_reader_supports_async(handle, &supported);
+      ASSERT_EQ(capability.err_code, LOON_SUCCESS);
+      ASSERT_TRUE(supported);
+      auto submit = loon_filesystem_reader_readat_async(handle, 5, sizeof(buffer), buffer, true, CaptureAsyncReadResult,
+                                                        &capture);
+      ASSERT_EQ(submit.err_code, LOON_SUCCESS);
+      EXPECT_EQ(capture.callback_count, deferred ? 0 : 1);
+    }
+    if (deferred) {
+      EXPECT_FALSE(origin.expired());
+      ASSERT_TRUE(finish);
+      finish();
+      finish = {};
+    }
+    EXPECT_TRUE(origin.expired());
+    EXPECT_EQ(capture.callback_count, 1);
+    EXPECT_EQ(capture.result.err_code, LOON_SUCCESS);
+    EXPECT_EQ(capture.bytes_read, sizeof(buffer));
+    EXPECT_EQ(std::string(reinterpret_cast<char*>(buffer), sizeof(buffer)), "payl");
+    loon_ffi_free_result(&capture.result);
+  }
+}
+
 TEST(FFIInternalResultTest, AsyncReadCallbackPreservesExtendStatusCode) {
   auto status = MakeExtendError(ExtendStatusCode::StorageTransientNetwork, "network", "network detail");
-  auto file = std::make_shared<FailingAsyncRandomAccessFile>(status);
+  auto file = std::make_shared<LegacyAsyncRandomAccessFile>(status);
   auto wrapper = std::make_unique<RandomAccessFileWrapper>(std::move(file));
   auto handle = reinterpret_cast<FileSystemReaderHandle>(wrapper.get());
   uint8_t buffer[4] = {};

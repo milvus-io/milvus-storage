@@ -449,8 +449,7 @@ LoonFFIResult loon_filesystem_reader_readat(FileSystemReaderHandle handle,
 // Internal read policy hook. The Rust owner keeps the handle alive during the transition.
 extern "C" bool loon_filesystem_reader_control_talon(FileSystemReaderHandle handle, bool enable) noexcept {
   auto input_file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
-  return talon::internal::ControlTalonForFile(input_file.get(), enable) &&
-         tracing::GetReadIntoProducer(input_file.get()) != nullptr;
+  return talon::internal::ControlTalonForFile(input_file.get(), enable);
 }
 
 extern "C" LoonFFIResult loon_filesystem_reader_get_size(FileSystemReaderHandle handle, uint64_t* out_size) {
@@ -510,7 +509,7 @@ LoonFFIResult loon_filesystem_reader_supports_async(FileSystemReaderHandle handl
     }
 
     auto input_file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
-    *out_supported = tracing::GetReadIntoProducer(input_file.get()) != nullptr;
+    *out_supported = dynamic_cast<NonBlockingRandomAccessFile*>(input_file.get()) != nullptr;
 
     RETURN_SUCCESS();
   } catch (const std::exception& e) {
@@ -534,7 +533,7 @@ LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
     }
 
     auto input_file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
-    auto* async_file = tracing::GetReadIntoProducer(input_file.get());
+    auto* async_file = dynamic_cast<NonBlockingRandomAccessFile*>(input_file.get());
     if (!async_file) {
       RETURN_ERROR(LOON_NOT_SUPPORT, "Reader does not support async read-at");
     }
@@ -568,10 +567,15 @@ LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
             // The caller owns the result and user data once invoked.
           }
         });
-    auto completion = arrow::Future<int64_t>::Make();
     FIU_RETURN_ON(FIUKEY_FFI_ASYNC_READ_CALLBACK_FAIL, (LoonFFIResult{LOON_GOT_EXCEPTION, nullptr}));
-    completion.AddCallback(std::move(complete));
-    async_file->SubmitReadInto(offset, nbytes, out_data, should_exact_read, std::move(completion));
+    if (auto* producer = tracing::GetReadIntoProducer(input_file.get())) {
+      auto completion = arrow::Future<int64_t>::Make();
+      completion.AddCallback(std::move(complete));
+      producer->SubmitReadInto(offset, nbytes, out_data, should_exact_read, std::move(completion));
+    } else {
+      auto read = async_file->ReadAtAsyncInto(offset, nbytes, out_data);
+      read.AddCallback(std::move(complete));
+    }
 
     RETURN_SUCCESS();
   } catch (const std::bad_alloc&) {
