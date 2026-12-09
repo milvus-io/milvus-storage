@@ -2702,7 +2702,10 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
       req.SetKey(ToAwsString(key));
     }
 
+    tracing::OperationTrace trace("storage.backend.request", true, {.operation = "head", .backend = "s3"});
+    SCOPE_FAIL { trace.FinishException(); };
     auto outcome = client_lock.Move()->HeadObject(req);
+    trace.Finish(outcome.IsSuccess() ? arrow::StatusCode::OK : arrow::StatusCode::IOError);
     if (outcome.IsSuccess()) {
       return true;
     }

@@ -2229,6 +2229,8 @@ TEST_F(TalonFileSystemServiceFreeTest, LegacyAsyncOriginCompletesBypassAndFallba
     EXPECT_FALSE(read.is_finished());
     raw->completion.MarkFinished(out.size());
     ASSERT_TRUE(read.Wait(5));
+    if (bypass)
+      EXPECT_EQ(&read.result(), &raw->completion.result());
     ASSERT_AND_ASSIGN(auto count, read.result());
     EXPECT_EQ(count, out.size());
     EXPECT_EQ(out[0], 'p');
@@ -3217,86 +3219,109 @@ TEST_F(TalonFileSystemServiceFreeTest, FfiControlTalonKeepsLegacyOriginAsync) {
     ASSERT_EQ(ConfigureRustRuntime(1, 1), std::nullopt);
   auto config = Config();
   config.talon_open_only = true;
-  auto origin = std::make_shared<RecordingFileSystem>("origin");
-  auto raw = std::make_shared<LegacyAsyncOriginInputFile>();
-  ASSERT_EQ(tracing::GetReadIntoProducer(raw.get()), nullptr);
-  origin->fallback_file = raw;
-  ASSERT_AND_ASSIGN(auto fs, Wrap(config, origin));
-  ASSERT_AND_ASSIGN(auto underlying, fs->OpenInputFile("prefix/object"));
-  RandomAccessFileWrapper wrapper(tracing::WrapFile(std::move(underlying), "talon"));
-  const auto handle = reinterpret_cast<FileSystemReaderHandle>(&wrapper);
-  ASSERT_TRUE(loon_filesystem_reader_control_talon(handle, false));
-  bool supports_async = false;
-  auto capability = loon_filesystem_reader_supports_async(handle, &supports_async);
-  EXPECT_EQ(capability.err_code, LOON_SUCCESS);
-  loon_ffi_free_result(&capability);
-  EXPECT_TRUE(supports_async);
-
-  struct ReadCompletion {
-    std::atomic<int> calls{0};
-    arrow::Future<std::pair<int, uint64_t>> result = arrow::Future<std::pair<int, uint64_t>>::Make();
-  } read;
-  auto callback = [](void* data, LoonFFIResult result, uint64_t bytes) {
-    auto& read = *static_cast<ReadCompletion*>(data);
-    const auto code = result.err_code;
-    loon_ffi_free_result(&result);
-    if (read.calls.fetch_add(1) == 0)
-      read.result.MarkFinished(std::make_pair(code, bytes));
-  };
-  std::array<uint8_t, 3> out{};
-  auto returned = arrow::Future<>::Make();
   ASSERT_AND_ASSIGN(auto client, talon::TalonClient::Make(config));
   ASSERT_AND_ASSIGN(auto seed,
                     client->OpenObject("aws", "test-bucket", "prefix/object", talon::TalonObjectStat{7, "etag"}));
-  auto seed_read = arrow::Future<int64_t>::Make();
-  seed_read.AddCallback([&](const arrow::Result<int64_t>&) {
-#ifdef BUILD_WITH_FIU
-    std::optional<ScopedFiuFault> fault;
-    if (sole_worker) {
-      fault.emplace(FIUKEY_TALON_LEGACY_CALLBACK_FAIL);
-      EXPECT_EQ(fault->enable_result(), 0);
-    }
+
+  enum class Outcome { Bytes, OriginError, StatusCopyFailure };
+  for (const auto outcome : {Outcome::Bytes, Outcome::OriginError, Outcome::StatusCopyFailure}) {
+#ifndef BUILD_WITH_FIU
+    if (outcome == Outcome::StatusCopyFailure)
+      continue;
 #endif
-    auto result = loon_filesystem_reader_readat_async(handle, 1, out.size(), out.data(), true, callback, &read);
-    EXPECT_EQ(result.err_code, LOON_SUCCESS);
-    loon_ffi_free_result(&result);
-    returned.MarkFinished();
-  });
-  seed.SubmitRead(0, 0, nullptr, false, std::move(seed_read));
-  EXPECT_TRUE(returned.Wait(5));
-  EXPECT_TRUE(raw->started.is_finished());
-  EXPECT_FALSE(read.result.is_finished());
-  // This probe must run on Tokio while the legacy read still holds its destination.
-  auto probe = seed.ReadAtAsync(0, 0, nullptr);
-  EXPECT_TRUE(probe.Wait(5));
-  struct OriginCompletion {
-    std::shared_ptr<LegacyAsyncOriginInputFile> file;
-    std::atomic_flag finished{};
-    void Finish() {
-      if (!finished.test_and_set())
-        file->completion.MarkFinished(3);
+    SCOPED_TRACE(static_cast<int>(outcome));
+    auto origin = std::make_shared<RecordingFileSystem>("origin");
+    auto raw = std::make_shared<LegacyAsyncOriginInputFile>();
+    origin->fallback_file = raw;
+    ASSERT_AND_ASSIGN(auto fs, Wrap(config, origin));
+    ASSERT_AND_ASSIGN(auto underlying, fs->OpenInputFile("prefix/object"));
+    RandomAccessFileWrapper wrapper(tracing::WrapFile(std::move(underlying), "talon"));
+    const auto handle = reinterpret_cast<FileSystemReaderHandle>(&wrapper);
+    ASSERT_TRUE(loon_filesystem_reader_control_talon(handle, false));
+    bool supports_async = false;
+    auto capability = loon_filesystem_reader_supports_async(handle, &supports_async);
+    EXPECT_EQ(capability.err_code, LOON_SUCCESS);
+    loon_ffi_free_result(&capability);
+    EXPECT_TRUE(supports_async);
+
+    struct ReadCompletion {
+      std::atomic<int> calls{0};
+      std::string message;
+      arrow::Future<std::pair<int, uint64_t>> result = arrow::Future<std::pair<int, uint64_t>>::Make();
+    } read;
+    auto callback = [](void* data, LoonFFIResult result, uint64_t bytes) {
+      auto& read = *static_cast<ReadCompletion*>(data);
+      if (read.calls.fetch_add(1) == 0) {
+        if (result.message)
+          read.message = result.message;
+        read.result.MarkFinished(std::make_pair(result.err_code, bytes));
+      }
+      loon_ffi_free_result(&result);
+    };
+    std::array<uint8_t, 3> out{};
+    auto returned = arrow::Future<>::Make();
+    auto submit = [&] {
+#ifdef BUILD_WITH_FIU
+      std::optional<ScopedFiuFault> fault;
+      if (sole_worker) {
+        // A single failure retries on the source. The other cases force the
+        // Arrow waiter path by failing both callback registrations.
+        fault.emplace(FIUKEY_TALON_LEGACY_CALLBACK_FAIL, outcome == Outcome::OriginError);
+        EXPECT_EQ(fault->enable_result(), 0);
+      }
+#endif
+      auto result = loon_filesystem_reader_readat_async(handle, 1, out.size(), out.data(), true, callback, &read);
+      EXPECT_EQ(result.err_code, LOON_SUCCESS);
+      loon_ffi_free_result(&result);
+      returned.MarkFinished();
+    };
+    const bool waiter_uses_slot = outcome != Outcome::Bytes;
+    auto waited = arrow::Future<bool>::Make();
+    auto wait_on_pool = [&] {
+      submit();
+      waited.MarkFinished(read.result.Wait(5));
+    };
+    if (waiter_uses_slot) {
+      talon_dispatch([](void* context) { (*static_cast<decltype(wait_on_pool)*>(context))(); }, &wait_on_pool);
+    } else {
+      auto seed_read = arrow::Future<int64_t>::Make();
+      seed_read.AddCallback([&](const arrow::Result<int64_t>&) { submit(); });
+      seed.SubmitRead(0, 0, nullptr, false, std::move(seed_read));
     }
-  };
-  auto completion = std::make_shared<OriginCompletion>();
-  completion->file = raw;
-  using CompletionPtr = decltype(completion);
-  talon_dispatch(
-      [](void* context) {
-        std::unique_ptr<CompletionPtr> complete(static_cast<CompletionPtr*>(context));
-        (*complete)->Finish();
-      },
-      new CompletionPtr(completion));
-  const bool completed_on_pool = read.result.Wait(5);
-  if (!completed_on_pool)
-    completion->Finish();  // Release the borrowed buffer even on a regression.
-  EXPECT_TRUE(completed_on_pool);
-  ASSERT_TRUE(returned.Wait(5));
-  ASSERT_TRUE(read.result.Wait(5));
-  EXPECT_EQ(read.result.result().ValueOrDie(), std::make_pair(static_cast<int>(LOON_SUCCESS), uint64_t{3}));
-  EXPECT_EQ(read.calls.load(), 1);
-  EXPECT_EQ(std::string(out.begin(), out.end()), "ayl");
-  EXPECT_EQ(raw->reads.load(), 1);
-  EXPECT_EQ(raw->blocking_reads.load(), 0);
+    ASSERT_TRUE(returned.Wait(5));
+    EXPECT_TRUE(raw->started.is_finished());
+    EXPECT_FALSE(read.result.is_finished());
+    EXPECT_TRUE(seed.ReadAtAsync(0, 0, nullptr).Wait(5));
+
+    if (waiter_uses_slot) {
+#ifdef BUILD_WITH_FIU
+      std::optional<ScopedFiuFault> fault;
+      if (outcome == Outcome::StatusCopyFailure) {
+        fault.emplace(FIUKEY_TALON_LEGACY_STATUS_COPY_FAIL);
+        EXPECT_EQ(fault->enable_result(), 0);
+      }
+#endif
+      // The origin can finish here while the caller owns the only blocking slot.
+      raw->completion.MarkFinished(arrow::Status::IOError("pending legacy origin error"));
+      ASSERT_TRUE(waited.Wait(6));
+      EXPECT_TRUE(waited.result().ValueOrDie());
+      ASSERT_TRUE(read.result.Wait(5));
+      EXPECT_EQ(read.result.result().ValueOrDie(), std::make_pair(static_cast<int>(LOON_ARROW_ERROR), uint64_t{0}));
+      const char* expected =
+          outcome == Outcome::StatusCopyFailure ? "Copying Talon origin read status" : "pending legacy origin error";
+      EXPECT_NE(read.message.find(expected), std::string::npos);
+    } else {
+      // Here the pending origin itself needs the only blocking slot.
+      auto finish = [raw] { raw->completion.MarkFinished(3); };
+      talon_dispatch([](void* context) { (*static_cast<decltype(finish)*>(context))(); }, &finish);
+      ASSERT_TRUE(read.result.Wait(5));
+      EXPECT_EQ(read.result.result().ValueOrDie(), std::make_pair(static_cast<int>(LOON_SUCCESS), uint64_t{3}));
+      EXPECT_EQ(std::string(out.begin(), out.end()), "ayl");
+    }
+    EXPECT_EQ(read.calls.load(), 1);
+    EXPECT_EQ(raw->reads.load(), 1);
+    EXPECT_EQ(raw->blocking_reads.load(), 0);
+  }
 }
 
 TEST_F(TalonFileSystemServiceFreeTest, TalonReadFailureFallsBackForEveryReadApi) {

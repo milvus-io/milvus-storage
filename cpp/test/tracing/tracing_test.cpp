@@ -557,18 +557,16 @@ TEST_F(StorageTracingTest, VortexSharedDefaultAndAlternateDriversReadDataWithout
   ASSERT_STATUS_OK(InitTestProperties(options));
   auto properties = std::make_shared<const Properties>(std::move(options));
   ASSERT_AND_ASSIGN(auto fs, GetFileSystem(properties));
-  auto path = GetTestBasePath("storage-tracing-cached-vortex");
+  const auto path = GetTestBasePath("storage-tracing-cached-vortex");
   ASSERT_STATUS_OK(CreateTestDir(fs, path));
+  const auto file_path = path + "/data.vortex";
   ASSERT_AND_ASSIGN(auto schema, CreateTestSchema());
   ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema));
-  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy("vortex", schema));
-  auto writer = Writer::create(path, schema, std::move(policy), properties);
-  ASSERT_STATUS_OK(writer->write(batch));
-  ASSERT_AND_ASSIGN(auto groups, writer->close());
-  const auto& object = groups->at(0)->files.at(0);
-  ASSERT_AND_ASSIGN(auto uri, StorageUri::Parse(object.path));
-  ASSERT_AND_ASSIGN(auto raw, fs->OpenInputFile(uri.key));
-  ASSERT_AND_ASSIGN(auto file_size, raw->GetSize());
+  ASSERT_AND_ASSIGN(auto writer, vortex::VortexFileWriter::Open(fs, schema, file_path, properties));
+  ASSERT_STATUS_OK(writer->Write(batch));
+  ASSERT_AND_ASSIGN(auto object, writer->Close());
+  ASSERT_AND_ASSIGN(auto raw, fs->OpenInputFile(file_path));
+  const auto file_size = object.Get<uint64_t>(kPropertyFileSize);
   ASSERT_AND_ASSIGN(auto bytes, raw->ReadAt(0, file_size));
   const auto footer_size = object.Get<uint64_t>(kPropertyFooterSize);
 
@@ -582,7 +580,7 @@ TEST_F(StorageTracingTest, VortexSharedDefaultAndAlternateDriversReadDataWithout
     std::unique_ptr<vortex::VortexFile> file;
     {
       auto opener = AttachParent(Parent(1));
-      ASSERT_AND_ASSIGN(file, vortex::VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(&wrapper), uri.key, file_size,
+      ASSERT_AND_ASSIGN(file, vortex::VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(&wrapper), file_path, file_size,
                                                              footer_size, false));
       ASSERT_AND_ASSIGN(auto open_view, file->CreateScanBuilder(window));
     }
@@ -849,6 +847,26 @@ TEST_F(StorageTracingTest, SdkHeadAndAsyncGetKeepTheSubmittingTrace) {
   auto failed = Spans();
   ASSERT_EQ(failed.size(), 1);
   EXPECT_EQ(failed.front()->GetStatus(), ot::StatusCode::kError);
+}
+
+TEST_F(StorageTracingTest, MinioDirectoryMarkerHeadGetsItsOwnSpan) {
+  const char* endpoint = std::getenv("STORAGE_NATIVE_S3_ENDPOINT");
+  if (!endpoint)
+    GTEST_SKIP() << "Run with cpp/scripts/test_native_s3.py for the isolated S3 fixture";
+  ASSERT_AND_ASSIGN(auto fs, FixtureS3(endpoint, false));
+  auto parent = AttachParent(Parent(1));
+  ASSERT_AND_ASSIGN(auto info, fs->GetFileInfo("bucket/root/minio-marker"));
+  EXPECT_EQ(info.type(), arrow::fs::FileType::Directory);
+  auto spans = Spans();
+  ASSERT_EQ(spans.size(), 2);
+  for (const auto& span : spans) {
+    EXPECT_EQ(span->GetName(), "storage.backend.request");
+    EXPECT_EQ(span->GetTraceId(), ExpectedTrace(1));
+    EXPECT_EQ(span->GetParentSpanId(), ExpectedSpan(1));
+    EXPECT_EQ(opentelemetry::nostd::get<std::string>(span->GetAttributes().at("storage.operation")), "head");
+  }
+  EXPECT_EQ(spans[0]->GetStatus(), ot::StatusCode::kError);
+  EXPECT_EQ(spans[1]->GetStatus(), ot::StatusCode::kUnset);
 }
 
 TEST_F(StorageTracingTest, NativeCrtHeadAndGetEndBeforePublishingResult) {

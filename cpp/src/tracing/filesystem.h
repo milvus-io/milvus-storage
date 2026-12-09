@@ -80,6 +80,12 @@ inline ReadIntoProducer* GetReadIntoProducer(arrow::io::RandomAccessFile* file) 
 
 class ObservedReadProducer : public ReadIntoProducer {
   public:
+  virtual arrow::Future<int64_t> ReadIntoObserved(
+      int64_t position, int64_t nbytes, uint8_t* out, bool exact, ReadTrace trace) {
+    auto completion = arrow::Future<int64_t>::Make();
+    SubmitReadInto(position, nbytes, out, exact, completion, std::move(trace));
+    return completion;
+  }
   virtual arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsyncObserved(const arrow::io::IOContext& context,
                                                                           int64_t position,
                                                                           int64_t nbytes,

@@ -308,23 +308,6 @@ pub unsafe extern "C" fn talon_dispatch(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn talon_dispatch_when_ready(
-    ready: unsafe extern "C" fn(*mut c_void) -> bool,
-    callback: unsafe extern "C" fn(*mut c_void),
-    context: *mut c_void,
-) {
-    let context_addr = context as usize;
-    crate::TOKIO_RT.spawn(async move {
-        // The origin may need the blocking pool to finish. Wait for readiness
-        // without occupying a thread, then deliver the result off the async worker.
-        while !unsafe { ready(context_addr as *mut c_void) } {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        unsafe { talon_dispatch(callback, context_addr as *mut c_void) };
-    });
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn talon_free_error_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {

@@ -203,8 +203,11 @@ class TracedAsyncFile : public TracedFile<Interface>, public ReadIntoProducer {
         async_(async),
         admission_(GetReadIntoProducer(this->file_.get())) {}
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
-    if (admission_)
-      return ReadAdmitted(position, nbytes, out, false);
+    if (this->producer_ && HasContext()) {
+      return this->SubmitObserved(position, nbytes, [&](ReadTrace trace) {
+        return this->producer_->ReadIntoObserved(position, nbytes, out, false, std::move(trace));
+      });
+    }
     return this->ReadFuture(position, nbytes, [&] { return async_->ReadAtAsyncInto(position, nbytes, out); });
   }
   bool CanSubmitRead() const override { return admission_ != nullptr; }
@@ -228,11 +231,6 @@ class TracedAsyncFile : public TracedFile<Interface>, public ReadIntoProducer {
   }
 
   protected:
-  arrow::Future<int64_t> ReadAdmitted(int64_t position, int64_t nbytes, uint8_t* out, bool exact) {
-    auto completion = arrow::Future<int64_t>::Make();
-    SubmitReadInto(position, nbytes, out, exact, completion, {});
-    return completion;
-  }
   NonBlockingRandomAccessFile* async_;
   ReadIntoProducer* admission_;
 };
@@ -250,8 +248,11 @@ class TracedTalonFile final : public TracedAsyncFile<talon::internal::TalonInput
     return ReadSync(position, nbytes, [&] { return TalonFile().ReadExact(position, nbytes); });
   }
   arrow::Future<int64_t> ReadExactAtAsync(int64_t position, int64_t nbytes, uint8_t* out) override {
-    if (admission_)
-      return ReadAdmitted(position, nbytes, out, true);
+    if (producer_ && HasContext()) {
+      return SubmitObserved(position, nbytes, [&](ReadTrace trace) {
+        return producer_->ReadIntoObserved(position, nbytes, out, true, std::move(trace));
+      });
+    }
     return ReadFuture(position, nbytes, [&] { return TalonFile().ReadExactAtAsync(position, nbytes, out); });
   }
 
