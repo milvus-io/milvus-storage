@@ -1433,7 +1433,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Setup C++ dependencies
         run: |
-          pip install conan==2.25.1
+          pip install conan==2.33.0
           conan profile detect
       - name: Build C++ library with Python bindings
         working-directory: cpp

@@ -24,7 +24,7 @@ jobs:
       - name: Install dependencies
         uses: aminya/setup-cpp@v1
         with:
-          conan: 2.25.1
+          conan: 2.33.0
           cmake: true
 
       # Conan 2.x CMakeDeps doesn't propagate system_libs through shared library targets,
@@ -105,7 +105,7 @@ jobs:
       - name: Install dependencies
         uses: aminya/setup-cpp@v1
         with:
-          conan: 2.25.1
+          conan: 2.33.0
           cmake: true
 
       # Conan 2.x CMakeDeps doesn't propagate system_libs through shared library targets,

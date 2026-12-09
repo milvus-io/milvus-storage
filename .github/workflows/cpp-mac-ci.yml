@@ -28,7 +28,7 @@ jobs:
       - name: Install dependencies
         uses: aminya/setup-cpp@v1
         with:
-          conan: 2.25.1
+          conan: 2.33.0
           cmake: 3.31.10
 
       - name: Install LLVM 18
