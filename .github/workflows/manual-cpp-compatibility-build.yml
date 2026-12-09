@@ -39,6 +39,14 @@ on:
           - clang-22
           - clang-23
         default: runner-native
+      build_type:
+        description: 'CMake/Conan build type'
+        required: true
+        type: choice
+        options:
+          - Release
+          - Debug
+        default: Release
       extra_options:
         description: 'extra conan options appended to the generated profile [options] section (e.g. -o \&:with_asan=True)'
         required: false
@@ -273,6 +281,7 @@ jobs:
       - name: Generate Conan profile
         env:
           INPUT_COMPILER: ${{ github.event.inputs.compiler }}
+          INPUT_BUILD_TYPE: ${{ github.event.inputs.build_type }}
           INPUT_EXTRA_OPTIONS: ${{ github.event.inputs.extra_options }}
           COMPILER: ${{ steps.toolchain.outputs.compiler }}
           COMPILER_VERSION: ${{ steps.toolchain.outputs.compiler_version }}
@@ -301,7 +310,7 @@ jobs:
           [settings]
           os=$OS
           arch=$ARCH
-          build_type=Release
+          build_type=$INPUT_BUILD_TYPE
           compiler=$COMPILER
           compiler.version=$COMPILER_VERSION
           compiler.libcxx=$LIBCXX
@@ -326,6 +335,7 @@ jobs:
         working-directory: ./cpp
         env:
           INPUT_COMPILER: ${{ github.event.inputs.compiler }}
+          INPUT_BUILD_TYPE: ${{ github.event.inputs.build_type }}
         run: |
           set -euo pipefail
           # milvus-storage's cpp/Makefile has no CONAN_EXTRA hook; override
@@ -333,7 +343,9 @@ jobs:
           # and tools.build:compiler_executables. On macOS the override also
           # replicates the Makefile's libcxx_setting (libc++ for host/build) and
           # the arrow/*:compiler.cppstd=17 pin used by cpp-mac-ci.
-          CONAN_SETTINGS="-pr:h $CONAN_PROFILE -pr:b $CONAN_PROFILE -s:h build_type=Release -s:b build_type=Release -s:h compiler.cppstd=20 -s:b compiler.cppstd=20"
+          # build_type drives both the Conan dependency settings and the
+          # project's own CMake build so they always agree.
+          CONAN_SETTINGS="-pr:h $CONAN_PROFILE -pr:b $CONAN_PROFILE -s:h build_type=$INPUT_BUILD_TYPE -s:b build_type=$INPUT_BUILD_TYPE -s:h compiler.cppstd=20 -s:b compiler.cppstd=20"
           if [ "$RUNNER_OS" = "macOS" ]; then
             CONAN_SETTINGS="$CONAN_SETTINGS -s:h compiler.libcxx=libc++ -s:h arrow/*:compiler.cppstd=17 -s:b compiler.libcxx=libc++ -s:b compiler.cppstd=20"
           fi
@@ -341,7 +353,7 @@ jobs:
           # intermittently serves truncated tarballs (conan aborts on sha256
           # mismatch). Retry the cold build a few times.
           for attempt in 1 2 3 4 5; do
-            if make build USE_ASAN=False BUILD_TYPE=Release CONAN_SETTINGS="$CONAN_SETTINGS"; then
+            if make build USE_ASAN=False BUILD_TYPE="$INPUT_BUILD_TYPE" CONAN_SETTINGS="$CONAN_SETTINGS"; then
               exit 0
             fi
             echo "Build attempt ${attempt} failed; retrying cold build..." >&2
