@@ -155,6 +155,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.reply(503, b"<Error><Code>SlowDown</Code></Error>")
         if key == "root/denied":
             return self.reply(403, b"<Error><Code>AccessDenied</Code></Error>")
+        if self.command == "HEAD" and key in ("root/minio-marker", "root/minio-marker/"):
+            self.server_version = "MinIO"
+            return self.reply(200 if key.endswith("/") else 404)
         if self.command in ("PUT", "POST", "DELETE"):
             body = self.read_body()
             if key.startswith("root/upload-release/") and self.command == "DELETE":
@@ -315,8 +318,9 @@ def main():
         commands = [sys.argv[1:]] if sys.argv[1:] else [
             ["cpp/build/Release/test/milvus_test", "--gtest_filter=ParallelUploadS3Test.*"],
             ["cpp/build/Release/test/milvus_test",
-             "--gtest_filter=StorageTracingTest.NativeS3HeadPreservesParentAndDefersExport:"
-             "StorageTracingTest.NativeS3ReadCompletesWhileExporterBlocks"],
+             "--gtest_filter=StorageTracingTest.SdkHeadAndAsyncGetKeepTheSubmittingTrace:"
+             "StorageTracingTest.MinioDirectoryMarkerHeadGetsItsOwnSpan:"
+             "StorageTracingTest.NativeCrtHeadAndGetEndBeforePublishingResult"],
             ["cpp/build/Release/test/milvus_test", "--gtest_filter=NativeS3*"],
         ]
         for command in commands:

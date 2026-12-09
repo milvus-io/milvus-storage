@@ -54,6 +54,7 @@
 #define FIUKEY_FFI_ASYNC_READ_CALLBACK_FAIL "ffi.async_read.callback.fail"
 #define FIUKEY_TALON_READ_ADMISSION_FAIL "talon.read.admission.fail"
 #define FIUKEY_TALON_LEGACY_CALLBACK_FAIL "talon.read.legacy_callback.fail"
+#define FIUKEY_TALON_LEGACY_STATUS_COPY_FAIL "talon.read.legacy_status_copy.fail"
 #define FIUKEY_TALON_READ_SIZE_STATUS_FAIL "talon.read.size_status.fail"
 // Optional tracing must never replace the business operation's result.
 #define FIUKEY_TRACING_CONTEXT_LOOKUP_FAIL "tracing.context.lookup.fail"
