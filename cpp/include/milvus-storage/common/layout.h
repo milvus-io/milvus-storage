@@ -34,6 +34,7 @@ namespace milvus_storage {
  * │   └── {group_id}_{uuid}.{format} # Data files (e.g., Parquet, Vortex)
  * ├── _delta/                        # Directory for delta log files
  * │   └── {delta_log_files}          # Delta log files for delete operations
+ * ├── _voe/                          # Validity and offset files referenced by VOE groups
  * └── _stats/                        # Directory for stats files
  *     └── {stats_files}               # Stats files (e.g., bloomfilter, bm25)
  *
@@ -47,6 +48,7 @@ inline const std::string kDataDir = "_data";
 inline const std::string kDeltaDir = "_delta";
 inline const std::string kStatsDir = "_stats";
 inline const std::string kIndexDir = "_index";
+inline const std::string kVoeDir = "_voe";
 
 // File names and prefixes
 inline const std::string kManifestFileNamePrefix = "manifest-";
@@ -58,6 +60,7 @@ inline const std::string kDataPath = kDataDir + kSep;
 inline const std::string kDeltaPath = kDeltaDir + kSep;
 inline const std::string kStatsPath = kStatsDir + kSep;
 inline const std::string kIndexPath = kIndexDir + kSep;
+inline const std::string kVoePath = kVoeDir + kSep;
 // LOB files live at partition level (sibling to {seg_id}/), so from the segment
 // base_path ({partition}/{seg_id}) we go up one level: {partition}/{seg_id}/../lobs/
 inline const std::string kLobPath = std::string("..") + kSep + "lobs" + kSep;

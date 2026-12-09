@@ -26,6 +26,7 @@ namespace api {
 class Manifest;
 struct ColumnGroup;
 struct LobFileInfo;
+struct VoeGroup;
 }  // namespace api
 
 // Main functions for exporting/importing Manifest (includes column groups, delta logs, and stats)
@@ -41,6 +42,8 @@ arrow::Status lob_file_import(const LoonLobFileInfo& in_file, api::LobFileInfo* 
 // Exported arrays and their properties are owned by the library.
 arrow::Status lob_files_export(const std::vector<api::LobFileInfo>& lob_files, LoonLobFileInfo** out_files);
 void lob_files_destroy(LoonLobFileInfo* files, size_t num_files);
+
+arrow::Status voe_group_import(const LoonVoeGroup& in_group, api::VoeGroup* out_group);
 
 // Get debug string representation of manifest
 std::string manifest_debug_string(const LoonManifest* cmanifest);

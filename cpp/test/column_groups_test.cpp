@@ -566,32 +566,45 @@ TEST_F(ColumnGroupsTest, LegacyV6Deserialize) {
   EXPECT_TRUE(deserialized->lobFiles()[0].properties.empty());
 }
 
-TEST_F(ColumnGroupsTest, AvroLobFilesWithLegacySchema) {
-  std::stringstream current_stream;
-  ASSERT_STATUS_OK(Manifest{}.serialize(current_stream));
-  avro::DataFileReader<avro::GenericDatum> reader(avro::istreamInputStream(current_stream));
-  auto schema_json = nlohmann::json::parse(reader.dataSchema().toJson(false));
-  auto& fields = schema_json.at("fields").back().at("type").at("items").at("fields");
-  ASSERT_EQ(fields.back().at("name"), "properties");
-  fields.erase(fields.size() - 1);
-  ASSERT_EQ(fields.back().at("name"), "total_bytes");
-  fields.erase(fields.size() - 1);
-
-  // Write an OCF record using the previous LOB schema.
-  const auto old_schema = avro::compileJsonSchemaFromString(schema_json.dump());
-  avro::GenericDatum datum(old_schema);
+static arrow::Result<Manifest> ReadLegacyAvroManifest(const nlohmann::json& schema_json) {
+  const auto schema = avro::compileJsonSchemaFromString(schema_json.dump());
+  avro::GenericDatum datum(schema);
   auto& files = datum.value<avro::GenericRecord>().field("lob_files").value<avro::GenericArray>();
   auto& file = files.value().emplace_back(files.schema()->leafAt(0)).value<avro::GenericRecord>();
   file.field("path").value<std::string>() = "101/_data/lob.vx";
   file.field("file_size_bytes").value<int64_t>() = 1024;
 
-  std::stringstream old_stream;
-  avro::DataFileWriter<avro::GenericDatum> writer(avro::ostreamOutputStream(old_stream), old_schema);
+  std::stringstream stream;
+  avro::DataFileWriter<avro::GenericDatum> writer(avro::ostreamOutputStream(stream), schema);
   writer.write(datum);
   writer.close();
 
   Manifest decoded;
-  ASSERT_STATUS_OK(decoded.deserialize(old_stream));
+  ARROW_RETURN_NOT_OK(decoded.deserialize(stream));
+  return decoded;
+}
+
+TEST_F(ColumnGroupsTest, AvroLobFilesWithLegacySchema) {
+  std::stringstream current_stream;
+  ASSERT_STATUS_OK(Manifest{}.serialize(current_stream));
+  avro::DataFileReader<avro::GenericDatum> reader(avro::istreamInputStream(current_stream));
+  auto schema_json = nlohmann::json::parse(reader.dataSchema().toJson(false));
+  auto& manifest_fields = schema_json.at("fields");
+  ASSERT_EQ(manifest_fields.back().at("name"), "voe_group");
+  manifest_fields.erase(manifest_fields.size() - 1);
+
+  // V7 differs from V8 only by the missing VOE directory.
+  ASSERT_AND_ASSIGN(auto from_v7, ReadLegacyAvroManifest(schema_json));
+  EXPECT_EQ(from_v7.lobFiles().size(), 1);
+  EXPECT_TRUE(from_v7.voeGroups().empty());
+
+  auto& fields = manifest_fields.back().at("type").at("items").at("fields");
+  ASSERT_EQ(fields.back().at("name"), "properties");
+  fields.erase(fields.size() - 1);
+  ASSERT_EQ(fields.back().at("name"), "total_bytes");
+  fields.erase(fields.size() - 1);
+
+  ASSERT_AND_ASSIGN(auto decoded, ReadLegacyAvroManifest(schema_json));
   EXPECT_EQ(decoded.version(), MANIFEST_VERSION);
   ASSERT_EQ(decoded.lobFiles().size(), 1);
   EXPECT_EQ(decoded.lobFiles()[0].file_size_bytes, 1024);

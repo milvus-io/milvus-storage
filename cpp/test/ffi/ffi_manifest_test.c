@@ -933,12 +933,17 @@ static void test_manifest_serialization_round_trip(void) {
                          .property_keys = property_keys,
                          .property_values = property_values,
                          .num_properties = 1};
+  const int64_t voe_fields[] = {100, 101};
+  const char* voe_files[] = {"a", "b"};
+  LoonVoeGroup voe[] = {{0, NULL, 0, NULL, 0}, {1, voe_fields, 2, voe_files, 2}};
   const LoonManifest manifest = {
       .column_groups = {&group, 1},
       .delta_logs = {delta_paths, delta_entries, 1},
       .stats = {stat_keys, stat_files, stat_counts, stat_metadata_keys, stat_metadata_values, stat_counts, 1},
       .lob_files = {&lob, 1},
-      .indexes = {&index, 1}};
+      .indexes = {&index, 1},
+      .voe_groups = voe,
+      .num_voe_groups = 2};
   uint8_t* data = NULL;
   size_t size = 0;
   LoonFFIResult rc = loon_manifest_serialize(&manifest, &data, &size);
@@ -987,6 +992,17 @@ static void test_manifest_serialization_round_trip(void) {
   ck_assert_str_eq(restored->lob_files.files[0].property_keys[0], "future_lob_stat");
   ck_assert_str_eq(restored->lob_files.files[0].property_values[0], "42");
   ck_assert_int_eq(restored->indexes.num_indexes, 1);
+  ck_assert_int_eq(restored->num_voe_groups, 2);
+  ck_assert_int_eq(restored->voe_groups[0].group_id, 0);
+  ck_assert_int_eq(restored->voe_groups[0].num_fields, 0);
+  ck_assert_int_eq(restored->voe_groups[0].num_files, 0);
+  ck_assert(restored->voe_groups[0].fields == NULL);
+  ck_assert(restored->voe_groups[0].files == NULL);
+  ck_assert_int_eq(restored->voe_groups[1].group_id, 1);
+  ck_assert_int_eq(restored->voe_groups[1].num_fields, 2);
+  ck_assert_int_eq(restored->voe_groups[1].fields[1], 101);
+  ck_assert_int_eq(restored->voe_groups[1].num_files, 2);
+  ck_assert_str_eq(restored->voe_groups[1].files[1], "b");
   const LoonIndexInfo* restored_index = &restored->indexes.indexes[0];
   ck_assert_str_eq(restored_index->column_name, "vector");
   ck_assert_str_eq(restored_index->index_name, "vector_idx");
@@ -1047,6 +1063,13 @@ static void test_manifest_serialization_errors(void) {
   rc = loon_manifest_serialize(&manifest, &data, NULL);
   ck_assert_int_eq(rc.err_code, loon_errcode_invalid_args);
   loon_ffi_free_result(&rc);
+
+  LoonManifest invalid_voe = {.num_voe_groups = 1};
+  rc = loon_manifest_serialize(&invalid_voe, &data, &size);
+  ck_assert(!loon_ffi_is_success(&rc));
+  ck_assert(data == NULL && size == 0);
+  loon_ffi_free_result(&rc);
+
   rc = loon_manifest_deserialize(NULL, 1, &restored);
   ck_assert_int_eq(rc.err_code, loon_errcode_invalid_args);
   loon_ffi_free_result(&rc);
