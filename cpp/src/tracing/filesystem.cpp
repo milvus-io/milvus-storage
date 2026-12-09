@@ -4,19 +4,10 @@
 #include <arrow/buffer.h>
 #include <arrow/filesystem/filesystem.h>
 #include <limits>
-#include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/filesystem/talon/talon_file_system.h"
 
 namespace milvus_storage::tracing {
-bool CanObserve() noexcept {
-  FIU_DO_ON(FIUKEY_TRACING_OBSERVE_FAIL, {
-    RecordFailure();
-    return false;
-  });
-  return true;
-}
-
 int64_t Bytes(int64_t value) { return value; }
 int64_t Bytes(const std::shared_ptr<arrow::Buffer>& buffer) { return buffer ? buffer->size() : 0; }
 
@@ -61,7 +52,7 @@ class TracedFile : public Interface {
       const arrow::io::IOContext& context) override {
     auto trace = OperationTrace("storage.fs.metadata", true);
     ContextScope scope(trace.context());
-    ExceptionObserver observer(trace);
+    SCOPE_FAIL { trace.FinishException(); };
     return Observe(file_->ReadMetadataAsync(context), trace);
   }
   arrow::Result<int64_t> GetSize() override {
@@ -109,7 +100,7 @@ class TracedFile : public Interface {
         OperationTrace("storage.fs.read", true,
                        {.backend = backend_, .requested = requested, .ranges = static_cast<int64_t>(ranges.size())});
     ContextScope scope(trace.context());
-    ExceptionObserver observer(trace);
+    SCOPE_FAIL { trace.FinishException(); };
     if (!trace.NeedsCompletion())
       return file_->ReadManyAsync(context, ranges);
     using ReadResult = arrow::Result<std::shared_ptr<arrow::Buffer>>;
@@ -174,7 +165,7 @@ class TracedFile : public Interface {
       return fn();
     OperationTrace trace("storage.fs.read", true, {.backend = backend_, .offset = position, .requested = nbytes});
     ContextScope scope(trace.context());
-    ExceptionObserver observer(trace);
+    SCOPE_FAIL { trace.FinishException(); };
     auto result = fn();
     auto bytes = result.ok() ? Bytes(*result) : 0;
     trace.FinishRead(result.status(), bytes, bytes < nbytes);
@@ -192,7 +183,7 @@ class TracedFile : public Interface {
   auto SubmitObserved(int64_t position, int64_t nbytes, F&& fn) -> decltype(fn(ReadTrace{})) {
     ReadTrace trace(backend_, position, nbytes);
     ContextScope scope(trace.context());
-    ExceptionObserver observer(trace.operation());
+    SCOPE_FAIL { trace.operation().FinishException(); };
     return fn(trace);
   }
   std::shared_ptr<arrow::io::RandomAccessFile> file_;
@@ -232,7 +223,7 @@ class TracedAsyncFile : public TracedFile<Interface>, public ReadIntoProducer {
   arrow::Future<int64_t> GetSizeAsync() override {
     auto trace = OperationTrace("storage.fs.head", true);
     ContextScope scope(trace.context());
-    ExceptionObserver observer(trace);
+    SCOPE_FAIL { trace.FinishException(); };
     return Observe(async_->GetSizeAsync(), trace);
   }
 
@@ -271,10 +262,6 @@ class TracedTalonFile final : public TracedAsyncFile<talon::internal::TalonInput
 std::shared_ptr<arrow::io::RandomAccessFile> WrapFile(std::shared_ptr<arrow::io::RandomAccessFile> file,
                                                       std::string_view backend) noexcept {
   try {
-    FIU_DO_ON(FIUKEY_TRACING_WRAP_FILE_FAIL, {
-      RecordFailure();
-      return file;
-    });
     if (dynamic_cast<TracedOrdinaryFile*>(file.get()) || dynamic_cast<TracedNativeFile*>(file.get()) ||
         dynamic_cast<TracedTalonFile*>(file.get()))
       return file;

@@ -411,7 +411,7 @@ static void set_vortex_callback_exception(folly::Promise<T>& promise,
                                           const char* message) noexcept {
   try {
     auto result = T(arrow::Status::IOError(fmt::format("{}: {}", operation, message)));
-    trace.Finish(tracing::StatusOf(result));
+    trace.Finish(arrow::internal::GenericToStatus(result));
     promise.setValue(std::move(result));
   } catch (...) {
     // No further error reporting is safe from a callback crossing the C ABI.
@@ -504,7 +504,7 @@ VortexFormatReader::MetaTrait::load_metadata_async(const api::ColumnGroupFile& f
 
   // Defer reader construction so cache followers can join the same-key
   // singleflight before the Tokio open is submitted.
-  return folly::makeSemiFuture().deferValue(tracing::Bind(
+  return folly::makeSemiFuture().deferValue(
       [file, properties](folly::Unit) -> folly::SemiFuture<arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr>> {
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, file.path));
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(file.path));
@@ -513,11 +513,11 @@ VortexFormatReader::MetaTrait::load_metadata_async(const api::ColumnGroupFile& f
             file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize));
         // Snapshot immutable schema/split metadata only after async open succeeds.
         return reader->open_async().deferValue(
-            tracing::Bind([reader = std::move(reader), file](arrow::Status status) -> arrow::Result<MetadataPtr> {
+            [reader = std::move(reader), file](arrow::Status status) -> arrow::Result<MetadataPtr> {
               ARROW_RETURN_NOT_OK(status);
               return create_metadata_from_reader(reader, file);
-            }));
-      }));
+            });
+      });
 }
 
 arrow::Result<std::shared_ptr<VortexFormatReader>> VortexFormatReader::MetaTrait::create_from_metadata(
@@ -549,10 +549,10 @@ VortexFormatReader::MetaTrait::create_from_metadata_async(MetadataPtr metadata,
                                                           const std::vector<std::string>& needed_columns,
                                                           const std::string& predicate) {
   return folly::makeSemiFuture().deferValue(
-      tracing::Bind([metadata = std::move(metadata), file, read_schema, needed_columns,
-                     predicate](folly::Unit) -> arrow::Result<std::shared_ptr<VortexFormatReader>> {
+      [metadata = std::move(metadata), file, read_schema, needed_columns,
+       predicate](folly::Unit) -> arrow::Result<std::shared_ptr<VortexFormatReader>> {
         return create_from_metadata(std::move(metadata), file, read_schema, needed_columns, predicate);
-      }));
+      });
 }
 
 VortexFormatReader::VortexFormatReader(const std::shared_ptr<arrow::fs::FileSystem>& fs,
@@ -722,10 +722,10 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async_impl(tracing::Op
   }
   // A successful footer open is only the first stage when statistics are requested.
   return std::move(semi_future)
-      .deferValue(tracing::Bind([self](arrow::Status status) -> folly::SemiFuture<arrow::Status> {
+      .deferValue([self](arrow::Status status) -> folly::SemiFuture<arrow::Status> {
         FOLLY_ARROW_RETURN_NOT_OK(status);
         return self->load_statistics_async();
-      }))
+      })
       .defer([self = std::move(self), trace](folly::Try<arrow::Status>&& result) {
         if (result.hasException()) {
           self->vxfile_.reset();
@@ -1185,16 +1185,15 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::load_statistics_async() {
     failed->promise.setValue(std::move(submitted));
   }
 
-  return std::move(future).deferValue(
-      tracing::Bind([this](arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> result) {
-        ARROW_ASSIGN_OR_RAISE(auto reader, std::move(result));
-        std::shared_ptr<arrow::RecordBatch> zones;
-        ARROW_RETURN_NOT_OK(reader->ReadNext(&zones));
-        if (!zones || zones->num_rows() == 0) {
-          return arrow::Status::OK();
-        }
-        return ApplyZoneMapStatistics(*zones, row_group_infos_);
-      }));
+  return std::move(future).deferValue([this](arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> result) {
+    ARROW_ASSIGN_OR_RAISE(auto reader, std::move(result));
+    std::shared_ptr<arrow::RecordBatch> zones;
+    ARROW_RETURN_NOT_OK(reader->ReadNext(&zones));
+    if (!zones || zones->num_rows() == 0) {
+      return arrow::Status::OK();
+    }
+    return ApplyZoneMapStatistics(*zones, row_group_infos_);
+  });
 }
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatReader::take_async(

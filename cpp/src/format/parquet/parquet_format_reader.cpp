@@ -234,7 +234,7 @@ static folly::SemiFuture<T> bridge_arrow_future(ArrowFuture arrow_future,
                             trace = std::move(trace)](const T& result) mutable {
     (void)executor_keep_alive;
     if (trace.NeedsCompletion())
-      trace.Finish(tracing::StatusOf(result));
+      trace.Finish(arrow::internal::GenericToStatus(result));
     promise.setValue(result);
   });
   return semi_future;
@@ -629,8 +629,8 @@ ParquetFormatReader::MetaTrait::load_metadata_async(const api::ColumnGroupFile& 
   // Metadata loading is deferred so same-key cache followers can join the
   // singleflight before footer work starts.
   return folly::makeSemiFuture().deferValue(
-      tracing::Bind([file, properties, key_retriever](
-                        folly::Unit) -> folly::SemiFuture<arrow::Result<ParquetFormatReader::MetaTrait::MetadataPtr>> {
+      [file, properties,
+       key_retriever](folly::Unit) -> folly::SemiFuture<arrow::Result<ParquetFormatReader::MetaTrait::MetadataPtr>> {
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, file.path));
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(file.path));
         auto reader = std::make_shared<ParquetFormatReader>(
@@ -639,11 +639,11 @@ ParquetFormatReader::MetaTrait::load_metadata_async(const api::ColumnGroupFile& 
         // Keep the temporary reader alive until its immutable metadata snapshot
         // has been built from the opened footer.
         return reader->open_async().deferValue(
-            tracing::Bind([reader = std::move(reader), file](arrow::Status status) -> arrow::Result<MetadataPtr> {
+            [reader = std::move(reader), file](arrow::Status status) -> arrow::Result<MetadataPtr> {
               ARROW_RETURN_NOT_OK(status);
               return create_metadata_from_reader(reader, file);
-            }));
-      }));
+            });
+      });
 }
 
 arrow::Result<std::shared_ptr<ParquetFormatReader>> ParquetFormatReader::MetaTrait::create_from_metadata(
@@ -700,10 +700,10 @@ ParquetFormatReader::MetaTrait::create_from_metadata_async(MetadataPtr metadata,
   // metadata reconstruction intentionally uses this deferred synchronous fallback;
   // the non-blocking async-open guarantee applies only to unencrypted files.
   return folly::makeSemiFuture().deferValue(
-      tracing::Bind([metadata = std::move(metadata), file, read_schema, needed_columns,
-                     predicate](folly::Unit) -> arrow::Result<std::shared_ptr<ParquetFormatReader>> {
+      [metadata = std::move(metadata), file, read_schema, needed_columns,
+       predicate](folly::Unit) -> arrow::Result<std::shared_ptr<ParquetFormatReader>> {
         return create_from_metadata(std::move(metadata), file, read_schema, needed_columns, predicate);
-      }));
+      });
 }
 
 arrow::Status ParquetFormatReader::open() {
@@ -1809,35 +1809,35 @@ ParquetFormatReader::read_with_range_async_impl(uint64_t start_offset,
     // Resolve the future only after all selected row groups are materialized;
     // the returned RecordBatchReader is not progressively fed by the generator.
     auto arrow_future = arrow::CollectAsyncGenerator(std::move(gen));
-    return bridge_arrow_future(arrow_future.Then(tracing::Bind(
-                                   [first_rg_slice_offset, total_rows, projected_schema = std::move(projected_schema)](
-                                       std::vector<std::shared_ptr<arrow::RecordBatch>> batches)
-                                       -> arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> {
-                                     // Keep the projected schema even when Arrow produces no batches.
-                                     if (batches.empty()) {
-                                       return arrow::RecordBatchReader::Make({}, projected_schema);
-                                     }
+    auto make_reader = [first_rg_slice_offset, total_rows, projected_schema = std::move(projected_schema)](
+                           std::vector<std::shared_ptr<arrow::RecordBatch>> batches)
+        -> arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> {
+      // Keep the projected schema even when Arrow produces no batches.
+      if (batches.empty()) {
+        return arrow::RecordBatchReader::Make({}, projected_schema);
+      }
 
-                                     // Drop rows before start_offset from the first overlapping row group.
-                                     if (first_rg_slice_offset > 0) {
-                                       batches[0] = batches[0]->Slice(first_rg_slice_offset);
-                                     }
+      // Drop rows before start_offset from the first overlapping row group.
+      if (first_rg_slice_offset > 0) {
+        batches[0] = batches[0]->Slice(first_rg_slice_offset);
+      }
 
-                                     // The last overlapping row group may extend past end_offset. Trim
-                                     // only that suffix after accounting for the first-row-group slice.
-                                     int64_t total_in_batches = 0;
-                                     for (const auto& batch : batches) {
-                                       total_in_batches += batch->num_rows();
-                                     }
-                                     if (total_in_batches > static_cast<int64_t>(total_rows)) {
-                                       int64_t excess = total_in_batches - static_cast<int64_t>(total_rows);
-                                       auto& last = batches.back();
-                                       last = last->Slice(0, last->num_rows() - excess);
-                                     }
+      // The last overlapping row group may extend past end_offset. Trim
+      // only that suffix after accounting for the first-row-group slice.
+      int64_t total_in_batches = 0;
+      for (const auto& batch : batches) {
+        total_in_batches += batch->num_rows();
+      }
+      if (total_in_batches > static_cast<int64_t>(total_rows)) {
+        int64_t excess = total_in_batches - static_cast<int64_t>(total_rows);
+        auto& last = batches.back();
+        last = last->Slice(0, last->num_rows() - excess);
+      }
 
-                                     return arrow::RecordBatchReader::Make(std::move(batches), projected_schema);
-                                   })),
-                               std::move(arrow_executor), trace);
+      return arrow::RecordBatchReader::Make(std::move(batches), projected_schema);
+    };
+    return bridge_arrow_future(arrow_future.Then(tracing::Bind(std::move(make_reader))), std::move(arrow_executor),
+                               trace);
   };
   return folly::makeSemiFuture().deferExValue(finish_deferred(trace, std::move(start_range_read)));
 }
@@ -1879,37 +1879,36 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ParquetFormatRea
                                                        arrow_executor.get(), 0));
 
     auto arrow_future = arrow::CollectAsyncGenerator(std::move(gen));
-    return bridge_arrow_future(
-        arrow_future.Then(tracing::Bind(
-            [row_indices = std::move(row_indices), chunk_indices = std::move(chunk_indices),
-             unique_chunk_indices = std::move(unique_chunk_indices),
-             row_group_infos = std::move(row_group_infos)](std::vector<std::shared_ptr<arrow::RecordBatch>> batches)
-                -> arrow::Result<std::shared_ptr<arrow::Table>> {
-              // Generator output is ordered by unique_chunk_indices. Record
-              // each row group's base offset in the concatenated table.
-              ARROW_ASSIGN_OR_RAISE(auto table, arrow::Table::FromRecordBatches(batches));
+    auto select_rows =
+        [row_indices = std::move(row_indices), chunk_indices = std::move(chunk_indices),
+         unique_chunk_indices = std::move(unique_chunk_indices), row_group_infos = std::move(row_group_infos)](
+            std::vector<std::shared_ptr<arrow::RecordBatch>> batches) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+      // Generator output is ordered by unique_chunk_indices. Record
+      // each row group's base offset in the concatenated table.
+      ARROW_ASSIGN_OR_RAISE(auto table, arrow::Table::FromRecordBatches(batches));
 
-              std::unordered_map<int, int64_t> chunk_base_offsets;
-              int64_t current_accumulated_rows = 0;
-              for (int chunk_id : unique_chunk_indices) {
-                chunk_base_offsets[chunk_id] = current_accumulated_rows;
-                const auto& rg_info = row_group_infos[chunk_id];
-                current_accumulated_rows += (rg_info.end_offset - rg_info.start_offset);
-              }
+      std::unordered_map<int, int64_t> chunk_base_offsets;
+      int64_t current_accumulated_rows = 0;
+      for (int chunk_id : unique_chunk_indices) {
+        chunk_base_offsets[chunk_id] = current_accumulated_rows;
+        const auto& rg_info = row_group_infos[chunk_id];
+        current_accumulated_rows += (rg_info.end_offset - rg_info.start_offset);
+      }
 
-              // Translate file-global row indices into offsets in the dense
-              // table containing only the selected row groups.
-              std::vector<int64_t> table_take_indices(row_indices.size());
-              for (size_t i = 0; i < row_indices.size(); ++i) {
-                int chunk_id = chunk_indices[i];
-                table_take_indices[i] =
-                    chunk_base_offsets[chunk_id] + (row_indices[i] - row_group_infos[chunk_id].start_offset);
-              }
+      // Translate file-global row indices into offsets in the dense
+      // table containing only the selected row groups.
+      std::vector<int64_t> table_take_indices(row_indices.size());
+      for (size_t i = 0; i < row_indices.size(); ++i) {
+        int chunk_id = chunk_indices[i];
+        table_take_indices[i] =
+            chunk_base_offsets[chunk_id] + (row_indices[i] - row_group_infos[chunk_id].start_offset);
+      }
 
-              // Materialize exactly the requested rows in caller order.
-              return CopySelectedRows(table, table_take_indices);
-            })),
-        std::move(arrow_executor), trace);
+      // Materialize exactly the requested rows in caller order.
+      return CopySelectedRows(table, table_take_indices);
+    };
+    return bridge_arrow_future(arrow_future.Then(tracing::Bind(std::move(select_rows))), std::move(arrow_executor),
+                               trace);
   };
   return folly::makeSemiFuture().deferExValue(finish_deferred(trace, std::move(start_take)));
 }

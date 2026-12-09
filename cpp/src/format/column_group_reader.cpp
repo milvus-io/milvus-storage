@@ -294,9 +294,9 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> ColumnGroupReaderImpl
     // Without metadata caching, create and open a fresh stateful format reader.
     return FormatReader::create_async(schema_, column_group_->format, file, properties_, needed_columns_,
                                       key_retriever_)
-        .deferValue(tracing::Bind([predicate = predicate_, format = column_group_->format](
-                                      arrow::Result<std::shared_ptr<FormatReader>>&& reader_result)
-                                      -> arrow::Result<std::shared_ptr<ReaderT>> {
+        .deferValue([predicate = predicate_,
+                     format = column_group_->format](arrow::Result<std::shared_ptr<FormatReader>>&& reader_result)
+                        -> arrow::Result<std::shared_ptr<ReaderT>> {
           ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
           if (!predicate.empty()) {
             ARROW_RETURN_NOT_OK(reader->set_predicate(predicate));
@@ -307,7 +307,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> ColumnGroupReaderImpl
                                           format);
           }
           return typed_reader;
-        }));
+        });
   }
 
   if constexpr (FormatReaderWithAsyncMetadata<ReaderT>) {
@@ -320,15 +320,14 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> ColumnGroupReaderImpl
                             [file, properties = properties_, key_retriever = key_retriever_]() {
                               return ReaderT::MetaTrait::load_metadata_async(file, properties, key_retriever);
                             })
-        .deferValue(
-            tracing::Bind([file, read_schema = schema_, needed_columns = needed_columns_, predicate = predicate_,
-                           cancellation](arrow::Result<typename ReaderT::MetaTrait::MetadataPtr>&& metadata_result)
-                              -> folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> {
-              FOLLY_ARROW_ASSIGN_OR_RAISE(auto metadata, std::move(metadata_result));
-              FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
-              return ReaderT::MetaTrait::create_from_metadata_async(std::move(metadata), file, read_schema,
-                                                                    needed_columns, predicate);
-            }));
+        .deferValue([file, read_schema = schema_, needed_columns = needed_columns_, predicate = predicate_,
+                     cancellation](arrow::Result<typename ReaderT::MetaTrait::MetadataPtr>&& metadata_result)
+                        -> folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> {
+          FOLLY_ARROW_ASSIGN_OR_RAISE(auto metadata, std::move(metadata_result));
+          FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
+          return ReaderT::MetaTrait::create_from_metadata_async(std::move(metadata), file, read_schema, needed_columns,
+                                                                predicate);
+        });
   }
 
   // Formats without a complete async metadata path keep the synchronous cache

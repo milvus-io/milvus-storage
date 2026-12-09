@@ -21,6 +21,10 @@
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 
+namespace milvus_storage {
+class PaimonFormat;
+}
+
 namespace milvus_storage::paimon {
 
 class BlockingPaimonDataSplitReader;
@@ -65,6 +69,12 @@ class PaimonFormatReader final : public FormatReader {
         const std::shared_ptr<arrow::Schema>& read_schema,
         const std::vector<std::string>& needed_columns,
         const std::string& predicate);
+
+ private:
+    friend class milvus_storage::PaimonFormat;
+    static arrow::Result<MetadataPtr> load_metadata_impl(const api::ColumnGroupFile& file,
+                                                         const std::shared_ptr<const api::Properties>& properties,
+                                                         const KeyRetriever& key_retriever);
   };
 
   ~PaimonFormatReader() override;

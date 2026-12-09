@@ -202,6 +202,15 @@ arrow::Result<IcebergFormatReader::MetaTrait::MetadataPtr> IcebergFormatReader::
     const api::ColumnGroupFile& file,
     const std::shared_ptr<const api::Properties>& properties,
     const milvus_storage::KeyRetriever& key_retriever) {
+  return tracing::Run(
+      "storage.format.open", [&] { return load_metadata_impl(file, properties, key_retriever); }, false, "open",
+      "iceberg");
+}
+
+arrow::Result<IcebergFormatReader::MetaTrait::MetadataPtr> IcebergFormatReader::MetaTrait::load_metadata_impl(
+    const api::ColumnGroupFile& file,
+    const std::shared_ptr<const api::Properties>& properties,
+    const milvus_storage::KeyRetriever& key_retriever) {
   ARROW_ASSIGN_OR_RAISE(auto data_metadata,
                         parquet::ParquetFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
   if (!data_metadata) {

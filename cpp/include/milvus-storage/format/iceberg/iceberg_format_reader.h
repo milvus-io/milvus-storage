@@ -54,6 +54,11 @@ class IcebergFormatReader final : public FormatReader {
         const std::shared_ptr<arrow::Schema>& read_schema,
         const std::vector<std::string>& needed_columns,
         const std::string& predicate);
+
+ private:
+    static arrow::Result<MetadataPtr> load_metadata_impl(const api::ColumnGroupFile& file,
+                                                         const std::shared_ptr<const api::Properties>& properties,
+                                                         const KeyRetriever& key_retriever);
   };
 
   IcebergFormatReader(const std::shared_ptr<arrow::fs::FileSystem>& fs,

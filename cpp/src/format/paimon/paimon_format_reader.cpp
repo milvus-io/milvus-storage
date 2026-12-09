@@ -433,6 +433,15 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
     const api::ColumnGroupFile& file,
     const std::shared_ptr<const api::Properties>& properties,
     const KeyRetriever& key_retriever) {
+  return tracing::Run(
+      "storage.format.open", [&] { return load_metadata_impl(file, properties, key_retriever); }, false, "open",
+      "paimon");
+}
+
+arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::MetaTrait::load_metadata_impl(
+    const api::ColumnGroupFile& file,
+    const std::shared_ptr<const api::Properties>& properties,
+    const KeyRetriever& key_retriever) {
   const auto metadata_json = file.Get<std::string>(api::kPropertyMetadata);
   if (metadata_json.empty()) {
     return arrow::Status::Invalid("Paimon column group is missing metadata");
