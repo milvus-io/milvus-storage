@@ -248,11 +248,11 @@ static ArrowFuture transfer_arrow_future(ArrowFuture arrow_future,
                                          const std::shared_ptr<arrow::internal::Executor>& executor) {
   auto transferred = ArrowFuture::Make();
   try {
-    arrow_future.AddCallback(tracing::Bind([transferred, executor](const T& result) mutable {
+    arrow_future.AddCallback([transferred, executor](const T& result) mutable {
       arrow::Status spawn_status;
       try {
-        spawn_status = executor->Spawn(
-            tracing::Bind([transferred, result]() mutable { transferred.MarkFinished(std::move(result)); }));
+        spawn_status =
+            executor->Spawn([transferred, result]() mutable { transferred.MarkFinished(std::move(result)); });
       } catch (const std::bad_alloc& e) {
         transferred.MarkFinished(arrow::Status::OutOfMemory("Failed to transfer Arrow future: ", e.what()));
         return;
@@ -266,7 +266,7 @@ static ArrowFuture transfer_arrow_future(ArrowFuture arrow_future,
       if (!spawn_status.ok()) {
         transferred.MarkFinished(std::move(spawn_status));
       }
-    }));
+    });
   } catch (const std::bad_alloc& e) {
     transferred.MarkFinished(arrow::Status::OutOfMemory("Failed to register Arrow future transfer: ", e.what()));
   } catch (const std::exception& e) {
@@ -1037,14 +1037,14 @@ static arrow::Future<std::shared_ptr<::parquet::arrow::FileReader>> create_file_
           auto file_reader_future = FileReaderFuture::Make();
           try {
             parquet_future.AddCallback(
-                tracing::Bind([parquet_future, file_reader_future, open_file = std::move(open_file),
-                               arrow_reader_properties = std::move(arrow_reader_properties),
-                               executor](const arrow::Result<std::unique_ptr<::parquet::ParquetFileReader>>&) mutable {
+                [parquet_future, file_reader_future, open_file = std::move(open_file),
+                 arrow_reader_properties = std::move(arrow_reader_properties),
+                 executor](const arrow::Result<std::unique_ptr<::parquet::ParquetFileReader>>&) mutable {
                   arrow::Status spawn_status;
                   try {
-                    spawn_status = executor->Spawn(
-                        tracing::Bind([parquet_future, file_reader_future, open_file = std::move(open_file),
-                                       arrow_reader_properties = std::move(arrow_reader_properties)]() mutable {
+                    spawn_status =
+                        executor->Spawn([parquet_future, file_reader_future, open_file = std::move(open_file),
+                                         arrow_reader_properties = std::move(arrow_reader_properties)]() mutable {
                           try {
                             const auto& parquet_result = parquet_future.result();
                             if (open_file) {
@@ -1080,7 +1080,7 @@ static arrow::Future<std::shared_ptr<::parquet::arrow::FileReader>> create_file_
                             file_reader_future.MarkFinished(
                                 arrow::Status::UnknownError("Unknown exception while creating async parquet reader"));
                           }
-                        }));
+                        });
                   } catch (const std::bad_alloc& e) {
                     file_reader_future.MarkFinished(
                         arrow::Status::OutOfMemory("Failed to schedule async parquet reader creation: ", e.what()));
@@ -1097,7 +1097,7 @@ static arrow::Future<std::shared_ptr<::parquet::arrow::FileReader>> create_file_
                   if (!spawn_status.ok()) {
                     file_reader_future.MarkFinished(std::move(spawn_status));
                   }
-                }));
+                });
           } catch (const std::bad_alloc& e) {
             file_reader_future.MarkFinished(
                 arrow::Status::OutOfMemory("Failed to register async parquet reader completion: ", e.what()));
@@ -1117,6 +1117,14 @@ static arrow::Future<std::shared_ptr<::parquet::arrow::FileReader>> create_file_
               arrow::Status::UnknownError("Unknown exception while starting async parquet open"));
         }
       }));
+}
+
+template <typename F>
+static auto finish_deferred(const tracing::OperationTrace& trace, F&& start) {
+  return [trace, start = std::forward<F>(start)](folly::Executor::KeepAlive<> executor, folly::Unit unit) mutable {
+    tracing::ContextScope scope(trace.context());
+    return tracing::FinishOnReturn(trace, [&] { return start(std::move(executor), unit); });
+  };
 }
 
 // lazy SemiFuture --> open file --> file size known?
@@ -1204,9 +1212,9 @@ folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async_impl(const trac
     // filesystem destruction cannot be triggered by the CRT callback.
     return bridge_arrow_future(std::move(file_reader_future), std::move(arrow_executor))
         .defer(tracing::CompleteAsync(
-            trace, tracing::Bind([self, footer_stream = std::move(footer_stream)](
-                                     arrow::Result<std::shared_ptr<::parquet::arrow::FileReader>>&& file_reader_result)
-                                     -> arrow::Status {
+            trace,
+            [self, footer_stream = std::move(footer_stream)](
+                arrow::Result<std::shared_ptr<::parquet::arrow::FileReader>>&& file_reader_result) -> arrow::Status {
               if (!file_reader_result.ok()) {
                 const auto& status = file_reader_result.status();
                 return status.WithMessage(status.message(), " [path=", self->path_, "]");
@@ -1217,9 +1225,9 @@ folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async_impl(const trac
               // FIXME: Load Bloom filters asynchronously. finish_open() can issue
               // synchronous Bloom filter reads on the caller's executor.
               return self->finish_open(std::move(file_reader));
-            })));
+            }));
   };
-  return folly::makeSemiFuture().deferExValue(tracing::StartAsync(trace, tracing::Bind(std::move(start_open))));
+  return folly::makeSemiFuture().deferExValue(finish_deferred(trace, std::move(start_open)));
 }
 
 arrow::Result<std::vector<ChunkMetadata>> ParquetFormatReader::get_chunk_metadatas() { return row_group_infos_; }
@@ -1831,7 +1839,7 @@ ParquetFormatReader::read_with_range_async_impl(uint64_t start_offset,
                                    })),
                                std::move(arrow_executor), trace);
   };
-  return folly::makeSemiFuture().deferExValue(tracing::StartAsync(trace, tracing::Bind(std::move(start_range_read))));
+  return folly::makeSemiFuture().deferExValue(finish_deferred(trace, std::move(start_range_read)));
 }
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ParquetFormatReader::take_async(
@@ -1903,7 +1911,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ParquetFormatRea
             })),
         std::move(arrow_executor), trace);
   };
-  return folly::makeSemiFuture().deferExValue(tracing::StartAsync(trace, tracing::Bind(std::move(start_take))));
+  return folly::makeSemiFuture().deferExValue(finish_deferred(trace, std::move(start_take)));
 }
 
 }  // namespace milvus_storage::parquet

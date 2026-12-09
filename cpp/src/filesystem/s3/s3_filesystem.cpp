@@ -681,25 +681,31 @@ class ObjectInputFile final : public arrow::io::RandomAccessFile {
       return 0;
     }
 
-    // Read the desired range of bytes
-    ARROW_ASSIGN_OR_RAISE(auto client_lock, holder_->Lock());
-    ARROW_ASSIGN_OR_RAISE(S3Model::GetObjectResult result,
-                          GetObjectRange(client_lock.get(), path_, position, nbytes, out));
+    tracing::OperationTrace trace("storage.backend.request", true,
+                                  {.operation = "get", .backend = "s3", .offset = position, .requested = nbytes});
+    tracing::ExceptionObserver observer(trace);
+    auto read = [&]() -> arrow::Result<int64_t> {
+      ARROW_ASSIGN_OR_RAISE(auto client_lock, holder_->Lock());
+      ARROW_ASSIGN_OR_RAISE(S3Model::GetObjectResult result,
+                            GetObjectRange(client_lock.get(), path_, position, nbytes, out));
 
-    // The response body has already been written into the caller-provided
-    // PreallocatedStreamBuf. If the requested range extends past EOF, the
-    // buffer capacity is still `nbytes`, but the server returns a shorter 206
-    // body. Use the response Content-Length as the actual bytes read instead
-    // of consuming the stream and trusting gcount().
-    const auto response_content_length = result.GetContentLength();
-    if (response_content_length < 0 || response_content_length > nbytes) {
-      return arrow::Status::IOError("Unexpected GetObject Content-Length ", response_content_length,
-                                    " for range read of ", nbytes, " bytes");
-    }
+      // The response body has already been written into the caller-provided
+      // PreallocatedStreamBuf. If the requested range extends past EOF, the
+      // buffer capacity is still `nbytes`, but the server returns a shorter 206
+      // body. Use the response Content-Length as the actual bytes read instead
+      // of consuming the stream and trusting gcount().
+      const auto response_content_length = result.GetContentLength();
+      if (response_content_length < 0 || response_content_length > nbytes) {
+        return arrow::Status::IOError("Unexpected GetObject Content-Length ", response_content_length,
+                                      " for range read of ", nbytes, " bytes");
+      }
 
-    const int64_t bytes_read = response_content_length;
-    CacheContentLengthFromRead(result, position, bytes_read);
-    return bytes_read;
+      const int64_t bytes_read = response_content_length;
+      CacheContentLengthFromRead(result, position, bytes_read);
+      return bytes_read;
+    }();
+    trace.FinishRead(read.status(), read.ok() ? *read : 0, read.ok() && *read < nbytes);
+    return read;
   }
 
   arrow::Result<std::shared_ptr<Buffer>> ReadAt(int64_t position, int64_t nbytes) override {
@@ -740,6 +746,15 @@ class ObjectInputFile final : public arrow::io::RandomAccessFile {
     return buffer;
   }
 
+  Future<std::shared_ptr<Buffer>> ReadAsync(const arrow::io::IOContext& io_context,
+                                            int64_t position,
+                                            int64_t nbytes) override {
+    // Use Arrow's normal I/O executor and retain the submitting trace.
+    auto self = std::dynamic_pointer_cast<ObjectInputFile>(shared_from_this());
+    return DeferNotOk(
+        SubmitIO(io_context, tracing::Bind([self, position, nbytes] { return self->ReadAt(position, nbytes); })));
+  }
+
   arrow::Result<int64_t> GetReadSize(int64_t position, int64_t nbytes) const {
     if (position < 0) {
       return arrow::Status::Invalid("Cannot read from negative position");
@@ -762,30 +777,33 @@ class ObjectInputFile final : public arrow::io::RandomAccessFile {
       return arrow::Status::OK();
     }
 
-    S3Model::HeadObjectRequest req;
-    req.SetBucket(ToAwsString(path_.bucket));
-    req.SetKey(ToAwsString(path_.key));
+    tracing::OperationTrace trace("storage.backend.request", true, {.operation = "head", .backend = "s3"});
+    return tracing::FinishOnReturn(trace, [&]() -> arrow::Status {
+      S3Model::HeadObjectRequest req;
+      req.SetBucket(ToAwsString(path_.bucket));
+      req.SetKey(ToAwsString(path_.key));
 
-    ARROW_ASSIGN_OR_RAISE(auto client_lock, holder_->Lock());
-    auto outcome = client_lock.Move()->HeadObject(req);
-    if (!outcome.IsSuccess()) {
-      if (IsNotFound(outcome.GetError())) {
-        return WithS3RequestId(PathNotFound(path_), outcome.GetError());
+      ARROW_ASSIGN_OR_RAISE(auto client_lock, holder_->Lock());
+      auto outcome = client_lock.Move()->HeadObject(req);
+      if (!outcome.IsSuccess()) {
+        if (IsNotFound(outcome.GetError())) {
+          return WithS3RequestId(PathNotFound(path_), outcome.GetError());
+        }
+        return ErrorToStatus(std::forward_as_tuple("When reading information for key '", path_.key, "' in bucket '",
+                                                   path_.bucket, "': "),
+                             "HeadObject", outcome.GetError());
       }
-      return ErrorToStatus(
-          std::forward_as_tuple("When reading information for key '", path_.key, "' in bucket '", path_.bucket, "': "),
-          "HeadObject", outcome.GetError());
-    }
 
-    auto content_length = outcome.GetResult().GetContentLength();
-    DCHECK_GE(content_length, 0);
-    auto metadata = GetObjectMetadata(outcome.GetResult());
-    {
-      std::lock_guard<std::mutex> lock(metadata_mutex_);
-      metadata_ = std::move(metadata);
-    }
-    SetCachedContentLength(content_length);
-    return arrow::Status::OK();
+      auto content_length = outcome.GetResult().GetContentLength();
+      DCHECK_GE(content_length, 0);
+      auto metadata = GetObjectMetadata(outcome.GetResult());
+      {
+        std::lock_guard<std::mutex> lock(metadata_mutex_);
+        metadata_ = std::move(metadata);
+      }
+      SetCachedContentLength(content_length);
+      return arrow::Status::OK();
+    });
   }
 
   template <typename ObjectResult>
@@ -902,8 +920,7 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
     }
 
     if (native_) {
-      auto trace =
-          tracing::OperationTrace::Native("storage.backend.request", true, {.operation = "head", .backend = "s3-crt"});
+      auto trace = tracing::OperationTrace("storage.backend.request", true, {.operation = "head", .backend = "s3-crt"});
       tracing::ContextScope trace_scope(trace.context());
       try {
         return native_->ReadMetadataAsync(path_.full_path, io_context)
@@ -1086,7 +1103,8 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
     }
 
     ctx->trace =
-        tracing::OperationTrace::Native("storage.backend.request", true, {.operation = "get", .backend = "s3-crt"});
+        tracing::OperationTrace("storage.backend.request", true,
+                                {.operation = "get", .backend = "s3-crt", .offset = position, .requested = nbytes});
     ctx->client_lease = std::move(maybe_client_lease).ValueOrDie();
     ctx->read_state = read_state_;
     ctx->metrics = holder_->GetMetrics();
@@ -1287,10 +1305,6 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
     return Future<int64_t>::MakeFinished(arrow::Result<int64_t>(status));
   }
 
-  static Future<std::shared_ptr<Buffer>> FailedBufferFuture(const arrow::Status& status) {
-    return Future<std::shared_ptr<Buffer>>::MakeFinished(arrow::Result<std::shared_ptr<Buffer>>(status));
-  }
-
   std::shared_ptr<NativeS3Operations> native_;
   const bool gcp_bearer_;
 
@@ -1300,6 +1314,8 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
     tracing::ReadTrace read_trace;
 
     void Complete(arrow::Result<int64_t> read_result) {
+      const auto count = read_result.ok() ? *read_result : 0;
+      trace.FinishRead(read_result.status(), count, count < nbytes);
       auto result = [&]() -> arrow::Result<Value> {
         if (!read_result.ok())
           return std::move(read_result).status();
@@ -1311,7 +1327,6 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
         }
       }();
       read_trace.Finish(result);
-      trace.Finish(result.status());
       future.MarkFinished(std::move(result));
     }
 
@@ -1330,7 +1345,7 @@ class ObjectCrtInputFile final : public arrow::io::RandomAccessFile,
 
   struct AsyncHeadContext {
     tracing::OperationTrace trace =
-        tracing::OperationTrace::Native("storage.backend.request", true, {.operation = "head", .backend = "s3-crt"});
+        tracing::OperationTrace("storage.backend.request", true, {.operation = "head", .backend = "s3-crt"});
     void Complete(arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>> result) {
       trace.Finish(result.status());
       future.MarkFinished(std::move(result));

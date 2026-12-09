@@ -9,12 +9,19 @@
 #include "milvus-storage/filesystem/talon/talon_file_system.h"
 
 namespace milvus_storage::tracing {
+bool CanObserve() noexcept {
+  FIU_DO_ON(FIUKEY_TRACING_OBSERVE_FAIL, {
+    RecordFailure();
+    return false;
+  });
+  return true;
+}
+
 int64_t Bytes(int64_t value) { return value; }
 int64_t Bytes(const std::shared_ptr<arrow::Buffer>& buffer) { return buffer ? buffer->size() : 0; }
 
 ReadTrace::ReadTrace(std::string_view backend, int64_t position, int64_t requested) noexcept
-    : trace_(OperationTrace::Native(
-          "storage.fs.read", true, {.backend = backend, .offset = position, .requested = requested})),
+    : trace_(OperationTrace("storage.fs.read", true, {.backend = backend, .offset = position, .requested = requested})),
       requested_(requested) {}
 
 void ReadTrace::Finish(const arrow::Status& status, int64_t returned) const noexcept {
@@ -52,7 +59,7 @@ class TracedFile : public Interface {
   }
   arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>> ReadMetadataAsync(
       const arrow::io::IOContext& context) override {
-    auto trace = OperationTrace::Native("storage.fs.metadata", true);
+    auto trace = OperationTrace("storage.fs.metadata", true);
     ContextScope scope(trace.context());
     ExceptionObserver observer(trace);
     return Observe(file_->ReadMetadataAsync(context), trace);
@@ -98,9 +105,9 @@ class TracedFile : public Interface {
       auto length = std::max<int64_t>(0, range.length);
       requested += std::min(length, std::numeric_limits<int64_t>::max() - requested);
     }
-    auto trace = OperationTrace::Native(
-        "storage.fs.read", true,
-        {.backend = backend_, .requested = requested, .ranges = static_cast<int64_t>(ranges.size())});
+    auto trace =
+        OperationTrace("storage.fs.read", true,
+                       {.backend = backend_, .requested = requested, .ranges = static_cast<int64_t>(ranges.size())});
     ContextScope scope(trace.context());
     ExceptionObserver observer(trace);
     if (!trace.NeedsCompletion())
@@ -165,8 +172,7 @@ class TracedFile : public Interface {
   auto ReadSync(int64_t position, int64_t nbytes, F&& fn) -> decltype(fn()) {
     if (!HasContext())
       return fn();
-    OperationTrace trace("storage.fs.read", false, true,
-                         {.backend = backend_, .offset = position, .requested = nbytes});
+    OperationTrace trace("storage.fs.read", true, {.backend = backend_, .offset = position, .requested = nbytes});
     ContextScope scope(trace.context());
     ExceptionObserver observer(trace);
     auto result = fn();
@@ -224,7 +230,7 @@ class TracedAsyncFile : public TracedFile<Interface>, public ReadIntoProducer {
     });
   }
   arrow::Future<int64_t> GetSizeAsync() override {
-    auto trace = OperationTrace::Native("storage.fs.head", true);
+    auto trace = OperationTrace("storage.fs.head", true);
     ContextScope scope(trace.context());
     ExceptionObserver observer(trace);
     return Observe(async_->GetSizeAsync(), trace);

@@ -12,6 +12,31 @@ class FileSystem;
 }
 
 namespace milvus_storage::tracing {
+
+bool CanObserve() noexcept;
+
+template <typename T, typename F>
+bool TryObserve(arrow::Future<T>& future, F&& complete) noexcept {
+  if (CanObserve()) {
+    try {
+      future.AddCallback(std::forward<F>(complete));
+      return true;
+    } catch (...) {
+      RecordFailure();
+    }
+  }
+  return false;
+}
+
+template <typename T>
+arrow::Future<T> Observe(arrow::Future<T> future, const OperationTrace& trace) {
+  if (trace.NeedsCompletion() &&
+      !TryObserve(future, [trace](const arrow::Result<T>& result) { trace.Finish(result.status()); })) {
+    trace.Abandon();
+  }
+  return future;
+}
+
 // Storage producers settle this ticket before publishing their business future.
 // An opaque Arrow source instead settles it from an eager observer.
 class ReadTrace {

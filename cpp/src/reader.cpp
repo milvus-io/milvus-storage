@@ -682,10 +682,7 @@ arrow::Result<std::vector<int64_t>> ChunkReaderImpl::get_chunk_indices(const std
 }
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> ChunkReaderImpl::get_chunk(int64_t chunk_index) {
-  return tracing::Run(
-      "storage.read",
-      [&]() -> arrow::Result<std::shared_ptr<arrow::RecordBatch>> { return chunk_reader_->get_chunk(chunk_index); },
-      false, "get_chunk", nullptr);
+  return chunk_reader_->get_chunk(chunk_index);
 }
 
 arrow::Result<ChunkInfo> ChunkReaderImpl::get_chunk_info(int64_t chunk_index) const {
@@ -1187,25 +1184,19 @@ class ReaderImpl : public Reader {
     // Fan out file-aware tasks across all required column groups, then combine
     // the reordered per-group tables into the requested logical column order.
     return take_tables_async(row_indices, needed_column_groups, lazy_readers, parallelism, cancellation)
-        .defer(tracing::CompleteAsync(
-            trace, tracing::Bind([row_indices, resolved_columns = std::move(resolved_columns), schema = schema_,
-                                  lazy_readers, cancellation = std::move(cancellation)](
-                                     auto&& tables_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
-              ARROW_ASSIGN_OR_RAISE(auto tables, std::move(tables_result));
-              auto result = build_take_table(tables, row_indices, resolved_columns, schema);
-              ARROW_RETURN_NOT_OK(result.status());
-              ARROW_RETURN_IF_CANCELLED(cancellation);
-              return result;
-            })));
+        .defer(tracing::CompleteAsync(trace,
+                                      [row_indices, resolved_columns = std::move(resolved_columns), schema = schema_,
+                                       lazy_readers, cancellation = std::move(cancellation)](
+                                          auto&& tables_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+                                        ARROW_ASSIGN_OR_RAISE(auto tables, std::move(tables_result));
+                                        auto result = build_take_table(tables, row_indices, resolved_columns, schema);
+                                        ARROW_RETURN_NOT_OK(result.status());
+                                        ARROW_RETURN_IF_CANCELLED(cancellation);
+                                        return result;
+                                      }));
   }
 
   private:
-  static arrow::Result<std::shared_ptr<arrow::Table>> build_take_table_impl(
-      const std::vector<std::shared_ptr<arrow::Table>>& tables,
-      const std::vector<int64_t>& row_indices,
-      const std::vector<std::string>& resolved_columns,
-      const std::shared_ptr<arrow::Schema>& schema);
-
   [[nodiscard]] arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> take_tables_sync(
       const std::vector<int64_t>& row_indices,
       std::vector<std::unique_ptr<ColumnGroupLazyReader>>& lazy_readers,
@@ -1429,16 +1420,6 @@ arrow::Result<std::shared_ptr<std::vector<std::unique_ptr<ColumnGroupLazyReader>
 }
 
 arrow::Result<std::shared_ptr<arrow::Table>> ReaderImpl::build_take_table(
-    const std::vector<std::shared_ptr<arrow::Table>>& tables,
-    const std::vector<int64_t>& row_indices,
-    const std::vector<std::string>& resolved_columns,
-    const std::shared_ptr<arrow::Schema>& schema) {
-  return tracing::Run(
-      "storage.assemble", [&]() { return build_take_table_impl(tables, row_indices, resolved_columns, schema); }, false,
-      "build_take_table", nullptr);
-}
-
-arrow::Result<std::shared_ptr<arrow::Table>> ReaderImpl::build_take_table_impl(
     const std::vector<std::shared_ptr<arrow::Table>>& tables,
     const std::vector<int64_t>& row_indices,
     const std::vector<std::string>& resolved_columns,

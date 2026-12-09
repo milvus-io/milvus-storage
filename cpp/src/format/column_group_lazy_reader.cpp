@@ -259,22 +259,24 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ColumnGroupLazyR
   // reader is shared with another in-flight take.
   return open_reader_for_file_async(task.file_index, task.cancellation)
       .defer(tracing::CompleteAsync(
-          trace, tracing::Bind([trace, rows_in_file = std::move(task.file_offsets), cancellation = task.cancellation](
-                                   arrow::Result<std::shared_ptr<ReaderT>>&& reader_result)
-                                   -> folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> {
+          trace,
+          [trace, rows_in_file = std::move(task.file_offsets),
+           cancellation = task.cancellation](arrow::Result<std::shared_ptr<ReaderT>>&& reader_result)
+              -> folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> {
             FOLLY_ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
             FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
             return reader->take_async(rows_in_file)
-                .defer(tracing::CompleteAsync(
-                    trace, tracing::Bind([reader = std::move(reader), cancellation](
-                                             auto&& table_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
-                      // Lifetime-only capture: backend state must outlive the async take.
-                      (void)reader;
-                      ARROW_RETURN_NOT_OK(table_result.status());
-                      ARROW_RETURN_IF_CANCELLED(cancellation);
-                      return std::move(table_result);
-                    })));
-          })));
+                .defer(tracing::CompleteAsync(trace,
+                                              [reader = std::move(reader), cancellation](
+                                                  arrow::Result<std::shared_ptr<arrow::Table>>&& table_result)
+                                                  -> arrow::Result<std::shared_ptr<arrow::Table>> {
+                                                // Lifetime-only capture: backend state must outlive the async take.
+                                                (void)reader;
+                                                ARROW_RETURN_NOT_OK(table_result.status());
+                                                ARROW_RETURN_IF_CANCELLED(cancellation);
+                                                return std::move(table_result);
+                                              }));
+          }));
 }
 
 template <typename ReaderT>

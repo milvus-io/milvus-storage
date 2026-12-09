@@ -648,7 +648,7 @@ arrow::Status VortexFormatReader::open_impl() {
 }
 
 folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
-  return tracing::RunNativeAsync(
+  return tracing::RunAsync(
       "storage.format.open", [&](tracing::OperationTrace trace) { return open_async_impl(std::move(trace)); },
       "open_async", "vortex");
 }
@@ -690,7 +690,7 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async_impl(tracing::Op
   auto semi_future = ctx->promise.getSemiFuture();
   // The callback imports the owned Rust handle and publishes reader state only
   // after schema and logical chunk metadata have both been derived successfully.
-  ctx->initialize = tracing::Bind([self](uintptr_t handle) -> arrow::Status {
+  ctx->initialize = [self](uintptr_t handle) -> arrow::Status {
     ARROW_ASSIGN_OR_RAISE(auto vxfile_unique, VortexFile::FromRawHandle(handle));
     auto vxfile = std::shared_ptr<VortexFile>(std::move(vxfile_unique));
     ARROW_ASSIGN_OR_RAISE(auto file_schema, import_vortex_file_schema(*vxfile));
@@ -710,7 +710,7 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async_impl(tracing::Op
     self->column_memory_weights_ = std::move(column_memory_weights);
     self->row_group_infos_ = std::move(row_group_infos);
     return arrow::Status::OK();
-  });
+  };
   // Validation failures may call back synchronously, so transfer ownership
   // before crossing the FFI boundary.
   auto* raw_ctx = ctx.release();
@@ -1199,7 +1199,7 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::load_statistics_async() {
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatReader::take_async(
     const std::vector<int64_t>& row_indices) {
-  return tracing::RunNativeAsync(
+  return tracing::RunAsync(
       "storage.format.read",
       [&](tracing::OperationTrace trace) { return take_async_impl(row_indices, std::move(trace)); }, "take_async",
       "vortex");
@@ -1246,7 +1246,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatRead
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> VortexFormatReader::read_with_range_async(
     uint64_t start_offset, uint64_t end_offset) {
-  return tracing::RunNativeAsync(
+  return tracing::RunAsync(
       "storage.format.read",
       [&](tracing::OperationTrace trace) {
         return read_with_range_async_impl(start_offset, end_offset, std::move(trace));

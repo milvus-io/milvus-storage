@@ -1088,7 +1088,7 @@ impl VortexWriter {
             let (objw, writer_handle) = ObjectStoreWriterCpp::new(
                 self.fswrapper_ptr as *mut c_void,
                 &self.path,
-                VORTEX_RT.handle(),
+                storage_tracing::vortex_task_handle(),
             )
             .map_err(|e| VortexError::from(e))?;
             self.writer_handle = Some(writer_handle);
@@ -1297,7 +1297,7 @@ impl VortexFile {
             &self.path,
             self.file_size,
             to_vortex_coalesce_window(window),
-            VORTEX_RT.handle(),
+            storage_tracing::vortex_task_handle(),
         )
         .map_err(VortexError::from)?;
 
@@ -1787,7 +1787,7 @@ async fn open_file_impl(
         &path,
         file_size,
         to_vortex_coalesce_window(&default_window),
-        VORTEX_RT.handle(),
+        storage_tracing::vortex_task_handle(),
     )
     .map_err(VortexError::from)?;
     let mut open_options = VORTEX_SESSION

@@ -77,9 +77,8 @@ use vortex_bridgeimpl::*;
 
 use std::sync::LazyLock;
 
-use storage_tracing::TracedRuntime;
 use vortex::VortexSessionDefault;
-use vortex::io::runtime::BlockingRuntime;
+use vortex::io::runtime::tokio::TokioRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::LayoutEncodingRef;
 use vortex::layout::session::LayoutSessionExt;
@@ -93,11 +92,11 @@ pub(crate) use rust_runtime::TOKIO_RT;
 ///
 /// This is not a second Tokio runtime; it only gives Vortex APIs a
 /// `BlockingRuntime` view over `TOKIO_RT`.
-static VORTEX_RT: LazyLock<TracedRuntime> =
-    LazyLock::new(|| TracedRuntime::new(TOKIO_RT.handle().clone()));
+static VORTEX_RT: LazyLock<TokioRuntime> =
+    LazyLock::new(|| TokioRuntime::new(TOKIO_RT.handle().clone()));
 
 static VORTEX_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let session = VortexSession::default().with_handle(VORTEX_RT.handle());
+    let session = VortexSession::default().with_handle(storage_tracing::vortex_task_handle());
     session.layouts().register(LayoutEncodingRef::new_ref(
         RowGroupZoneMapLayoutEncoding.as_ref(),
     ));
@@ -109,8 +108,7 @@ pub mod rust_runtime_ffi {
     unsafe extern "C++" {
         include!("tracing_bridge.h");
         type TraceContext;
-        fn record_trace_bridge_failure();
-        fn capture_trace_context() -> Result<SharedPtr<TraceContext>>;
+        fn capture_trace_context() -> SharedPtr<TraceContext>;
     }
     extern "Rust" {
         fn configure_rust_runtime(worker_threads: u32, max_blocking_threads: u32) -> Result<()>;

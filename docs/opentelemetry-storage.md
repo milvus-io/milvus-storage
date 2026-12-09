@@ -45,9 +45,9 @@ tracing setup or observation fails.
 
 | Layer | Examples |
 | --- | --- |
-| Reader | Open, read, worker tasks, and result assembly |
+| Reader | Open, read, and per-file worker tasks |
 | Format | Reader open and reads, including Parquet, Iceberg, Vortex, and Paimon |
-| Physical I/O | Filesystem read and HEAD, S3 CRT backend GET and HEAD, and Talon and Rust filesystem reads |
+| Physical I/O | Filesystem read and HEAD, S3 SDK and CRT GET and HEAD, and Talon and Rust filesystem reads |
 
 Read spans can carry the backend, requested and returned byte counts, and the
 offset. Errors carry the Arrow or Storage error classification and Storage
@@ -60,36 +60,31 @@ metadata payload carries no caller context. Vortex attributes footer and
 private ZoneMap I/O to its format open. The temporary attribution ends when
 that stage exits, before the reader can share the opened file and its drivers.
 
-Metadata singleflight records `cache.hit` and `cache.role` on the caller's
-enclosing span once the cache result is visible. Async follower attributes
-are recorded before handing the result to each follower's future.
-Roles include `hit`, `leader`, `follower`, and `independent` for a synchronous
-load that bypasses an active async flight. Loader I/O can still have spans.
-Their SDK hooks run on the tracing worker so a hook can reenter the cache
-without holding up the loader.
+Metadata singleflight records `cache.hit` and `cache.role` on each caller's
+enclosing span. Roles include `hit`, `leader`, `follower`, and `independent` for
+a synchronous load that bypasses an active async flight. The loader's physical
+I/O belongs to the request that started it.
 
-## Native completion and shutdown
+## Completion and host shutdown
 
-Storage owns the completion worker. Native producers record the end time and
-result classification before publishing the business completion. The worker
-ends the span using that timestamp and releases its SDK ownership off the
-producer thread. Deferred operations also finish there because a continuation
-can run inline on a native producer thread. Observation of an accepted read
-continues after the consumer drops its future. Abandoned producer records settle
-independently of context snapshots captured for propagation.
+Storage starts spans when it admits an operation and ends them on the
+operation's completion path. Native producers end spans before publishing
+their results. A deferred operation captures its parent when composed and can
+produce an unobserved span if the future is discarded before execution.
 
-`SetTracerProvider(nullptr)` stops new span admissions. Replacing a provider
-uses the new provider for subsequent admissions, including new children of an
-already admitted parent. Previously admitted spans retain their original
-provider through completion. Reset and replacement return without waiting for
-a processor or exporter. The worker retires Storage's SDK references once
-their operations have finished.
+Use a non-blocking, non-reentrant processor such as `BatchSpanProcessor`.
+`SimpleSpanProcessor` with an exporter that blocks is unsupported.
+Processors must not reenter Storage from `OnStart` or `OnEnd`. Folly
+`RequestContext` watchers must return normally without reentering Storage.
 
-Keep the application's provider and processors available for the spans it
-wants to collect during shutdown. The host owns any explicit SDK flush or
-shutdown. Quiesce Storage calls, executor work, and native callbacks before
-unloading the Storage library. Its runtime seals and joins the tracing worker
-during teardown.
+`SetTracerProvider(nullptr)` stops new span admissions. A replacement
+applies to new spans, including children started after replacement.
+Previously admitted spans keep the provider they started with through
+completion. The host must retain each provider until its outstanding
+Storage work and callbacks have quiesced, even after replacing it. Once
+work has drained, the host flushes and shuts down the provider. Clear the
+provider and quiesce calls, executor work, and native callbacks before
+unloading the Storage library.
 
 ## Installed packages
 

@@ -59,7 +59,6 @@
 #define FIUKEY_TRACING_SCOPE_FAIL "tracing.scope.fail"
 #define FIUKEY_TRACING_OBSERVE_FAIL "tracing.observe.fail"
 #define FIUKEY_TRACING_WRAP_FILE_FAIL "tracing.wrap_file.fail"
-#define FIUKEY_TRACING_CONTEXT_ATTACH_FAIL "tracing.context.attach.fail"
 #define FIUKEY_TRACING_CONTEXT_COPY_FAIL "tracing.context.copy.fail"
 #define FIUKEY_TRACING_CONFIGURATION_OOM "tracing.configuration.oom"
 #define FIUKEY_TRACING_CONFIGURATION_FAIL "tracing.configuration.fail"

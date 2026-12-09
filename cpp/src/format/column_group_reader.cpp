@@ -384,24 +384,24 @@ folly::SemiFuture<arrow::Status> ColumnGroupReaderImpl<ReaderT>::open_async(foll
   // on each format's async factory; ready-future fallbacks may still run inline.
   for (size_t file_idx = 0; file_idx < cg_files.size(); ++file_idx) {
     auto cg_file = cg_files[file_idx];
-    auto future = open_reader_for_file_async(file_idx, cancellation)
-                      .deferValue(tracing::Bind(
-                          [file_idx, cg_file](
-                              arrow::Result<std::shared_ptr<ReaderT>>&& reader_result) -> arrow::Result<OpenedFile> {
-                            ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
-                            ARROW_ASSIGN_OR_RAISE(auto row_group_infos, reader->get_chunk_metadatas());
-                            auto file_schema = reader->get_schema();
-                            return OpenedFile{file_idx, cg_file, std::move(reader), std::move(row_group_infos),
-                                              std::move(file_schema)};
-                          }));
+    auto future =
+        open_reader_for_file_async(file_idx, cancellation)
+            .deferValue([file_idx, cg_file](
+                            arrow::Result<std::shared_ptr<ReaderT>>&& reader_result) -> arrow::Result<OpenedFile> {
+              ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
+              ARROW_ASSIGN_OR_RAISE(auto row_group_infos, reader->get_chunk_metadatas());
+              auto file_schema = reader->get_schema();
+              return OpenedFile{file_idx, cg_file, std::move(reader), std::move(row_group_infos),
+                                std::move(file_schema)};
+            });
     futures.push_back(std::move(future));
   }
 
   // File results stay tagged with their manifest index so shared reader state is
   // assembled deterministically after the fan-in.
   return folly::collectAll(std::move(futures))
-      .deferValue(tracing::Bind([this, file_count = cg_files.size(),
-                                 cancellation = std::move(cancellation)](auto&& open_results) -> arrow::Status {
+      .deferValue([this, file_count = cg_files.size(),
+                   cancellation = std::move(cancellation)](auto&& open_results) -> arrow::Status {
         auto cancelled = arrow::Status::OK();
         // A queued file may cancel while another file is already opening.
         // Drain every open and preserve any real error before cancellation.
@@ -438,7 +438,7 @@ folly::SemiFuture<arrow::Status> ColumnGroupReaderImpl<ReaderT>::open_async(foll
         total_rows_ = rows_in_all_files;
         opened_ = true;
         return arrow::Status::OK();
-      }));
+      });
 }
 
 template <typename ReaderT>
@@ -826,17 +826,18 @@ ColumnGroupReaderImpl<ReaderT>::get_chunks_async_impl(const ChunkTask& task, con
   // metadata may still be shared across those readers.
   return open_reader_for_file_async(task.file_index, task.cancellation)
       .defer(tracing::CompleteAsync(
-          trace, tracing::Bind([trace, range_start = task.range_start, range_end = task.range_end,
-                                chunk_infos = std::move(chunk_infos), cancellation = task.cancellation](
-                                   arrow::Result<std::shared_ptr<ReaderT>>&& reader_result) mutable
-                               -> folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>> {
+          trace,
+          [trace, range_start = task.range_start, range_end = task.range_end, chunk_infos = std::move(chunk_infos),
+           cancellation = task.cancellation](arrow::Result<std::shared_ptr<ReaderT>>&& reader_result) mutable
+          -> folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>> {
             FOLLY_ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
             FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
             return reader->read_with_range_async(range_start, range_end)
                 .defer(tracing::CompleteAsync(
-                    trace, tracing::Bind([reader = std::move(reader), chunk_infos = std::move(chunk_infos),
-                                          cancellation](auto&& rb_reader_result)
-                                             -> arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> {
+                    trace,
+                    [reader = std::move(reader), chunk_infos = std::move(chunk_infos),
+                     cancellation](arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>&& rb_reader_result)
+                        -> arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> {
                       // Lifetime-only capture: drain the Arrow reader before releasing
                       // the independent FormatReader that produced it.
                       (void)reader;
@@ -865,8 +866,8 @@ ColumnGroupReaderImpl<ReaderT>::get_chunks_async_impl(const ChunkTask& task, con
                       }
                       ARROW_RETURN_IF_CANCELLED(cancellation);
                       return result;
-                    })));
-          })));
+                    }));
+          }));
 }
 
 template <typename ReaderT>
@@ -988,11 +989,11 @@ folly::SemiFuture<arrow::Result<std::unique_ptr<ColumnGroupReader>>> ColumnGroup
           auto* reader_ptr = reader.get();
           // The continuation owns the unique_ptr while open_async() uses reader_ptr.
           return reader_ptr->open_async(cancellation)
-              .deferValue(tracing::Bind([reader = std::move(reader)](arrow::Status status) mutable
-                                        -> arrow::Result<std::unique_ptr<ColumnGroupReader>> {
+              .deferValue([reader = std::move(reader)](
+                              arrow::Status status) mutable -> arrow::Result<std::unique_ptr<ColumnGroupReader>> {
                 ARROW_RETURN_NOT_OK(status);
                 return std::move(reader);
-              }));
+              });
         });
   };
 
