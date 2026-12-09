@@ -57,6 +57,7 @@
 #define FIUKEY_TALON_READ_SIZE_STATUS_FAIL "talon.read.size_status.fail"
 // Optional tracing must never replace the business operation's result.
 #define FIUKEY_TRACING_SCOPE_FAIL "tracing.scope.fail"
+#define FIUKEY_TRACING_TALON_SPAN_OOM "tracing.talon.span.oom"
 #define FIUKEY_TRACING_OBSERVE_FAIL "tracing.observe.fail"
 #define FIUKEY_TRACING_WRAP_FILE_FAIL "tracing.wrap_file.fail"
 #define FIUKEY_TRACING_CONTEXT_ATTACH_FAIL "tracing.context.attach.fail"

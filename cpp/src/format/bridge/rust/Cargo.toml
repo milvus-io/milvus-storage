@@ -5,15 +5,23 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 
+[workspace]
+members = ["vendor/talon-telemetry"]
+
 [lib]
 crate-type = ["staticlib"]
 
 [features]
 io-trace = []
-talon = ["dep:talon"]
+talon = ["dep:talon", "dep:talon-telemetry", "dep:opentelemetry", "dep:tracing", "dep:tracing-opentelemetry", "dep:tracing-subscriber"]
 
 [dependencies]
 talon = { package = "talon-rust-client", git = "https://github.com/milvus-io/talon.git", rev = "c275f27f7b791da63144994da59d9754346fe107", optional = true }
+talon-telemetry = { git = "https://github.com/milvus-io/talon.git", rev = "c275f27f7b791da63144994da59d9754346fe107", features = ["recording"], optional = true }
+opentelemetry = { version = "=0.28.0", default-features = false, features = ["trace"], optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-opentelemetry = { version = "=0.29.0", default-features = false, optional = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"], optional = true }
 
 # common dependencies
 anyhow = "1.0.99"
@@ -122,6 +130,11 @@ lance-file = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7c
 lance-index = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
 lance-io = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
 lance-table = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
+
+# Keep the current SDK revision while backporting request-local suppression.
+# Remove after the pinned Talon includes milvus-io/talon#594.
+[patch."https://github.com/milvus-io/talon.git"]
+talon-telemetry = { path = "vendor/talon-telemetry" }
 
 [lints.rust]
 deprecated = "deny"

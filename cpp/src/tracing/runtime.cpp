@@ -10,14 +10,11 @@
 #include <vector>
 #include <unordered_map>
 #include "milvus-storage/common/fiu_local.h"
+#include "rust-bridge/talon/talon_bridge.h"
+#include "runtime/bridge_util.h"
 
 namespace milvus_storage::tracing {
 namespace ot = opentelemetry::trace;
-struct TraceCompletionNode {
-  TraceCompletionNode* next = nullptr;
-  virtual void CompletePending() noexcept = 0;
-  virtual ~TraceCompletionNode() = default;
-};
 void TraceCompletionQueue::Enqueue(TraceCompletionNode* node) noexcept {
   node->next = pending_.load(std::memory_order_relaxed);
   while (!pending_.compare_exchange_weak(node->next, node, std::memory_order_release, std::memory_order_relaxed)) {
@@ -206,6 +203,13 @@ void PublishMetadataTraces(const std::shared_ptr<MetadataTraceBatch>& batch, con
   for (const auto& span : finished)
     span->Deliver(span);
 }
+
+struct ExternalTrace {
+  std::shared_ptr<const Configuration> config;
+  std::shared_ptr<Budget> budget;
+  ot::SpanContext parent;
+  std::shared_ptr<TraceCompletionQueue> completions;
+};
 namespace {
 ot::SpanContext Parent(const ContextPtr& context) noexcept {
   if (!context)
@@ -369,6 +373,66 @@ void StartCurrent() noexcept {
     context->operation->Start();
 }
 
+std::shared_ptr<ExternalTrace> CaptureExternalTrace() noexcept {
+  try {
+    // Talon needs real span IDs during the RPC. A pending metadata loader
+    // cannot run SDK hooks before publishing its result.
+    if (InHooklessContext())
+      return nullptr;
+    auto context = Capture();
+    if (!context || context->disabled)
+      return nullptr;
+    auto parent = Parent(context);
+    if (!parent.IsValid())
+      return nullptr;
+    std::shared_ptr<const Configuration> config;
+    std::shared_ptr<Budget> budget;
+    if (context->operation) {
+      config = context->operation->config;
+      budget = context->operation->budget;
+    } else {
+      std::lock_guard<std::mutex> lock(configuration_mutex);
+      config = configuration;
+    }
+    if (!config->tracer)
+      return nullptr;
+    if (!context->completions) {
+      RecordFailure(TraceFailure::MissingCompletionQueue);
+    } else if (!budget) {
+      budget = std::make_shared<Budget>();
+    }
+    return std::make_shared<ExternalTrace>(
+        ExternalTrace{std::move(config), std::move(budget), std::move(parent), context->completions});
+  } catch (const std::exception& error) {
+    RecordFailure(TraceFailure::Create, &error);
+  } catch (...) {
+    RecordFailure(TraceFailure::Create);
+  }
+  return nullptr;
+}
+ot::SpanContext ExternalParent(const ExternalTrace& trace) noexcept { return trace.parent; }
+const std::shared_ptr<TraceCompletionQueue>& ExternalCompletions(const ExternalTrace& trace) noexcept {
+  return trace.completions;
+}
+opentelemetry::nostd::shared_ptr<ot::Span> StartExternalSpan(const ExternalTrace& trace,
+                                                           opentelemetry::nostd::string_view name,
+                                                           const opentelemetry::common::KeyValueIterable& attributes,
+                                                           const ot::StartSpanOptions& options) noexcept {
+  try {
+    if (trace.budget->used.fetch_add(1, std::memory_order_relaxed) >=
+        std::max<uint32_t>(1, trace.config->options.max_spans_per_operation)) {
+      trace.budget->dropped.fetch_add(1, std::memory_order_relaxed);
+      return nullptr;
+    }
+    return trace.config->tracer->StartSpan(name, attributes, options);
+  } catch (const std::exception& error) {
+    RecordFailure(TraceFailure::Create, &error);
+  } catch (...) {
+    RecordFailure(TraceFailure::Create);
+  }
+  return nullptr;
+}
+
 ContextScope::ContextScope(ContextPtr context, bool hookless) noexcept { Attach(std::move(context), hookless); }
 
 void ContextScope::Override(ContextPtr context, bool hookless) noexcept {
@@ -512,6 +576,10 @@ arrow::Status SetTracerProvider(ProviderPtr provider) {
   try {
     FIU_RETURN_ON(FIUKEY_TRACING_CONFIGURATION_FAIL, arrow::Status::UnknownError("tracing configuration failure"));
     auto tracer = provider ? provider->GetTracer("milvus-storage", MILVUS_STORAGE_VERSION) : nullptr;
+    if (tracer) {
+      ARROW_RETURN_NOT_OK(CatchRustStatus("Failed to initialize Talon tracing",
+                                         [] { talon::ffi::initialize_storage_talon_tracing(); }));
+    }
     std::shared_ptr<const Configuration> retired;
     {
       std::lock_guard<std::mutex> lock(configuration_mutex);

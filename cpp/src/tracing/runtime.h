@@ -17,6 +17,12 @@
 #include <opentelemetry/trace/tracer.h>
 
 namespace milvus_storage::tracing {
+struct TraceCompletionNode {
+  TraceCompletionNode* next = nullptr;
+  virtual void CompletePending() noexcept = 0;
+  virtual ~TraceCompletionNode() = default;
+};
+
 // Classify the caught exception without copying text or rethrowing it.
 void RecordFailure(TraceFailure failure, const std::exception* error = nullptr) noexcept;
 struct Context;
@@ -31,6 +37,19 @@ struct MetadataTraceBatch;
 std::shared_ptr<MetadataTraceBatch> MakeMetadataTraceBatch() noexcept;
 void PublishMetadataTraces(const std::shared_ptr<MetadataTraceBatch>& batch,
                            const class OperationTrace* load = nullptr) noexcept;
+
+// Immutable request configuration for SDK spans that execute in another runtime.
+// The snapshot retains the provider and shares the Storage operation's budget.
+struct ExternalTrace;
+std::shared_ptr<ExternalTrace> CaptureExternalTrace() noexcept;
+opentelemetry::trace::SpanContext ExternalParent(const ExternalTrace& trace) noexcept;
+const std::shared_ptr<TraceCompletionQueue>& ExternalCompletions(const ExternalTrace& trace) noexcept;
+opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> StartExternalSpan(
+    const ExternalTrace& trace,
+    opentelemetry::nostd::string_view name,
+    const opentelemetry::common::KeyValueIterable& attributes,
+    const opentelemetry::trace::StartSpanOptions& options) noexcept;
+
 
 class OperationTrace {
   public:
