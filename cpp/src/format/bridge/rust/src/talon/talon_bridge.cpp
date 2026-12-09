@@ -219,26 +219,38 @@ void TalonIoCallbackImpl(void* context, int32_t error_code, uint64_t value, cons
 }  // namespace
 
 bool ShouldTalonUseCredentialBroker(const ArrowFileSystemConfig& config) {
-  // Forward target roles from native OIDC on AWS, Aliyun, and Tencent, and
-  // target service accounts from GCP impersonation.
-  // The Talon worker uses its configured Broker URL.
+  // IAM and native target identities can use the worker's configured Broker URL.
   if (config.credential_endpoint.empty()) {
+    // No enable the Broker if Talon is disabled.
     if (config.talon_mode == TalonMode::Disabled) {
       return false;
     }
+
+    // GCP IAM or implementation-specific service account can use the Broker.
     if (config.cloud_provider == kCloudProviderGCP) {
-      return !config.gcp_target_service_account.empty();
+      return config.use_iam || !config.gcp_target_service_account.empty();
     }
-    // Native S3 selects the target role before IAM when no Broker URL is configured.
-    return !config.role_arn.empty() &&
-           (config.cloud_provider == kCloudProviderAWS || config.cloud_provider == kCloudProviderAliyun ||
-            config.cloud_provider == kCloudProviderTencent);
+
+    // Azure target identities require an explicit Broker URL.
+    // Or direct use broker API in external tables
+    if (config.cloud_provider == kCloudProviderAzure) {
+      // Azure target identities require an explicit Broker URL.
+      return config.use_iam;
+    }
+
+    // AWS and S3-compatible clouds IAM or native ARN can use the Broker.
+    if (config.cloud_provider == kCloudProviderAWS || config.cloud_provider == kCloudProviderAliyun ||
+        config.cloud_provider == kCloudProviderTencent) {
+      return (config.use_iam || !config.role_arn.empty());
+    }
+
+    // no suitable Broker usage for other cloud providers without explicit credential endpoint.
+    return false;
   }
-  // Azure external tables use SAS. Their non-IAM Broker descriptor requires
-  // an explicit fs.credential_endpoint.
-  return config.IsAzureCredentialBrokerEnabled(/*include_iam=*/false) ||
-         config.IsAwsCredentialBrokerEnabled(/*include_iam=*/false) ||
-         config.IsGcpCredentialBrokerEnabled(/*include_iam=*/false);
+
+  // Direct used credential broker IAM or NON-IAM
+  return config.IsAzureCredentialBrokerEnabled() || config.IsAwsCredentialBrokerEnabled() ||
+         config.IsGcpCredentialBrokerEnabled();
 }
 
 arrow::Result<std::string> TalonClient::BuildCredentialBrokerIAMJson(const ArrowFileSystemConfig& config) {
@@ -254,7 +266,7 @@ arrow::Result<std::string> TalonClient::BuildCredentialBrokerIAMJson(const Arrow
   request[credential_broker::kDurationSeconds] = config.load_frequency;
   std::string endpoint = config.address;
   bool use_virtual_host = config.use_virtual_host;
-  if (config.IsAzureCredentialBrokerEnabled()) {
+  if (config.cloud_provider == kCloudProviderAzure) {
     if (config.access_key_id.empty()) {
       return arrow::Status::Invalid("Talon Azure Broker requires fs.access_key_id");
     }
@@ -265,7 +277,8 @@ arrow::Result<std::string> TalonClient::BuildCredentialBrokerIAMJson(const Arrow
     if (use_virtual_host) {
       endpoint = config.access_key_id + ".blob." + (endpoint.empty() ? "core.windows.net" : endpoint);
     }
-  } else if (config.IsAwsCredentialBrokerEnabled()) {
+  } else if (config.cloud_provider == kCloudProviderAWS || config.cloud_provider == kCloudProviderAliyun ||
+             config.cloud_provider == kCloudProviderTencent) {
     if (config.region.empty() || config.load_frequency < 900 || config.load_frequency > 3600) {
       return arrow::Status::Invalid("Talon S3 Broker requires fs.region and fs.load_frequency in [900, 3600]");
     }
@@ -275,7 +288,7 @@ arrow::Result<std::string> TalonClient::BuildCredentialBrokerIAMJson(const Arrow
       request[credential_broker::kCsp] = credential_broker::kCspTencent;
     }
     use_virtual_host = use_virtual_host || config.cloud_provider != kCloudProviderAWS;
-  } else if (!config.IsGcpCredentialBrokerEnabled()) {
+  } else if (config.cloud_provider != kCloudProviderGCP) {
     return arrow::Status::Invalid("Talon credential Broker IAM supports AWS, Aliyun, Tencent, GCP, and Azure");
   }
   if (endpoint.empty()) {
@@ -386,9 +399,20 @@ arrow::Result<std::string> TalonClient::BuildCredentialBrokerARNJson(const Arrow
 
 arrow::Result<std::shared_ptr<TalonClient>> TalonClient::Make(const ArrowFileSystemConfig& config) {
   std::string credential_broker_json;
-  const bool has_broker_endpoint = !config.credential_endpoint.empty();
-  if (has_broker_endpoint || ShouldTalonUseCredentialBroker(config)) {
-    if (has_broker_endpoint && config.use_iam) {
+  if (ShouldTalonUseCredentialBroker(config)) {
+    const bool has_gcp_target =
+        config.cloud_provider == kCloudProviderGCP && !config.gcp_target_service_account.empty();
+    // AWS S3 and the supported S3-compatible providers use role_arn for target roles.
+    const bool has_s3_target_role =
+        (config.cloud_provider == kCloudProviderAWS || config.cloud_provider == kCloudProviderAliyun ||
+         config.cloud_provider == kCloudProviderTencent) &&
+        !config.role_arn.empty();
+    // Native target identities take precedence when using the worker's Broker URL.
+    // Azure target identities require an explicit Broker endpoint.
+    const bool has_native_target = config.credential_endpoint.empty() && (has_gcp_target || has_s3_target_role);
+
+    // Build the credential broker JSON based on the target identity and IAM usage.
+    if (config.use_iam && !has_native_target) {
       ARROW_ASSIGN_OR_RAISE(credential_broker_json, BuildCredentialBrokerIAMJson(config));
     } else {
       ARROW_ASSIGN_OR_RAISE(credential_broker_json, BuildCredentialBrokerARNJson(config));

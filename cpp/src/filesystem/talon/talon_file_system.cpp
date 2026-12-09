@@ -38,6 +38,7 @@
 #include "milvus-storage/common/lrucache.h"
 #include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/filesystem/s3/s3_filesystem.h"
 #include "milvus-storage/filesystem/util_internal.h"
 #include "talon/talon_bridge.h"
 
@@ -740,6 +741,11 @@ arrow::Result<ArrowFileSystemPtr> MakeTalonFileSystem(const ArrowFileSystemConfi
   auto talon_config = config;
   // Readers use the producer's normalized bucket rather than the original spelling.
   talon_config.bucket_name = std::move(bucket);
+  // The native S3 filesystem can resolve its signing region from the SDK
+  // environment or profile. Reuse it for Talon when fs.region is unset.
+  if (const auto* s3 = config.region.empty() ? dynamic_cast<const S3FileSystem*>(origin_fs.get()) : nullptr) {
+    talon_config.region = s3->region();
+  }
   ARROW_ASSIGN_OR_RAISE(auto client, TalonClient::Make(talon_config));
   return std::make_shared<TalonFileSystem>(std::move(talon_config), std::move(origin_fs), std::move(client));
 }

@@ -109,14 +109,14 @@ class S3FileSystem : public arrow::fs::FileSystem, public UploadConditional, pub
   arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenOutputStreamWithUploadSize(
       const std::string& s, const std::shared_ptr<const arrow::KeyValueMetadata>& metadata, int64_t part_size) override;
 
+  /// Return the signing region resolved by the S3 client configuration.
+  std::string region() const;
+
   protected:
   explicit S3FileSystem(const S3Options& options, const arrow::io::IOContext& io_context);
 
   /// Return the original S3 options when constructing the filesystem
   const S3Options& options() const;
-
-  /// Return the actual region this filesystem connects to
-  std::string region() const;
 
   class Impl;
   std::shared_ptr<Impl> impl_;

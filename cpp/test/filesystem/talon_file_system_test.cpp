@@ -197,7 +197,7 @@ TEST(TalonRawBridgeTest, InvalidBrokerIdentityEncodingReturnsStatus) {
   });
 }
 
-TEST(TalonRawBridgeTest, RejectsUnsupportedBrokerCloudsWithoutAwsSubstitution) {
+TEST(TalonRawBridgeTest, UnsupportedBrokerCloudsSkipBrokerDescriptor) {
   for (const auto* provider : {"huawei", "volcengine"}) {
     api::Properties properties;
     properties[PROPERTY_FS_TALON_COORDINATOR] = std::string("127.0.0.1:1");
@@ -206,9 +206,9 @@ TEST(TalonRawBridgeTest, RejectsUnsupportedBrokerCloudsWithoutAwsSubstitution) {
     properties[PROPERTY_FS_REGION] = std::string("us-west-2");
     properties[PROPERTY_FS_ROLE_ARN] = std::string("role");
     ASSERT_AND_ASSIGN(const auto config, GetFileSystemConfig(std::make_shared<const api::Properties>(properties)));
+    EXPECT_FALSE(talon::ShouldTalonUseCredentialBroker(config));
     const auto result = talon::TalonClient::Make(config);
-    ASSERT_FALSE(result.ok()) << provider;
-    EXPECT_TRUE(result.status().IsInvalid());
+    EXPECT_TRUE(result.ok()) << provider << ": " << result.status();
   }
 }
 
@@ -229,11 +229,13 @@ class TalonBrokerRequestTest : public ::testing::Test {
                       Operation operation,
                       nlohmann::json& descriptor,
                       const LoonTalonRequestOptions* overrides = nullptr,
-                      bool expect_worker_broker = false) {
-    const auto namespace_it = properties.find("fs.talon.namespace");
+                      bool expect_worker_broker = false,
+                      const std::string& external_path = "") {
+    const std::string prefix = external_path.empty() ? PROPERTY_FS_PREFIX : "extfs.source.";
+    const auto namespace_it = properties.find(prefix + "talon.namespace");
     std::string expected_namespace =
         namespace_it == properties.end() ? "" : std::get<std::string>(namespace_it->second);
-    const auto broker_it = properties.find(PROPERTY_FS_CREDENTIAL_ENDPOINT);
+    const auto broker_it = properties.find(prefix + "credential_endpoint");
     bool expect_broker =
         expect_worker_broker || (broker_it != properties.end() && !std::get<std::string>(broker_it->second).empty());
     if (overrides && overrides->namespace_name)
@@ -249,8 +251,10 @@ class TalonBrokerRequestTest : public ::testing::Test {
     ASSERT_EQ(::listen(listener_, 1), 0);
     socklen_t size = sizeof(address);
     ASSERT_EQ(::getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &size), 0);
-    properties[PROPERTY_FS_TALON_COORDINATOR] = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
-    ASSERT_AND_ASSIGN(const auto config, GetFileSystemConfig(std::make_shared<const api::Properties>(properties)));
+    properties[prefix + "talon.coordinator"] = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+    ASSERT_AND_ASSIGN(
+        const auto config,
+        FilesystemCache::resolve_config(std::make_shared<const api::Properties>(std::move(properties)), external_path));
     ASSERT_AND_ASSIGN(auto client, talon::TalonClient::Make(config));
     if (overrides && overrides->namespace_name) {
       ASSERT_AND_ASSIGN(auto request_client, client->WithNamespace(overrides->namespace_name));
@@ -665,8 +669,7 @@ TEST(TalonRawBridgeTest, InvalidConfigurationPreservesDiagnostic) {
 TEST(TalonBrokerLiveTest, ReadsAndPrewarmsWithRequestCredentials) {
   const char* case_path = std::getenv("TEST_ENV_TALON_BROKER_CASE");
   if (case_path == nullptr) {
-    GTEST_SKIP()
-        << "Set TEST_ENV_TALON_BROKER_CASE to a JSON file with properties, uri, key, reference, and credential_broker";
+    GTEST_SKIP() << "Set TEST_ENV_TALON_BROKER_CASE to a test case JSON file";
   }
   std::ifstream case_file(case_path);
   ASSERT_TRUE(case_file.good());
@@ -676,12 +679,35 @@ TEST(TalonBrokerLiveTest, ReadsAndPrewarmsWithRequestCredentials) {
     ASSERT_EQ(api::SetValue(properties, name.c_str(), value.get<std::string>().c_str()), std::nullopt);
   }
   const auto uri = live.at("uri").get<std::string>();
-  std::ifstream reference(live.at("reference").get<std::string>(), std::ios::binary);
-  ASSERT_TRUE(reference.good());
-  const std::vector<uint8_t> expected{std::istreambuf_iterator<char>(reference), std::istreambuf_iterator<char>()};
+  const auto key = live.at("key").get<std::string>();
+  ASSERT_AND_ASSIGN(const auto config, GetFileSystemConfig(std::make_shared<const api::Properties>(properties)));
+  const bool use_worker_broker = config.credential_endpoint.empty();
+  std::vector<uint8_t> expected;
+  std::optional<int64_t> origin_size;
+  if (use_worker_broker) {
+    ASSERT_TRUE(config.use_iam);
+    ASSERT_TRUE(config.role_arn.empty());
+    ASSERT_TRUE(config.gcp_target_service_account.empty());
+    ASSERT_TRUE(talon::ShouldTalonUseCredentialBroker(config));
+    // Read through the workload's native IAM before accessing the same object through Talon.
+    auto origin_properties = properties;
+    origin_properties[PROPERTY_FS_TALON_MODE] = static_cast<uint32_t>(TalonMode::Disabled);
+    ASSERT_AND_ASSIGN(const auto origin_fs,
+                      GetFileSystem(std::make_shared<const api::Properties>(std::move(origin_properties))));
+    ASSERT_AND_ASSIGN(const auto origin_file, origin_fs->OpenInputFile(key));
+    ASSERT_AND_ASSIGN(origin_size, origin_file->GetSize());
+    ASSERT_GT(*origin_size, 0);
+    ASSERT_LE(*origin_size, 1024 * 1024);
+    ASSERT_AND_ASSIGN(const auto reference, origin_file->ReadAt(0, 1024));
+    expected.assign(reference->data(), reference->data() + reference->size());
+    ASSERT_STATUS_OK(origin_file->Close());
+  } else {
+    std::ifstream reference(live.at("reference").get<std::string>(), std::ios::binary);
+    ASSERT_TRUE(reference.good());
+    expected.assign(std::istreambuf_iterator<char>(reference), std::istreambuf_iterator<char>());
+  }
   ASSERT_FALSE(expected.empty());
   ASSERT_LE(expected.size(), 1024);
-  ASSERT_AND_ASSIGN(const auto config, GetFileSystemConfig(std::make_shared<const api::Properties>(properties)));
   ASSERT_AND_ASSIGN(const auto client, talon::TalonClient::Make(config));
   ASSERT_AND_ASSIGN(const auto stat, client->Stat(uri));
   ASSERT_GE(stat.size, expected.size());
@@ -694,11 +720,15 @@ TEST(TalonBrokerLiveTest, ReadsAndPrewarmsWithRequestCredentials) {
     ASSERT_EQ(count, expected.size());
     EXPECT_TRUE(output == expected);
   }
+  if (use_worker_broker) {
+    EXPECT_EQ(stat.size, static_cast<uint64_t>(*origin_size));
+    return;
+  }
   ASSERT_AND_ASSIGN(const auto provider, api::GetValue<std::string>(std::make_shared<const api::Properties>(properties),
                                                                     PROPERTY_FS_CLOUD_PROVIDER));
   ASSERT_AND_ASSIGN(const auto bucket, api::GetValue<std::string>(std::make_shared<const api::Properties>(properties),
                                                                   PROPERTY_FS_BUCKET_NAME));
-  ASSERT_AND_ASSIGN(auto reader, client->OpenObject(provider, bucket, live.at("key").get<std::string>(), std::nullopt));
+  ASSERT_AND_ASSIGN(auto reader, client->OpenObject(provider, bucket, key, std::nullopt));
   ASSERT_AND_ASSIGN(const auto read, reader.ReadAtAsync(0, output.size(), output.data()).result());
   EXPECT_EQ(read, expected.size());
   EXPECT_TRUE(output == expected);
@@ -814,7 +844,7 @@ class ScopedEnv final {
 
 class TalonAzureBrokerRequestTest : public TalonBrokerRequestTest, public ::testing::WithParamInterface<bool> {};
 
-TEST_P(TalonAzureBrokerRequestTest, AzureDescriptorRequiresExplicitEndpoint) {
+TEST_P(TalonAzureBrokerRequestTest, AzureAssumeRoleDescriptorRequiresExplicitEndpoint) {
   ScopedEnv azurite("USE_AZURITE", nullptr);
   const bool has_endpoint = GetParam();
   api::Properties properties;
@@ -823,7 +853,6 @@ TEST_P(TalonAzureBrokerRequestTest, AzureDescriptorRequiresExplicitEndpoint) {
   } else {
     properties[PROPERTY_FS_STORAGE_TYPE] = std::string("remote");
     properties[PROPERTY_FS_TALON_MODE] = static_cast<uint32_t>(TalonMode::Full);
-    properties[PROPERTY_FS_USE_IAM] = true;
   }
   properties[PROPERTY_FS_CLOUD_PROVIDER] = std::string("azure");
   properties[PROPERTY_FS_ADDRESS] = std::string("core.windows.net");
@@ -854,20 +883,30 @@ TEST_P(TalonAzureBrokerRequestTest, AzureDescriptorRequiresExplicitEndpoint) {
 
 INSTANTIATE_TEST_SUITE_P(BrokerUrl, TalonAzureBrokerRequestTest, ::testing::Bool());
 
+enum class TalonIamBrokerSource { Explicit, ExplicitWithTarget, Worker };
+
 class TalonBrokerIamTest : public TalonBrokerRequestTest,
-                           public ::testing::WithParamInterface<std::tuple<const char*, bool, bool>> {};
+                           public ::testing::WithParamInterface<std::tuple<const char*, TalonIamBrokerSource, bool>> {};
 
 TEST_P(TalonBrokerIamTest, UseIamSelectsBrokerIdentityAndOmitsTargetFields) {
   ScopedEnv azurite("USE_AZURITE", nullptr);
-  const auto [provider, with_target_fields, use_virtual_host] = GetParam();
+  const auto [provider, broker_source, use_virtual_host] = GetParam();
+  const bool use_worker_broker = broker_source == TalonIamBrokerSource::Worker;
   api::Properties properties;
   properties[PROPERTY_FS_CLOUD_PROVIDER] = std::string(provider);
-  properties[PROPERTY_FS_CREDENTIAL_ENDPOINT] = std::string("https://broker/credentials");
+  if (use_worker_broker) {
+    properties[PROPERTY_FS_STORAGE_TYPE] = std::string("remote");
+    properties[PROPERTY_FS_TALON_MODE] = static_cast<uint32_t>(TalonMode::Full);
+  } else {
+    properties[PROPERTY_FS_CREDENTIAL_ENDPOINT] = std::string("https://broker/credentials");
+  }
   properties[PROPERTY_FS_REGION] = std::string();
   properties[PROPERTY_FS_USE_IAM] = true;
   properties[PROPERTY_FS_USE_SSL] = true;
   properties[PROPERTY_FS_USE_VIRTUAL_HOST] = use_virtual_host;
   properties[PROPERTY_FS_BUCKET_NAME] = std::string("bucket");
+  properties[PROPERTY_FS_LOAD_FREQUENCY] = int32_t{1800};
+  properties[PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS] = int64_t{1400};
   std::string uri;
   std::string expected_csp = provider;
   std::string expected_endpoint;
@@ -902,7 +941,7 @@ TEST_P(TalonBrokerIamTest, UseIamSelectsBrokerIdentityAndOmitsTargetFields) {
     expected_endpoint = "https://account.blob.core.windows.net";
     expected_virtual_host = true;
   }
-  if (with_target_fields) {
+  if (broker_source == TalonIamBrokerSource::ExplicitWithTarget) {
     properties[PROPERTY_FS_ROLE_ARN] = std::string("unused-role");
     properties[PROPERTY_FS_EXTERNAL_ID] = std::string("unused-external-id");
     properties[PROPERTY_FS_GCP_TARGET_SERVICE_ACCOUNT] = std::string("unused@example.com");
@@ -910,17 +949,23 @@ TEST_P(TalonBrokerIamTest, UseIamSelectsBrokerIdentityAndOmitsTargetFields) {
     properties[PROPERTY_FS_AZURE_TENANT_ID] = std::string("unused-tenant");
   }
   nlohmann::json descriptor;
-  CaptureRequest(properties, provider, uri, Operation::ImplicitStat, descriptor);
+  CaptureRequest(properties, provider, uri, Operation::ImplicitStat, descriptor, nullptr, use_worker_broker);
   ASSERT_FALSE(descriptor.empty());
+  EXPECT_EQ(descriptor.at("url"), use_worker_broker ? "" : "https://broker/credentials");
+  const auto& region = std::get<std::string>(properties.at(PROPERTY_FS_REGION));
   const auto& request = descriptor.at("request");
   EXPECT_EQ(request.at("credentialType"), "iam");
   EXPECT_EQ(request.at("csp"), expected_csp);
   EXPECT_EQ(request.at("bucket"), "bucket");
-  EXPECT_EQ(request.at("region"), std::get<std::string>(properties.at(PROPERTY_FS_REGION)));
+  EXPECT_EQ(request.at("region"), region);
+  EXPECT_EQ(request.at("durationSeconds"), 1800);
   EXPECT_EQ(descriptor.at("origin").at("endpoint"), expected_endpoint);
   EXPECT_EQ(descriptor.at("origin").at("use_virtual_host"), expected_virtual_host);
-  if (uri.starts_with("s3://")) {
-    EXPECT_EQ(descriptor.at("origin").at("region"), std::get<std::string>(properties.at(PROPERTY_FS_REGION)));
+  EXPECT_EQ(descriptor.at("origin").at("request_timeout_ms"), 1400);
+  if (!region.empty()) {
+    EXPECT_EQ(descriptor.at("origin").at("region"), region);
+  } else {
+    EXPECT_FALSE(descriptor.at("origin").contains("region"));
   }
   for (const auto* field : {"roleArn", "externalId", "gcpServiceAccountEmail", "azureClientId", "azureTenantId"}) {
     EXPECT_FALSE(request.contains(field));
@@ -933,8 +978,30 @@ TEST_P(TalonBrokerIamTest, UseIamSelectsBrokerIdentityAndOmitsTargetFields) {
 INSTANTIATE_TEST_SUITE_P(Clouds,
                          TalonBrokerIamTest,
                          ::testing::Combine(::testing::Values("aws", "aliyun", "tencent", "gcp", "azure"),
-                                            ::testing::Bool(),
+                                            ::testing::Values(TalonIamBrokerSource::Explicit,
+                                                              TalonIamBrokerSource::ExplicitWithTarget,
+                                                              TalonIamBrokerSource::Worker),
                                             ::testing::Bool()));
+
+TEST_F(TalonBrokerRequestTest, ExternalIamUsesWorkerBrokerWithoutEndpoint) {
+  api::Properties properties;
+  properties["extfs.source.storage_type"] = std::string("remote");
+  properties["extfs.source.address"] = std::string("s3.us-west-2.amazonaws.com");
+  properties["extfs.source.bucket_name"] = std::string("bucket");
+  properties["extfs.source.region"] = std::string("us-west-2");
+  properties["extfs.source.use_ssl"] = std::string("true");
+  properties["extfs.source.use_iam"] = std::string("true");
+  properties["extfs.source.talon.mode"] = std::to_string(static_cast<uint32_t>(TalonMode::Full));
+
+  nlohmann::json descriptor;
+  CaptureRequest(properties, "aws", "s3://bucket/key", Operation::ImplicitStat, descriptor, nullptr, true,
+                 "s3://s3.us-west-2.amazonaws.com/bucket/key");
+  ASSERT_FALSE(descriptor.empty());
+  EXPECT_EQ(descriptor.at("url"), "");
+  EXPECT_EQ(descriptor.at("request").at("credentialType"), "iam");
+  EXPECT_EQ(descriptor.at("request").at("bucket"), "bucket");
+  EXPECT_EQ(descriptor.at("origin").at("endpoint"), "https://s3.us-west-2.amazonaws.com");
+}
 
 TEST(TalonRawBridgeTest, UseIamSelectsBrokerMode) {
   for (const auto* provider : {kCloudProviderAWS, kCloudProviderAliyun, kCloudProviderTencent}) {
@@ -988,10 +1055,8 @@ TEST(TalonRawBridgeTest, AzureBrokerIamValidatesActiveRequestConfiguration) {
   EXPECT_TRUE(client->Load({"az://container/empty", 0, ""}).status().IsInvalid());
 }
 
-TEST_F(TalonBrokerRequestTest, UseIamWithoutBrokerEndpointKeepsStaticRequests) {
+TEST_F(TalonBrokerRequestTest, RawClientIamWithoutBrokerEndpointKeepsStaticRequests) {
   api::Properties properties;
-  properties[PROPERTY_FS_STORAGE_TYPE] = std::string("remote");
-  properties[PROPERTY_FS_TALON_MODE] = static_cast<uint32_t>(TalonMode::Full);
   properties[PROPERTY_FS_USE_IAM] = true;
   nlohmann::json descriptor;
   CaptureRequest(properties, "aws", "s3://bucket/key", Operation::Stat, descriptor);
@@ -1959,6 +2024,25 @@ TEST(TalonFileSystemTest, PreservesOuterSubtreeAndExtensionInterfaces) {
   EXPECT_NE(std::dynamic_pointer_cast<UploadConditional>(fs), nullptr);
   EXPECT_NE(std::dynamic_pointer_cast<UploadSizable>(fs), nullptr);
   EXPECT_NE(std::dynamic_pointer_cast<Observable>(fs), nullptr);
+}
+
+TEST(TalonFileSystemTest, UsesNativeAwsIamRegionForWorkerBroker) {
+  ScopedEnv region("AWS_REGION", "us-west-2");
+  ScopedEnv default_region("AWS_DEFAULT_REGION", nullptr);
+  ScopedEnv access_key("AWS_ACCESS_KEY_ID", "test-key");
+  ScopedEnv secret_key("AWS_SECRET_ACCESS_KEY", "test-secret");
+
+  ArrowFileSystemConfig config;
+  config.storage_type = "remote";
+  config.cloud_provider = kCloudProviderAWS;
+  config.address = "http://127.0.0.1:9000";
+  config.bucket_name = "test-bucket";
+  config.use_iam = true;
+  config.talon_mode = TalonMode::Full;
+  config.talon_coordinator = "127.0.0.1:7000";
+
+  const auto result = CreateArrowFileSystem(config);
+  ASSERT_TRUE(result.ok()) << result.status();
 }
 
 TEST_F(TalonFileSystemServiceFreeTest, ProducerAcceptsRawProviderFilesystem) {
