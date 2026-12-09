@@ -182,12 +182,13 @@ class StorageConan(ConanFile):
         # reference was never re-uploaded after the fix, only the @milvus/dev
         # channel was, so the pin must reference the channel explicitly.
         self.requires("boost/1.83.0@milvus/dev#b28dcffaf033d2578693838cde973f64", force=True)
-        # arrow recipe revision from milvus-io/conanfiles#272/#273/#274,
+        # arrow recipe revision from milvus-io/conanfiles#272/#273/#274/#285/#316,
         # published on the @milvus/dev channel: fixes rapidjson's const-member
         # assignment, the vendored Howard Hinnant date library's ostream
-        # operators vs libc++'s C++20 std::chrono operator<< (clang-17), and
-        # thrift's missing TEnumIterator operator== (new libc++).
-        self.requires("arrow/17.0.0@milvus/dev#8645bdc4b39060ce9508b4ab80eb4e1d")
+        # operators vs libc++'s C++20 std::chrono operator<< (clang-17),
+        # thrift's missing TEnumIterator operator== (new libc++), and
+        # apache/arrow#35692 (PR #50271) nullable FixedSizeList parquet reads.
+        self.requires("arrow/17.0.0@milvus/dev#468ab7fc880f40c4a57ad7d5dad80729")
         # thrift recipe revision from milvus-io/conanfiles#273: TEnumIterator
         # only defined operator!=; new libc++ (llvm 21+/clang-23) std::map
         # range-insert requires operator==, breaking arrow's generated
