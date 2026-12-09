@@ -581,6 +581,23 @@ TEST(S3CrtClientFinalizerTest, CallbackDestructionDefersSdkShutdownUntilLeaseRel
   finalized.get();
 }
 
+TEST(S3CrtBuildSupportTest, AppliesConfiguredTlsMinimum) {
+  ASSERT_STATUS_OK(InitializeS3ForTest());
+
+  ArrowFileSystemConfig config;
+  config.cloud_provider = kCloudProviderAWS;
+  config.region = "us-east-1";
+  config.use_ssl = true;
+  config.tls_min_version = "1.2";
+  ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config).CreateS3Options());
+  EXPECT_EQ(options.tls_min_version, "1.2");
+
+  ClientBuilder<Aws::S3Crt::S3CrtClient> builder(std::move(options));
+  ASSERT_AND_ASSIGN(auto holder, builder.BuildClient());
+  ASSERT_NE(builder.config().tlsConnectionOptions, nullptr);
+  EXPECT_TRUE(*builder.config().tlsConnectionOptions);
+}
+
 TEST(S3CrtBuildSupportTest, OpenInputFileUsesConfiguredReadBackend) {
   if (!IsCloudEnv()) {
     GTEST_SKIP() << "CRT OpenInputFile smoke test skipped in non-cloud environment";

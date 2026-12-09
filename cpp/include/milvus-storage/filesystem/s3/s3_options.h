@@ -103,6 +103,9 @@ struct S3Options {
   /// S3 connection transport, default "https"
   std::string scheme = "https";
 
+  /// Minimum TLS version for CRT HTTPS connections. Empty uses the CRT default.
+  std::string tls_min_version;
+
   /// ARN of role to assume
   std::string role_arn;
   /// Optional identifier for an assumed role session.
@@ -163,8 +166,12 @@ struct S3Options {
   /// delay between retries.
   std::shared_ptr<S3RetryStrategy> retry_strategy = nullptr;
 
-  /// \brief Maximum number of connections to the S3 server
+  /// \brief Connection pool sizing for the regular S3 SDK.
+  /// Also caps in-flight requests for Native S3 metadata operations.
   uint32_t max_connections = 100;
+
+  /// \brief Converted to the CRT throughput target as value * 0.4 Gbps.
+  /// The CRT derives its default active connection limit from that target.
   uint32_t crt_queue_sizes = 125;
 
   /// Multipart upload part size

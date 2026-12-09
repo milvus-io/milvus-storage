@@ -277,7 +277,8 @@ bool S3Options::Equals(const S3Options& other) const {
                             : (!other.default_metadata || other.default_metadata->size() == 0);
   return (region == other.region && connect_timeout == other.connect_timeout &&
           request_timeout == other.request_timeout && endpoint_override == other.endpoint_override &&
-          crt_queue_sizes == other.crt_queue_sizes && scheme == other.scheme && role_arn == other.role_arn &&
+          crt_queue_sizes == other.crt_queue_sizes && scheme == other.scheme &&
+          tls_min_version == other.tls_min_version && role_arn == other.role_arn &&
           session_name == other.session_name && external_id == other.external_id &&
           load_frequency == other.load_frequency && proxy_options.Equals(other.proxy_options) &&
           credentials_kind == other.credentials_kind && background_writes == other.background_writes &&
