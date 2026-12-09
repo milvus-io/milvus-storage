@@ -31,7 +31,6 @@
 #include <unordered_map>
 
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
-#include "tracing/runtime.h"
 
 namespace milvus_storage::lob_column {
 
@@ -398,11 +397,11 @@ class LobColumnReaderImpl : public LobColumnReader {
     }();
     // The caller selects the executor with via(). Even cold opens run there,
     // not on the thread constructing this future or a storage-owned C++ pool.
-    return folly::makeSemiFuture().deferValue(
-        tracing::Bind([fs = fs_, config = config_, cache = std::move(cache), files = std::move(files),
-                       batch = std::move(batch)](folly::Unit) mutable {
-          return ReadBatchFilesAsync(fs, config, cache, std::move(files), std::move(batch));
-        }));
+    return folly::makeSemiFuture().deferValue([fs = fs_, config = config_, cache = std::move(cache),
+                                               files = std::move(files),
+                                               batch = std::move(batch)](folly::Unit) mutable {
+      return ReadBatchFilesAsync(fs, config, cache, std::move(files), std::move(batch));
+    });
   }
 
   template <typename Batch>
@@ -443,13 +442,13 @@ class LobColumnReaderImpl : public LobColumnReader {
       // Defer submission itself: exceptions become failed futures and all
       // siblings still participate in collectAll. Retain each file reader
       // through completion of its native scan.
-      futures.push_back(folly::makeSemiFuture().deferValue(
-          tracing::Bind([reader = task.reader, rows = std::move(task.rows)](folly::Unit) {
+      futures.push_back(
+          folly::makeSemiFuture().deferValue([reader = task.reader, rows = std::move(task.rows)](folly::Unit) {
             return reader->take_async(rows).deferValue([reader](TableResult result) {
               (void)reader;  // Lifetime-only capture.
               return result;
             });
-          })));
+          }));
     }
     return folly::collectAll(std::move(futures))
         .deferValue([results = std::move(results),

@@ -52,6 +52,7 @@ namespace {
 constexpr std::size_t kObjectStatCacheCapacity = 4096;
 
 extern "C" void talon_dispatch(void (*callback)(void*), void* context);
+extern "C" void talon_dispatch_when_ready(bool (*ready)(void*), void (*callback)(void*), void* context);
 
 using TalonTask = std::function<void()>;
 
@@ -384,8 +385,7 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
     }
     if (auto* native = dynamic_cast<NonBlockingRandomAccessFile*>(origin.get())) {
       // The legacy API returns its Future after borrowing the destination.
-      // Reserve an off-thread delivery path before submitting in case Arrow
-      // cannot register the callback. The submitter never waits for the origin.
+      // Reserve ownership before submission in case Arrow cannot register the callback.
       struct PendingRead {
         arrow::Future<int64_t> read;
         arrow::Future<int64_t> completion;
@@ -394,8 +394,8 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
       };
       auto pending = std::make_unique<PendingRead>(PendingRead{{}, std::move(completion), std::move(trace), origin});
       pending->read = native->ReadAtAsyncInto(position, length, out);
-      auto attached = folly::makeTryWith([&]() -> std::optional<bool> {
-        FIU_RETURN_ON(FIUKEY_TALON_LEGACY_CALLBACK_FAIL, std::nullopt);
+      auto attached = folly::makeTryWith([&] {
+        FIU_DO_ON(FIUKEY_TALON_LEGACY_CALLBACK_FAIL, std::rethrow_exception(std::make_exception_ptr(std::bad_alloc{})));
         return pending->read.TryAddCallback([&] {
           return
               [completion = pending->completion, trace = pending->trace, origin](const arrow::Result<int64_t>& result) {
@@ -404,16 +404,16 @@ class TalonInputFileImpl final : public internal::TalonInputFile, public tracing
               };
         });
       });
-      if (attached.hasException() || !attached.value()) {
-        talon_dispatch(
-            [](void* context) {
-              std::unique_ptr<PendingRead> pending(static_cast<PendingRead*>(context));
-              CompleteRead(pending->completion, pending->trace, pending->read.result());
-            },
-            pending.release());
+      if (attached.hasException()) {
+        talon_dispatch_when_ready([](void* context) { return static_cast<PendingRead*>(context)->read.is_finished(); },
+                                  [](void* context) {
+                                    std::unique_ptr<PendingRead> pending(static_cast<PendingRead*>(context));
+                                    CompleteRead(pending->completion, pending->trace, pending->read.result());
+                                  },
+                                  pending.release());
         return;
       }
-      if (!*attached.value())
+      if (!attached.value())
         CompleteRead(pending->completion, pending->trace, pending->read.result());
       return;
     }

@@ -56,12 +56,7 @@
 #define FIUKEY_TALON_LEGACY_CALLBACK_FAIL "talon.read.legacy_callback.fail"
 #define FIUKEY_TALON_READ_SIZE_STATUS_FAIL "talon.read.size_status.fail"
 // Optional tracing must never replace the business operation's result.
-#define FIUKEY_TRACING_SCOPE_FAIL "tracing.scope.fail"
-#define FIUKEY_TRACING_OBSERVE_FAIL "tracing.observe.fail"
-#define FIUKEY_TRACING_WRAP_FILE_FAIL "tracing.wrap_file.fail"
-#define FIUKEY_TRACING_CONTEXT_COPY_FAIL "tracing.context.copy.fail"
-#define FIUKEY_TRACING_CONFIGURATION_OOM "tracing.configuration.oom"
-#define FIUKEY_TRACING_CONFIGURATION_FAIL "tracing.configuration.fail"
+#define FIUKEY_TRACING_CONTEXT_LOOKUP_FAIL "tracing.context.lookup.fail"
 
 // Transaction/Manifest fault points
 #define FIUKEY_MANIFEST_COMMIT_FAIL "manifest.commit.fail"

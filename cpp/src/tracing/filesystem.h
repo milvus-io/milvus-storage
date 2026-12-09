@@ -13,19 +13,15 @@ class FileSystem;
 
 namespace milvus_storage::tracing {
 
-bool CanObserve() noexcept;
-
 template <typename T, typename F>
 bool TryObserve(arrow::Future<T>& future, F&& complete) noexcept {
-  if (CanObserve()) {
-    try {
-      future.AddCallback(std::forward<F>(complete));
-      return true;
-    } catch (...) {
-      RecordFailure();
-    }
+  try {
+    future.AddCallback(std::forward<F>(complete));
+    return true;
+  } catch (...) {
+    RecordFailure();
+    return false;
   }
-  return false;
 }
 
 template <typename T>

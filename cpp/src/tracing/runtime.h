@@ -4,7 +4,6 @@
 
 #include "milvus-storage/tracing.h"
 
-#include <exception>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -12,6 +11,7 @@
 
 #include <arrow/status.h>
 #include <arrow/util/future.h>
+#include <folly/ScopeGuard.h>
 #include <folly/futures/Future.h>
 #include <folly/io/async/Request.h>
 
@@ -53,6 +53,7 @@ class OperationTrace {
   ContextPtr context() const { return context_; }
   bool NeedsCompletion() const { return static_cast<bool>(state_); }
   void Finish(const arrow::Status& status) const noexcept;
+  void Finish(arrow::StatusCode code, const arrow::StatusDetail* detail = nullptr) const noexcept;
   void FinishRead(const arrow::Status& status, int64_t returned, bool short_read) const noexcept;
   void FinishRead(arrow::StatusCode code,
                   const arrow::StatusDetail* detail,
@@ -67,25 +68,6 @@ class OperationTrace {
 };
 
 void AnnotateCache(const ContextPtr& context, const char* role) noexcept;
-
-class ExceptionObserver {
-  public:
-  explicit ExceptionObserver(const OperationTrace& trace) : trace_(trace), exceptions_(std::uncaught_exceptions()) {}
-  ~ExceptionObserver() {
-    if (std::uncaught_exceptions() > exceptions_)
-      trace_.FinishException();
-  }
-
-  private:
-  const OperationTrace& trace_;
-  int exceptions_;
-};
-
-inline const arrow::Status& StatusOf(const arrow::Status& status) { return status; }
-template <typename T>
-const arrow::Status& StatusOf(const arrow::Result<T>& result) {
-  return result.status();
-}
 
 // Preserve the concrete argument types Arrow 17 uses to select continuations.
 template <typename F, size_t... I>
@@ -106,7 +88,7 @@ auto Bind(F&& fn) {
 // continuation carries the trace to its result, without an extra observer.
 template <typename F>
 auto FinishOnReturn(const OperationTrace& trace, F&& fn) {
-  ExceptionObserver observer(trace);
+  SCOPE_FAIL { trace.FinishException(); };
   auto result = fn();
   if (trace.NeedsCompletion()) {
     if constexpr (folly::isFutureOrSemiFuture<decltype(result)>::value) {
@@ -114,10 +96,10 @@ auto FinishOnReturn(const OperationTrace& trace, F&& fn) {
         if (result.result().hasException())
           trace.FinishException();
         else
-          trace.Finish(StatusOf(result.result().value()));
+          trace.Finish(arrow::internal::GenericToStatus(result.result().value()));
       }
     } else {
-      trace.Finish(StatusOf(result));
+      trace.Finish(arrow::internal::GenericToStatus(result));
     }
   }
   return result;

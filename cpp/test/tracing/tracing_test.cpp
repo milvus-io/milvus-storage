@@ -28,11 +28,15 @@
 #include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
 #include "milvus-storage/format/format_reader_cache.h"
+#include "milvus-storage/format/format.h"
+#include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/filesystem/s3/s3_filesystem.h"
 #include "milvus-storage/filesystem/s3/s3_filesystem_producer.h"
 #include "vortex/vortex_bridge.h"
+#include "paimon/paimon_bridge.h"
+#include <arrow/util/io_util.h>
 #include <cstdlib>
 
 namespace milvus_storage::tracing {
@@ -84,6 +88,12 @@ class StorageTracingTest : public testing::Test {
     return data->GetSpans();
   }
 
+  auto FormatOpens() {
+    auto spans = Spans();
+    std::erase_if(spans, [](const auto& span) { return span->GetName() != "storage.format.open"; });
+    return spans;
+  }
+
   ProviderPtr provider;
   std::shared_ptr<Memory> data;
 };
@@ -107,6 +117,7 @@ TEST_F(StorageTracingTest, NativeParentPreservesIdentityAndPropagationFlags) {
   ASSERT_EQ(spans.size(), 1);
   EXPECT_EQ(spans[0]->GetParentSpanId(), ExpectedSpan(2));
   EXPECT_EQ(spans[0]->GetTraceId(), ExpectedTrace(2));
+  EXPECT_TRUE(spans[0]->GetSpanContext().IsSampled());
 }
 TEST_F(StorageTracingTest, ParentScopeNestedMaskAndRestore) {
   static_assert(!std::is_move_constructible_v<ParentAttachment>);
@@ -142,16 +153,6 @@ TEST_F(StorageTracingTest, UnsampledParentIsNotPromotedToRoot) {
   auto scope = AttachParent(parent);
   EXPECT_TRUE(Work().ok());
   EXPECT_TRUE(Spans().empty());
-}
-TEST_F(StorageTracingTest, UnsampledFlagStillRespectsHostAlwaysOnSampler) {
-  auto parent = Parent(1);
-  parent.trace_flags = 0;
-  auto scope = AttachParent(parent);
-  EXPECT_TRUE(Work().ok());
-  auto spans = Spans();
-  ASSERT_EQ(spans.size(), 1);
-  EXPECT_TRUE(spans[0]->GetSpanContext().IsSampled());
-  EXPECT_EQ(spans[0]->GetParentSpanId(), ExpectedSpan(1));
 }
 TEST_F(StorageTracingTest, RustPollScopeOwnsSnapshotAndRestoresForeignParent) {
   namespace ffi = milvus_storage::rust_bridge::ffi;
@@ -201,19 +202,31 @@ TEST_F(StorageTracingTest, PendingSpanKeepsItsProviderAcrossReplacement) {
 }
 
 #ifdef BUILD_WITH_FIU
-TEST_F(StorageTracingTest, OptionalTracingFailurePreservesStatusAndCountsFailure) {
-  auto parent = AttachParent(Parent(1));
+TEST_F(StorageTracingTest, ColdContextLookupFailurePreservesBusinessStatus) {
   const auto before = GetTraceFailures();
   const auto original = arrow::Status::Invalid("original");
-  {
-    ScopedFiuFault fault(FIUKEY_TRACING_SCOPE_FAIL, false);
-    ASSERT_EQ(fault.enable_result(), 0);
-    EXPECT_EQ(tracing::Run("failed", [&] { return original; }), original);
-  }
+  std::thread cold([&] {
+    ScopedFiuFault fault(FIUKEY_TRACING_CONTEXT_LOOKUP_FAIL);
+    EXPECT_EQ(fault.enable_result(), 0);
+    EXPECT_EQ(tracing::Run("failed lookup", [&] { return original; }), original);
+    auto parent = AttachParent(Parent(1));
+    EXPECT_TRUE(Work().ok());
+  });
+  cold.join();
   EXPECT_EQ(GetTraceFailures(), before + 1);
-  EXPECT_TRUE(Spans().empty());
-  EXPECT_TRUE(Work().ok());
-  EXPECT_EQ(Spans().size(), 1);
+
+  auto parent = AttachParent(Parent(2));
+  {
+    ScopedFiuFault fault(FIUKEY_TRACING_CONTEXT_LOOKUP_FAIL);
+    ASSERT_EQ(fault.enable_result(), 0);
+    ContextScope failed_mask(nullptr);
+    EXPECT_TRUE(Work().ok());
+  }
+  EXPECT_EQ(GetTraceFailures(), before + 2);
+  auto spans = Spans();
+  ASSERT_EQ(spans.size(), 2);
+  EXPECT_EQ(spans[0]->GetTraceId(), ExpectedTrace(1));
+  EXPECT_EQ(spans[1]->GetTraceId(), ExpectedTrace(2));
 }
 TEST_F(StorageTracingTest, FFICompletesAcceptedReadsOnceAndRejectsBeforeBorrowing) {
   class AdmittedFile final : public arrow::io::BufferReader,
@@ -439,6 +452,74 @@ TEST_F(StorageTracingTest, SharedReaderConcurrentReadsKeepTheirOwnTrace) {
     ASSERT_STATUS_OK(DeleteTestDir(fs, path));
   }
 }
+
+TEST_F(StorageTracingTest, ColdPaimonAndIcebergMetadataOpenAndProjectionFailure) {
+  using namespace milvus_storage::api;
+  if (IsCloudEnv())
+    GTEST_SKIP() << "Table fixtures require a local filesystem";
+  ASSERT_AND_ASSIGN(auto dir, arrow::internal::TemporaryDir::Make("storage-tracing-table-"));
+  const auto table_path = dir->path().ToString() + "table";
+  ASSERT_STATUS_OK(paimon::CreateTestTable(table_path, 10, "append").status());
+  Properties options;
+  ASSERT_STATUS_OK(InitTestProperties(options));
+  ASSERT_EQ(SetValue(options, PROPERTY_FS_ROOT_PATH, "/"), std::nullopt);
+  ASSERT_EQ(SetValue(options, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
+  ASSERT_AND_ASSIGN(auto* paimon_format, Format::get(LOON_FORMAT_PAIMON_TABLE));
+  for (const bool split : {true, false}) {
+    const auto* format = split ? "paimon" : "iceberg";
+    SCOPED_TRACE(format);
+    ASSERT_EQ(SetValue(options, PROPERTY_PAIMON_SCAN_MODE, split ? "data-split" : "direct-file"), std::nullopt);
+    auto properties = std::make_shared<const Properties>(options);
+    auto group = std::make_shared<ColumnGroup>();
+    group->columns = {"id"};
+    group->format = split ? LOON_FORMAT_PAIMON_TABLE : LOON_FORMAT_ICEBERG_TABLE;
+    ASSERT_AND_ASSIGN(group->files, paimon_format->explore(table_path, properties));
+    ASSERT_EQ(group->files.size(), 1);
+    if (!split)
+      group->files.front().properties.erase(kPropertyMetadata);
+    MetadataCache cache;
+    auto create = [&] { return ColumnGroupReader::create(nullptr, group, {"id"}, properties, nullptr, "", cache); };
+    auto parent = AttachParent(Parent(1));
+    ASSERT_AND_ASSIGN(auto reader, create());
+    EXPECT_EQ(reader->total_rows(), 10);
+    auto spans = FormatOpens();
+    ASSERT_EQ(spans.size(), split ? 1 : 2);
+    const auto& open = *spans.back();
+    EXPECT_EQ(opentelemetry::nostd::get<std::string>(open.GetAttributes().at("storage.format")), format);
+    EXPECT_EQ(open.GetTraceId(), ExpectedTrace(1));
+    EXPECT_EQ(open.GetParentSpanId(), ExpectedSpan(1));
+    EXPECT_NE(open.GetStatus(), ot::StatusCode::kError);
+    if (!split)
+      EXPECT_EQ(spans.front()->GetParentSpanId(), open.GetSpanId());
+    ASSERT_AND_ASSIGN(auto cached, create());
+    EXPECT_TRUE(FormatOpens().empty());
+    if (split) {
+      auto missing =
+          FormatReader::create(nullptr, group->format, group->files.front(), properties, {"absent"}, nullptr);
+      EXPECT_TRUE(missing.status().IsInvalid()) << missing.status();
+      auto failed = FormatOpens();
+      ASSERT_EQ(failed.size(), 1);
+      EXPECT_EQ(failed.front()->GetParentSpanId(), ExpectedSpan(1));
+      EXPECT_EQ(failed.front()->GetStatus(), ot::StatusCode::kError);
+    }
+  }
+}
+
+class VortexRecordingFile : public arrow::io::RandomAccessFile {
+  public:
+  explicit VortexRecordingFile(std::shared_ptr<arrow::io::RandomAccessFile> file) : file_(std::move(file)) {}
+  arrow::Status Close() override { return file_->Close(); }
+  bool closed() const override { return file_->closed(); }
+  arrow::Result<int64_t> Tell() const override { return file_->Tell(); }
+  arrow::Status Seek(int64_t position) override { return file_->Seek(position); }
+  arrow::Result<int64_t> GetSize() override { return file_->GetSize(); }
+  arrow::Result<int64_t> Read(int64_t size, void* out) override { return file_->Read(size, out); }
+  arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t size) override { return file_->Read(size); }
+
+  protected:
+  std::shared_ptr<arrow::io::RandomAccessFile> file_;
+};
+
 TEST_F(StorageTracingTest, VortexSharedDefaultAndAlternateDriversReadDataWithoutARequestParent) {
   using namespace milvus_storage::api;
   struct ReadCounts {
@@ -446,26 +527,18 @@ TEST_F(StorageTracingTest, VortexSharedDefaultAndAlternateDriversReadDataWithout
     std::atomic<int> traced{0};
     std::atomic<int> opens{0};
   };
-  class RecordingFile final : public arrow::io::RandomAccessFile {
+  class RecordingFile final : public VortexRecordingFile {
  public:
     RecordingFile(std::shared_ptr<arrow::Buffer> bytes, ReadCounts& counts)
-        : file_(std::move(bytes)), counts_(counts) {}
-    arrow::Status Close() override { return file_.Close(); }
-    bool closed() const override { return file_.closed(); }
-    arrow::Result<int64_t> Tell() const override { return file_.Tell(); }
-    arrow::Status Seek(int64_t position) override { return file_.Seek(position); }
-    arrow::Result<int64_t> GetSize() override { return file_.GetSize(); }
-    arrow::Result<int64_t> Read(int64_t size, void* out) override { return file_.Read(size, out); }
-    arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t size) override { return file_.Read(size); }
+        : VortexRecordingFile(std::make_shared<arrow::io::BufferReader>(std::move(bytes))), counts_(counts) {}
     arrow::Result<int64_t> ReadAt(int64_t offset, int64_t size, void* out) override {
       ++counts_.reads;
       if (HasContext())
         ++counts_.traced;
-      return file_.ReadAt(offset, size, out);
+      return file_->ReadAt(offset, size, out);
     }
 
  private:
-    arrow::io::BufferReader file_;
     ReadCounts& counts_;
   };
   class RecordingFS final : public arrow::fs::LocalFileSystem {
@@ -552,20 +625,11 @@ TEST_F(StorageTracingTest, VortexPrivateZoneMapReadsBelongToFormatOpen) {
     std::atomic<int64_t> requests{0}, requested{0}, returned{0}, traced{0}, data_requests{0};
     std::promise<std::function<void()>> pending_data_read;
   };
-  class RecordingFile final : public arrow::io::RandomAccessFile,
-                              public NonBlockingRandomAccessFile,
-                              public ReadIntoProducer {
+  class RecordingFile final : public VortexRecordingFile, public NonBlockingRandomAccessFile, public ReadIntoProducer {
  public:
     RecordingFile(std::shared_ptr<arrow::io::RandomAccessFile> file, std::shared_ptr<PhysicalReads> reads)
-        : file_(std::move(file)), reads_(std::move(reads)) {}
+        : VortexRecordingFile(std::move(file)), reads_(std::move(reads)) {}
 
-    arrow::Status Close() override { return file_->Close(); }
-    bool closed() const override { return file_->closed(); }
-    arrow::Result<int64_t> Tell() const override { return file_->Tell(); }
-    arrow::Status Seek(int64_t position) override { return file_->Seek(position); }
-    arrow::Result<int64_t> GetSize() override { return file_->GetSize(); }
-    arrow::Result<int64_t> Read(int64_t size, void* out) override { return file_->Read(size, out); }
-    arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t size) override { return file_->Read(size); }
     arrow::Future<int64_t> GetSizeAsync() override { return arrow::Future<int64_t>::MakeFinished(GetSize()); }
 
     arrow::Future<int64_t> ReadAtAsyncInto(int64_t offset, int64_t size, uint8_t* out) override {
@@ -600,7 +664,6 @@ TEST_F(StorageTracingTest, VortexPrivateZoneMapReadsBelongToFormatOpen) {
     }
 
  private:
-    std::shared_ptr<arrow::io::RandomAccessFile> file_;
     std::shared_ptr<PhysicalReads> reads_;
   };
   class RecordingFS final : public arrow::fs::LocalFileSystem {
@@ -716,18 +779,22 @@ TEST_F(StorageTracingTest, VortexPrivateZoneMapReadsBelongToFormatOpen) {
   ASSERT_STATUS_OK(fs->DeleteDir(dir));
 }
 
-TEST_F(StorageTracingTest, SdkHeadAndAsyncGetKeepTheSubmittingTrace) {
-  const char* endpoint = std::getenv("STORAGE_NATIVE_S3_ENDPOINT");
-  if (!endpoint)
-    GTEST_SKIP() << "Run with cpp/scripts/test_native_s3.py for the isolated S3 fixture";
-  ASSERT_STATUS_OK(S3FileSystemProducer(ArrowFileSystemConfig{}).InitS3());
+arrow::Result<std::shared_ptr<S3FileSystem>> FixtureS3(const char* endpoint, bool crt) {
+  ARROW_RETURN_NOT_OK(S3FileSystemProducer(ArrowFileSystemConfig{}).InitS3());
   auto options = S3Options::FromAccessKey("fixture", "fixture-secret");
   options.scheme = "http";
   options.region = "us-east-1";
   options.endpoint_override = endpoint;
   options.cloud_provider = "aws";
-  options.use_crt = false;
-  ASSERT_AND_ASSIGN(auto fs, S3FileSystem::Make(options));
+  options.use_crt = crt;
+  return S3FileSystem::Make(options);
+}
+
+TEST_F(StorageTracingTest, SdkHeadAndAsyncGetKeepTheSubmittingTrace) {
+  const char* endpoint = std::getenv("STORAGE_NATIVE_S3_ENDPOINT");
+  if (!endpoint)
+    GTEST_SKIP() << "Run with cpp/scripts/test_native_s3.py for the isolated S3 fixture";
+  ASSERT_AND_ASSIGN(auto fs, FixtureS3(endpoint, false));
   ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile("bucket/root/slow"));
   auto parent = AttachParent(Parent(1));
   ASSERT_AND_ASSIGN(auto size, file->GetSize());
@@ -745,20 +812,50 @@ TEST_F(StorageTracingTest, SdkHeadAndAsyncGetKeepTheSubmittingTrace) {
     EXPECT_EQ(opentelemetry::nostd::get<std::string>(span->GetAttributes().at("storage.backend")), "s3");
   }
   EXPECT_EQ(opentelemetry::nostd::get<int64_t>(spans[1]->GetAttributes().at("storage.returned_bytes")), 3);
+
+  auto properties = std::make_shared<const api::Properties>();
+  ASSERT_AND_ASSIGN(auto schema, CreateTestSchema());
+  ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema));
+  const std::string path = "bucket/root/tracing.vortex";
+  ASSERT_AND_ASSIGN(auto writer, vortex::VortexFileWriter::Open(fs, schema, path, properties));
+  ASSERT_STATUS_OK(writer->Write(batch));
+  ASSERT_AND_ASSIGN(auto file_info, writer->Close());
+  const auto file_size = file_info.Get<uint64_t>(api::kPropertyFileSize);
+  ASSERT_GT(file_size, 0);
+  auto vortex_parent = AttachParent(Parent(2));
+  for (const auto size_hint : {uint64_t{0}, file_size}) {
+    vortex::VortexFormatReader reader(fs, schema, path, properties, {}, size_hint, 0);
+    ASSERT_STATUS_OK(reader.open());
+    auto opened = Spans();
+    ASSERT_FALSE(opened.empty());
+    const auto& open = *opened.back();
+    ASSERT_EQ(open.GetName(), "storage.format.open");
+    EXPECT_EQ(open.GetParentSpanId(), ExpectedSpan(2));
+    int heads = 0;
+    for (auto& span : opened) {
+      const auto& attrs = span->GetAttributes();
+      if (span->GetName() == "storage.backend.request" &&
+          opentelemetry::nostd::get<std::string>(attrs.at("storage.operation")) == "head") {
+        ++heads;
+        EXPECT_EQ(span->GetTraceId(), ExpectedTrace(2));
+        EXPECT_EQ(span->GetParentSpanId(), open.GetSpanId());
+        EXPECT_NE(span->GetStatus(), ot::StatusCode::kError);
+      }
+    }
+    EXPECT_EQ(heads, size_hint == 0 ? 1 : 0);
+  }
+  auto denied = fs->GetFileInfo("bucket/root/denied");
+  EXPECT_FALSE(denied.ok());
+  auto failed = Spans();
+  ASSERT_EQ(failed.size(), 1);
+  EXPECT_EQ(failed.front()->GetStatus(), ot::StatusCode::kError);
 }
 
 TEST_F(StorageTracingTest, NativeCrtHeadAndGetEndBeforePublishingResult) {
   const char* endpoint = std::getenv("STORAGE_NATIVE_S3_ENDPOINT");
   if (!endpoint)
     GTEST_SKIP() << "Run with cpp/scripts/test_native_s3.py for the isolated S3 fixture";
-  ASSERT_STATUS_OK(S3FileSystemProducer(ArrowFileSystemConfig{}).InitS3());
-  auto options = S3Options::FromAccessKey("fixture", "fixture-secret");
-  options.scheme = "http";
-  options.region = "us-east-1";
-  options.endpoint_override = endpoint;
-  options.cloud_provider = "aws";
-  options.use_crt = true;
-  ASSERT_AND_ASSIGN(auto fs, S3FileSystem::Make(options));
+  ASSERT_AND_ASSIGN(auto fs, FixtureS3(endpoint, true));
   ASSERT_AND_ASSIGN(auto raw, fs->OpenInputFile("bucket/root/slow"));
   auto* raw_native = dynamic_cast<NonBlockingRandomAccessFile*>(raw.get());
   ASSERT_NE(raw_native, nullptr);
@@ -796,6 +893,25 @@ TEST_F(StorageTracingTest, NativeCrtHeadAndGetEndBeforePublishingResult) {
   const auto& attrs = logical.GetAttributes();
   EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attrs.at("storage.returned_bytes")), 3);
   EXPECT_TRUE(opentelemetry::nostd::get<bool>(attrs.at("storage.short_read")));
+
+  for (const bool metadata_first : {false, true}) {
+    ASSERT_AND_ASSIGN(auto cold, fs->OpenInputFile("bucket/root/retry-get"));
+    if (metadata_first)
+      EXPECT_TRUE(cold->ReadMetadata().ok());
+    EXPECT_EQ(cold->GetSize().ValueOrDie(), 6);
+    EXPECT_TRUE(cold->ReadMetadata().ok());
+    auto cold_heads = Spans();
+    ASSERT_EQ(cold_heads.size(), 1);
+    EXPECT_EQ(cold_heads.front()->GetParentSpanId(), ExpectedSpan(1));
+    EXPECT_EQ(cold_heads.front()->GetTraceId(), ExpectedTrace(1));
+    EXPECT_EQ(opentelemetry::nostd::get<std::string>(cold_heads.front()->GetAttributes().at("storage.operation")),
+              "head");
+  }
+  ASSERT_AND_ASSIGN(auto denied, fs->OpenInputFile("bucket/root/denied"));
+  EXPECT_FALSE(denied->GetSize().ok());
+  auto failed = Spans();
+  ASSERT_EQ(failed.size(), 1);
+  EXPECT_EQ(failed.front()->GetStatus(), ot::StatusCode::kError);
 }
 
 }  // namespace

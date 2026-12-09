@@ -84,6 +84,7 @@
 #include "test_env.h"
 
 extern "C" bool loon_filesystem_reader_control_talon(FileSystemReaderHandle handle, bool enable) noexcept;
+extern "C" void talon_dispatch(void (*callback)(void*), void* context);
 
 #if defined(__SANITIZE_ADDRESS__)
 #define MILVUS_TEST_WITH_ASAN 1
@@ -2237,35 +2238,6 @@ TEST_F(TalonFileSystemServiceFreeTest, LegacyAsyncOriginCompletesBypassAndFallba
   }
 }
 
-#ifdef BUILD_WITH_FIU
-TEST_F(TalonFileSystemServiceFreeTest, LegacyAsyncOriginSurvivesCallbackRegistrationFailure) {
-  auto origin = std::make_shared<RecordingFileSystem>("origin");
-  auto raw = std::make_shared<LegacyAsyncOriginInputFile>();
-  origin->fallback_file = raw;
-  auto config = Config();
-  config.talon_mode = TalonMode::SmallReads;
-  config.talon_small_read_threshold = 1;
-  ASSERT_AND_ASSIGN(auto fs, Wrap(config, origin));
-  ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile("prefix/object"));
-  auto* native = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
-  ASSERT_NE(native, nullptr);
-  std::array<uint8_t, 2> out{};
-  auto read = [&] {
-    ScopedFiuFault fault(FIUKEY_TALON_LEGACY_CALLBACK_FAIL);
-    EXPECT_EQ(fault.enable_result(), 0);
-    return native->ReadAtAsyncInto(0, out.size(), out.data());
-  }();
-  EXPECT_FALSE(read.is_finished());
-  raw->completion.MarkFinished(out.size());
-  ASSERT_TRUE(read.Wait(5));
-  ASSERT_AND_ASSIGN(auto count, read.result());
-  EXPECT_EQ(count, out.size());
-  EXPECT_EQ(out[0], 'p');
-  EXPECT_EQ(out[1], 'a');
-  EXPECT_EQ(raw->blocking_reads.load(), 0);
-}
-#endif
-
 TEST_F(TalonFileSystemServiceFreeTest, ColdReadSubscribersBindTheirOwnNativeOriginFallback) {
   namespace ot = opentelemetry::trace;
   namespace sdk = opentelemetry::sdk::trace;
@@ -3242,7 +3214,7 @@ TEST_F(TalonFileSystemServiceFreeTest, ControlTalonPreservesSizeAndNativeAsyncOr
 TEST_F(TalonFileSystemServiceFreeTest, FfiControlTalonKeepsLegacyOriginAsync) {
   const bool sole_worker = std::getenv("STORAGE_TEST_TALON_SINGLE_WORKER") != nullptr;
   if (sole_worker)
-    ASSERT_EQ(ConfigureRustRuntime(1, 2), std::nullopt);
+    ASSERT_EQ(ConfigureRustRuntime(1, 1), std::nullopt);
   auto config = Config();
   config.talon_open_only = true;
   auto origin = std::make_shared<RecordingFileSystem>("origin");
@@ -3297,7 +3269,27 @@ TEST_F(TalonFileSystemServiceFreeTest, FfiControlTalonKeepsLegacyOriginAsync) {
   // This probe must run on Tokio while the legacy read still holds its destination.
   auto probe = seed.ReadAtAsync(0, 0, nullptr);
   EXPECT_TRUE(probe.Wait(5));
-  raw->completion.MarkFinished(out.size());
+  struct OriginCompletion {
+    std::shared_ptr<LegacyAsyncOriginInputFile> file;
+    std::atomic_flag finished{};
+    void Finish() {
+      if (!finished.test_and_set())
+        file->completion.MarkFinished(3);
+    }
+  };
+  auto completion = std::make_shared<OriginCompletion>();
+  completion->file = raw;
+  using CompletionPtr = decltype(completion);
+  talon_dispatch(
+      [](void* context) {
+        std::unique_ptr<CompletionPtr> complete(static_cast<CompletionPtr*>(context));
+        (*complete)->Finish();
+      },
+      new CompletionPtr(completion));
+  const bool completed_on_pool = read.result.Wait(5);
+  if (!completed_on_pool)
+    completion->Finish();  // Release the borrowed buffer even on a regression.
+  EXPECT_TRUE(completed_on_pool);
   ASSERT_TRUE(returned.Wait(5));
   ASSERT_TRUE(read.result.Wait(5));
   EXPECT_EQ(read.result.result().ValueOrDie(), std::make_pair(static_cast<int>(LOON_SUCCESS), uint64_t{3}));

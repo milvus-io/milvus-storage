@@ -76,16 +76,17 @@ arrow::Result<std::shared_ptr<FormatReader>> PaimonFormat::create_reader(
     const std::shared_ptr<const api::Properties>& properties,
     const std::vector<std::string>& needed_columns,
     const std::function<std::string(const std::string&)>& key_retriever) {
-  ARROW_ASSIGN_OR_RAISE(
-      auto metadata,
-      tracing::Run(
-          "storage.format.open",
-          [&] { return paimon::PaimonFormatReader::MetaTrait::load_metadata(file, properties, key_retriever); }, false,
-          "open", "paimon"));
-  ARROW_ASSIGN_OR_RAISE(auto reader, paimon::PaimonFormatReader::MetaTrait::create_from_metadata(
-                                         metadata, file, read_schema, needed_columns, ""));
-  ARROW_RETURN_NOT_OK(reader->open());
-  return std::static_pointer_cast<FormatReader>(reader);
+  return tracing::Run(
+      "storage.format.open",
+      [&]() -> arrow::Result<std::shared_ptr<FormatReader>> {
+        using MetaTrait = paimon::PaimonFormatReader::MetaTrait;
+        ARROW_ASSIGN_OR_RAISE(auto metadata, MetaTrait::load_metadata_impl(file, properties, key_retriever));
+        ARROW_ASSIGN_OR_RAISE(auto reader,
+                              MetaTrait::create_from_metadata(metadata, file, read_schema, needed_columns, ""));
+        ARROW_RETURN_NOT_OK(reader->open());
+        return std::static_pointer_cast<FormatReader>(reader);
+      },
+      false, "open", "paimon");
 }
 
 arrow::Result<std::unique_ptr<FormatWriter>> PaimonFormat::create_writer(
