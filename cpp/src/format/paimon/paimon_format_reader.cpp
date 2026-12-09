@@ -229,21 +229,24 @@ class DirectDeletionReader final : public arrow::RecordBatchReader {
   std::shared_ptr<arrow::Schema> schema() const override { return source_->schema(); }
 
   arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch>* batch) override {
-    while (true) {
-      ARROW_RETURN_NOT_OK(source_->ReadNext(batch));
-      if (!*batch) {
-        return arrow::Status::OK();
-      }
-      auto physical_start = physical_position_;
-      physical_position_ += static_cast<uint64_t>((*batch)->num_rows());
-      ARROW_ASSIGN_OR_RAISE(*batch, FilterBatch(*batch, physical_start, *deletions_));
-      // A physical batch may be completely deleted between two live logical
-      // ranges. Do not expose that intermediate empty batch: callers consume
-      // this reader as one contiguous logical range.
-      if ((*batch)->num_rows() != 0) {
-        return arrow::Status::OK();
-      }
-    }
+    return tracing::Run(
+        "storage.format.read",
+        [&]() -> arrow::Status {
+          while (true) {
+            ARROW_RETURN_NOT_OK(source_->ReadNext(batch));
+            if (!*batch) {
+              return arrow::Status::OK();
+            }
+            auto physical_start = physical_position_;
+            physical_position_ += static_cast<uint64_t>((*batch)->num_rows());
+            ARROW_ASSIGN_OR_RAISE(*batch, FilterBatch(*batch, physical_start, *deletions_));
+            // A physical batch may be completely deleted between two live logical ranges.
+            if ((*batch)->num_rows() != 0) {
+              return arrow::Status::OK();
+            }
+          }
+        },
+        false, "read_next", "paimon");
   }
 
   private:
@@ -405,14 +408,19 @@ class DataSplitRangeReader final : public arrow::RecordBatchReader {
   std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
 
   arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch>* output) override {
-    *output = nullptr;
-    if (next_range_ == ranges_.size()) {
-      return arrow::Status::OK();
-    }
-    const auto [start, end] = ranges_[next_range_++];
-    ARROW_ASSIGN_OR_RAISE(auto batches, cursor_->ReadRange(start, end));
-    ARROW_ASSIGN_OR_RAISE(*output, CombineBatches(batches, schema_));
-    return arrow::Status::OK();
+    return tracing::Run(
+        "storage.format.read",
+        [&]() -> arrow::Status {
+          *output = nullptr;
+          if (next_range_ == ranges_.size()) {
+            return arrow::Status::OK();
+          }
+          const auto [start, end] = ranges_[next_range_++];
+          ARROW_ASSIGN_OR_RAISE(auto batches, cursor_->ReadRange(start, end));
+          ARROW_ASSIGN_OR_RAISE(*output, CombineBatches(batches, schema_));
+          return arrow::Status::OK();
+        },
+        false, "read_next", "paimon");
   }
 
   private:

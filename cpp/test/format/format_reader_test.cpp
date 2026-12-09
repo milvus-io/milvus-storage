@@ -18,6 +18,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -74,7 +75,7 @@
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "test_env.h"
-#include "tracing/filesystem.h"
+#include "runtime/rust_runtime.h"
 
 namespace milvus_storage::test {
 
@@ -129,6 +130,7 @@ struct FileSystemReadStats {
   std::atomic<int> open_path_count{0};
   std::atomic<int> open_info_count{0};
   std::atomic<int> async_read_into_count{0};
+  std::atomic<int> sync_read_at_count{0};
   std::atomic<int> fail_async_read_from{-1};
   std::atomic<int> async_get_size_count{0};
   std::atomic<int64_t> first_async_read_position{-1};
@@ -245,8 +247,7 @@ class RejectOnceExecutor final : public folly::Executor {
 };
 
 class AsyncCountingRandomAccessFile final : public arrow::io::RandomAccessFile,
-                                            public milvus_storage::NonBlockingRandomAccessFile,
-                                            public milvus_storage::tracing::ReadIntoProducer {
+                                            public milvus_storage::NonBlockingRandomAccessFile {
   public:
   AsyncCountingRandomAccessFile(std::shared_ptr<arrow::io::RandomAccessFile> file,
                                 std::shared_ptr<FileSystemReadStats> stats,
@@ -283,44 +284,36 @@ class AsyncCountingRandomAccessFile final : public arrow::io::RandomAccessFile,
     return size;
   }
   arrow::Result<int64_t> ReadAt(int64_t position, int64_t nbytes, void* out) override {
+    ++stats_->sync_read_at_count;
     return file_->ReadAt(position, nbytes, out);
   }
   arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t nbytes) override {
+    ++stats_->sync_read_at_count;
     return file_->ReadAt(position, nbytes);
   }
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
-    auto future = arrow::Future<int64_t>::Make();
-    SubmitReadInto(position, nbytes, out, false, future, {});
-    return future;
-  }
-  void SubmitReadInto(int64_t position,
-                      int64_t nbytes,
-                      uint8_t* out,
-                      bool,
-                      arrow::Future<int64_t> future,
-                      milvus_storage::tracing::ReadTrace) override {
     const auto read_index = stats_->record_async_read(position, nbytes);
     const auto fail_from = stats_->fail_async_read_from.load();
     if (fail_from >= 0 && read_index >= fail_from) {
-      future.MarkFinished(arrow::Status::IOError("Injected async range read failure"));
-      return;
+      return arrow::Future<int64_t>::MakeFinished(arrow::Status::IOError("Injected async range read failure"));
     }
     if (pending_open_ && read_index == 0) {
+      auto future = arrow::Future<int64_t>::Make();
       {
         std::lock_guard<std::mutex> lock(pending_open_->read_mutex);
         pending_open_->read_file = file_;
         pending_open_->read_position = position;
         pending_open_->read_size = nbytes;
         pending_open_->read_out = out;
-        pending_open_->read_future = std::move(future);
+        pending_open_->read_future = future;
       }
       pending_open_->read_requested.post();
-      return;
+      return future;
     }
     if (pending_open_) {
       pending_open_->second_read_requested.post();
     }
-    future.MarkFinished(file_->ReadAt(position, nbytes, out));
+    return arrow::Future<int64_t>::MakeFinished(file_->ReadAt(position, nbytes, out));
   }
   arrow::Future<int64_t> GetSizeAsync() override {
     stats_->async_get_size_count.fetch_add(1, std::memory_order_relaxed);
@@ -1799,6 +1792,8 @@ TEST_P(FormatReaderTest, VortexOpenAsyncReadsUncachedZoneMaps) {
   if (GetParam() != LOON_FORMAT_VORTEX) {
     GTEST_SKIP() << "Test vortex only.";
   }
+  if (std::getenv("STORAGE_TEST_VORTEX_SINGLE_WORKER"))
+    ASSERT_EQ(ConfigureRustRuntime(1, 1), std::nullopt);
   ASSERT_EQ(api::SetValue(properties_, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS, "true"), std::nullopt);
 
   // Make the footer larger than the default tail read without writing a large data file.
@@ -1830,6 +1825,7 @@ TEST_P(FormatReaderTest, VortexOpenAsyncReadsUncachedZoneMaps) {
     ASSERT_STATUS_OK(reader->open_async().via(&executor).get());
     ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_metadatas());
     ASSERT_FALSE(chunks.empty());
+    EXPECT_EQ(reads->sync_read_at_count.load(), 0);
     const auto read_count = reads->async_read_into_count.load();
     if (load_statistics) {
       ASSERT_NE(chunks.front().column_statistics, nullptr);
@@ -1858,11 +1854,44 @@ TEST_P(FormatReaderTest, VortexOpenAsyncReadsUncachedZoneMaps) {
   const auto failed = reader->open_async().via(&executor).get();
   EXPECT_TRUE(failed.IsIOError()) << failed.ToString();
   EXPECT_NE(failed.message().find("Injected async range read failure"), std::string::npos);
+  EXPECT_EQ(reads->sync_read_at_count.load(), 0);
   reads->fail_async_read_from = -1;
   ASSERT_STATUS_OK(reader->open_async().via(&executor).get());
   ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_metadatas());
   ASSERT_FALSE(chunks.empty());
   EXPECT_NE(chunks.front().column_statistics, nullptr);
+
+  auto pending = std::make_shared<PendingAsyncOpenState>();
+  const auto size = file.Get<uint64_t>(api::kPropertyFileSize);
+  pending->complete_size(size);
+  auto deferred_reads = std::make_shared<FileSystemReadStats>();
+  auto deferred = std::make_shared<vortex::VortexFormatReader>(
+      std::make_shared<AsyncCountingFileSystem>(fs_, deferred_reads, pending), batch->schema(), path,
+      std::make_shared<const api::Properties>(properties_), std::vector<std::string>{}, size, 0);
+  constexpr auto kWait = std::chrono::seconds(10);
+  auto opening = deferred->open_async().via(&executor);
+  const bool requested = pending->read_requested.try_wait_for(kWait);
+  EXPECT_FALSE(opening.isReady());
+  auto other_reads = std::make_shared<FileSystemReadStats>();
+  auto other_reader = std::make_shared<vortex::VortexFormatReader>(
+      std::make_shared<AsyncCountingFileSystem>(fs_, other_reads), batch->schema(), path,
+      std::make_shared<const api::Properties>(properties_), std::vector<std::string>{names.front()}, size, 0);
+  auto other_open = other_reader->open_async().via(&executor);
+  const auto other = std::move(other_open).getTry(kWait);
+  pending->complete_read();
+  ASSERT_TRUE(requested);
+  ASSERT_TRUE(other.hasValue()) << "A pending read occupied the only runtime slot";
+  ASSERT_STATUS_OK(other.value());
+  EXPECT_GT(other_reads->async_read_into_count.load(), 0);
+  EXPECT_EQ(other_reads->sync_read_at_count.load(), 0);
+  ASSERT_STATUS_OK(std::move(opening).get(kWait));
+  ASSERT_AND_ASSIGN(auto first_row, deferred->take({0}));
+  EXPECT_EQ(first_row->num_rows(), 1);
+  ASSERT_EQ(first_row->num_columns(), batch->num_columns());
+  ASSERT_AND_ASSIGN(auto actual, first_row->column(0)->GetScalar(0));
+  ASSERT_AND_ASSIGN(auto expected, batch->column(0)->GetScalar(0));
+  EXPECT_TRUE(actual->Equals(*expected));
+  EXPECT_EQ(deferred_reads->sync_read_at_count.load(), 0);
 }
 
 TEST_P(FormatReaderTest, VortexReadWithRangeAsyncCreatesLargeWindowViewSynchronously) {

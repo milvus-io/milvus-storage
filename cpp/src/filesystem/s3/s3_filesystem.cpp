@@ -2705,8 +2705,8 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
     tracing::OperationTrace trace("storage.backend.request", true, {.operation = "head", .backend = "s3"});
     SCOPE_FAIL { trace.FinishException(); };
     auto outcome = client_lock.Move()->HeadObject(req);
-    trace.Finish(outcome.IsSuccess() ? arrow::StatusCode::OK : arrow::StatusCode::IOError);
     if (outcome.IsSuccess()) {
+      trace.Finish(arrow::StatusCode::OK);
       return true;
     }
     if (!backend_) {
@@ -2714,15 +2714,19 @@ class S3FileSystem::Impl : public std::enable_shared_from_this<S3FileSystem::Imp
       DCHECK(backend_);
       if (*backend_ == S3Backend::Minio) {
         // Try again with separator-terminated key (see above)
+        trace.Finish(arrow::StatusCode::IOError);
         return IsEmptyDirectory(bucket, key);
       }
     }
     if (IsNotFound(outcome.GetError())) {
+      trace.Finish(arrow::StatusCode::IOError);
       return false;
     }
-    return ErrorToStatus(
-        std::forward_as_tuple("When reading information for key '", key, "' in bucket '", bucket, "': "), "HeadObject",
-        outcome.GetError());
+    auto status =
+        ErrorToStatus(std::forward_as_tuple("When reading information for key '", key, "' in bucket '", bucket, "': "),
+                      "HeadObject", outcome.GetError());
+    trace.Finish(status);
+    return status;
   }
 
   arrow::Result<bool> IsEmptyDirectory(const S3Path& path,
@@ -3683,9 +3687,9 @@ arrow::Future<arrow::fs::FileInfoVector> S3FileSystem::GetFileInfoAsync(const st
   auto result = arrow::Future<>::MakeFinished();
   // Sequential admission keeps arbitrarily large batches within the transport limit.
   for (const auto& path : paths) {
-    result = result.Then([operations = *impl_->native_operations_, path, infos] {
+    result = result.Then(tracing::Bind([operations = *impl_->native_operations_, path, infos] {
       return operations->GetFileInfoAsync(path).Then([infos](FileInfo info) { infos->push_back(std::move(info)); });
-    });
+    }));
   }
   return result.Then([infos] { return std::move(*infos); });
 }

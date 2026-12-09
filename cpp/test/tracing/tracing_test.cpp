@@ -8,6 +8,7 @@
 #include <folly/executors/ManualExecutor.h>
 #include <arrow/io/memory.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/json.h>
 #include <opentelemetry/exporters/memory/in_memory_span_exporter.h>
 #include <opentelemetry/sdk/trace/batch_span_processor.h>
 #include <opentelemetry/sdk/trace/tracer_provider.h>
@@ -118,6 +119,23 @@ TEST_F(StorageTracingTest, NativeParentPreservesIdentityAndPropagationFlags) {
   EXPECT_EQ(spans[0]->GetParentSpanId(), ExpectedSpan(2));
   EXPECT_EQ(spans[0]->GetTraceId(), ExpectedTrace(2));
   EXPECT_TRUE(spans[0]->GetSpanContext().IsSampled());
+}
+
+TEST_F(StorageTracingTest, NativeParentAcceptsNullTraceState) {
+  const ot::SpanContext upstream(ExpectedTrace(2), ExpectedSpan(2), ot::TraceFlags(1), true, nullptr);
+  ASSERT_TRUE(upstream.IsValid());
+  const TraceParent parent(upstream);
+  EXPECT_EQ(ot::TraceId(parent.trace_id), upstream.trace_id());
+  EXPECT_EQ(ot::SpanId(parent.span_id), upstream.span_id());
+  EXPECT_EQ(parent.trace_flags, upstream.trace_flags().flags());
+  EXPECT_EQ(parent.is_remote, upstream.IsRemote());
+  EXPECT_TRUE(parent.tracestate.empty());
+  auto attachment = AttachParent(parent);
+  ASSERT_STATUS_OK(Work());
+  auto spans = Spans();
+  ASSERT_EQ(spans.size(), 1);
+  EXPECT_EQ(spans.front()->GetTraceId(), upstream.trace_id());
+  EXPECT_EQ(spans.front()->GetParentSpanId(), upstream.span_id());
 }
 TEST_F(StorageTracingTest, ParentScopeNestedMaskAndRestore) {
   static_assert(!std::is_move_constructible_v<ParentAttachment>);
@@ -391,12 +409,62 @@ TEST_F(StorageTracingTest, CacheAnnotatesCallerAfterPublishingLeaderAndFollowerR
     EXPECT_EQ(span->GetName(), "cache caller");
     const bool hit = span->GetTraceId() == ExpectedTrace(3);
     const bool leader = span->GetTraceId() == ExpectedTrace(1);
-    const auto& attributes = span->GetAttributes();
+    ASSERT_EQ(span->GetEvents().size(), 1);
+    const auto& event = span->GetEvents().front();
+    EXPECT_EQ(event.GetName(), "storage.cache.lookup");
+    const auto& attributes = event.GetAttributes();
     EXPECT_EQ(opentelemetry::nostd::get<bool>(attributes.at("cache.hit")), hit);
     EXPECT_EQ(opentelemetry::nostd::get<std::string>(attributes.at("cache.role")), hit      ? "hit"
                                                                                    : leader ? "leader"
                                                                                             : "follower");
   }
+}
+
+TEST_F(StorageTracingTest, ReaderOpenRecordsEachMetadataLookupForOneFile) {
+  using namespace milvus_storage::api;
+  Properties options;
+  ASSERT_STATUS_OK(InitTestProperties(options));
+  ASSERT_EQ(SetValue(options, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
+  auto properties = std::make_shared<const Properties>(std::move(options));
+  ASSERT_AND_ASSIGN(auto fs, GetFileSystem(properties));
+  const auto dir = GetTestBasePath("storage-tracing-reader-cache");
+  ASSERT_STATUS_OK(CreateTestDir(fs, dir));
+  ASSERT_AND_ASSIGN(auto schema, CreateTestSchema());
+  ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema));
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy("parquet", schema));
+  auto writer = Writer::create(dir, schema, std::move(policy), properties);
+  ASSERT_STATUS_OK(writer->write(batch));
+  ASSERT_AND_ASSIGN(auto groups, writer->close());
+  ASSERT_EQ(groups->size(), 1);
+  auto& files = groups->front()->files;
+  ASSERT_EQ(files.size(), 1);
+  auto second = files.front();
+  const auto middle = second.start_index + (second.end_index - second.start_index) / 2;
+  ASSERT_GT(middle, second.start_index);
+  files.front().end_index = middle;
+  second.start_index = middle;
+  files.push_back(std::move(second));
+
+  auto reader = Reader::create(groups, schema, nullptr, properties);
+  for (const bool warm : {false, true}) {
+    auto parent = AttachParent(Parent(warm ? 2 : 1));
+    ASSERT_AND_ASSIGN(auto batches, reader->get_record_batch_reader());
+    ASSERT_AND_ASSIGN(auto table, arrow::Table::FromRecordBatchReader(batches.get()));
+    EXPECT_EQ(table->num_rows(), batch->num_rows());
+    auto spans = Spans();
+    std::erase_if(spans, [](const auto& span) { return span->GetName() != "storage.open"; });
+    ASSERT_EQ(spans.size(), 1);
+    const auto& events = spans.front()->GetEvents();
+    ASSERT_EQ(events.size(), 2);
+    for (size_t i = 0; i < events.size(); ++i) {
+      const bool hit = warm || i == 1;
+      EXPECT_EQ(events[i].GetName(), "storage.cache.lookup");
+      const auto& attributes = events[i].GetAttributes();
+      EXPECT_EQ(opentelemetry::nostd::get<bool>(attributes.at("cache.hit")), hit);
+      EXPECT_EQ(opentelemetry::nostd::get<std::string>(attributes.at("cache.role")), hit ? "hit" : "leader");
+    }
+  }
+  ASSERT_STATUS_OK(DeleteTestDir(fs, dir));
 }
 
 TEST_F(StorageTracingTest, SharedReaderConcurrentReadsKeepTheirOwnTrace) {
@@ -502,6 +570,68 @@ TEST_F(StorageTracingTest, ColdPaimonAndIcebergMetadataOpenAndProjectionFailure)
       EXPECT_EQ(failed.front()->GetParentSpanId(), ExpectedSpan(1));
       EXPECT_EQ(failed.front()->GetStatus(), ot::StatusCode::kError);
     }
+  }
+}
+
+TEST_F(StorageTracingTest, PaimonRangeConsumptionUsesTheDrainingCaller) {
+  using namespace milvus_storage::api;
+  if (IsCloudEnv())
+    GTEST_SKIP() << "Table fixtures require a local filesystem";
+  ASSERT_AND_ASSIGN(auto dir, arrow::internal::TemporaryDir::Make("storage-tracing-paimon-range-"));
+  const auto path = dir->path().ToString() + "table";
+  ASSERT_STATUS_OK(paimon::CreateTestTable(path, 10, "deletion-vector", {2}).status());
+  Properties options;
+  ASSERT_STATUS_OK(InitTestProperties(options));
+  ASSERT_EQ(SetValue(options, PROPERTY_FS_ROOT_PATH, "/"), std::nullopt);
+  ASSERT_AND_ASSIGN(auto* format, Format::get(LOON_FORMAT_PAIMON_TABLE));
+
+  for (const bool split : {true, false}) {
+    SCOPED_TRACE(split);
+    ASSERT_EQ(SetValue(options, PROPERTY_PAIMON_SCAN_MODE, split ? "data-split" : "direct-file"), std::nullopt);
+    auto properties = std::make_shared<const Properties>(options);
+    ASSERT_AND_ASSIGN(auto files, format->explore(path, properties));
+    ASSERT_EQ(files.size(), 1);
+    auto& file = files.front();
+    auto descriptor = folly::parseJson(file.Get<std::string>(kPropertyMetadata));
+    const auto rows = descriptor["record_count"].asInt();
+    ASSERT_EQ(rows, 9);
+    if (split) {
+      descriptor["record_count"] = rows + 1;
+      file.Set(kPropertyMetadata, folly::toJson(descriptor));
+    }
+    ASSERT_AND_ASSIGN(auto reader,
+                      FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, file, properties, {"id"}, nullptr));
+    std::shared_ptr<arrow::RecordBatchReader> range;
+    {
+      auto opener = AttachParent(Parent(1));
+      ASSERT_AND_ASSIGN(range, reader->read_with_range(0, rows + split));
+    }
+    auto opened = Spans();
+    ASSERT_FALSE(opened.empty());
+    EXPECT_EQ(opened.back()->GetParentSpanId(), ExpectedSpan(1));
+    EXPECT_NE(opened.back()->GetStatus(), ot::StatusCode::kError);
+    {
+      auto consumer = AttachParent(Parent(2));
+      if (split) {
+        std::shared_ptr<arrow::RecordBatch> batch;
+        auto status = range->ReadNext(&batch);
+        ASSERT_TRUE(status.IsInvalid()) << status;
+        EXPECT_NE(status.message().find("ended before its declared row count"), std::string::npos);
+      } else {
+        ASSERT_AND_ASSIGN(auto batch, range->Next());
+        ASSERT_NE(batch, nullptr);
+        EXPECT_EQ(batch->num_rows(), rows);
+      }
+    }
+    auto consumed = Spans();
+    std::erase_if(consumed, [](const auto& span) { return span->GetName() != "storage.format.read"; });
+    ASSERT_FALSE(consumed.empty());
+    const auto& read = *consumed.back();
+    EXPECT_EQ(read.GetTraceId(), ExpectedTrace(2));
+    EXPECT_EQ(read.GetParentSpanId(), ExpectedSpan(2));
+    EXPECT_EQ(opentelemetry::nostd::get<std::string>(read.GetAttributes().at("storage.operation")), "read_next");
+    EXPECT_EQ(opentelemetry::nostd::get<std::string>(read.GetAttributes().at("storage.format")), "paimon");
+    EXPECT_EQ(read.GetStatus(), split ? ot::StatusCode::kError : ot::StatusCode::kUnset);
   }
 }
 
@@ -777,7 +907,9 @@ TEST_F(StorageTracingTest, VortexPrivateZoneMapReadsBelongToFormatOpen) {
   ASSERT_STATUS_OK(fs->DeleteDir(dir));
 }
 
-arrow::Result<std::shared_ptr<S3FileSystem>> FixtureS3(const char* endpoint, bool crt) {
+arrow::Result<std::shared_ptr<S3FileSystem>> FixtureS3(const char* endpoint,
+                                                       bool crt,
+                                                       std::shared_ptr<S3RetryStrategy> retry = nullptr) {
   ARROW_RETURN_NOT_OK(S3FileSystemProducer(ArrowFileSystemConfig{}).InitS3());
   auto options = S3Options::FromAccessKey("fixture", "fixture-secret");
   options.scheme = "http";
@@ -785,6 +917,7 @@ arrow::Result<std::shared_ptr<S3FileSystem>> FixtureS3(const char* endpoint, boo
   options.endpoint_override = endpoint;
   options.cloud_provider = "aws";
   options.use_crt = crt;
+  options.retry_strategy = std::move(retry);
   return S3FileSystem::Make(options);
 }
 
@@ -853,20 +986,73 @@ TEST_F(StorageTracingTest, MinioDirectoryMarkerHeadGetsItsOwnSpan) {
   const char* endpoint = std::getenv("STORAGE_NATIVE_S3_ENDPOINT");
   if (!endpoint)
     GTEST_SKIP() << "Run with cpp/scripts/test_native_s3.py for the isolated S3 fixture";
-  ASSERT_AND_ASSIGN(auto fs, FixtureS3(endpoint, false));
-  auto parent = AttachParent(Parent(1));
-  ASSERT_AND_ASSIGN(auto info, fs->GetFileInfo("bucket/root/minio-marker"));
-  EXPECT_EQ(info.type(), arrow::fs::FileType::Directory);
+  for (const bool throttled : {false, true}) {
+    ASSERT_AND_ASSIGN(auto fs, FixtureS3(endpoint, false, S3RetryStrategy::GetAwsStandardRetryStrategy(2)));
+    auto parent = AttachParent(Parent(1));
+    auto info = fs->GetFileInfo(throttled ? "bucket/root/minio-throttled" : "bucket/root/minio-marker");
+    auto spans = Spans();
+    ASSERT_EQ(spans.size(), 2);
+    for (const auto& span : spans) {
+      EXPECT_EQ(span->GetName(), "storage.backend.request");
+      EXPECT_EQ(span->GetTraceId(), ExpectedTrace(1));
+      EXPECT_EQ(span->GetParentSpanId(), ExpectedSpan(1));
+      EXPECT_EQ(opentelemetry::nostd::get<std::string>(span->GetAttributes().at("storage.operation")), "head");
+    }
+    EXPECT_EQ(spans[0]->GetStatus(), ot::StatusCode::kError);
+    if (throttled) {
+      auto detail = ExtendStatusDetail::UnwrapStatus(info.status());
+      ASSERT_NE(detail, nullptr) << info.status();
+      EXPECT_EQ(detail->code(), ExtendStatusCode::StorageTransientThrottling);
+      EXPECT_TRUE(detail->retryable());
+      EXPECT_EQ(spans[1]->GetStatus(), ot::StatusCode::kError);
+      const auto& attrs = spans[1]->GetAttributes();
+      EXPECT_EQ(opentelemetry::nostd::get<std::string>(attrs.at("error.type")), detail->CodeAsString());
+      EXPECT_EQ(opentelemetry::nostd::get<bool>(attrs.at("error.retryable")), detail->retryable());
+    } else {
+      ASSERT_STATUS_OK(info.status());
+      EXPECT_EQ(info->type(), arrow::fs::FileType::Directory);
+      EXPECT_EQ(spans[1]->GetStatus(), ot::StatusCode::kUnset);
+    }
+  }
+}
+
+TEST_F(StorageTracingTest, NativeCrtBatchStatHeadsKeepTheSubmittingParent) {
+  const char* endpoint = std::getenv("STORAGE_NATIVE_S3_ENDPOINT");
+  if (!endpoint)
+    GTEST_SKIP() << "Run with cpp/scripts/test_native_s3.py for the isolated S3 fixture";
+  ASSERT_AND_ASSIGN(auto fs, FixtureS3(endpoint, true));
+  const std::vector<std::string> paths{"bucket/root/slow", "bucket/root/slow-list/file"};
+  auto stat = [&] {
+    auto caller = AttachParent(Parent(1));
+    return fs->GetFileInfoAsync(paths);
+  }();
+  auto foreign = AttachParent(Parent(2));
+  EXPECT_FALSE(stat.is_finished());
+  auto published = std::make_shared<std::promise<std::chrono::system_clock::duration>>();
+  auto publication = published->get_future();
+  stat.AddCallback([published](const arrow::Result<arrow::fs::FileInfoVector>&) {
+    published->set_value(std::chrono::system_clock::now().time_since_epoch());
+  });
+  ASSERT_TRUE(stat.Wait(5));
+  ASSERT_EQ(publication.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto& info = stat.result();
+  ASSERT_STATUS_OK(info.status());
+  ASSERT_EQ(info->size(), paths.size());
+  EXPECT_EQ((*info)[0].path(), paths[0]);
+  EXPECT_EQ((*info)[0].size(), 6);
+  EXPECT_EQ((*info)[1].path(), paths[1]);
+  EXPECT_EQ((*info)[1].size(), 4);
+  const auto finished = publication.get();
   auto spans = Spans();
   ASSERT_EQ(spans.size(), 2);
   for (const auto& span : spans) {
     EXPECT_EQ(span->GetName(), "storage.backend.request");
-    EXPECT_EQ(span->GetTraceId(), ExpectedTrace(1));
     EXPECT_EQ(span->GetParentSpanId(), ExpectedSpan(1));
+    EXPECT_EQ(span->GetTraceId(), ExpectedTrace(1));
     EXPECT_EQ(opentelemetry::nostd::get<std::string>(span->GetAttributes().at("storage.operation")), "head");
+    EXPECT_EQ(opentelemetry::nostd::get<std::string>(span->GetAttributes().at("storage.backend")), "s3-crt");
+    EXPECT_LE(span->GetStartTime().time_since_epoch() + span->GetDuration(), finished);
   }
-  EXPECT_EQ(spans[0]->GetStatus(), ot::StatusCode::kError);
-  EXPECT_EQ(spans[1]->GetStatus(), ot::StatusCode::kUnset);
 }
 
 TEST_F(StorageTracingTest, NativeCrtHeadAndGetEndBeforePublishingResult) {

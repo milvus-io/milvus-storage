@@ -158,6 +158,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.command == "HEAD" and key in ("root/minio-marker", "root/minio-marker/"):
             self.server_version = "MinIO"
             return self.reply(200 if key.endswith("/") else 404)
+        if self.command == "HEAD" and key in ("root/minio-throttled", "root/minio-throttled/"):
+            self.server_version = "MinIO"
+            return self.reply(429 if key.endswith("/") else 404)
         if self.command in ("PUT", "POST", "DELETE"):
             body = self.read_body()
             if key.startswith("root/upload-release/") and self.command == "DELETE":

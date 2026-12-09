@@ -307,7 +307,7 @@ class StorageConan(ConanFile):
 
     def generate(self):
         tc = CMakeToolchain(self)
-        tc.cache_variables["STORAGE_OTEL_STL_VERSION"] = self._otel_stl_version()
+        tc.cache_variables["STORAGE_OTEL_STL_VERSION"] = str(self._otel_stl_version())
         tc.variables["CMAKE_POSITION_INDEPENDENT_CODE"] = self.options.get_safe(
             "fPIC", True
         )
