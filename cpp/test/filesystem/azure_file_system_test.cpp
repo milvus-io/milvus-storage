@@ -17,10 +17,16 @@
 // requiring a running Azure/Azurite instance.
 
 #include <gtest/gtest.h>
+#include <atomic>
+#include <chrono>
+#include <functional>
 #include <initializer_list>
+#include <memory>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
+#include <boost/asio.hpp>
 #include <arrow/result.h>
 #include <arrow/util/io_util.h>
 #include <azure/storage/blobs.hpp>
@@ -153,6 +159,122 @@ TEST(AzureFileSystem, ReadOperationsReturnTransportErrors) {
 // ============================================================================
 
 class TestAzureOptions : public ::testing::Test {};
+
+namespace {
+// Send the response in two pieces so tests can delay either the headers or the body.
+class DelayedAzureServer {
+  using Tcp = boost::asio::ip::tcp;
+  using Response = std::pair<std::string, std::string>;
+
+  public:
+  explicit DelayedAzureServer(std::function<Response(const std::string&)> respond)
+      : respond_(std::move(respond)), thread_([this] {
+          Accept();
+          io_.run();
+        }) {}
+
+  ~DelayedAzureServer() {
+    io_.stop();
+    thread_.join();
+  }
+
+  std::string address() const { return "127.0.0.1:" + std::to_string(port_); }
+
+  private:
+  struct Connection {
+    explicit Connection(boost::asio::io_context& io) : socket(io), timer(io) {}
+    Tcp::socket socket;
+    boost::asio::steady_timer timer;
+    boost::asio::streambuf request;
+    Response response;
+  };
+
+  void Accept() {
+    auto conn = std::make_shared<Connection>(io_);
+    acceptor_.async_accept(conn->socket, [this, conn](auto error) {
+      if (error) {
+        return;
+      }
+      Accept();
+      boost::asio::async_read_until(conn->socket, conn->request, "\r\n\r\n", [this, conn](auto read_error, size_t) {
+        if (read_error) {
+          return;
+        }
+        std::string line;
+        std::getline(std::istream(&conn->request), line);
+        conn->response = respond_(line);
+        boost::asio::async_write(
+            conn->socket, boost::asio::buffer(conn->response.first), [conn](auto write_error, size_t) {
+              if (write_error || conn->response.second.empty()) {
+                return;
+              }
+              conn->timer.expires_after(std::chrono::milliseconds(1500));
+              conn->timer.async_wait([conn](auto timer_error) {
+                if (!timer_error) {
+                  boost::asio::async_write(conn->socket, boost::asio::buffer(conn->response.second),
+                                           [conn](auto, size_t) {});
+                }
+              });
+            });
+      });
+    });
+  }
+
+  boost::asio::io_context io_;
+  Tcp::acceptor acceptor_{io_, {boost::asio::ip::address_v4::loopback(), 0}};
+  unsigned short port_ = acceptor_.local_endpoint().port();
+  std::function<Response(const std::string&)> respond_;
+  std::thread thread_;
+};
+
+AzureOptions LoopbackOptions(const DelayedAzureServer& server) {
+  AzureOptions options;
+  options.account_name = "account";
+  options.blob_storage_scheme = "http";
+  options.blob_storage_authority = server.address();
+  options.dfs_storage_scheme = "http";
+  options.dfs_storage_authority = server.address();
+  return options;
+}
+}  // namespace
+
+TEST(AzureFileSystem, ForceFlatNamespaceNeverCallsDfsEndpoint) {
+  // A storage firewall that only admits the Blob endpoint rejects every DFS request.
+  std::atomic<int> dfs_requests{0};
+  DelayedAzureServer server([&dfs_requests](const std::string& line) -> std::pair<std::string, std::string> {
+    if (line.find("action=getAccessControl") != std::string::npos) {
+      ++dfs_requests;
+      return {
+          "HTTP/1.1 403 This request is not authorized to perform this operation.\r\n"
+          "x-ms-error-code: AuthorizationFailure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+          {}};
+    }
+    return {
+        "HTTP/1.1 404 The specified container does not exist.\r\n"
+        "x-ms-error-code: ContainerNotFound\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        {}};
+  });
+
+  for (const bool force_flat : {false, true}) {
+    SCOPED_TRACE(force_flat);
+    dfs_requests = 0;
+    auto options = LoopbackOptions(server);
+    options.force_flat_namespace = force_flat;
+    ASSERT_TRUE(options.ConfigureAnonymousCredential().ok());
+    const auto fs = AzureFileSystem::Make(options);
+    ASSERT_TRUE(fs.ok()) << fs.status();
+
+    const auto info = (*fs)->GetFileInfo("container/blob");
+    if (force_flat) {
+      ASSERT_TRUE(info.ok()) << info.status();
+      EXPECT_EQ(info->type(), arrow::fs::FileType::NotFound);
+      EXPECT_EQ(dfs_requests.load(), 0);
+    } else {
+      EXPECT_FALSE(info.ok());
+      EXPECT_EQ(dfs_requests.load(), 1);
+    }
+  }
+}
 
 TEST_F(TestAzureOptions, FromUriBlobStorage) {
   AzureOptions default_options;

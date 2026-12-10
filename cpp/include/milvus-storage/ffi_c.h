@@ -112,6 +112,7 @@ FFI_EXPORT extern const char* loon_properties_fs_tls_min_version;
 FFI_EXPORT extern const char* loon_properties_fs_background_writes;
 FFI_EXPORT extern const char* loon_properties_fs_use_crc32c_checksum;
 FFI_EXPORT extern const char* loon_properties_fs_s3_crt_async_read;
+FFI_EXPORT extern const char* loon_properties_fs_azure_force_flat_namespace;
 FFI_EXPORT extern const char* loon_properties_fs_lance_io_parallelism;
 FFI_EXPORT extern const char* loon_properties_fs_iops_initial_rate;
 FFI_EXPORT extern const char* loon_properties_fs_iops_max_rate;
