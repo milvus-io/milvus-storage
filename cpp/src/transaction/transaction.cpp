@@ -14,6 +14,7 @@
 
 #include "milvus-storage/transaction/transaction.h"
 
+#include <algorithm>
 #include <cassert>
 #include <charconv>
 #include <chrono>
@@ -249,10 +250,19 @@ arrow::Result<std::shared_ptr<Manifest>> applyUpdates(const std::shared_ptr<Mani
   // Apply append files
   for (const auto& new_cgs : updates.GetAppendedFiles()) {
     if (cgs.empty()) {
-      cgs = new_cgs;
+      cgs = copy_column_groups(new_cgs);
+      for (auto& group : cgs) {
+        if (group) {
+          std::ranges::stable_sort(group->footer_bundles, {}, &FooterBundleInfo::min_path);
+        }
+      }
     } else {
       for (size_t i = 0; i < cgs.size() && i < new_cgs.size(); ++i) {
         if (cgs[i] && new_cgs[i]) {
+          auto& bundles = cgs[i]->footer_bundles;
+          const auto& appended = new_cgs[i]->footer_bundles;
+          bundles.insert(bundles.end(), appended.begin(), appended.end());
+          std::ranges::stable_sort(bundles, {}, &FooterBundleInfo::min_path);
           for (const auto& file : new_cgs[i]->files) {
             cgs[i]->files.push_back(file);
           }

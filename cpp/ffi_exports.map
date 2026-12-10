@@ -89,6 +89,8 @@
     loon_properties_reader_record_batch_max_rows;
     loon_properties_reader_record_batch_max_size;
     loon_properties_reader_logical_chunk_rows;
+    loon_properties_segment_footer_bundle_enable;
+    loon_properties_reader_footer_bundle_enable;
     loon_properties_reader_metadata_cache_enable;
     loon_properties_reader_parquet_prebuffer_hole_size_limit;
     loon_properties_reader_parquet_prebuffer_range_size_limit;
@@ -180,6 +182,7 @@
     loon_transaction_drop_index;
 
     # External table interface
+    loon_exttable_build_footer_bundle;
     loon_exttable_explore;
     loon_exttable_get_file_info;
     loon_exttable_read_manifest;

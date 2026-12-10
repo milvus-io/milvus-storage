@@ -40,7 +40,8 @@ namespace milvus_storage::api {
 // - Version 5: Added lob_files field for LOB (Large Object) file metadata
 // - Version 6: Bumped to supplement Index metadata for transaction publication
 // - Version 7: Added total_bytes and properties to Avro LOB file metadata
-constexpr int32_t MANIFEST_VERSION = 7;
+// - Version 8: Added per-column-group footer bundle descriptors
+constexpr int32_t MANIFEST_VERSION = 8;
 
 /**
  * @brief Metadata for a single LOB (Large Object) file
