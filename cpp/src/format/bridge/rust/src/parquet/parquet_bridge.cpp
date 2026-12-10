@@ -7,6 +7,7 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <string_view>
 
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
@@ -54,10 +55,31 @@ struct CppKeyRetrieverContext {
   std::function<std::string(const std::string&)> callback;
 };
 
-int32_t retrieve_key_trampoline(
-    void* ctx_raw, const uint8_t* meta_ptr, size_t meta_len, uint8_t** out_key, size_t* out_len) noexcept {
+bool copy_bytes_to_buffer(std::string_view src, uint8_t** out_ptr, size_t* out_len) noexcept {
+  if (src.empty()) {
+    return true;
+  }
+  auto* buf = new (std::nothrow) uint8_t[src.size()];
+  if (!buf) {
+    return false;
+  }
+  std::memcpy(buf, src.data(), src.size());
+  *out_ptr = buf;
+  *out_len = src.size();
+  return true;
+}
+
+int32_t retrieve_key_trampoline(void* ctx_raw,
+                                const uint8_t* meta_ptr,
+                                size_t meta_len,
+                                uint8_t** out_key,
+                                size_t* out_len,
+                                uint8_t** out_err,
+                                size_t* out_err_len) noexcept {
   *out_key = nullptr;
   *out_len = 0;
+  *out_err = nullptr;
+  *out_err_len = 0;
   try {
     auto* ctx = static_cast<CppKeyRetrieverContext*>(ctx_raw);
     if (!ctx || !ctx->callback) {
@@ -68,14 +90,16 @@ int32_t retrieve_key_trampoline(
     if (key.empty()) {
       return kKeyNotFound;
     }
-    auto* buf = new (std::nothrow) uint8_t[key.size()];
-    if (!buf) {
+    if (!copy_bytes_to_buffer(key, out_key, out_len)) {
       return kKeyGenericError;
     }
-    std::memcpy(buf, key.data(), key.size());
-    *out_key = buf;
-    *out_len = key.size();
     return kKeyOk;
+  } catch (const std::exception& e) {
+    const char* what = e.what();
+    if (what && *what != '\0') {
+      (void)copy_bytes_to_buffer(what, out_err, out_err_len);
+    }
+    return kKeyGenericError;
   } catch (...) {
     return kKeyGenericError;
   }
