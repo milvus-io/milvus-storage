@@ -120,6 +120,17 @@ void destroy_column_group(LoonColumnGroup* ccg) {
     return;
   }
 
+  if (ccg->footer_bundles) {
+    for (uint32_t i = 0; i < ccg->num_of_footer_bundles; ++i) {
+      delete[] const_cast<char*>(ccg->footer_bundles[i].path);
+      delete[] const_cast<char*>(ccg->footer_bundles[i].min_path);
+      delete[] const_cast<char*>(ccg->footer_bundles[i].max_path);
+    }
+    delete[] ccg->footer_bundles;
+    ccg->footer_bundles = nullptr;
+  }
+  ccg->num_of_footer_bundles = 0;
+
   // Free column names
   if (ccg->columns) {
     for (uint32_t i = 0; i < ccg->num_of_columns; i++) {

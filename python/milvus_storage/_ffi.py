@@ -197,6 +197,8 @@ _ffi.cdef(
     extern const char* loon_properties_reader_record_batch_max_rows;
     extern const char* loon_properties_reader_record_batch_max_size;
     extern const char* loon_properties_reader_logical_chunk_rows;
+    extern const char* loon_properties_segment_footer_bundle_enable;
+    extern const char* loon_properties_reader_footer_bundle_enable;
     extern const char* loon_properties_reader_metadata_cache_enable;
     extern const char* loon_properties_reader_exttable_snapshot_id;
     extern const char* loon_properties_paimon_scan_mode;
@@ -212,18 +214,30 @@ _ffi.cdef(
         uint32_t num_properties;
     } LoonColumnGroupFile;
 
+    typedef struct LoonFooterBundleInfo {
+        const char* path;
+        int64_t file_size;
+        const char* min_path;
+        const char* max_path;
+    } LoonFooterBundleInfo;
+
     typedef struct LoonColumnGroup {
         const char** columns;
         uint32_t num_of_columns;
         const char* format;
         LoonColumnGroupFile* files;
         uint32_t num_of_files;
+        LoonFooterBundleInfo* footer_bundles;
+        uint32_t num_of_footer_bundles;
     } LoonColumnGroup;
 
     typedef struct LoonColumnGroups {
         LoonColumnGroup* column_group_array;
         uint32_t num_of_column_groups;
     } LoonColumnGroups;
+
+    LoonFFIResult loon_exttable_build_footer_bundle(const char* base_path, const LoonColumnGroups* in_cgs,
+                                                    const LoonProperties* properties, LoonColumnGroups** out_cgs);
 
     typedef struct LoonDeltaLogs {
         const char** delta_log_paths;
