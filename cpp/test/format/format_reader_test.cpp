@@ -1588,6 +1588,30 @@ TEST_P(FormatReaderTest, RustParquetReaderEncryptionCompatibilityAndRejections) 
   const auto path = base_path_ + "/ctr16_ef.parquet";
   write_cpp_encrypted(path, key, "kctr", ::parquet::ParquetCipher::AES_GCM_CTR_V1, /*plaintext_footer=*/false);
   ASSERT_NO_FATAL_FAILURE(check_rejected(path, key, "AES_GCM_CTR_V1", "secret-ctr"));
+
+  // C++ KeyRetriever exception messages must survive across the Rust FFI boundary on both sync and async open.
+  const std::string err_path = base_path_ + "/key_retriever_error.parquet";
+  write_cpp_encrypted(err_path, std::string(16, 'k'), "zone17", ::parquet::ParquetCipher::AES_GCM_V1,
+                      /*plaintext_footer=*/false);
+  const std::string expected_msg = "file encryption zone 17 does not match bound keyset zone 29";
+  auto throwing_retriever = [expected_msg](const std::string&) -> std::string {
+    throw std::runtime_error(expected_msg);
+  };
+  {
+    auto reader = std::make_shared<parquet::ParquetRustFormatReader>(fs_, err_path, rust_props,
+                                                                     std::vector<std::string>{}, throwing_retriever);
+    auto status = reader->open();
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.ToString().find(expected_msg), std::string::npos) << status.ToString();
+  }
+  {
+    auto reader = std::make_shared<parquet::ParquetRustFormatReader>(fs_, err_path, rust_props,
+                                                                     std::vector<std::string>{}, throwing_retriever);
+    CountingExecutor exec;
+    auto status = reader->open_async().via(&exec).get();
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.ToString().find(expected_msg), std::string::npos) << status.ToString();
+  }
 }
 
 TEST_P(FormatReaderTest, ParquetOpenRejectsMismatchedRowGroupMetadataAcrossBackends) {

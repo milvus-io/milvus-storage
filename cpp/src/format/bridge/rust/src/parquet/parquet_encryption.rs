@@ -56,8 +56,15 @@ const KEY_TIMED_OUT: i32 = 2;
 const KEY_PERMISSION_DENIED: i32 = 3;
 const KEY_NOT_FOUND: i32 = 4;
 
-type KeyRetrieveFn =
-    unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut *mut u8, *mut usize) -> i32;
+type KeyRetrieveFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const u8,
+    usize,
+    *mut *mut u8,
+    *mut usize,
+    *mut *mut u8,
+    *mut usize,
+) -> i32;
 type KeyFreeFn = unsafe extern "C" fn(*mut u8, usize);
 type KeyContextDropFn = unsafe extern "C" fn(*mut c_void);
 
@@ -78,8 +85,10 @@ impl CKeyRetriever {
     /// # Safety
     /// Transfers ownership of `context` to this retriever. All callbacks must be
     /// thread-safe and must not unwind across FFI. Empty key metadata is passed as
-    /// `(null, 0)`. On `KEY_OK`, `retrieve_fn` must return `key_len` readable bytes.
-    /// `free_fn` is always invoked once per call and must tolerate a null pointer.
+    /// `(null, 0)`. On `KEY_OK`, `retrieve_fn` must return `key_len` readable bytes
+    /// in `out_key`. On error, it may optionally return `err_len` readable diagnostic
+    /// bytes in `out_err`. `free_fn` is invoked for both `out_key` and `out_err`
+    /// on every call and must tolerate a null pointer.
     pub(crate) unsafe fn new(
         context: *mut c_void,
         retrieve_fn: KeyRetrieveFn,
@@ -99,6 +108,8 @@ impl KeyRetriever for CKeyRetriever {
     fn retrieve_key(&self, key_metadata: &[u8]) -> Result<Vec<u8>> {
         let mut key_ptr = ptr::null_mut();
         let mut key_len = 0;
+        let mut err_ptr = ptr::null_mut();
+        let mut err_len = 0;
         let metadata_ptr = if key_metadata.is_empty() {
             ptr::null()
         } else {
@@ -111,21 +122,37 @@ impl KeyRetriever for CKeyRetriever {
                 key_metadata.len(),
                 &mut key_ptr,
                 &mut key_len,
+                &mut err_ptr,
+                &mut err_len,
             )
         };
         let result = if status == KEY_OK && !key_ptr.is_null() {
             validate_key_length(key_len)
                 .map(|()| unsafe { std::slice::from_raw_parts(key_ptr, key_len) }.to_vec())
         } else {
+            let native_detail = if !err_ptr.is_null() && err_len > 0 {
+                let bytes = unsafe { std::slice::from_raw_parts(err_ptr, err_len) };
+                let detail = String::from_utf8_lossy(bytes).trim().to_owned();
+                (!detail.is_empty()).then_some(detail)
+            } else {
+                None
+            };
             let reason = match status {
                 KEY_TIMED_OUT => "Rust Parquet key retrieval timed out",
                 KEY_PERMISSION_DENIED => "Rust Parquet key retrieval permission denied",
                 KEY_NOT_FOUND => "Rust Parquet key not found",
                 _ => "Rust Parquet key retrieval failed",
             };
-            Err(ParquetError::General(reason.into()))
+            let message = match native_detail {
+                Some(detail) => format!("{reason}: {detail}"),
+                None => reason.to_owned(),
+            };
+            Err(ParquetError::General(message))
         };
-        unsafe { (self.free_fn)(key_ptr, key_len) };
+        unsafe {
+            (self.free_fn)(key_ptr, key_len);
+            (self.free_fn)(err_ptr, err_len);
+        }
         result
     }
 }
@@ -146,6 +173,8 @@ mod tests {
         metadata_len: usize,
         key: *mut *mut u8,
         len: *mut usize,
+        _err: *mut *mut u8,
+        _err_len: *mut usize,
     ) -> i32 {
         if metadata_len == 0 {
             return KEY_NOT_FOUND;
@@ -199,6 +228,8 @@ mod tests {
             size: usize,
             _: *mut *mut u8,
             _: *mut usize,
+            _: *mut *mut u8,
+            _: *mut usize,
         ) -> i32 {
             let state = unsafe { &*ctx.cast::<State>() };
             state
@@ -230,6 +261,64 @@ mod tests {
             assert!(state.saw_null_metadata.load(Ordering::Relaxed));
             assert!(error.to_string().contains(message), "{error}");
         }
+    }
+
+    #[test]
+    fn retriever_forwards_native_error_detail() {
+        unsafe extern "C" fn fail_with_detail(
+            ctx: *mut c_void,
+            _: *const u8,
+            _: usize,
+            _: *mut *mut u8,
+            _: *mut usize,
+            err: *mut *mut u8,
+            err_len: *mut usize,
+        ) -> i32 {
+            let detail = unsafe { &*ctx.cast::<&str>() };
+            let bytes = detail.as_bytes().to_vec().into_boxed_slice();
+            unsafe {
+                *err_len = bytes.len();
+                *err = Box::into_raw(bytes) as *mut u8;
+            }
+            1
+        }
+
+        let mut detail = "file encryption zone 17 does not match bound keyset zone 29";
+        let retriever = unsafe {
+            CKeyRetriever::new(
+                ptr::from_mut(&mut detail).cast(),
+                fail_with_detail,
+                test_free,
+                test_drop,
+            )
+        };
+        let error = retriever.retrieve_key(b"meta").unwrap_err().to_string();
+        assert!(
+            error.contains("Rust Parquet key retrieval failed"),
+            "{error}"
+        );
+        assert!(
+            error.contains("file encryption zone 17 does not match bound keyset zone 29"),
+            "{error}"
+        );
+
+        let mut blank = "   ";
+        let blank_retriever = unsafe {
+            CKeyRetriever::new(
+                ptr::from_mut(&mut blank).cast(),
+                fail_with_detail,
+                test_free,
+                test_drop,
+            )
+        };
+        let blank_error = blank_retriever
+            .retrieve_key(b"meta")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            blank_error.ends_with("Rust Parquet key retrieval failed"),
+            "{blank_error}"
+        );
     }
 
     #[test]
