@@ -21,12 +21,20 @@ previous context in stack order on the same execution flow. An invalid parent
 masks an enclosing Storage parent. Without a provider or a valid attached
 parent, Storage emits no spans.
 
-Column-group chunk reads and lazy takes produce logical spans. Storage
-filesystem decorators produce spans for file opens, metadata and size
-operations, and reads. Read spans carry the backend, requested and returned
-bytes, and offsets where available. Errors carry a status classification and
-omit diagnostic messages. `SetTraceOptions({.io_spans = false})` suppresses
-filesystem spans. `GetTraceFailures()` counts optional tracing failures.
+`storage.read` measures scan batch reads, chunk reads, and row takes through
+their results, including assembly and early errors. When the entry dispatches
+column-group work, `storage.read_task` spans sit below the entry span, sometimes
+under an additional synchronous column-group `storage.read`. A single-chunk
+read uses its column-group `storage.read` directly. Reads of already buffered
+scan batches may finish without a task.
+
+Storage filesystem decorators produce spans for file opens, metadata and size
+operations, and reads. A `storage.fs.read` inherits the submitting task's parent
+context even when tasks share a file handle. Filesystem read spans carry the
+backend, requested and returned bytes, and offsets where available. Errors
+carry a status classification and omit diagnostic messages.
+`SetTraceOptions({.io_spans = false})` suppresses filesystem spans.
+`GetTraceFailures()` counts optional tracing failures.
 
 Folly request data, the Folly-to-Arrow adapter, and Rust tasks carry per-call
 context. Shared metadata, file handles, and Vortex segment drivers are

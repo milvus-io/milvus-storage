@@ -1,9 +1,11 @@
 // Copyright 2026 Zilliz
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
+#include <array>
 #include <future>
 #include <string_view>
 
+#include <arrow/array/array_primitive.h>
 #include <arrow/c/bridge.h>
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/memory.h>
@@ -16,6 +18,8 @@
 #include <opentelemetry/sdk/trace/samplers/parent.h>
 #include <opentelemetry/sdk/trace/tracer_provider.h>
 #include <opentelemetry/trace/trace_state.h>
+#include <parquet/arrow/writer.h>
+#include <parquet/metadata.h>
 
 #include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/filesystem/async_random_access_file.h"
@@ -24,7 +28,9 @@
 #include "milvus-storage/format/column_group_lazy_reader.h"
 #include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/parquet/folly_arrow_executor.h"
+#include "milvus-storage/format/parquet/parquet_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
+#include "milvus-storage/reader.h"
 #include "milvus-storage/writer.h"
 #include "test_env.h"
 #include "tracing/filesystem.h"
@@ -465,6 +471,204 @@ TEST_F(StorageTracingTest, ColumnGroupEntriesKeepSeparateParentsWithSharedMetada
     })) << +id;
   }
   ASSERT_STATUS_OK(DeleteTestDir(fs, dir));
+}
+
+class ParquetReadTracingTest : public StorageTracingTest {
+  protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(StorageTracingTest::SetUp());
+    using namespace milvus_storage::api;
+    Properties options;
+    ASSERT_EQ(SetValue(options, PROPERTY_FS_STORAGE_TYPE, "local"), std::nullopt);
+    ASSERT_EQ(SetValue(options, PROPERTY_FS_ROOT_PATH, "/tmp/milvus-storage-test"), std::nullopt);
+    ASSERT_EQ(SetValue(options, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
+    properties = std::make_shared<const Properties>(std::move(options));
+    ASSERT_AND_ASSIGN(fs, GetFileSystem(properties));
+    dir = GetTestBasePath("storage-tracing-reader");
+    ASSERT_STATUS_OK(CreateTestDir(fs, dir));
+
+    ASSERT_AND_ASSIGN(schema, CreateTestSchema());
+    ASSERT_AND_ASSIGN(auto first, CreateTestData(schema));
+    ASSERT_AND_ASSIGN(auto second, CreateTestData(schema, first->num_rows()));
+    auto group = std::make_shared<ColumnGroup>();
+    group->format = "parquet";
+    group->columns = schema->field_names();
+    group->files.push_back({.path = dir + "/data.parquet", .start_index = 0, .end_index = 2 * first->num_rows()});
+    groups = std::make_shared<ColumnGroups>(ColumnGroups{group});
+    ASSERT_AND_ASSIGN(auto sink, fs->OpenOutputStream(group->files.front().path));
+    ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink));
+    ASSERT_STATUS_OK(writer->WriteRecordBatch(*first));
+    ASSERT_STATUS_OK(writer->NewBufferedRowGroup());
+    ASSERT_STATUS_OK(writer->WriteRecordBatch(*second));
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+  }
+
+  void TearDown() override {
+    if (fs && !dir.empty()) {
+      EXPECT_TRUE(DeleteTestDir(fs, dir).ok());
+    }
+    StorageTracingTest::TearDown();
+  }
+
+  void DrainIo() {
+    // Arrow may resolve the read result before its tracing callbacks finish.
+    auto* io_pool = dynamic_cast<arrow::internal::ThreadPool*>(fs->io_context().executor());
+    ASSERT_NE(io_pool, nullptr);
+    io_pool->WaitForIdle();
+  }
+
+  std::shared_ptr<const api::Properties> properties;
+  ArrowFileSystemPtr fs;
+  std::string dir;
+  std::shared_ptr<arrow::Schema> schema;
+  std::shared_ptr<api::ColumnGroups> groups;
+};
+
+TEST_F(ParquetReadTracingTest, ReaderEntriesEncloseResults) {
+  auto reader = api::Reader::create(groups, schema, nullptr, properties);
+  ASSERT_AND_ASSIGN(auto chunk, reader->get_chunk_reader(0));
+  {
+    auto parent = AttachParent(Parent(1));
+    ASSERT_AND_ASSIGN(auto batches, chunk->get_chunks({0}, 1));
+    ASSERT_EQ(batches.size(), 1);
+  }
+  DrainIo();
+  auto sync = Spans();
+
+  auto pending = [&] {
+    auto parent = AttachParent(Parent(2));
+    return chunk->get_chunks_async({0}, 1);
+  }();
+  folly::CPUThreadPoolExecutor pool(1);
+  std::promise<void> release;
+  pool.add([wait = release.get_future()] { wait.wait(); });
+  const auto blocked_since = std::chrono::steady_clock::now();
+  auto running = std::move(pending).via(&pool);
+  EXPECT_FALSE(running.isReady());
+  EXPECT_TRUE(Spans().empty());
+  const auto blocked_for = std::chrono::steady_clock::now() - blocked_since;
+  release.set_value();
+  ASSERT_AND_ASSIGN(auto batches, std::move(running).get());
+  ASSERT_EQ(batches.size(), 1);
+  DrainIo();
+  auto async = Spans();
+
+  auto check_chain = [&](const auto& spans, uint8_t id, bool synchronous) {
+    auto child = [&](ot::SpanId parent, std::string_view name) {
+      return std::find_if(spans.begin(), spans.end(), [&](const auto& span) {
+        return span->GetTraceId() == ExpectedTrace(id) && span->GetParentSpanId() == parent && span->GetName() == name;
+      });
+    };
+    auto entry = child(ExpectedSpan(id), "storage.read");
+    ASSERT_NE(entry, spans.end());
+    EXPECT_NE((*entry)->GetStatus(), ot::StatusCode::kError);
+    auto read = entry;
+    if (synchronous) {
+      read = child((*entry)->GetSpanId(), "storage.read");
+      ASSERT_NE(read, spans.end());
+    } else {
+      EXPECT_GE((*entry)->GetDuration(), blocked_for);
+    }
+    auto task = child((*read)->GetSpanId(), "storage.read_task");
+    ASSERT_NE(task, spans.end());
+    EXPECT_NE(child((*task)->GetSpanId(), "storage.fs.read"), spans.end());
+  };
+  check_chain(sync, 1, true);
+  check_chain(async, 2, false);
+
+  {
+    auto parent = AttachParent(Parent(3));
+    auto invalid = chunk->get_chunks_async({-1}, 1).get();
+    EXPECT_TRUE(invalid.status().IsInvalid());
+  }
+  auto invalid = Spans();
+  ASSERT_EQ(invalid.size(), 1);
+  EXPECT_EQ(invalid[0]->GetName(), "storage.read");
+  EXPECT_EQ(invalid[0]->GetTraceId(), ExpectedTrace(3));
+  EXPECT_EQ(invalid[0]->GetParentSpanId(), ExpectedSpan(3));
+  EXPECT_EQ(invalid[0]->GetStatus(), ot::StatusCode::kError);
+}
+
+class SharedParquetFileSystem final : public arrow::fs::LocalFileSystem {
+  public:
+  explicit SharedParquetFileSystem(File file) : file_(std::move(file)) {}
+
+  arrow::Result<File> OpenInputFile(const std::string&) override { return file_; }
+  arrow::Result<File> OpenInputFile(const arrow::fs::FileInfo&) override { return file_; }
+
+  private:
+  File file_;
+};
+
+TEST_F(ParquetReadTracingTest, SameTraceTasksAttributeReadsOnTheSameFile) {
+  using FormatReader = milvus_storage::parquet::ParquetFormatReader;
+  using Trait = FormatReader::MetaTrait;
+  const auto& group = groups->front();
+  const auto& file = group->files.front();
+  ASSERT_AND_ASSIGN(auto metadata, Trait::load_metadata(file, properties, {}));
+  ASSERT_EQ(metadata->payload.parquet_metadata->num_row_groups(), 2);
+  const auto second_column = metadata->payload.parquet_metadata->RowGroup(1)->ColumnChunk(0);
+  const auto second_offset = second_column->has_dictionary_page() ? second_column->dictionary_page_offset()
+                                                                  : second_column->data_page_offset();
+
+  // Both format readers receive this exact decorated file, opened without a request parent.
+  ASSERT_AND_ASSIGN(auto shared_file, fs->OpenInputFile(file.path));
+  auto snapshot = std::make_shared<Trait::Metadata>(*metadata);
+  snapshot->payload.fs = std::make_shared<SharedParquetFileSystem>(shared_file);
+  MetadataCache cache(true);
+  ASSERT_STATUS_OK(cache.get<FormatReader>()->add(Trait::cache_key(file), snapshot));
+  ASSERT_AND_ASSIGN(auto chunk, ColumnGroupReader::create(schema, group, group->columns, properties, {}, "", cache));
+  ASSERT_EQ(chunk->total_number_of_chunks(), 2);
+  auto submit = [&](int64_t index, uint8_t parent_id) {
+    auto parent = Parent(parent_id);
+    parent.trace_id = Parent(1).trace_id;
+    auto scope = AttachParent(parent);
+    auto tasks = ChunkTask::Build({index}, [&](int64_t i) -> const ChunkInfo& { return chunk->get_chunk_info(i); });
+    return chunk->get_chunks_async(tasks.front());
+  };
+  auto first = submit(0, 2);
+  auto second = submit(1, 3);
+  EXPECT_FALSE(first.isReady());
+  EXPECT_FALSE(second.isReady());
+  EXPECT_TRUE(Spans().empty());
+  folly::CPUThreadPoolExecutor pool(2);
+  auto first_result = std::move(first).via(&pool);
+  auto second_result = std::move(second).via(&pool);
+  ASSERT_AND_ASSIGN(auto first_batches, std::move(first_result).get());
+  ASSERT_AND_ASSIGN(auto second_batches, std::move(second_result).get());
+  ASSERT_EQ(first_batches.size(), 1);
+  ASSERT_EQ(second_batches.size(), 1);
+  EXPECT_EQ(static_cast<const arrow::Int64Array&>(*first_batches[0]->column(0)).Value(0), 0);
+  EXPECT_EQ(static_cast<const arrow::Int64Array&>(*second_batches[0]->column(0)).Value(0),
+            metadata->payload.parquet_metadata->RowGroup(0)->num_rows());
+  chunk.reset();
+  DrainIo();
+
+  auto spans = Spans();
+  std::array<ot::SpanId, 2> task_ids;
+  for (size_t i = 0; i < task_ids.size(); ++i) {
+    auto task = std::find_if(spans.begin(), spans.end(), [&](const auto& span) {
+      return span->GetName() == "storage.read_task" && span->GetTraceId() == ExpectedTrace(1) &&
+             span->GetParentSpanId() == ExpectedSpan(i + 2);
+    });
+    ASSERT_NE(task, spans.end());
+    task_ids[i] = (*task)->GetSpanId();
+  }
+  std::array<size_t, 2> reads{};
+  for (const auto& span : spans) {
+    if (span->GetName() != "storage.fs.read") {
+      continue;
+    }
+    ASSERT_EQ(span->GetTraceId(), ExpectedTrace(1));
+    const auto& attrs = span->GetAttributes();
+    ASSERT_TRUE(attrs.contains("storage.offset"));
+    const size_t row_group = opentelemetry::nostd::get<int64_t>(attrs.at("storage.offset")) >= second_offset;
+    EXPECT_EQ(span->GetParentSpanId(), task_ids[row_group]);
+    ++reads[row_group];
+  }
+  EXPECT_GT(reads[0], 0);
+  EXPECT_GT(reads[1], 0);
 }
 
 TEST_F(StorageTracingTest, TokioFooterCrossesFfiAndSharedDriverStaysNeutral) {
