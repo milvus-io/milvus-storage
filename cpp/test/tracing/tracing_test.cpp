@@ -7,6 +7,7 @@
 #include <arrow/c/bridge.h>
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/memory.h>
+#include <arrow/util/thread_pool.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <gtest/gtest.h>
 #include <opentelemetry/exporters/memory/in_memory_span_exporter.h>
@@ -444,6 +445,10 @@ TEST_F(StorageTracingTest, ColumnGroupEntriesKeepSeparateParentsWithSharedMetada
     ASSERT_AND_ASSIGN(auto sync, chunk->get_chunk(0));
     EXPECT_TRUE(sync->Equals(*batches[0]));
   }
+  // Arrow can make read results available before its tracing callbacks finish.
+  auto* io_pool = dynamic_cast<arrow::internal::ThreadPool*>(fs->io_context().executor());
+  ASSERT_NE(io_pool, nullptr);
+  io_pool->WaitForIdle();
   auto spans = Spans();
   EXPECT_TRUE(std::none_of(spans.begin(), spans.end(),
                            [](const auto& span) { return span->GetTraceId() == ExpectedTrace(4); }));
