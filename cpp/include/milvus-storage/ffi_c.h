@@ -699,7 +699,10 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
  * The callback receives key metadata and returns the standard padded Base64
  * encoding of the raw AES key (C++ backend: 16, 24 or 32 bytes; Rust: 16 or 32 bytes). Its returned string is
  * borrowed and must remain valid until this adapter has copied it; storage
- * does not free it. Null or invalid encoding means no usable key and fails
+ * does not free it. Each registration serializes callback calls and copying
+ * the returned string. Callbacks shared across readers must handle concurrent
+ * calls from different registrations.
+ * Null or invalid encoding means no usable key and fails
  * encrypted reads. The adapter decodes before passing the key to the native
  * C++ reader, whose callback continues to return raw binary key bytes.
  *

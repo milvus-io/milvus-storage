@@ -634,6 +634,7 @@ arrow::Status ParquetFormatReader::finish_open(std::shared_ptr<::parquet::arrow:
       return arrow::Status::Invalid(fmt::format("Parquet file schema is null. [path={}]", path_));
     }
 
+    ARROW_RETURN_NOT_OK(internal::restore_packed_field_names(file_schema));
     ARROW_ASSIGN_OR_RAISE(auto projected_leaf_column_indices,
                           internal::get_leaf_column_indices(*file_schema, needed_columns_, path_));
     ARROW_ASSIGN_OR_RAISE(auto row_group_infos, create_row_group_infos_from_metadata(
@@ -1139,6 +1140,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> ParquetFormatReader::get_chun
         fmt::format("Failed to read row group. Rowgroup Info: {}", row_group_infos_[row_group_index].ToString()));
   }
 
+  ARROW_RETURN_NOT_OK(internal::restore_packed_field_names(table));
   return milvus_storage::ConvertTableToRecordBatch(table, false);
 }
 
@@ -1152,6 +1154,7 @@ arrow::Result<std::shared_ptr<arrow::Table>> ParquetFormatReader::get_chunks_int
   if (!table) {
     return arrow::Status::Invalid(fmt::format("Failed to read row groups. [path={}]", path_));
   }
+  ARROW_RETURN_NOT_OK(internal::restore_packed_field_names(table));
   return table;
 }
 
@@ -1257,6 +1260,7 @@ class RangeRecordBatchReader : public arrow::RecordBatchReader {
       table = table->Slice(first_rg_slice_offset_, total_rows_);
     }
 
+    ARROW_RETURN_NOT_OK(internal::restore_packed_field_names(table));
     ARROW_ASSIGN_OR_RAISE(batches_, ConvertTableToRecordBatchs(table));
 
     loaded_ = true;
@@ -1368,6 +1372,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ParquetFormatRea
                  row_group_infos = std::move(row_group_infos)](std::vector<std::shared_ptr<arrow::RecordBatch>> batches)
                     -> arrow::Result<std::shared_ptr<arrow::Table>> {
                   ARROW_ASSIGN_OR_RAISE(auto table, arrow::Table::FromRecordBatches(batches));
+                  ARROW_RETURN_NOT_OK(internal::restore_packed_field_names(table));
                   auto table_take_indices =
                       internal::compute_take_indices(row_group_infos, row_indices, chunk_indices, unique_chunk_indices);
                   return CopySelectedRows(table, table_take_indices);

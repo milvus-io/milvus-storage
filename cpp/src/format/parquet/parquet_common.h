@@ -55,6 +55,12 @@ class ParquetChunkBloomFilter final : public ChunkBloomFilter {
 // Shared reader helpers
 arrow::Result<std::vector<ChunkMetadata>> try_build_row_group_infos_from_kv(const std::string& serialized);
 
+// Older packed files can carry field IDs without column names. Apply the same
+// names to the footer and the projected data returned by either backend.
+arrow::Status restore_packed_field_names(std::shared_ptr<arrow::Schema>& schema);
+arrow::Status restore_packed_field_names(std::shared_ptr<arrow::Table>& table);
+arrow::Status restore_packed_field_names(std::vector<std::shared_ptr<arrow::RecordBatch>>& batches);
+
 int get_leaf_column_count(const std::shared_ptr<arrow::DataType>& type);
 
 std::vector<int> get_leaf_column_offsets_by_field(const arrow::Schema& file_schema);

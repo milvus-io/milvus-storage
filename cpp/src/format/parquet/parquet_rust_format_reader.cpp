@@ -331,6 +331,7 @@ arrow::Status ParquetRustFormatReader::finish_open(std::shared_ptr<RustReaderBri
       return arrow::Status::Invalid(fmt::format("Parquet file schema is null. [path={}]", path_));
     }
 
+    ARROW_RETURN_NOT_OK(internal::restore_packed_field_names(file_schema));
     std::vector<int> projected_root_column_indices;
     ARROW_ASSIGN_OR_RAISE(
         auto projected_leaf_column_indices,
@@ -541,12 +542,15 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> ParquetRustFormatReader::get_
   ARROW_ASSIGN_OR_RAISE(auto rb_reader, rust_reader_->ReadRowGroups({row_group_index}, projected_root_column_indices_));
   ARROW_ASSIGN_OR_RAISE(auto batches, rb_reader->ToRecordBatches());
   if (batches.empty()) {
-    return arrow::RecordBatch::MakeEmpty(rb_reader->schema());
+    auto schema = rb_reader->schema();
+    ARROW_RETURN_NOT_OK(internal::restore_packed_field_names(schema));
+    return arrow::RecordBatch::MakeEmpty(schema);
   }
+  ARROW_RETURN_NOT_OK(internal::restore_packed_field_names(batches));
   if (batches.size() == 1) {
     return batches[0];
   }
-  ARROW_ASSIGN_OR_RAISE(auto table, arrow::Table::FromRecordBatches(rb_reader->schema(), batches));
+  ARROW_ASSIGN_OR_RAISE(auto table, arrow::Table::FromRecordBatches(batches));
   return milvus_storage::ConvertTableToRecordBatch(table, false);
 }
 
@@ -555,7 +559,9 @@ arrow::Result<std::shared_ptr<arrow::Table>> ParquetRustFormatReader::get_chunks
   assert(rust_reader_);
   ARROW_ASSIGN_OR_RAISE(auto rb_reader,
                         rust_reader_->ReadRowGroups(rg_indices_in_file, projected_root_column_indices_));
-  return rb_reader->ToTable();
+  ARROW_ASSIGN_OR_RAISE(auto table, rb_reader->ToTable());
+  ARROW_RETURN_NOT_OK(internal::restore_packed_field_names(table));
+  return table;
 }
 
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ParquetRustFormatReader::get_chunks(
@@ -575,7 +581,9 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ParquetRustForma
   assert(rust_reader_);
   ARROW_ASSIGN_OR_RAISE(auto rb_reader,
                         rust_reader_->ReadRowGroups(rg_indices_in_file, projected_root_column_indices_));
-  return rb_reader->ToRecordBatches();
+  ARROW_ASSIGN_OR_RAISE(auto batches, rb_reader->ToRecordBatches());
+  ARROW_RETURN_NOT_OK(internal::restore_packed_field_names(batches));
+  return batches;
 }
 
 arrow::Result<std::vector<int>> ParquetRustFormatReader::get_chunk_indices(const std::vector<int64_t>& row_indices) {
@@ -721,6 +729,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ParquetRustForma
                             -> arrow::Result<std::shared_ptr<arrow::Table>> {
               ARROW_ASSIGN_OR_RAISE(auto rb_reader, std::move(reader_result));
               ARROW_ASSIGN_OR_RAISE(auto table, rb_reader->ToTable());
+              ARROW_RETURN_NOT_OK(internal::restore_packed_field_names(table));
               auto table_take_indices =
                   internal::compute_take_indices(row_group_infos, row_indices, chunk_indices, unique_chunk_indices);
               return CopySelectedRows(table, table_take_indices);

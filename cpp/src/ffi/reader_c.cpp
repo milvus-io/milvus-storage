@@ -17,6 +17,7 @@
 
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <string>
 #include <sstream>
@@ -419,19 +420,27 @@ void loon_reader_set_keyretriever(LoonReaderHandle reader, const char* (*key_ret
   assert(reader && key_retriever);
 
   auto* cpp_reader = reinterpret_cast<Reader*>(reader);
-  cpp_reader->set_keyretriever([key_retriever](const std::string& metadata) -> std::string {
-    const char* result = key_retriever(metadata.c_str());
-    if (!result) {
-      return std::string();
-    }
-    auto key = DecodeBase64EncryptionKey(result);
-    // The callback interface represents an unavailable key with an empty
-    // string. Invalid encoding must fail decryption through that same path.
-    if (!key.ok()) {
-      return std::string();
-    }
-    return std::move(key).ValueOrDie();
-  });
+  // All copies of this callback share one lock. The next invocation may
+  // invalidate the borrowed pointer as soon as it enters the binding.
+  cpp_reader->set_keyretriever(
+      [key_retriever, mutex = std::make_shared<std::mutex>()](const std::string& metadata) -> std::string {
+        std::string encoded;
+        {
+          std::lock_guard<std::mutex> lock(*mutex);
+          const char* result = key_retriever(metadata.c_str());
+          if (!result) {
+            return {};
+          }
+          encoded = result;
+        }
+        auto key = DecodeBase64EncryptionKey(encoded);
+        // The callback interface represents an unavailable key with an empty
+        // string. Invalid encoding must fail decryption through that same path.
+        if (!key.ok()) {
+          return std::string();
+        }
+        return std::move(key).ValueOrDie();
+      });
 }
 
 LoonFFIResult loon_get_record_batch_reader(LoonReaderHandle reader,

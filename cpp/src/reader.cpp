@@ -16,9 +16,11 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <queue>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -39,6 +41,7 @@
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <folly/futures/Future.h>
 
+#include "format/async_read.h"
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/thread_pool.h"
@@ -125,9 +128,7 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
         chunk_readers_(column_groups.size()),
 
         current_rbs_(column_groups.size()),
-        current_cg_offsets_(column_groups.size(), 0),
-        current_cg_chunk_indices_(column_groups.size(), 0),
-        loaded_chunk_indices_(column_groups.size()) {
+        current_cg_chunk_indices_(column_groups.size(), 0) {
     assert(needed_columns_.size() > 0);
     assert(column_groups.size() > 0);
   }
@@ -141,7 +142,7 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
         milvus_storage::api::GetValueNoError<int64_t>(properties_, PROPERTY_READER_RECORD_BATCH_MAX_SIZE);
     number_of_row_limit_ =
         milvus_storage::api::GetValueNoError<int64_t>(properties_, PROPERTY_READER_RECORD_BATCH_MAX_ROWS);
-    parallelism_ = milvus_storage::ThreadPoolHolder::GetParallelism();
+    executor_ = ThreadPoolHolder::GetThreadPool(ThreadPoolHolder::GetParallelism());
 
     // Predicate pushdown only supported for single column group.
     // Multi-CG filtering requires row-index tracking for cross-CG alignment.
@@ -151,14 +152,13 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
     }
 
     // Create chunk readers for each column group in parallel
-    auto executor = ThreadPoolHolder::GetThreadPool(parallelism_);
     std::vector<folly::SemiFuture<arrow::Result<std::unique_ptr<ColumnGroupReader>>>> open_futures;
     open_futures.reserve(column_groups_.size());
     for (size_t i = 0; i < column_groups_.size(); ++i) {
       open_futures.push_back(ColumnGroupReader::create_async(schema_, column_groups_[i], needed_columns_, properties_,
                                                              key_retriever_callback_, predicate_, metadata_cache_));
     }
-    auto opened = folly::collectAll(std::move(open_futures)).via(executor.get()).get();
+    auto opened = folly::collectAll(std::move(open_futures)).via(executor_.get()).get();
 
     bool already_set_total_rows = false;
     for (size_t i = 0; i < column_groups_.size(); ++i) {
@@ -294,56 +294,33 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
    * @param batch The record batch pointer specified to read.
    */
   arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch>* out_batch) override {
-    // Load data, retrying if predicate filtering drained all rows in a batch
-    // but more chunks remain.
-    while (true) {
-      ARROW_RETURN_NOT_OK(load_internal());
-
-      // EOF check: two paths depending on whether predicate is active.
-      // Without predicate: current_offset_ tracks exact row count and matches end_of_offset_.
-      // With predicate: filtered rows make current_offset_ < end_of_offset_, so we rely
-      // on chunk exhaustion + empty queues to detect EOF.
-      if (predicate_.empty()) {
-        assert(current_offset_ <= end_of_offset_);
-        if (current_offset_ == end_of_offset_) {
-          *out_batch = nullptr;
-          return arrow::Status::OK();
-        }
-      }
-
-      // Check if any queue has data
-      bool has_data = false;
-      for (size_t i = 0; i < column_groups_.size(); ++i) {
-        if (!current_rbs_[i].empty()) {
-          has_data = true;
-          break;
-        }
-      }
-      if (has_data)
-        break;
-
-      // Queues empty — check if more chunks to load
-      bool more_chunks = false;
-      for (size_t i = 0; i < column_groups_.size(); ++i) {
-        if (current_cg_chunk_indices_[i] < number_of_chunks_per_cg_[i]) {
-          more_chunks = true;
-          break;
-        }
-      }
-      if (!more_chunks) {
+    if (predicate_.empty()) {
+      if (current_offset_ == end_of_offset_) {
         *out_batch = nullptr;
         return arrow::Status::OK();
       }
+      ARROW_RETURN_NOT_OK(load_internal());
+      // An unfiltered read needs a batch from every projected group.
+      for (size_t i = 0; i < current_rbs_.size(); ++i) {
+        if (current_rbs_[i].empty()) {
+          return arrow::Status::Invalid("Column group ", i, " ended before row ", end_of_offset_);
+        }
+      }
+    } else {
+      // Pushdown is single-group only. A whole round may have been filtered.
+      while (current_rbs_.front().empty()) {
+        if (current_cg_chunk_indices_.front() == number_of_chunks_per_cg_.front()) {
+          *out_batch = nullptr;
+          return arrow::Status::OK();
+        }
+        ARROW_RETURN_NOT_OK(load_internal());
+      }
     }
 
-    // begin to callculate the number of rows to return
+    // Align on the shortest available batch without concatenating slices.
     size_t min_rows = number_of_row_limit_;
     for (size_t i = 0; i < column_groups_.size(); ++i) {
-      assert(!current_rbs_[i].empty());
-      auto last_rb = current_rbs_[i].front();
-
-      // we can't concatenate the record batch, so just return the min number of rows
-      min_rows = std::min(min_rows, static_cast<size_t>(last_rb->num_rows()));
+      min_rows = std::min(min_rows, static_cast<size_t>(current_rbs_[i].front()->num_rows()));
     }
 
     // align the record batches from each column group
@@ -400,145 +377,90 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
   }
 
   private:
-  arrow::Result<int64_t> preload_column_group(const size_t& column_group_index, bool& memory_size_unavailable) {
-    assert(column_group_index < column_groups_.size());
-    std::pair<int32_t, int32_t> result;
-    const auto& cg_reader = chunk_readers_[column_group_index];
-
-    auto current_cg_chunk_index = current_cg_chunk_indices_[column_group_index];
-    // must have one more chunk to read, should checked in caller
-    assert(current_cg_chunk_index < number_of_chunks_per_cg_[column_group_index]);
-
-    auto chunk_size_result = cg_reader->get_chunk_estimated_size(current_cg_chunk_index);
-    if (chunk_size_result.ok()) {
-      memory_used_ += chunk_size_result.ValueOrDie();
-    } else if (chunk_size_result.status().IsNotImplemented()) {
-      // Memory estimation is optional. Keep normal scans usable, but stop
-      // scheduling extra chunks after every column group has one chunk queued.
-      memory_size_unavailable = true;
-    } else {
-      return chunk_size_result.status();
+  // Plan against the committed cursors. Even the last chunk of a group must
+  // remain available for retry if another group fails in the same round.
+  internal::ChunkPlan plan_next_load() const {
+    internal::ChunkPlan plan(chunk_readers_.size());
+    using Position = std::pair<size_t, size_t>;  // Global row offset, column group.
+    std::priority_queue<Position, std::vector<Position>, std::greater<>> offsets;
+    size_t empty_groups = 0;
+    for (size_t i = 0; i < chunk_readers_.size(); ++i) {
+      const auto next = current_cg_chunk_indices_[i];
+      if (next < number_of_chunks_per_cg_[i]) {
+        offsets.emplace(next == 0 ? 0 : chunk_readers_[i]->get_chunk_info(next - 1).global_row_end, i);
+        if (current_rbs_[i].empty()) {
+          ++empty_groups;
+        }
+      }
     }
-    ARROW_ASSIGN_OR_RAISE(auto chunk_rows, cg_reader->get_chunk_rows(current_cg_chunk_index));
 
-    // update the states after loading column group info
-    // will update current_rbs_ queue after preload
-    current_cg_offsets_[column_group_index] += chunk_rows;
-    current_cg_chunk_indices_[column_group_index] = current_cg_chunk_index + 1;
-
-    return current_cg_chunk_index;
+    // Row group boundaries differ across columns. A leftover slice affects
+    // the next row offset, but must not stop planning the rest of the round.
+    // Unknown estimates stop speculative reads. Always fill every empty
+    // group so ReadNext can align rows even with a very small budget.
+    uint64_t remaining = memory_usage_limit_;
+    while (!offsets.empty() && (remaining > 0 || empty_groups > 0)) {
+      const auto i = offsets.top().second;
+      offsets.pop();
+      const auto index = current_cg_chunk_indices_[i] + plan[i].size();
+      const auto& info = chunk_readers_[i]->get_chunk_info(index);
+      if (current_rbs_[i].empty() && plan[i].empty()) {
+        --empty_groups;
+      }
+      plan[i].push_back(index);
+      remaining = info.memory_size_available && info.avg_memory_size < remaining ? remaining - info.avg_memory_size : 0;
+      if (index + 1 < number_of_chunks_per_cg_[i]) {
+        offsets.emplace(info.global_row_end, i);
+      }
+    }
+    return plan;
   }
 
   arrow::Status load_internal() {
-    // Only load when ANY column group's queue is empty and has more chunks
     bool need_load = false;
-    for (size_t i = 0; i < column_groups_.size(); ++i) {
+    for (size_t i = 0; i < chunk_readers_.size(); ++i) {
       if (current_rbs_[i].empty() && current_cg_chunk_indices_[i] < number_of_chunks_per_cg_[i]) {
         need_load = true;
         break;
       }
     }
-
     if (!need_load) {
       return arrow::Status::OK();
     }
 
-    // Reset memory tracking for this batch
-    memory_used_ = 0;
-
-    // Load chunks up to memory limit using min-heap for row offset alignment.
-    // Each column group is guaranteed at least one chunk per load round,
-    // regardless of memory limit, to avoid leaving any CG with an empty queue.
-    RowOffsetMinHeap sorted_offsets;
-    for (size_t i = 0; i < column_groups_.size(); ++i) {
-      if (current_cg_chunk_indices_[i] < number_of_chunks_per_cg_[i]) {
-        sorted_offsets.emplace(i, current_cg_offsets_[i]);
+    auto plan = plan_next_load();
+    std::vector<internal::ChunkBatches> batches;
+    if (predicate_.empty()) {
+      std::vector<ColumnGroupReader*> readers;
+      readers.reserve(chunk_readers_.size());
+      for (const auto& reader : chunk_readers_) {
+        readers.push_back(reader.get());
       }
-    }
-
-    auto all_cgs_have_data = [&]() {
-      for (size_t i = 0; i < column_groups_.size(); ++i) {
-        if (current_rbs_[i].empty() && loaded_chunk_indices_[i].empty() &&
-            current_cg_chunk_indices_[i] < number_of_chunks_per_cg_[i]) {
-          return false;
-        }
+      auto round = internal::ReadChunkGroupsAsync(readers, plan, properties_, executor_->numThreads());
+      auto result = std::move(round).via(executor_.get()).getTry();
+      if (result.hasException()) {
+        return arrow::Status::IOError(result.exception().what().toStdString());
       }
-      return true;
-    };
-
-    bool memory_size_unavailable = false;
-    while (!sorted_offsets.empty() &&
-           ((!memory_size_unavailable && memory_used_ < memory_usage_limit_) || !all_cgs_have_data())) {
-      auto [cg_index, cg_offset] = sorted_offsets.top();
-      sorted_offsets.pop();
-
-      if (current_cg_chunk_indices_[cg_index] >= number_of_chunks_per_cg_[cg_index]) {
-        continue;
-      }
-
-      ARROW_ASSIGN_OR_RAISE(auto loaded_chunk_idx, preload_column_group(cg_index, memory_size_unavailable));
-      loaded_chunk_indices_[cg_index].emplace_back(loaded_chunk_idx);
-
-      // Push back to heap if more chunks available
-      if (current_cg_chunk_indices_[cg_index] < number_of_chunks_per_cg_[cg_index]) {
-        sorted_offsets.emplace(cg_index, current_cg_offsets_[cg_index]);
-      }
-    }
-
-    // Execute I/O across column groups in parallel when no predicate forces per-chunk reads
-    if (!predicate_.empty()) {
-      for (size_t cg_idx = 0; cg_idx < loaded_chunk_indices_.size(); ++cg_idx) {
-        if (loaded_chunk_indices_[cg_idx].empty()) {
-          continue;
-        }
-        // Predicate path: read chunks individually via get_chunk() to avoid
-        // the chunk-slicing in get_chunks()/read_chunks_from_files(), which
-        // assumes pre-filter row counts.
-        for (auto chunk_idx : loaded_chunk_indices_[cg_idx]) {
-          ARROW_ASSIGN_OR_RAISE(auto rb, chunk_readers_[cg_idx]->get_chunk(chunk_idx));
-          if (rb && rb->num_rows() > 0) {
-            current_rbs_[cg_idx].push(rb);
-          }
-        }
-        loaded_chunk_indices_[cg_idx].clear();
-      }
-      return arrow::Status::OK();
-    }
-
-    using ChunksResult = arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>;
-    auto executor = ThreadPoolHolder::GetThreadPool(parallelism_);
-    std::vector<size_t> task_cgs;
-    std::vector<folly::SemiFuture<ChunksResult>> read_futures;
-    for (size_t cg_idx = 0; cg_idx < loaded_chunk_indices_.size(); ++cg_idx) {
-      if (loaded_chunk_indices_[cg_idx].empty()) {
-        continue;
-      }
-      auto chunks = std::move(loaded_chunk_indices_[cg_idx]);
-      loaded_chunk_indices_[cg_idx].clear();
-      auto* reader = chunk_readers_[cg_idx].get();
-      auto get_chunk_info = [reader](int64_t chunk_index) -> const ChunkInfo& {
-        return reader->get_chunk_info(chunk_index);
-      };
-      auto tasks = ChunkTask::Build(chunks, get_chunk_info);
-      for (auto& task : tasks) {
-        task_cgs.push_back(cg_idx);
-        read_futures.push_back(reader->get_chunks_async(task));
-      }
-    }
-    if (!read_futures.empty()) {
-      auto completed = folly::collectAll(std::move(read_futures)).via(executor.get()).get();
-      for (size_t i = 0; i < task_cgs.size(); ++i) {
-        if (completed[i].hasException()) {
-          return arrow::Status::IOError(completed[i].exception().what().toStdString());
-        }
-        ARROW_ASSIGN_OR_RAISE(auto record_batches, std::move(completed[i].value()));
-        for (const auto& record_batch : record_batches) {
-          assert(record_batch);
-          current_rbs_[task_cgs[i]].push(record_batch);
+      ARROW_ASSIGN_OR_RAISE(batches, std::move(result.value()));
+    } else {
+      // Predicate pushdown is single-group only. Filtered batches cannot
+      // be sliced using the original chunk row counts.
+      batches.resize(1);
+      for (auto index : plan.front()) {
+        ARROW_ASSIGN_OR_RAISE(auto batch, chunk_readers_.front()->get_chunk(index));
+        if (batch && batch->num_rows() > 0) {
+          batches.front().push_back(std::move(batch));
         }
       }
     }
 
+    // No queue or cursor changes until every read and validation succeeded.
+    for (size_t i = 0; i < plan.size(); ++i) {
+      for (auto& batch : batches[i]) {
+        current_rbs_[i].push(std::move(batch));
+      }
+      current_cg_chunk_indices_[i] += plan[i].size();
+    }
     return arrow::Status::OK();
   }
 
@@ -559,17 +481,13 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
 
   int64_t number_of_row_limit_;
   int64_t memory_usage_limit_;
-  size_t parallelism_;
+  std::shared_ptr<folly::ThreadPoolExecutor> executor_;
   // above is immutable after open
 
-  int64_t memory_used_{0};     // current memory usage
   int64_t current_offset_{0};  // current read offset
   std::vector<std::queue<std::shared_ptr<arrow::RecordBatch>>>
-      current_rbs_;                                // current read arrays for each column group
-  std::vector<size_t> current_cg_offsets_;         // current read offset for each column group
-  std::vector<int64_t> current_cg_chunk_indices_;  // current chunk index for each column group
-
-  std::vector<std::vector<int64_t>> loaded_chunk_indices_;  // use to cache loaded chunk indices
+      current_rbs_;                               // current read arrays for each column group
+  std::vector<size_t> current_cg_chunk_indices_;  // Next chunk to read for each column group.
 };
 
 // ==================== ChunkReaderImpl Implementation ====================
@@ -620,8 +538,6 @@ class ChunkReaderImpl : public ChunkReader {
 
   private:
   [[nodiscard]] arrow::Status validate_needed_columns() const;
-  [[nodiscard]] arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> get_chunks_sync(
-      const std::vector<int64_t>& chunk_indices, size_t parallelism);
 
   std::shared_ptr<arrow::Schema> schema_;
   std::shared_ptr<ColumnGroup> column_group_;  ///< Column group metadata and configuration
@@ -719,175 +635,12 @@ arrow::Result<ChunkInfo> ChunkReaderImpl::get_chunk_info(int64_t chunk_index) co
 
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ChunkReaderImpl::get_chunks(
     const std::vector<int64_t>& chunk_indices, size_t parallelism) {
-  return get_chunks_sync(chunk_indices, parallelism);
-}
-
-arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ChunkReaderImpl::get_chunks_sync(
-    const std::vector<int64_t>& chunk_indices, size_t parallelism) {
-  std::vector<std::shared_ptr<arrow::RecordBatch>> results;
-  ARROW_ASSIGN_OR_RAISE(results, chunk_reader_->get_chunks(chunk_indices, parallelism));
-
-  // no need to slice
-  if (results.size() == chunk_indices.size()) {
-    return results;
-  }
-
-  // slice to match the original chunk indices
-  std::vector<std::shared_ptr<arrow::RecordBatch>> sliced_results;
-  sliced_results.reserve(chunk_indices.size());
-
-  size_t curr_rb_index = 0;
-  size_t curr_rb_offset = 0;
-  for (long long target_chunk_index : chunk_indices) {
-    ARROW_ASSIGN_OR_RAISE(auto target_number_of_rows, chunk_reader_->get_chunk_rows(target_chunk_index));
-
-    if (curr_rb_index >= results.size()) {
-      return arrow::Status::Invalid(
-          fmt::format("Failed to slice the record batch, Invalid result from chunk_reader, the row size of result not "
-                      "match. [target_chunk_index={}]",
-                      target_chunk_index));
-    }
-
-    auto rb = results[curr_rb_index];
-    if (UNLIKELY(curr_rb_offset + target_number_of_rows > rb->num_rows())) {
-      return arrow::Status::Invalid(fmt::format(
-          "Failed to slice the record batch, current record batch is discontinuous. "
-          "[target_chunk_index={}] [curr_rb_index={}] [curr_rb_offset={}] [target_number_of_rows={}] [rb_num_rows={}]",
-          target_chunk_index,     // NOLINT
-          curr_rb_index,          // NOLINT
-          curr_rb_offset,         // NOLINT
-          target_number_of_rows,  // NOLINT
-          rb->num_rows()));
-    }
-
-    if (curr_rb_offset == 0 && target_number_of_rows == rb->num_rows()) {
-      sliced_results.emplace_back(rb);
-    } else {
-      sliced_results.emplace_back(rb->Slice(curr_rb_offset, target_number_of_rows));
-    }
-
-    curr_rb_offset += target_number_of_rows;
-    if (curr_rb_offset == rb->num_rows()) {
-      curr_rb_offset = 0;
-      curr_rb_index++;
-    }
-  }
-
-  assert(sliced_results.size() == chunk_indices.size());
-  return sliced_results;
+  return chunk_reader_->get_chunks(chunk_indices, parallelism);
 }
 
 folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>> ChunkReaderImpl::get_chunks_async(
     const std::vector<int64_t>& chunk_indices, size_t parallelism, folly::CancellationToken cancellation) {
-  FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
-  // Plan on sorted unique chunks; fan-in below restores caller order and duplicates.
-  std::vector<int64_t> unique_chunk_indices(chunk_indices.begin(), chunk_indices.end());
-  std::sort(unique_chunk_indices.begin(), unique_chunk_indices.end());
-  unique_chunk_indices.erase(std::unique(unique_chunk_indices.begin(), unique_chunk_indices.end()),
-                             unique_chunk_indices.end());
-
-  // An empty request is valid and must return before accessing front()/back().
-  if (unique_chunk_indices.empty()) {
-    return folly::makeSemiFuture(arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>(
-        std::vector<std::shared_ptr<arrow::RecordBatch>>{}));
-  }
-  auto total_chunks = chunk_reader_->total_number_of_chunks();
-  // The indices are sorted, so validating the smallest and largest values is
-  // sufficient to prove that every index lies in [0, total_chunks).
-  if (UNLIKELY(unique_chunk_indices.front() < 0)) {
-    return folly::makeSemiFuture(arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>(arrow::Status::Invalid(
-        fmt::format("Chunk index out of range: {} out of {}", unique_chunk_indices.front(), total_chunks))));
-  }
-  if (UNLIKELY(static_cast<size_t>(unique_chunk_indices.back()) >= total_chunks)) {
-    return folly::makeSemiFuture(arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>(arrow::Status::Invalid(
-        fmt::format("Chunk index out of range: {} out of {}", unique_chunk_indices.back(), total_chunks))));
-  }
-
-  auto get_chunk_info = [this](int64_t chunk_index) -> const ChunkInfo& {
-    return chunk_reader_->get_chunk_info(chunk_index);
-  };
-  // Natural tasks preserve contiguous file ranges. Optional splitting changes
-  // task granularity only; it does not select or cap an executor.
-  auto all_tasks = ChunkTask::Build(unique_chunk_indices, get_chunk_info);
-  SplitAsyncTasks(all_tasks, std::max<size_t>(parallelism, 1), ChunkTask::SplitTraits{get_chunk_info},
-                  GetAsyncTaskSplitStrategy(properties_),
-                  GetValueNoError<uint64_t>(properties_, PROPERTY_READER_ASYNC_TASK_SPLIT_SIZE_BYTES));
-
-  std::vector<folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>>> futures;
-  std::vector<std::vector<int64_t>> task_chunk_lists;
-  futures.reserve(all_tasks.size());
-  task_chunk_lists.reserve(all_tasks.size());
-
-  // Create every backend future before fan-in. parallelism influences task
-  // splitting, but this layer does not impose a separate in-flight limit.
-  for (auto& task : all_tasks) {
-    task.cancellation = cancellation;
-    task_chunk_lists.push_back(task.chunk_indices);
-    futures.push_back(chunk_reader_->get_chunks_async(task));
-  }
-
-  // Associate results with task chunk ids, then rebuild the original request;
-  // asynchronous completion order is intentionally irrelevant. Wait for every
-  // child future before reporting cancellation.
-  return folly::collectAll(std::move(futures))
-      .deferValue(
-          [chunk_indices, task_chunk_lists = std::move(task_chunk_lists), cancellation = std::move(cancellation)](
-              auto&& all_results) -> arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> {
-            auto cancelled = arrow::Status::OK();
-            const folly::exception_wrapper* cancellation_exception = nullptr;
-            // A cancelled child must not hide another child's real error.
-            for (const auto& child : all_results) {
-              if (child.hasException()) {
-                if (child.exception().template is_compatible_with<folly::FutureCancellation>()) {
-                  if (cancellation_exception == nullptr) {
-                    cancellation_exception = &child.exception();
-                  }
-                  continue;
-                }
-                // Preserve the original backend exception and its typed error code.
-                (void)child.value();
-              }
-              const auto& status = child.value().status();
-              if (!status.ok()) {
-                if (!status.IsCancelled()) {
-                  return status;
-                }
-                cancelled = status;
-              }
-            }
-            // Keep the backend exception intact when no real read error supersedes it.
-            if (cancellation_exception != nullptr) {
-              cancellation_exception->throw_exception();
-            }
-            ARROW_RETURN_NOT_OK(cancelled);
-            ARROW_RETURN_IF_CANCELLED(cancellation);
-            std::unordered_map<int64_t, std::shared_ptr<arrow::RecordBatch>> all_rbs;
-            for (size_t i = 0; i < all_results.size(); ++i) {
-              auto& tryResult = all_results[i];
-              auto rbs = std::move(tryResult.value()).ValueOrDie();
-
-              auto& chunk_list = task_chunk_lists[i];
-              if (rbs.size() != chunk_list.size()) {
-                return arrow::Status::Invalid(
-                    fmt::format("Async chunk task returned {} batches for {} chunks", rbs.size(), chunk_list.size()));
-              }
-              for (size_t j = 0; j < rbs.size(); ++j) {
-                all_rbs[chunk_list[j]] = std::move(rbs[j]);
-              }
-            }
-
-            std::vector<std::shared_ptr<arrow::RecordBatch>> result;
-            result.reserve(chunk_indices.size());
-            for (auto idx : chunk_indices) {
-              auto it = all_rbs.find(idx);
-              if (it == all_rbs.end()) {
-                return arrow::Status::Invalid(fmt::format("Missing async chunk result for chunk {}", idx));
-              }
-              result.push_back(it->second);
-            }
-            ARROW_RETURN_IF_CANCELLED(cancellation);
-            return result;
-          });
+  return internal::ReadChunksAsync(*chunk_reader_, chunk_indices, properties_, parallelism, std::move(cancellation));
 }
 
 arrow::Result<std::vector<uint64_t>> ChunkReaderImpl::get_chunk_estimated_size() {
@@ -1479,33 +1232,7 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::Table>>>> Rea
       .deferValue([num_rows = row_indices.size(), lazy_readers, ranges = std::move(ranges),
                    cancellation = std::move(cancellation)](
                       auto&& all_results) -> arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> {
-        auto cancelled = arrow::Status::OK();
-        const folly::exception_wrapper* cancellation_exception = nullptr;
-        // A cancelled child must not hide another child's real error.
-        for (const auto& child : all_results) {
-          if (child.hasException()) {
-            if (child.exception().template is_compatible_with<folly::FutureCancellation>()) {
-              if (cancellation_exception == nullptr) {
-                cancellation_exception = &child.exception();
-              }
-              continue;
-            }
-            // Preserve the original backend exception and its typed error code.
-            (void)child.value();
-          }
-          const auto& status = child.value().status();
-          if (!status.ok()) {
-            if (!status.IsCancelled()) {
-              return status;
-            }
-            cancelled = status;
-          }
-        }
-        // Keep the backend exception intact when no real read error supersedes it.
-        if (cancellation_exception != nullptr) {
-          cancellation_exception->throw_exception();
-        }
-        ARROW_RETURN_NOT_OK(cancelled);
+        ARROW_RETURN_NOT_OK(internal::CheckReadResults(all_results));
         ARROW_RETURN_IF_CANCELLED(cancellation);
         struct GroupResult {
           std::vector<std::shared_ptr<arrow::Table>> tables;

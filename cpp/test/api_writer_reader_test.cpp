@@ -1698,8 +1698,10 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithMultipleRowGroups) {
   ASSERT_TRUE(cgs_result.ok()) << cgs_result.status().ToString();
   auto cgs = std::move(cgs_result).ValueOrDie();
 
-  // Read and verify row alignment across multiple row groups
-  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
+  // Exercise refills with partially consumed chunks in the other groups.
+  ASSERT_EQ(SetValue(properties, PROPERTY_READER_RECORD_BATCH_MAX_SIZE, "1"), std::nullopt);
+  ASSERT_EQ(SetValue(properties, PROPERTY_READER_RECORD_BATCH_MAX_ROWS, "127"), std::nullopt);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties));
   auto batch_reader_result = reader->get_record_batch_reader();
   ASSERT_TRUE(batch_reader_result.ok()) << batch_reader_result.status().ToString();
   auto batch_reader = std::move(batch_reader_result).ValueOrDie();
@@ -2090,18 +2092,34 @@ TEST_P(APIWriterReaderTest, PublicGetChunksAsyncMultipleRowGroups) {
   ASSERT_GT(chunk_reader->total_number_of_chunks(), 1);
   std::vector<int64_t> indices(chunk_reader->total_number_of_chunks());
   std::iota(indices.begin(), indices.end(), 0);
-  ASSERT_AND_ASSIGN(auto expected, chunk_reader->get_chunks(indices, parallelism_));
+  std::vector<std::shared_ptr<arrow::RecordBatch>> expected;
+  for (auto index : indices) {
+    ASSERT_AND_ASSIGN(auto chunk, chunk_reader->get_chunk(index));
+    expected.push_back(std::move(chunk));
+  }
   std::reverse(indices.begin(), indices.end());
   indices.push_back(indices.front());
 
   auto pool = ThreadPoolHolder::GetThreadPool(parallelism_);
-  for (const auto* strategy : {"parallelism", "none", "all"}) {
+  for (const auto* strategy : {"parallelism", "none", "all", "bytes"}) {
     ASSERT_EQ(SetValue(properties_, PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY, strategy), std::nullopt);
     auto async_reader = Reader::create(cgs, schema_, columns, std::make_shared<const api::Properties>(properties_));
+    ASSERT_AND_ASSIGN(auto scan, async_reader->get_record_batch_reader());
+    ASSERT_AND_ASSIGN(auto scanned, scan->ToTable());
+    ASSERT_EQ(scanned->num_columns(), 1);
+    ASSERT_AND_ASSIGN(auto combined, scanned->CombineChunksToBatch());
+    EXPECT_TRUE(combined->column(0)->Equals(*batch->GetColumnByName("vector"))) << strategy;
+
     ASSERT_AND_ASSIGN(auto async_chunks, async_reader->get_chunk_reader(0));
     ASSERT_AND_ASSIGN(auto actual, std::move(async_chunks->get_chunks_async(indices)).via(pool.get()).get());
+    ASSERT_AND_ASSIGN(auto serial, async_chunks->get_chunks(indices, 1));
+    ASSERT_AND_ASSIGN(auto parallel, async_chunks->get_chunks(indices, 3));
+    ASSERT_EQ(serial.size(), indices.size());
+    ASSERT_EQ(parallel.size(), indices.size());
     ASSERT_EQ(actual.size(), indices.size());
     for (size_t i = 0; i < indices.size(); ++i) {
+      EXPECT_TRUE(serial[i]->Equals(*expected[indices[i]]));
+      EXPECT_TRUE(parallel[i]->Equals(*expected[indices[i]]));
       EXPECT_TRUE(actual[i]->Equals(*expected[indices[i]]));
     }
   }
