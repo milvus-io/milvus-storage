@@ -222,21 +222,6 @@ std::string ArrowFileSystemConfig::ToString() const {
   return ss.str();
 }
 
-arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> FileSystemProxy::OpenInputFile(const std::string& path) {
-  FIU_RETURN_ON(FIUKEY_FS_OPEN_INPUT_FAIL,
-                arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_FS_OPEN_INPUT_FAIL)));
-  ARROW_ASSIGN_OR_RAISE(auto file, SubTreeFileSystem::OpenInputFile(path));
-  return tracing::WrapFile(std::move(file), *this);
-}
-
-arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> FileSystemProxy::OpenInputFile(
-    const arrow::fs::FileInfo& info) {
-  FIU_RETURN_ON(FIUKEY_FS_OPEN_INPUT_FAIL,
-                arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_FS_OPEN_INPUT_FAIL)));
-  ARROW_ASSIGN_OR_RAISE(auto file, SubTreeFileSystem::OpenInputFile(info));
-  return tracing::WrapFile(std::move(file), *this);
-}
-
 arrow::Result<FileSystemPtr> CreateArrowFileSystem(const ArrowFileSystemConfig& config) {
   if (config.talon_mode != TalonMode::Disabled && config.storage_type != "remote") {
     return arrow::Status::Invalid("Talon requires remote storage");
@@ -249,7 +234,7 @@ arrow::Result<FileSystemPtr> CreateArrowFileSystem(const ArrowFileSystemConfig& 
       auto proxy = std::dynamic_pointer_cast<FileSystemProxy>(filesystem);
       if (!proxy)
         return arrow::Status::Invalid("Local producer must return FileSystemProxy");
-      return proxy;
+      return tracing::WrapFileSystem(std::move(proxy));
     }
     case StorageType::Remote: {
       // Create the raw provider filesystem first. Remote producers must not
@@ -284,7 +269,7 @@ arrow::Result<FileSystemPtr> CreateArrowFileSystem(const ArrowFileSystemConfig& 
         ARROW_ASSIGN_OR_RAISE(raw_fs, TalonFileSystemProducer(config, std::move(raw_fs)).Make());
       }
       // Apply the bucket subtree exactly once, after all optional decorators.
-      return std::make_shared<FileSystemProxy>(config.bucket_name, std::move(raw_fs));
+      return tracing::WrapFileSystem(std::make_shared<FileSystemProxy>(config.bucket_name, std::move(raw_fs)));
     }
     default: {
       return arrow::Status::Invalid("Unsupported storage type: " + config.storage_type);

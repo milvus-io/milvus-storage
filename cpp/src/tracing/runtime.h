@@ -21,7 +21,6 @@ void RecordFailure() noexcept;
 struct Context;
 using ContextPtr = std::shared_ptr<const Context>;
 ContextPtr Capture() noexcept;
-inline bool HasContext() noexcept { return static_cast<bool>(Capture()); }
 
 class ContextScope {
   public:
@@ -37,7 +36,6 @@ class ContextScope {
 
 struct SpanAttributes {
   const char* operation = nullptr;
-  const char* format = nullptr;
   std::string_view backend;
   std::optional<int64_t> offset;
   std::optional<int64_t> requested;
@@ -47,7 +45,6 @@ struct SpanAttributes {
 struct SpanState;
 class OperationTrace {
   public:
-  OperationTrace() = default;
   OperationTrace(const char* name, bool io = false, SpanAttributes attributes = {}) noexcept;
 
   ContextPtr context() const { return context_; }
@@ -67,21 +64,12 @@ class OperationTrace {
   std::shared_ptr<SpanState> state_;
 };
 
-void AnnotateCache(const ContextPtr& context, const char* role) noexcept;
-
-// Preserve the concrete argument types Arrow 17 uses to select continuations.
-template <typename F, size_t... I>
-auto Bind(F&& fn, std::index_sequence<I...>) {
-  return [context = Capture(), fn = std::forward<F>(fn)](
-             arrow::internal::call_traits::argument_type<I, F>... args) mutable -> decltype(auto) {
-    ContextScope scope(context);
-    return fn(std::forward<arrow::internal::call_traits::argument_type<I, F>>(args)...);
-  };
-}
-
 template <typename F>
 auto Bind(F&& fn) {
-  return Bind(std::forward<F>(fn), std::make_index_sequence<arrow::internal::call_traits::argument_count<F>::value>{});
+  return [context = Capture(), fn = std::forward<F>(fn)]() mutable {
+    ContextScope scope(context);
+    return fn();
+  };
 }
 
 // Finish at a business result boundary. A pending future's own producer or
@@ -106,9 +94,8 @@ auto FinishOnReturn(const OperationTrace& trace, F&& fn) {
 }
 
 template <typename F>
-auto Run(const char* name, F&& fn, bool io = false, const char* operation = nullptr, const char* format = nullptr)
-    -> decltype(fn()) {
-  OperationTrace trace(name, io, {.operation = operation, .format = format});
+auto Run(const char* name, F&& fn, bool io = false, SpanAttributes attributes = {}) -> decltype(fn()) {
+  OperationTrace trace(name, io, attributes);
   ContextScope scope(trace.context());
   return FinishOnReturn(trace, std::forward<F>(fn));
 }
@@ -131,8 +118,8 @@ auto CompleteAsync(const OperationTrace& trace, F&& fn) {
 }
 
 template <typename F>
-auto RunAsync(const char* name, F&& fn, const char* operation = nullptr, const char* format = nullptr) {
-  OperationTrace trace(name, false, {.operation = operation, .format = format});
+auto RunAsync(const char* name, F&& fn, const char* operation) {
+  OperationTrace trace(name, false, {.operation = operation});
   ContextScope scope(trace.context());
   return FinishOnReturn(trace, [&] { return fn(trace); });
 }

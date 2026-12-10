@@ -80,13 +80,6 @@ struct SpanState {
     completed->End();
   }
 
-  void AnnotateCache(const char* role) noexcept {
-    std::lock_guard lock(mutex);
-    if (span) {
-      span->AddEvent("storage.cache.lookup", {{"cache.hit", std::string_view(role) == "hit"}, {"cache.role", role}});
-    }
-  }
-
   std::mutex mutex;
   std::shared_ptr<const Configuration> config;
   opentelemetry::nostd::shared_ptr<ot::Span> span;
@@ -95,7 +88,6 @@ struct SpanState {
 // Keeping the identity for a later continuation does not keep a span open.
 struct Context {
   ot::SpanContext identity;
-  std::weak_ptr<SpanState> span;
 };
 
 void RecordFailure() noexcept { failures.fetch_add(1, std::memory_order_relaxed); }
@@ -155,10 +147,10 @@ struct ParentAttachment::Impl {
 
 ParentAttachment::ParentAttachment(const TraceParent& parent) noexcept {
   try {
-    auto id =
-        ot::SpanContext(ot::TraceId(parent.trace_id), ot::SpanId(parent.span_id), ot::TraceFlags(parent.trace_flags),
-                        parent.is_remote, ot::TraceState::FromHeader(parent.tracestate));
-    impl_ = std::make_unique<Impl>(id.IsValid() ? std::make_shared<Context>(Context{id, {}}) : nullptr);
+    auto id = ot::SpanContext(ot::TraceId(parent.trace_id), ot::SpanId(parent.span_id),
+                              ot::TraceFlags(parent.trace_flags), parent.is_remote,
+                              ot::TraceState::FromHeader({parent.tracestate.data(), parent.tracestate.size()}));
+    impl_ = std::make_unique<Impl>(id.IsValid() ? std::make_shared<Context>(Context{id}) : nullptr);
   } catch (...) {
     RecordFailure();
   }
@@ -195,22 +187,18 @@ OperationTrace::OperationTrace(const char* name, bool io, SpanAttributes attribu
   if (!context_ || (io && !io_spans.load(std::memory_order_relaxed)))
     return;
   auto config = std::atomic_load(&configuration);
-  if (!config) {
-    context_.reset();
+  if (!config)
     return;
-  }
   try {
     auto state = std::make_shared<SpanState>(config);
-    auto child = std::make_shared<Context>(Context{context_->identity, state});
+    auto child = std::make_shared<Context>(Context{context_->identity});
     ot::StartSpanOptions options;
     options.parent = context_->identity;
     using Attribute = std::pair<opentelemetry::nostd::string_view, opentelemetry::common::AttributeValue>;
-    std::array<Attribute, 6> values;
+    std::array<Attribute, 5> values;
     size_t count = 0;
     if (attributes.operation)
       values[count++] = {"storage.operation", attributes.operation};
-    if (attributes.format)
-      values[count++] = {"storage.format", attributes.format};
     if (!attributes.backend.empty())
       values[count++] = {"storage.backend",
                          opentelemetry::nostd::string_view(attributes.backend.data(), attributes.backend.size())};
@@ -258,13 +246,6 @@ void OperationTrace::FinishException() const noexcept { Finish(arrow::StatusCode
 void OperationTrace::Abandon() const noexcept {
   if (state_)
     state_->Finish(arrow::StatusCode::OK, nullptr, {}, false, true);
-}
-
-void AnnotateCache(const ContextPtr& context, const char* role) noexcept {
-  if (context) {
-    if (auto span = context->span.lock())
-      span->AnnotateCache(role);
-  }
 }
 
 }  // namespace milvus_storage::tracing

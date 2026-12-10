@@ -258,6 +258,9 @@ class VortexFile {
 
   std::string RootLayoutEncoding() const;
   arrow::Result<uint64_t> RowGroupZoneMapCount() const;
+  // Return all ZoneMap columns and physical row-group boundaries in an Arrow stream.
+  // The stream and context must remain valid until the callback is invoked.
+  arrow::Status ReadRowGroupZoneMapsAsync(ArrowArrayStream& stream, VortexAsyncCallback callback, void* context) const;
   arrow::Result<bool> RowGroupZoneMapDataBeforeZones() const;
 
   /// Get flat segment IDs for all known Vortex zonemap layouts. This covers
@@ -282,12 +285,6 @@ class VortexFile {
                                                       const std::vector<uint64_t>& candidate_row_group_ids) const;
 
   private:
-  friend class VortexFormatReader;
-
-  // Return ZoneMap statistics during private open, before this file can serve scans.
-  // The stream and context must remain valid until the callback is invoked.
-  arrow::Status ReadRowGroupZoneMapsAsync(ArrowArrayStream& stream, VortexAsyncCallback callback, void* context) const;
-
   explicit VortexFile(rust::Box<ffi::VortexFile> impl) : impl_(std::move(impl)) {}
 
   rust::Box<ffi::VortexFile> impl_;
