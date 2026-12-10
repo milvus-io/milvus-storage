@@ -179,6 +179,8 @@ struct PropertyInfo {
 #define PROPERTY_READER_LOGICAL_CHUNK_ROWS "reader.logical_chunk_rows"
 #define PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC "reader.enable_open_with_statistic"
 #define PROPERTY_READER_ENABLE_OPEN_WITH_BLOOMFILTER "reader.enable_open_with_bloomfilter"
+#define PROPERTY_SEGMENT_FOOTER_BUNDLE_ENABLE "segment.footer_bundle.enable"
+#define PROPERTY_READER_FOOTER_BUNDLE_ENABLE "reader.footer_bundle.enable"
 #define PROPERTY_READER_METADATA_CACHE_ENABLE "reader.metadata_cache.enable"
 #define PROPERTY_READER_PARQUET_BACKEND "reader.parquet.backend"
 #define PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT "reader.parquet.prebuffer.hole_size_limit"

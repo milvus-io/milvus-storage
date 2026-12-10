@@ -25,12 +25,41 @@
 #include "milvus-storage/ffi_internal/result.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/properties.h"
+#include "milvus-storage/format/footer_bundle.h"
 #include "milvus-storage/format/format.h"
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/transaction/transaction.h"
 
 using namespace milvus_storage::api;
 using namespace milvus_storage::api::transaction;
+
+LoonFFIResult loon_exttable_build_footer_bundle(const char* base_path,
+                                                const LoonColumnGroups* in_cgs,
+                                                const LoonProperties* properties,
+                                                LoonColumnGroups** out_cgs) {
+  if (out_cgs) {
+    *out_cgs = nullptr;
+  }
+  if (!out_cgs || !base_path || !*base_path || !in_cgs || !properties) {
+    RETURN_ERROR(LOON_INVALID_ARGS, "Missing footer bundle build argument");
+  }
+  try {
+    std::shared_ptr<const Properties> props;
+    if (auto error = ConvertFFIProperties(props, properties)) {
+      RETURN_ERROR(LOON_INVALID_PROPERTIES, error->c_str());
+    }
+    ColumnGroups groups;
+    auto status = milvus_storage::column_groups_import(in_cgs, &groups);
+    RETURN_ARROW_ERROR_IF(status, LOON_INVALID_ARGS, status.ToString());
+    status = milvus_storage::FooterBundleBuilder::BuildForColumnGroups(base_path, groups, props);
+    RETURN_ARROW_ERROR_IF(status, LOON_ARROW_ERROR, status.ToString());
+    status = milvus_storage::column_groups_export(groups, out_cgs);
+    RETURN_ARROW_ERROR_IF(status, LOON_LOGICAL_ERROR, status.ToString());
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
+}
 
 LoonFFIResult loon_exttable_explore(const char** columns,
                                     size_t col_lens,
