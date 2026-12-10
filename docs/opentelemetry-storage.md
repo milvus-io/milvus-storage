@@ -29,8 +29,8 @@ read uses its column-group `storage.read` directly. Reads of already buffered
 scan batches may finish without a task.
 
 Storage filesystem decorators produce spans for file opens, metadata and size
-operations, and reads. A `storage.fs.read` inherits the submitting task's parent
-context even when tasks share a file handle. Filesystem read spans carry the
+operations, and reads. A `storage.fs.read` is a child of the task that submits
+it, including when tasks share a file handle. Filesystem read spans carry the
 backend, requested and returned bytes, and offsets where available. Errors
 carry a status classification and omit diagnostic messages.
 `SetTraceOptions({.io_spans = false})` suppresses filesystem spans.
