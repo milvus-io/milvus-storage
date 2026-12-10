@@ -267,6 +267,22 @@ TEST_F(S3RequestTimeoutTest, PreservesMillisecondsInClientConfiguration) {
   }
 }
 
+TEST_F(S3RequestTimeoutTest, PreservesGcpTlsMinimumForHttps) {
+  ArrowFileSystemConfig config;
+  config.cloud_provider = kCloudProviderGCP;
+  config.address = "127.0.0.1:1";
+  config.access_key_id = "test-key";
+  config.access_key_value = "test-secret";
+  config.tls_min_version = "1.3";
+  config.use_ssl = true;
+  ASSERT_AND_ASSIGN(auto https_options, CreateOptions(config));
+  EXPECT_EQ(https_options.tls_min_version, "1.3");
+
+  config.use_ssl = false;
+  ASSERT_AND_ASSIGN(auto http_options, CreateOptions(config));
+  EXPECT_TRUE(http_options.tls_min_version.empty());
+}
+
 TEST_F(S3UnitTest, KeepsHttpsVerificationWithCustomCa) {
   auto previous_options = arrow::fs::internal::global_options;
   const auto restore_options =

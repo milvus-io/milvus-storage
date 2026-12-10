@@ -167,7 +167,6 @@ struct S3Options {
   std::shared_ptr<S3RetryStrategy> retry_strategy = nullptr;
 
   /// \brief Connection pool sizing for the regular S3 SDK.
-  /// Also caps in-flight requests for Native S3 metadata operations.
   uint32_t max_connections = 100;
 
   /// \brief Converted to the CRT throughput target as value * 0.4 Gbps.

@@ -3569,7 +3569,7 @@ arrow::Future<arrow::fs::FileInfoVector> S3FileSystem::GetFileInfoAsync(const st
   auto infos = std::make_shared<arrow::fs::FileInfoVector>();
   infos->reserve(paths.size());
   auto result = arrow::Future<>::MakeFinished();
-  // Sequential admission keeps arbitrarily large batches within the transport limit.
+  // Submit one lookup at a time to bound pending work for large batches.
   for (const auto& path : paths) {
     result = result.Then([operations = *impl_->native_operations_, path, infos] {
       return operations->GetFileInfoAsync(path).Then([infos](FileInfo info) { infos->push_back(std::move(info)); });
