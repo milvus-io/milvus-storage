@@ -223,7 +223,11 @@ class Manifest final {
 
   /**
    * @brief Read a manifest from filesystem, using cache for immutable manifests.
-   * @param fs Arrow filesystem (must be FileSystemProxy wrapping SubTreeFileSystem)
+   * A cached manifest is returned only for reads through the same filesystem object.
+   * @param fs Arrow filesystem (must be FileSystemProxy wrapping SubTreeFileSystem). `fs` must own
+   *        the filesystem it points to. Do not pass an aliasing pointer whose owner outlives the
+   *        filesystem: a filesystem rebuilt at the same address would be taken for the one a cached
+   *        manifest was read through.
    * @param path Path to the manifest file (relative to fs root)
    * @param manifest_size Exact file size in bytes, or a non-positive value if unknown.
    *        A known size avoids the filesystem metadata request (HEAD on S3).
@@ -270,7 +274,13 @@ class Manifest final {
   std::vector<Index> indexes_;               ///< Index entries for columns
   std::vector<LobFileInfo> lob_files_;       ///< LOB file metadata for TEXT/BLOB columns
 
-  static milvus_storage::LRUCache<std::string, std::shared_ptr<Manifest>>& getCache();
+  // A cached manifest and the filesystem object it was read through.
+  struct CacheEntry {
+    std::weak_ptr<arrow::fs::FileSystem> filesystem;
+    std::shared_ptr<Manifest> manifest;
+  };
+
+  static milvus_storage::LRUCache<std::string, CacheEntry>& getCache();
 };
 
 }  // namespace milvus_storage::api
