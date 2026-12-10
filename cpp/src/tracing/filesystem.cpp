@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <limits>
 #include <mutex>
+#include <optional>
 
 #include <arrow/buffer.h>
 
@@ -72,10 +73,10 @@ class TracedFile : public arrow::io::RandomAccessFile {
     return Run("storage.fs.head", [&] { return file_->GetSize(); }, true, {.backend = backend_});
   }
   arrow::Result<int64_t> Read(int64_t nbytes, void* out) override {
-    return ReadSync(-1, nbytes, [&] { return file_->Read(nbytes, out); });
+    return ReadSync(std::nullopt, nbytes, [&] { return file_->Read(nbytes, out); });
   }
   arrow::Result<Buffer> Read(int64_t nbytes) override {
-    return ReadSync(-1, nbytes, [&] { return file_->Read(nbytes); });
+    return ReadSync(std::nullopt, nbytes, [&] { return file_->Read(nbytes); });
   }
   arrow::Result<int64_t> ReadAt(int64_t position, int64_t nbytes, void* out) override {
     return ReadSync(position, nbytes, [&] { return file_->ReadAt(position, nbytes, out); });
@@ -146,7 +147,7 @@ class TracedFile : public arrow::io::RandomAccessFile {
 
   protected:
   template <typename F>
-  auto ReadSync(int64_t position, int64_t nbytes, F&& fn) -> decltype(fn()) {
+  auto ReadSync(std::optional<int64_t> position, int64_t nbytes, F&& fn) -> decltype(fn()) {
     OperationTrace trace("storage.fs.read", true, {.backend = backend_, .offset = position, .requested = nbytes});
     ContextScope scope(trace.context());
     SCOPE_FAIL { trace.FinishException(); };

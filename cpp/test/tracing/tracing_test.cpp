@@ -229,6 +229,27 @@ class AsyncFileSystem final : public arrow::fs::LocalFileSystem {
   arrow::Future<arrow::fs::FileInfoVector> info = arrow::Future<arrow::fs::FileInfoVector>::Make();
 };
 
+TEST_F(StorageTracingTest, ReadSpansIncludeOffsetsOnlyForPositionalReads) {
+  auto fs = WrapFileSystem(std::make_shared<FileSystemProxy>("root", std::make_shared<AsyncFileSystem>()));
+  ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile("file"));
+  auto parent = AttachParent(Parent(1));
+  char out;
+  ASSERT_TRUE(file->Read(1, &out).ok());
+  ASSERT_TRUE(file->Read(1).ok());
+  ASSERT_TRUE(file->ReadAt(0, 1).ok());
+
+  auto spans = Spans();
+  ASSERT_EQ(spans.size(), 3);
+  for (const auto& span : spans) {
+    EXPECT_EQ(span->GetName(), "storage.fs.read");
+  }
+  EXPECT_FALSE(spans[0]->GetAttributes().contains("storage.offset"));
+  EXPECT_FALSE(spans[1]->GetAttributes().contains("storage.offset"));
+  const auto& attributes = spans[2]->GetAttributes();
+  ASSERT_TRUE(attributes.contains("storage.offset"));
+  EXPECT_EQ(opentelemetry::nostd::get<int64_t>(attributes.at("storage.offset")), 0);
+}
+
 TEST_F(StorageTracingTest, ArrowDecoratorsPreservePublicOperations) {
   auto backend = std::make_shared<AsyncFileSystem>();
   auto fs = WrapFileSystem(std::make_shared<FileSystemProxy>("root", backend));
@@ -377,7 +398,8 @@ TEST_F(StorageTracingTest, FollyArrowExecutorKeepsTheSelectedExecutorAndCaller) 
 TEST_F(StorageTracingTest, ColumnGroupEntriesKeepSeparateParentsWithSharedMetadata) {
   using namespace milvus_storage::api;
   Properties options;
-  ASSERT_STATUS_OK(InitTestProperties(options));
+  ASSERT_EQ(SetValue(options, PROPERTY_FS_STORAGE_TYPE, "local"), std::nullopt);
+  ASSERT_EQ(SetValue(options, PROPERTY_FS_ROOT_PATH, "/tmp/milvus-storage-test"), std::nullopt);
   ASSERT_EQ(SetValue(options, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
   auto properties = std::make_shared<const Properties>(std::move(options));
   ASSERT_AND_ASSIGN(auto fs, GetFileSystem(properties));
@@ -443,7 +465,8 @@ TEST_F(StorageTracingTest, ColumnGroupEntriesKeepSeparateParentsWithSharedMetada
 TEST_F(StorageTracingTest, TokioFooterCrossesFfiAndSharedDriverStaysNeutral) {
   using namespace milvus_storage::api;
   Properties options;
-  ASSERT_STATUS_OK(InitTestProperties(options));
+  ASSERT_EQ(SetValue(options, PROPERTY_FS_STORAGE_TYPE, "local"), std::nullopt);
+  ASSERT_EQ(SetValue(options, PROPERTY_FS_ROOT_PATH, "/tmp/milvus-storage-test"), std::nullopt);
   auto properties = std::make_shared<const Properties>(std::move(options));
   ASSERT_AND_ASSIGN(auto fs, GetFileSystem(properties));
   const auto dir = GetTestBasePath("storage-tracing-tokio");
