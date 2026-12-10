@@ -422,13 +422,9 @@ LoonFFIResult loon_transaction_add_lob_file(LoonTransactionHandle handle, const 
   try {
     auto* cpp_transaction = reinterpret_cast<Transaction*>(handle);
 
-    // Convert C struct to C++ struct
     LobFileInfo cpp_lob_file;
-    cpp_lob_file.path = lob_file->path ? lob_file->path : "";
-    cpp_lob_file.field_id = lob_file->field_id;
-    cpp_lob_file.total_rows = lob_file->total_rows;
-    cpp_lob_file.valid_rows = lob_file->valid_rows;
-    cpp_lob_file.file_size_bytes = lob_file->file_size_bytes;
+    const auto import_status = milvus_storage::lob_file_import(*lob_file, &cpp_lob_file);
+    RETURN_ARROW_ERROR_IF(import_status, LOON_INVALID_ARGS, import_status.ToString());
 
     cpp_transaction->AddLobFile(cpp_lob_file);
     RETURN_SUCCESS();
@@ -517,14 +513,7 @@ void loon_manifest_destroy(LoonManifest* cmanifest) {
   cmanifest->stats.num_stats = 0;
 
   // Destroy LOB files
-  if (cmanifest->lob_files.files) {
-    for (uint32_t i = 0; i < cmanifest->lob_files.num_files; i++) {
-      delete[] const_cast<char*>(cmanifest->lob_files.files[i].path);
-    }
-    delete[] cmanifest->lob_files.files;
-    cmanifest->lob_files.files = nullptr;
-  }
-  cmanifest->lob_files.num_files = 0;
+  milvus_storage::lob_files_destroy(cmanifest->lob_files.files, cmanifest->lob_files.num_files);
 
   // Destroy indexes
   if (cmanifest->indexes.indexes) {

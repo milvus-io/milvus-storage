@@ -207,13 +207,8 @@ class SegmentWriterImpl : public SegmentWriter {
       }
 
       for (const auto& lob_result : lob_files) {
-        api::LobFileInfo lob_info;
-        lob_info.path = lob_result.path;
-        lob_info.field_id = field_id;
-        lob_info.total_rows = lob_result.total_rows;
-        lob_info.valid_rows = lob_result.valid_rows;
-        lob_info.file_size_bytes = lob_result.file_size_bytes;
-        lob_file_infos.push_back(std::move(lob_info));
+        lob_file_infos.emplace_back(lob_result.path, field_id, lob_result.total_rows, lob_result.valid_rows,
+                                    lob_result.file_size_bytes, lob_result.total_bytes);
       }
     }
 

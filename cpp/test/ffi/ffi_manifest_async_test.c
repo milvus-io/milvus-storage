@@ -248,7 +248,9 @@ static void test_async_commit_roundtrip(void) {
   result = loon_transaction_update_stat(transaction, "bloom", files, 1, NULL, NULL, 0);
   ck_assert_int_eq(result.err_code, 0);
   loon_ffi_free_result(&result);
-  LoonLobFileInfo lob = {"../lobs/value", 100, 10, 9, 128};
+  const char* lob_property_keys[] = {"future_lob_stat"};
+  const char* lob_property_values[] = {"42"};
+  LoonLobFileInfo lob = {"../lobs/value", 100, 10, 9, 128, 512, lob_property_keys, lob_property_values, 1};
   result = loon_transaction_add_lob_file(transaction, &lob);
   ck_assert_int_eq(result.err_code, 0);
   loon_ffi_free_result(&result);
@@ -292,6 +294,10 @@ static void test_async_commit_roundtrip(void) {
   ck_assert_int_eq(manifest->delta_logs.num_delta_logs, 1);
   ck_assert_int_eq(manifest->stats.num_stats, 1);
   ck_assert_int_eq(manifest->lob_files.num_files, 1);
+  ck_assert_int_eq(manifest->lob_files.files[0].total_bytes, 512);
+  ck_assert_int_eq(manifest->lob_files.files[0].num_properties, 1);
+  ck_assert_str_eq(manifest->lob_files.files[0].property_keys[0], "future_lob_stat");
+  ck_assert_str_eq(manifest->lob_files.files[0].property_values[0], "42");
   loon_manifest_destroy(manifest);
   // Synchronous open -> asynchronous commit uses the same filesystem.
   file.path = "_data/second.parquet";
@@ -326,6 +332,10 @@ static void test_async_commit_roundtrip(void) {
   ck_assert_int_eq(manifest->column_groups.column_group_array[0].num_of_files, 2);
   ck_assert_int_eq(manifest->indexes.num_indexes, 0);
   ck_assert_int_eq(manifest->delta_logs.num_delta_logs, 2);
+  ck_assert_int_eq(manifest->lob_files.num_files, 1);
+  ck_assert_int_eq(manifest->lob_files.files[0].num_properties, 1);
+  ck_assert_str_eq(manifest->lob_files.files[0].property_keys[0], "future_lob_stat");
+  ck_assert_str_eq(manifest->lob_files.files[0].property_values[0], "42");
   loon_manifest_destroy(manifest);
   result = loon_transaction_drop_column(transaction, "vector");
   ck_assert_int_eq(result.err_code, 0);

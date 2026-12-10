@@ -337,9 +337,9 @@ TEST_F(ManifestTest, LobFilesRoundTrip) {
     lob_prefix += "/";
   lob_prefix += "lobs/";
 
-  LobFileInfo lob1{lob_prefix + "101/_data/lob_001.vortex", 101, 1000, 900, 1048576};
-  LobFileInfo lob2{lob_prefix + "101/_data/lob_002.vortex", 101, 2000, 1800, 2097152};
-  LobFileInfo lob3{lob_prefix + "102/_data/lob_001.vortex", 102, 500, 450, 524288};
+  LobFileInfo lob1{lob_prefix + "101/_data/lob_001.vortex", 101, 1000, 900, 1048576, 2097152};
+  LobFileInfo lob2{lob_prefix + "101/_data/lob_002.vortex", 101, 2000, 1800, 2097152, 4194304};
+  LobFileInfo lob3{lob_prefix + "102/_data/lob_001.vortex", 102, 500, 450, 524288, 1048576};
 
   Manifest manifest({}, {}, {}, {}, {lob1, lob2, lob3});
   auto read_back = RoundTrip(manifest);
@@ -394,7 +394,7 @@ TEST_F(ManifestTest, FullManifestRoundTrip) {
   if (!lob_prefix.empty())
     lob_prefix += "/";
   lob_prefix += "lobs/";
-  std::vector<LobFileInfo> lob_files = {{lob_prefix + "100/_data/lob_001.vortex", 100, 500, 480, 65536}};
+  std::vector<LobFileInfo> lob_files = {{lob_prefix + "100/_data/lob_001.vortex", 100, 500, 480, 65536, 131072}};
 
   Manifest manifest({cg1, cg2}, deltas, stats, indexes, lob_files);
   auto read_back = RoundTrip(manifest);

@@ -200,9 +200,17 @@ struct codec_traits<milvus_storage::api::LobFileInfo> {
     avro::encode(e, lob_file.total_rows);
     avro::encode(e, lob_file.valid_rows);
     avro::encode(e, lob_file.file_size_bytes);
+    avro::encode(e, lob_file.total_bytes);
+    avro::encode(e, lob_file.properties);
   }
 
   static void decode(Decoder& d, milvus_storage::api::LobFileInfo& lob_file) {
+    decodeLegacy(d, lob_file);
+    avro::decode(d, lob_file.total_bytes);
+    avro::decode(d, lob_file.properties);
+  }
+
+  static void decodeLegacy(Decoder& d, milvus_storage::api::LobFileInfo& lob_file) {
     avro::decode(d, lob_file.path);
     avro::decode(d, lob_file.field_id);
     avro::decode(d, lob_file.total_rows);
@@ -297,7 +305,9 @@ static const char* const MANIFEST_SCHEMA_JSON = R"({
         {"name": "field_id", "type": "long"},
         {"name": "total_rows", "type": "long"},
         {"name": "valid_rows", "type": "long"},
-        {"name": "file_size_bytes", "type": "long"}
+        {"name": "file_size_bytes", "type": "long"},
+        {"name": "total_bytes", "type": "long", "default": 0},
+        {"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
       ]
     }}, "default": []}
   ]
@@ -506,10 +516,14 @@ void Manifest::deserializeLegacy(std::istream& input_stream) {
     indexes_.clear();
   }
 
+  lob_files_.clear();
   if (version >= 5) {
-    avro::decode(*decoder, lob_files_);
-  } else {
-    lob_files_.clear();
+    // Raw MILV files use the original five-field LOB record without a schema.
+    for (size_t n = decoder->arrayStart(); n != 0; n = decoder->arrayNext()) {
+      for (size_t i = 0; i < n; ++i) {
+        avro::codec_traits<LobFileInfo>::decodeLegacy(*decoder, lob_files_.emplace_back());
+      }
+    }
   }
 }
 

@@ -20,6 +20,7 @@
 
 #include <numeric>
 
+#include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/lob_column/lob_reference.h"
 #include "milvus-storage/filesystem/fs.h"
 
@@ -37,6 +38,7 @@ class LobColumnWriterImpl : public LobColumnWriter {
         written_rows_(0),
         current_file_rows_(0),
         current_file_bytes_(0),
+        current_file_mem_bytes_(0),
         pending_bytes_(0) {
     // generate binary UUID for the first LOB file
     GenerateUUIDBinary(current_file_id_);
@@ -248,7 +250,7 @@ class LobColumnWriterImpl : public LobColumnWriter {
     ARROW_ASSIGN_OR_RAISE(vortex_writer_, vortex::VortexFileWriter::Open(fs_, schema, file_path, writer_properties));
 
     // add placeholder entry - will be updated with actual stats when file is closed
-    created_files_.push_back(LobFileResult{file_path, 0, 0, 0});
+    created_files_.push_back(LobFileResult{file_path, 0, 0, 0, 0});
     stats_.lob_files_created++;
 
     return arrow::Status::OK();
@@ -267,11 +269,13 @@ class LobColumnWriterImpl : public LobColumnWriter {
         arrow::field(FieldName(), ArrowType(), false),
     });
     auto batch = arrow::RecordBatch::Make(schema, array->length(), {array});
+    const auto arrow_bytes = GetArrowArrayMemorySize(array);
 
     ARROW_RETURN_NOT_OK(vortex_writer_->Write(batch));
     ARROW_RETURN_NOT_OK(vortex_writer_->Flush());
 
     current_file_bytes_ += pending_bytes_;
+    current_file_mem_bytes_ += arrow_bytes;
     pending_bytes_ = 0;
 
     return arrow::Status::OK();
@@ -291,6 +295,7 @@ class LobColumnWriterImpl : public LobColumnWriter {
       last_file.valid_rows = current_file_rows_;
       last_file.file_size_bytes =
           cgfile.Get<int64_t>(api::kPropertyFileSize, static_cast<int64_t>(current_file_bytes_));
+      last_file.total_bytes = static_cast<int64_t>(current_file_mem_bytes_);
     }
 
     vortex_writer_.reset();
@@ -308,6 +313,7 @@ class LobColumnWriterImpl : public LobColumnWriter {
     GenerateUUIDBinary(current_file_id_);
     current_file_rows_ = 0;
     current_file_bytes_ = 0;
+    current_file_mem_bytes_ = 0;
 
     return arrow::Status::OK();
   }
@@ -321,7 +327,8 @@ class LobColumnWriterImpl : public LobColumnWriter {
   // current LOB file state
   uint8_t current_file_id_[UUID_BINARY_SIZE];  // binary UUID (16 bytes)
   int64_t current_file_rows_;
-  size_t current_file_bytes_;  // bytes written to current file
+  size_t current_file_bytes_;  // payload bytes used for file rolling
+  size_t current_file_mem_bytes_;
   std::unique_ptr<vortex::VortexFileWriter> vortex_writer_;
 
   // pending data accumulates directly in Arrow builder to avoid double-copy.

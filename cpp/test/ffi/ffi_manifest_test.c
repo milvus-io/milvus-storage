@@ -902,11 +902,17 @@ static void test_manifest_serialization_round_trip(void) {
   const char* metadata_values[] = {"7"};
   const char** stat_metadata_keys[] = {metadata_keys};
   const char** stat_metadata_values[] = {metadata_values};
+  const char* lob_property_keys[] = {"future_lob_stat"};
+  const char* lob_property_values[] = {"42"};
   LoonLobFileInfo lob = {.path = "../lobs/100/_data/lob.vortex",
                          .field_id = 100,
                          .total_rows = 90,
                          .valid_rows = 80,
-                         .file_size_bytes = 4096};
+                         .file_size_bytes = 4096,
+                         .total_bytes = 8192,
+                         .property_keys = lob_property_keys,
+                         .property_values = lob_property_values,
+                         .num_properties = 1};
   const char* index_keys[] = {"index.bin", "raw.bin"};
   LoonIndexInfo index = {.column_name = "vector",
                          .index_name = "vector_idx",
@@ -976,6 +982,10 @@ static void test_manifest_serialization_round_trip(void) {
   ck_assert_int_eq(restored->lob_files.files[0].total_rows, 90);
   ck_assert_int_eq(restored->lob_files.files[0].valid_rows, 80);
   ck_assert_int_eq(restored->lob_files.files[0].file_size_bytes, 4096);
+  ck_assert_int_eq(restored->lob_files.files[0].total_bytes, 8192);
+  ck_assert_int_eq(restored->lob_files.files[0].num_properties, 1);
+  ck_assert_str_eq(restored->lob_files.files[0].property_keys[0], "future_lob_stat");
+  ck_assert_str_eq(restored->lob_files.files[0].property_values[0], "42");
   ck_assert_int_eq(restored->indexes.num_indexes, 1);
   const LoonIndexInfo* restored_index = &restored->indexes.indexes[0];
   ck_assert_str_eq(restored_index->column_name, "vector");

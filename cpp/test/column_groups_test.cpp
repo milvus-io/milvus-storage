@@ -22,6 +22,10 @@
 #include <avro/Stream.hh>
 #include <avro/Encoder.hh>
 #include <avro/Decoder.hh>
+#include <avro/Compiler.hh>
+#include <avro/DataFile.hh>
+#include <avro/Generic.hh>
+#include <nlohmann/json.hpp>
 
 #include "milvus-storage/manifest.h"
 #include "milvus-storage/common/config.h"
@@ -351,7 +355,8 @@ static std::string encodeLegacyManifest(int32_t version,
                                         const ColumnGroups& cgs,
                                         const std::vector<DeltaLog>& delta_logs,
                                         const std::map<std::string, Statistics>& stats,
-                                        const std::vector<Index>& indexes) {
+                                        const std::vector<Index>& indexes,
+                                        const std::vector<LobFileInfo>& lob_files = {}) {
   std::ostringstream oss;
   auto avro_output = avro::ostreamOutputStream(oss);
   auto encoder = avro::binaryEncoder();
@@ -414,6 +419,17 @@ static std::string encodeLegacyManifest(int32_t version,
 
   if (version >= 5) {
     encoder->arrayStart();
+    if (!lob_files.empty()) {
+      encoder->setItemCount(lob_files.size());
+      for (const auto& lob_file : lob_files) {
+        encoder->startItem();
+        avro::encode(*encoder, lob_file.path);
+        avro::encode(*encoder, lob_file.field_id);
+        avro::encode(*encoder, lob_file.total_rows);
+        avro::encode(*encoder, lob_file.valid_rows);
+        avro::encode(*encoder, lob_file.file_size_bytes);
+      }
+    }
     encoder->arrayEnd();
   }
 
@@ -520,10 +536,12 @@ TEST_F(ColumnGroupsTest, LegacyV6Deserialize) {
   index.properties = {{"M", "16"}, {"metric_type", "COSINE"}};
 
   auto legacy_cgs = MakeLegacyCgs(test_cgs_, base_path_);
-  std::string legacy_bytes = encodeLegacyManifest(6, legacy_cgs, {}, {}, {index});
+  std::string legacy_bytes =
+      encodeLegacyManifest(6, legacy_cgs, {}, {}, {index}, {{"101/_data/lob.vx", 101, 10, 9, 1024, 0}});
 
   ASSERT_AND_ASSIGN(auto deserialized, WriteLegacyAndReadBack(fs_, base_path_, legacy_bytes));
 
+  EXPECT_EQ(deserialized->version(), 6);
   ASSERT_EQ(deserialized->indexes().size(), 1);
   const auto& decoded = deserialized->indexes()[0];
   EXPECT_EQ(decoded.column_name, index.column_name);
@@ -542,7 +560,43 @@ TEST_F(ColumnGroupsTest, LegacyV6Deserialize) {
   EXPECT_EQ(decoded.index_store_path_version, index.index_store_path_version);
   EXPECT_EQ(decoded.index_file_keys, index.index_file_keys);
   EXPECT_EQ(decoded.properties, index.properties);
-  EXPECT_TRUE(deserialized->lobFiles().empty());
+  ASSERT_EQ(deserialized->lobFiles().size(), 1);
+  EXPECT_EQ(deserialized->lobFiles()[0].file_size_bytes, 1024);
+  EXPECT_EQ(deserialized->lobFiles()[0].total_bytes, 0);
+  EXPECT_TRUE(deserialized->lobFiles()[0].properties.empty());
+}
+
+TEST_F(ColumnGroupsTest, AvroLobFilesWithLegacySchema) {
+  std::stringstream current_stream;
+  ASSERT_STATUS_OK(Manifest{}.serialize(current_stream));
+  avro::DataFileReader<avro::GenericDatum> reader(avro::istreamInputStream(current_stream));
+  auto schema_json = nlohmann::json::parse(reader.dataSchema().toJson(false));
+  auto& fields = schema_json.at("fields").back().at("type").at("items").at("fields");
+  ASSERT_EQ(fields.back().at("name"), "properties");
+  fields.erase(fields.size() - 1);
+  ASSERT_EQ(fields.back().at("name"), "total_bytes");
+  fields.erase(fields.size() - 1);
+
+  // Write an OCF record using the previous LOB schema.
+  const auto old_schema = avro::compileJsonSchemaFromString(schema_json.dump());
+  avro::GenericDatum datum(old_schema);
+  auto& files = datum.value<avro::GenericRecord>().field("lob_files").value<avro::GenericArray>();
+  auto& file = files.value().emplace_back(files.schema()->leafAt(0)).value<avro::GenericRecord>();
+  file.field("path").value<std::string>() = "101/_data/lob.vx";
+  file.field("file_size_bytes").value<int64_t>() = 1024;
+
+  std::stringstream old_stream;
+  avro::DataFileWriter<avro::GenericDatum> writer(avro::ostreamOutputStream(old_stream), old_schema);
+  writer.write(datum);
+  writer.close();
+
+  Manifest decoded;
+  ASSERT_STATUS_OK(decoded.deserialize(old_stream));
+  EXPECT_EQ(decoded.version(), MANIFEST_VERSION);
+  ASSERT_EQ(decoded.lobFiles().size(), 1);
+  EXPECT_EQ(decoded.lobFiles()[0].file_size_bytes, 1024);
+  EXPECT_EQ(decoded.lobFiles()[0].total_bytes, 0);
+  EXPECT_TRUE(decoded.lobFiles()[0].properties.empty());
 }
 
 TEST_F(ColumnGroupsTest, IndexRoundTripPreservesData) {
