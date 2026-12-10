@@ -120,6 +120,7 @@ arrow::Result<ArrowFileSystemPtr> AzureFileSystemProducer::Make() {
     options.dfs_storage_scheme = "http";
   }
   options.background_writes = config_.background_writes;
+  options.force_flat_namespace = config_.azure_force_flat_namespace;
 
   if (config_.IsAzureCredentialBrokerEnabled()) {
     fs::AzureSasBrokerConfig broker_config{

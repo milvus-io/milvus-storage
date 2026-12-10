@@ -130,6 +130,11 @@ struct ARROW_EXPORT AzureOptions {
   /// Whether OutputStream writes will be issued in the background, without blocking.
   bool background_writes = true;
 
+  /// Treat the storage account as a flat namespace account (Hierarchical Namespace
+  /// disabled) without checking. The DFS endpoint is never called and only the Blob API
+  /// is used. Set it only for storage accounts without Hierarchical Namespace.
+  bool force_flat_namespace = false;
+
   private:
   enum class CredentialKind {
     kDefault,

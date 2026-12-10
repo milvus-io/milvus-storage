@@ -380,6 +380,7 @@ bool AzureOptions::Equals(const AzureOptions& other) const {
                       dfs_storage_scheme == other.dfs_storage_scheme &&
                       default_metadata == other.default_metadata &&
                       account_name == other.account_name &&
+                      force_flat_namespace == other.force_flat_namespace &&
                       credential_kind_ == other.credential_kind_;
   if (!equals) {
     return false;
@@ -2060,6 +2061,9 @@ class AzureFileSystem::Impl {
                           self->options_.MakeBlobServiceClient());
     ARROW_ASSIGN_OR_RAISE(self->datalake_service_client_,
                           self->options_.MakeDataLakeServiceClient());
+    if (self->options_.force_flat_namespace) {
+      self->cached_hns_support_ = HNSSupport::kDisabled;
+    }
     return self;
   }
 
