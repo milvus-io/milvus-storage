@@ -609,7 +609,8 @@ TEST_F(ParquetReadTracingTest, SameTraceTasksAttributeReadsOnTheSameFile) {
   const auto& file = group->files.front();
   ASSERT_AND_ASSIGN(auto metadata, Trait::load_metadata(file, properties, {}));
   ASSERT_EQ(metadata->payload.parquet_metadata->num_row_groups(), 2);
-  const auto second_column = metadata->payload.parquet_metadata->RowGroup(1)->ColumnChunk(0);
+  const auto second_row_group = metadata->payload.parquet_metadata->RowGroup(1);
+  const auto second_column = second_row_group->ColumnChunk(0);
   const auto second_offset = second_column->has_dictionary_page() ? second_column->dictionary_page_offset()
                                                                   : second_column->data_page_offset();
 

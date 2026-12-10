@@ -21,9 +21,9 @@ previous context in stack order on the same execution flow. An invalid parent
 masks an enclosing Storage parent. Without a provider or a valid attached
 parent, Storage emits no spans.
 
-`storage.read` measures scan batch reads, chunk reads, and row takes through
-their results, including assembly and early errors. When the entry dispatches
-column-group work, `storage.read_task` spans sit below the entry span, sometimes
+`storage.read` measures packed scan batch reads, chunk reads, and row takes
+through their results, including assembly and early errors. When the entry
+dispatches column-group work, `storage.read_task` spans sit below it, sometimes
 under an additional synchronous column-group `storage.read`. A single-chunk
 read uses its column-group `storage.read` directly. Reads of already buffered
 scan batches may finish without a task.
