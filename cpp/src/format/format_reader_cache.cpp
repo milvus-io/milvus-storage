@@ -26,6 +26,7 @@
 #include "milvus-storage/format/paimon/paimon_format_reader.h"
 #include "milvus-storage/format/lance/lance_table_reader.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 
 namespace milvus_storage {
@@ -292,6 +293,7 @@ typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadata
 }
 
 template class FormatReaderMetadataCache<parquet::ParquetFormatReader>;
+template class FormatReaderMetadataCache<parquet::ParquetRustFormatReader>;
 template class FormatReaderMetadataCache<vortex::VortexFormatReader>;
 template class FormatReaderMetadataCache<lance::LanceTableReader>;
 template class FormatReaderMetadataCache<iceberg::IcebergFormatReader>;

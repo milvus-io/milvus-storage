@@ -2096,5 +2096,40 @@ TEST_F(DeltaReaderTest, ReadsEncryptedFilesWithoutSharingDecryptionCallbacks) {
   }
 }
 
+TEST_F(DeltaReaderTest, RustParquetBackendReadsDeltaTableAndIsolatesCache) {
+  const auto table = Table();
+  WriteData(table + "/part.parquet");
+  const auto dv = Deletions(table, {1});
+  auto add = Add(table, "part.parquet", 4);
+  add["add"]["deletionVector"] = dv;
+  Commit(table, 0, {DvProtocol(), Metadata(Schema()), add});
+  ASSERT_AND_ASSIGN(auto files, Explore(table));
+  ASSERT_EQ(files.size(), 1u);
+
+  auto cpp_props = std::make_shared<api::Properties>(*properties_);
+  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto rust_props = std::make_shared<api::Properties>(*properties_);
+  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+
+  using Trait = deltalake::DeltaLakeFormatReader::MetaTrait;
+  EXPECT_EQ(Trait::cache_key(files[0]), Trait::cache_key(files[0], cpp_props));
+  EXPECT_NE(Trait::cache_key(files[0], cpp_props), Trait::cache_key(files[0], rust_props));
+
+  ASSERT_AND_ASSIGN(auto cpp_meta, Trait::load_metadata(files[0], cpp_props, nullptr));
+  ASSERT_AND_ASSIGN(auto rust_meta, Trait::load_metadata(files[0], rust_props, nullptr));
+  ASSERT_AND_ASSIGN(auto cpp_reader, Trait::create_from_metadata(cpp_meta, files[0], nullptr, {}, ""));
+  ASSERT_AND_ASSIGN(auto rust_reader, Trait::create_from_metadata(rust_meta, files[0], nullptr, {}, ""));
+
+  ASSERT_AND_ASSIGN(auto cpp_chunk, cpp_reader->get_chunk(0));
+  ASSERT_AND_ASSIGN(auto rust_chunk, rust_reader->get_chunk(0));
+  EXPECT_EQ(rust_chunk->num_rows(), 3);
+  EXPECT_TRUE(rust_chunk->Equals(*cpp_chunk));
+
+  ASSERT_AND_ASSIGN(auto cloned, rust_reader->clone_reader());
+  ASSERT_AND_ASSIGN(auto cloned_take, cloned->take({0, 2}));
+  ASSERT_AND_ASSIGN(auto cpp_take, cpp_reader->take({0, 2}));
+  EXPECT_TRUE(cloned_take->Equals(*cpp_take));
+}
+
 }  // namespace
 }  // namespace milvus_storage

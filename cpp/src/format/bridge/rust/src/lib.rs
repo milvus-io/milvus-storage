@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "filesystem/filesystem_opendal.rs"]
-mod filesystem_opendal;
 #[path = "deltalake/deltalake_bridgeimpl.rs"]
 mod deltalake_bridgeimpl;
 #[path = "deltalake/deltalake_engine.rs"]
@@ -26,6 +24,8 @@ mod deltalake_projection;
 mod deltalake_reader;
 #[path = "deltalake/deltalake_testutil.rs"]
 mod deltalake_testutil;
+#[path = "filesystem/filesystem_opendal.rs"]
+mod filesystem_opendal;
 #[path = "iceberg/iceberg_bridgeimpl.rs"]
 mod iceberg_bridgeimpl;
 #[path = "iceberg/iceberg_opendal.rs"]
@@ -46,6 +46,20 @@ mod paimon_opendal;
 mod paimon_split_serde;
 #[path = "paimon/paimon_testutil.rs"]
 mod paimon_testutil;
+#[path = "parquet/parquet_encryption.rs"]
+mod parquet_encryption;
+#[path = "parquet/parquet_io.rs"]
+mod parquet_io;
+#[path = "parquet/parquet_reader_impl.rs"]
+mod parquet_reader_impl;
+#[path = "parquet/parquet_writer_impl.rs"]
+mod parquet_writer_impl;
+use parquet_reader_impl::{
+    RustParquetMetadata, RustParquetReader, open_parquet_reader, open_parquet_reader_async,
+    open_parquet_reader_with_metadata, take_parquet_reader_handle,
+};
+use parquet_writer_impl::{RustParquetWriter, open_parquet_writer};
+
 #[path = "vortex/predicate_parser.rs"]
 mod predicate_parser;
 #[path = "runtime/rust_runtime.rs"]
@@ -106,6 +120,146 @@ static VORTEX_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 pub mod rust_runtime_ffi {
     extern "Rust" {
         fn configure_rust_runtime(worker_threads: u32, max_blocking_threads: u32) -> Result<()>;
+    }
+}
+
+#[cxx::bridge(namespace = "milvus_storage::parquet::ffi")]
+pub mod parquet_ffi {
+    unsafe extern "C++" {
+        #[namespace = ""]
+        #[cxx_name = "FileSystemWrapper"]
+        type ParquetFileSystemWrapper = crate::lance_ffi::FileSystemWrapper;
+    }
+
+    struct ParquetWriterConfig {
+        compression: String,
+        compression_level: i32,
+        enable_dictionary: bool,
+        dictionary_page_size_limit: usize,
+        enc_enable: bool,
+        enc_algorithm: String,
+        enc_key: Vec<u8>,
+        enc_meta: Vec<u8>,
+    }
+
+    struct ParquetFileSizes {
+        file_size: u64,
+        footer_size: u64,
+    }
+
+    #[derive(Clone, Default)]
+    struct ParquetReaderConfig {
+        file_size: u64,
+        footer_size: u64,
+        hole_size_limit: u64,
+        range_size_limit: u64,
+        lazy_prebuffer: bool,
+        disable_talon_before_open: bool,
+        key_retriever_ctx: usize,
+        key_retrieve_fn: usize,
+        key_free_fn: usize,
+        key_drop_ctx_fn: usize,
+    }
+
+    struct ParquetRowGroupStat {
+        num_rows: i64,
+        total_byte_size: i64,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct ParquetBloomFilterLocation {
+        has_filter: bool,
+        offset: i64,
+        has_length: bool,
+        length: i64,
+    }
+
+    extern "Rust" {
+        type RustParquetWriter;
+        type RustParquetMetadata;
+        type RustParquetReader;
+
+        unsafe fn open_parquet_writer(
+            fs: SharedPtr<ParquetFileSystemWrapper>,
+            path: &str,
+            schema: *mut u8,
+            config: ParquetWriterConfig,
+        ) -> Result<Box<RustParquetWriter>>;
+        unsafe fn write_batch(
+            self: &mut RustParquetWriter,
+            array: *mut u8,
+            schema: *mut u8,
+        ) -> Result<()>;
+        fn flush_row_group(self: &mut RustParquetWriter) -> Result<()>;
+        fn append_kv_metadata(self: &mut RustParquetWriter, key: &[u8], value: &[u8])
+        -> Result<()>;
+        fn tell(self: &RustParquetWriter) -> u64;
+        fn close(self: &mut RustParquetWriter) -> Result<ParquetFileSizes>;
+
+        fn open_parquet_reader(
+            fs: SharedPtr<ParquetFileSystemWrapper>,
+            path: &str,
+            config: ParquetReaderConfig,
+        ) -> Result<Box<RustParquetReader>>;
+        fn open_parquet_reader_with_metadata(
+            fs: SharedPtr<ParquetFileSystemWrapper>,
+            path: &str,
+            config: ParquetReaderConfig,
+            metadata: &RustParquetMetadata,
+        ) -> Result<Box<RustParquetReader>>;
+        unsafe fn open_parquet_reader_async(
+            fs: SharedPtr<ParquetFileSystemWrapper>,
+            path: &str,
+            config: ParquetReaderConfig,
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
+        unsafe fn take_parquet_reader_handle(handle: u64) -> Box<RustParquetReader>;
+
+        fn metadata(self: &RustParquetReader) -> Box<RustParquetMetadata>;
+        unsafe fn read_row_groups(
+            self: &RustParquetReader,
+            rg_indices: &[i32],
+            root_col_indices: &[i32],
+            out_stream: *mut u8,
+        ) -> Result<()>;
+        unsafe fn read_row_groups_async(
+            self: &RustParquetReader,
+            rg_indices: &[i32],
+            root_col_indices: &[i32],
+            out_stream: *mut u8,
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
+
+        fn cache_size(self: &RustParquetMetadata) -> usize;
+        unsafe fn export_schema(self: &RustParquetMetadata, out_schema: *mut u8) -> Result<()>;
+        fn get_kv_metadata(self: &RustParquetMetadata, key: &str, out_value: &mut String) -> bool;
+        fn num_row_groups(self: &RustParquetMetadata) -> usize;
+        fn num_leaf_columns(self: &RustParquetMetadata) -> usize;
+        fn row_group_stats(self: &RustParquetMetadata) -> Vec<ParquetRowGroupStat>;
+        fn row_group_compressed_size(
+            self: &RustParquetMetadata,
+            rg_idx: usize,
+            leaf_col_indices: &[i32],
+        ) -> Result<u64>;
+        fn row_group_uncompressed_sizes(
+            self: &RustParquetMetadata,
+            rg_idx: usize,
+        ) -> Result<Vec<i64>>;
+        unsafe fn export_column_statistics(
+            self: &RustParquetMetadata,
+            field_indices: &[i32],
+            leaf_col_indices: &[i32],
+            out_array: *mut u8,
+            out_schema: *mut u8,
+        ) -> Result<()>;
+        fn bloom_filter_location(
+            self: &RustParquetMetadata,
+            rg_idx: usize,
+            leaf_col_idx: usize,
+        ) -> Result<ParquetBloomFilterLocation>;
+        fn clone_metadata(self: &RustParquetMetadata) -> Box<RustParquetMetadata>;
     }
 }
 

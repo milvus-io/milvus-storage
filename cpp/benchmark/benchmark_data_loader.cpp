@@ -14,13 +14,18 @@
 
 #include "benchmark_data_loader.h"
 
-#include <filesystem>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <random>
 
+#include <arrow/array/builder_binary.h>
+#include <arrow/array/builder_primitive.h>
 #include <arrow/io/file.h>
 #include <arrow/table.h>
 #include <parquet/arrow/reader.h>
 
+#include "milvus-storage/common/constants.h"
 #include "test_env.h"
 
 namespace milvus_storage::benchmark {
@@ -32,16 +37,63 @@ namespace milvus_storage::benchmark {
 SyntheticDataLoader::SyntheticDataLoader(const SyntheticDataConfig& config) : config_(config) {}
 
 arrow::Status SyntheticDataLoader::Load() {
-  // Create schema using test helper
-  ARROW_ASSIGN_OR_RAISE(schema_, CreateTestSchema());
+  const auto vector_byte_width = static_cast<int32_t>(config_.vector_dim * sizeof(float));
+  schema_ = arrow::schema({
+      arrow::field("id", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"1"})),
+      arrow::field("name", arrow::utf8(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"2"})),
+      arrow::field("value", arrow::float64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"3"})),
+      arrow::field("vector", arrow::fixed_size_binary(vector_byte_width), false,
+                   arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"4"})),
+  });
 
-  // Create test data
-  ARROW_ASSIGN_OR_RAISE(auto batch, CreateTestData(schema_, 0, config_.random_data, config_.num_rows,
-                                                   config_.vector_dim, config_.string_length));
+  arrow::Int64Builder id_builder;
+  arrow::StringBuilder name_builder;
+  arrow::DoubleBuilder value_builder;
+  arrow::FixedSizeBinaryBuilder vector_builder(arrow::fixed_size_binary(vector_byte_width));
+  ARROW_RETURN_NOT_OK(id_builder.Reserve(static_cast<int64_t>(config_.num_rows)));
+  ARROW_RETURN_NOT_OK(value_builder.Reserve(static_cast<int64_t>(config_.num_rows)));
+  ARROW_RETURN_NOT_OK(vector_builder.Reserve(static_cast<int64_t>(config_.num_rows)));
 
-  // Convert to table
-  table_ = arrow::Table::Make(schema_, batch->columns(), batch->num_rows());
+  std::mt19937_64 rng(0x5EED1234ULL);
+  std::uniform_int_distribution<int64_t> id_dist(0, std::numeric_limits<int64_t>::max());
+  std::uniform_real_distribution<double> val_dist(0.0, 1000000.0);
+  std::uniform_int_distribution<int> char_dist(0x20, 0x7E);
+  std::uniform_int_distribution<int> len_dist(1, std::max<int>(1, static_cast<int>(config_.string_length)));
+  std::uniform_real_distribution<float> vec_dist(-1.0f, 1.0f);
 
+  std::string name_buf;
+  name_buf.reserve(config_.string_length);
+  std::vector<float> vec_floats(config_.vector_dim);
+
+  for (size_t i = 0; i < config_.num_rows; ++i) {
+    id_builder.UnsafeAppend(config_.random_data ? id_dist(rng) : static_cast<int64_t>(i));
+
+    if (config_.random_data) {
+      const int len = len_dist(rng);
+      name_buf.resize(static_cast<size_t>(len));
+      for (int c = 0; c < len; ++c) {
+        name_buf[static_cast<size_t>(c)] = static_cast<char>(char_dist(rng));
+      }
+      ARROW_RETURN_NOT_OK(name_builder.Append(name_buf));
+    } else {
+      ARROW_RETURN_NOT_OK(name_builder.Append("name_" + std::to_string(i)));
+    }
+
+    value_builder.UnsafeAppend(config_.random_data ? val_dist(rng) : static_cast<double>(i) * 1.5);
+
+    for (size_t d = 0; d < config_.vector_dim; ++d) {
+      vec_floats[d] = config_.random_data ? vec_dist(rng) : static_cast<float>(i) * 0.1f + static_cast<float>(d);
+    }
+    vector_builder.UnsafeAppend(reinterpret_cast<const uint8_t*>(vec_floats.data()));
+  }
+
+  ARROW_ASSIGN_OR_RAISE(auto id_arr, id_builder.Finish());
+  ARROW_ASSIGN_OR_RAISE(auto name_arr, name_builder.Finish());
+  ARROW_ASSIGN_OR_RAISE(auto value_arr, value_builder.Finish());
+  ARROW_ASSIGN_OR_RAISE(auto vector_arr, vector_builder.Finish());
+
+  table_ =
+      arrow::Table::Make(schema_, {id_arr, name_arr, value_arr, vector_arr}, static_cast<int64_t>(config_.num_rows));
   return arrow::Status::OK();
 }
 

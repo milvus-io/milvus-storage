@@ -32,6 +32,14 @@ arrow = "58.0.0"
 arrow-array = { version = "58.0.0", features = ["ffi"] }
 arrow-schema = "58.0.0"
 
+# Parquet V3 bridge and Iceberg Parquet helpers use Arrow/Parquet 59 (shared
+# with delta_kernel) so AES-128 and AES-256 encryption are both supported.
+# TODO: Remove the `parquet-arrow-*` aliases and unify on top-level Arrow crates
+# once Lance, Vortex, and Paimon upgrade to Arrow 59+.
+parquet = { version = "59.0.0", features = ["arrow", "async", "encryption"] }
+parquet-arrow-array = { package = "arrow-array", version = "59.0.0", features = ["ffi"] }
+parquet-arrow-schema = { package = "arrow-schema", version = "59.0.0" }
+
 # Delta uses Arrow 59 internally and shares the existing object_store 0.13
 # filesystem adapter. Keep both git dependencies pinned to the same revision.
 delta_kernel = { git = "https://github.com/delta-io/delta-kernel-rs", rev = "913389cbf94528225c70b2a396a9408f41dd9954", default-features = false, features = ["arrow-59", "internal-api"] }
@@ -71,7 +79,6 @@ iceberg = "0.9"
 iceberg-storage-opendal = { version = "0.9", features = ["opendal-s3", "opendal-gcs", "opendal-azdls", "opendal-oss"] }
 # Required for #[typetag::serde] on the filesystem-backed Iceberg adapter.
 typetag = "0.2"
-parquet = { version = "58.0.0", features = ["arrow"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"

@@ -19,6 +19,7 @@
 
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 
 namespace milvus_storage::paimon {
@@ -38,6 +39,7 @@ class PaimonFormatReader final : public FormatReader {
       // each time a reader is created from this cached entry.
       std::variant<std::monostate,
                    parquet::ParquetFormatReader::MetaTrait::MetadataPtr,
+                   parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr,
                    vortex::VortexFormatReader::MetaTrait::MetadataPtr>
           direct_file_metadata;
       std::vector<ChunkMetadata> direct_physical_row_groups;
@@ -55,7 +57,8 @@ class PaimonFormatReader final : public FormatReader {
     using Metadata = FormatReaderMetadata<Payload>;
     using MetadataPtr = std::shared_ptr<const Metadata>;
 
-    static std::string cache_key(const api::ColumnGroupFile& file);
+    static std::string cache_key(const api::ColumnGroupFile& file,
+                                 const std::shared_ptr<const api::Properties>& properties = nullptr);
     static arrow::Result<MetadataPtr> load_metadata(const api::ColumnGroupFile& file,
                                                     const std::shared_ptr<const api::Properties>& properties,
                                                     const KeyRetriever& key_retriever);

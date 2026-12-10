@@ -53,6 +53,12 @@ arrow::Status InitTestProperties(api::Properties& properties) {
       return arrow::Status::Invalid(ENV_VAR_S3_USE_CRT, ": ", *error);
     }
   }
+  if (const auto parquet_backend = GetEnvVar(ENV_VAR_PARQUET_BACKEND);
+      parquet_backend.ok() && !parquet_backend->empty()) {
+    if (const auto error = api::SetValue(properties, PROPERTY_PARQUET_BACKEND, parquet_backend->c_str()); error) {
+      return arrow::Status::Invalid(ENV_VAR_PARQUET_BACKEND, ": ", *error);
+    }
+  }
   const auto storage_type = GetEnvVar(ENV_VAR_STORAGE_TYPE).ValueOr("");
   const bool talon_enabled = IsTalonEnv();
 

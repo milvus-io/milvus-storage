@@ -19,10 +19,12 @@
 #include <memory>
 #include <string>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
 
 namespace milvus_storage::iceberg {
 
@@ -33,7 +35,10 @@ class IcebergFormatReader final : public FormatReader {
   public:
   struct MetaTrait {
     struct Payload {
-      parquet::ParquetFormatReader::MetaTrait::MetadataPtr data_metadata;
+      std::variant<std::monostate,
+                   parquet::ParquetFormatReader::MetaTrait::MetadataPtr,
+                   parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>
+          data_metadata;
       std::string data_file_uri;
       std::vector<uint8_t> delete_metadata;
       std::shared_ptr<const api::Properties> properties;
@@ -44,7 +49,8 @@ class IcebergFormatReader final : public FormatReader {
     using Metadata = FormatReaderMetadata<Payload>;
     using MetadataPtr = std::shared_ptr<const Metadata>;
 
-    static std::string cache_key(const api::ColumnGroupFile& file);
+    static std::string cache_key(const api::ColumnGroupFile& file,
+                                 const std::shared_ptr<const api::Properties>& properties = nullptr);
     static arrow::Result<MetadataPtr> load_metadata(const api::ColumnGroupFile& file,
                                                     const std::shared_ptr<const api::Properties>& properties,
                                                     const milvus_storage::KeyRetriever& key_retriever);
@@ -93,7 +99,7 @@ class IcebergFormatReader final : public FormatReader {
   [[nodiscard]] std::shared_ptr<arrow::Schema> output_schema() const;
 
   /// Constructor for clone_reader().
-  IcebergFormatReader(std::shared_ptr<parquet::ParquetFormatReader> inner,
+  IcebergFormatReader(std::shared_ptr<FormatReader> inner,
                       const std::string& data_file_uri,
                       const std::shared_ptr<const api::Properties>& properties,
                       std::vector<uint8_t> delete_metadata,
@@ -110,7 +116,10 @@ class IcebergFormatReader final : public FormatReader {
   /// Map a logical row offset to a physical row offset, accounting for deletions.
   int64_t logical_to_physical(int64_t logical_offset) const;
 
-  std::shared_ptr<parquet::ParquetFormatReader> inner_reader_;
+  std::shared_ptr<arrow::fs::FileSystem> fs_;
+  std::string resolved_path_;
+  std::function<std::string(const std::string&)> key_retriever_;
+  std::shared_ptr<FormatReader> inner_reader_;
   std::string data_file_uri_;
   std::vector<uint8_t> delete_metadata_;
   std::shared_ptr<const api::Properties> properties_;

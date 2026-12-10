@@ -33,6 +33,7 @@
 #include <folly/futures/SharedPromise.h>
 
 #include "milvus-storage/format/format_reader.h"
+#include "milvus-storage/format/parquet/parquet_format.h"
 
 namespace milvus_storage {
 
@@ -50,6 +51,7 @@ class LanceTableReader;
 
 namespace parquet {
 class ParquetFormatReader;
+class ParquetRustFormatReader;
 }  // namespace parquet
 
 namespace paimon {
@@ -178,10 +180,21 @@ class MetadataCache final {
   }
 
   template <typename Visitor>
-  auto dispatch(const std::string& format, Visitor&& visitor) const {
+  auto dispatch(const std::string& format,
+                Visitor&& visitor,
+                const std::shared_ptr<const api::Properties>& properties = nullptr) const {
     using ReturnT = decltype(std::forward<Visitor>(visitor)(get<parquet::ParquetFormatReader>()));
 
     if (format == LOON_FORMAT_PARQUET) {
+      if (properties) {
+        auto backend_res = parquet::GetBackend(properties);
+        if (!backend_res.ok()) {
+          return ReturnT(backend_res.status());
+        }
+        if (*backend_res == parquet::Backend::Rust) {
+          return std::forward<Visitor>(visitor)(get<parquet::ParquetRustFormatReader>());
+        }
+      }
       return std::forward<Visitor>(visitor)(get<parquet::ParquetFormatReader>());
     }
     if (format == LOON_FORMAT_VORTEX) {

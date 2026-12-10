@@ -30,7 +30,9 @@
 #include <parquet/properties.h>
 
 #include "milvus-storage/common/config.h"
-#include "milvus-storage/format/parquet/parquet_writer.h"
+#include "milvus-storage/format/format.h"
+#include "milvus-storage/properties.h"
+#include "test_env.h"
 
 // Compression-level benchmark.
 //
@@ -119,11 +121,16 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> MakeBatches(const std::shared_p
   return out;
 }
 
-std::shared_ptr<::parquet::WriterProperties> BuildWriterProps(const WriterConfig& cfg) {
-  return ::parquet::WriterProperties::Builder()
-      .compression(::parquet::Compression::ZSTD)
-      ->compression_level(cfg.level)
-      ->build();
+std::shared_ptr<const api::Properties> BuildWriterProps(const WriterConfig& cfg, ::benchmark::State& st) {
+  api::Properties props;
+  auto init_status = InitTestProperties(props);
+  if (!init_status.ok()) {
+    st.SkipWithError(init_status.ToString().c_str());
+    return nullptr;
+  }
+  api::SetValue(props, PROPERTY_WRITER_COMPRESSION, "zstd");
+  api::SetValue(props, PROPERTY_WRITER_COMPRESSION_LEVEL, std::to_string(cfg.level).c_str());
+  return std::make_shared<const api::Properties>(std::move(props));
 }
 
 class CompressionBench : public ::benchmark::Fixture {
@@ -155,17 +162,23 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> CompressionBench::batches_;
 BENCHMARK_DEFINE_F(CompressionBench, Write)(::benchmark::State& st) {
   const auto& cfg = Configs()[static_cast<size_t>(st.range(0))];
   st.SetLabel(cfg.label);
-  auto writer_props = BuildWriterProps(cfg);
+  auto writer_props = BuildWriterProps(cfg, st);
+  if (!writer_props) {
+    return;
+  }
 
   int64_t last_file_size = 0;
   int64_t iter_idx = 0;
 
-  milvus_storage::StorageConfig storage_config;
   for (auto _ : st) {
     auto file_path = base_path_ + "/" + cfg.label + "_" + std::to_string(iter_idx++) + ".parquet";
 
-    auto writer_res =
-        milvus_storage::parquet::ParquetFileWriter::Make(schema_, fs_, file_path, storage_config, writer_props);
+    auto fmt_res = milvus_storage::Format::get(LOON_FORMAT_PARQUET);
+    if (!fmt_res.ok()) {
+      st.SkipWithError(fmt_res.status().ToString().c_str());
+      return;
+    }
+    auto writer_res = (*fmt_res)->create_writer(fs_, schema_, file_path, "", writer_props);
     if (!writer_res.ok()) {
       st.SkipWithError(writer_res.status().ToString().c_str());
       return;

@@ -15,6 +15,9 @@
 #pragma once
 
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include <arrow/filesystem/filesystem.h>
 #include <arrow/table.h>
@@ -22,11 +25,11 @@
 #include <arrow/util/key_value_metadata.h>
 #include <parquet/arrow/writer.h>
 
+#include "milvus-storage/column_groups.h"
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/format/format_writer.h"
 #include "milvus-storage/properties.h"
-#include "milvus-storage/column_groups.h"
 
 namespace milvus_storage::parquet {
 
@@ -96,4 +99,5 @@ class ParquetFileWriter : public FormatWriter {
 
   int64_t written_rows_ = 0;
 };
+
 }  // namespace milvus_storage::parquet

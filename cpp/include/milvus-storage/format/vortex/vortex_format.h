@@ -20,7 +20,7 @@ namespace milvus_storage {
 
 class VortexFormat final : public PlainFormat {
   protected:
-  [[nodiscard]] std::shared_ptr<FormatReader> make_reader(
+  [[nodiscard]] arrow::Result<std::shared_ptr<FormatReader>> make_reader(
       const std::shared_ptr<arrow::fs::FileSystem>& fs,
       const std::shared_ptr<arrow::Schema>& read_schema,
       const std::string& resolved_path,

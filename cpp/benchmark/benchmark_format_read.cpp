@@ -29,13 +29,18 @@
 #endif
 
 #include <arrow/table.h>
+#include <folly/executors/CPUThreadPoolExecutor.h>
 #include "iceberg/iceberg_bridge.h"
+#include "milvus-storage/filesystem/observable.h"
 #include "milvus-storage/format/async_tasks.h"
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/format/iceberg/iceberg_common.h"
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
 #include "milvus-storage/format/lance/lance_table_reader.h"
+#include "milvus-storage/format/parquet/parquet_format.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_writer.h"
 #include "milvus-storage/format/parquet/parquet_writer.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/thread_pool.h"
@@ -176,6 +181,11 @@ arrow::Result<std::vector<std::shared_ptr<FormatReader>>> OpenManyReadersFromSha
     int64_t* rss_after_metadata,
     uint64_t* metadata_cache_size) {
   if (format == LOON_FORMAT_PARQUET) {
+    ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+    if (backend == parquet::Backend::Rust) {
+      return OpenManyReadersFromSharedMetadata<parquet::ParquetRustFormatReader>(
+          file, properties, read_schema, needed_columns, reader_count, rss_after_metadata, metadata_cache_size);
+    }
     return OpenManyReadersFromSharedMetadata<parquet::ParquetFormatReader>(
         file, properties, read_schema, needed_columns, reader_count, rss_after_metadata, metadata_cache_size);
   }
@@ -219,17 +229,39 @@ class FormatReadBenchmark : public FormatBenchFixtureBase<> {
   }
 
   protected:
+  std::shared_ptr<FilesystemMetrics> GetOriginMetrics() const {
+    if (auto observable = std::dynamic_pointer_cast<Observable>(fs_)) {
+      if (auto res = observable->GetMetrics(kOriginMetricsSource); res.ok()) {
+        return *res;
+      }
+    }
+    return nullptr;
+  }
+
+  std::shared_ptr<const api::Properties> MakeWriteProperties(
+      const std::shared_ptr<const api::Properties>& base_props) const {
+    if (const auto write_backend = GetEnvVar("TEST_ENV_PARQUET_WRITE_BACKEND");
+        write_backend.ok() && !write_backend->empty()) {
+      api::Properties copy = *base_props;
+      api::SetValue(copy, PROPERTY_PARQUET_BACKEND, write_backend->c_str());
+      return std::make_shared<const api::Properties>(std::move(copy));
+    }
+    return base_props;
+  }
+
   // Prepare test data by writing to storage using streaming reader (memory-efficient)
   arrow::Status PrepareTestData(const std::string& format,
                                 std::shared_ptr<ColumnGroups>& out_cgs,
-                                std::string& out_path) {
+                                std::string& out_path,
+                                const std::shared_ptr<const api::Properties>& override_props = nullptr) {
     out_path = GetUniquePath(format + "_read_test");
 
     // Use schema-based policy to preserve column groups
     std::string patterns = GetSchemaBasePatterns();
     ARROW_ASSIGN_OR_RAISE(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
 
-    auto writer = Writer::create(out_path, schema_, std::move(policy), properties_);
+    auto write_props = MakeWriteProperties(override_props ? override_props : properties_);
+    auto writer = Writer::create(out_path, schema_, std::move(policy), write_props);
     if (!writer) {
       return arrow::Status::Invalid("Failed to create writer");
     }
@@ -304,21 +336,31 @@ class FormatReadBenchmark : public FormatBenchFixtureBase<> {
 
   arrow::Result<PreparedReaderFile> PreparePaddedParquetReaderFile() {
     auto path = GetUniquePath("parquet_open_many_reader_test") + "/data.parquet";
-    ARROW_ASSIGN_OR_RAISE(auto writer, parquet::ParquetFileWriter::Make(fs_, schema_, path, properties_));
-
+    auto write_props = MakeWriteProperties(properties_);
+    ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(write_props));
     ARROW_ASSIGN_OR_RAISE(auto batch_reader, GetLoaderBatchReader());
-    std::shared_ptr<arrow::RecordBatch> batch;
-    while (true) {
-      ARROW_RETURN_NOT_OK(batch_reader->ReadNext(&batch));
-      if (!batch) {
-        break;
+    auto write_padded = [&](auto& writer) -> arrow::Result<ColumnGroupFile> {
+      std::shared_ptr<arrow::RecordBatch> batch;
+      while (true) {
+        ARROW_RETURN_NOT_OK(batch_reader->ReadNext(&batch));
+        if (!batch) {
+          break;
+        }
+        ARROW_RETURN_NOT_OK(writer->Write(batch));
       }
-      ARROW_RETURN_NOT_OK(writer->Write(batch));
-    }
 
-    std::string padding(kOpenManyParquetFooterPaddingBytes, 'x');
-    ARROW_RETURN_NOT_OK(writer->AddUserMetadata({{kOpenManyParquetFooterPaddingKey, std::move(padding)}}));
-    ARROW_ASSIGN_OR_RAISE(auto file, writer->Close());
+      std::string padding(kOpenManyParquetFooterPaddingBytes, 'x');
+      ARROW_RETURN_NOT_OK(writer->AddUserMetadata({{kOpenManyParquetFooterPaddingKey, std::move(padding)}}));
+      return writer->Close();
+    };
+    ColumnGroupFile file;
+    if (backend == parquet::Backend::Rust) {
+      ARROW_ASSIGN_OR_RAISE(auto writer, parquet::ParquetRustFileWriter::Make(fs_, schema_, path, write_props));
+      ARROW_ASSIGN_OR_RAISE(file, write_padded(writer));
+    } else {
+      ARROW_ASSIGN_OR_RAISE(auto writer, parquet::ParquetFileWriter::Make(fs_, schema_, path, write_props));
+      ARROW_ASSIGN_OR_RAISE(file, write_padded(writer));
+    }
 
     std::vector<std::string> needed_columns;
     needed_columns.reserve(schema_->num_fields());
@@ -456,6 +498,11 @@ BENCHMARK_DEFINE_F(FormatReadBenchmark, ReadFullScan)(::benchmark::State& st) {
 
   int64_t total_rows_read = 0;
   int64_t total_bytes_read = 0;
+  const int64_t expected_rows = GetLoaderNumRows();
+  auto origin_metrics = GetOriginMetrics();
+  if (origin_metrics) {
+    origin_metrics->Reset();
+  }
 
   for (auto _ : st) {
     auto reader = Reader::create(cgs, schema_, nullptr, properties_);
@@ -463,18 +510,29 @@ BENCHMARK_DEFINE_F(FormatReadBenchmark, ReadFullScan)(::benchmark::State& st) {
 
     BENCH_ASSERT_AND_ASSIGN(auto batch_reader, reader->get_record_batch_reader(), st);
 
+    int64_t iter_rows = 0;
     std::shared_ptr<arrow::RecordBatch> batch;
     while (true) {
       BENCH_ASSERT_STATUS_OK(batch_reader->ReadNext(&batch), st);
       if (batch == nullptr) {
         break;
       }
-      total_rows_read += batch->num_rows();
+      iter_rows += batch->num_rows();
       total_bytes_read += CalculateRawDataSize(batch);
     }
+    if (iter_rows != expected_rows) {
+      st.SkipWithError("Row count mismatch in ReadFullScan");
+      return;
+    }
+    total_rows_read += iter_rows;
   }
 
   ReportThroughput(st, total_bytes_read, total_rows_read);
+  if (origin_metrics) {
+    st.counters["read_ops"] =
+        ::benchmark::Counter(static_cast<double>(origin_metrics->GetReadCount()), ::benchmark::Counter::kAvgIterations);
+    ReportSize(st, "io_read_bytes", origin_metrics->GetReadBytes(), ::benchmark::Counter::kAvgIterations);
+  }
   st.counters["threads"] = ::benchmark::Counter(static_cast<double>(num_threads), ::benchmark::Counter::kDefaults);
   st.SetLabel(format + "/" + std::to_string(num_threads) + "T/" + GetDataDescription());
 }
@@ -530,6 +588,11 @@ BENCHMARK_DEFINE_F(FormatReadBenchmark, ReadProjection)(::benchmark::State& st) 
 
   int64_t total_rows_read = 0;
   int64_t total_bytes_read = 0;
+  const int64_t expected_rows = GetLoaderNumRows();
+  auto origin_metrics = GetOriginMetrics();
+  if (origin_metrics) {
+    origin_metrics->Reset();
+  }
 
   for (auto _ : st) {
     auto reader = Reader::create(cgs, projected_schema, projection, properties_);
@@ -537,18 +600,29 @@ BENCHMARK_DEFINE_F(FormatReadBenchmark, ReadProjection)(::benchmark::State& st) 
 
     BENCH_ASSERT_AND_ASSIGN(auto batch_reader, reader->get_record_batch_reader(), st);
 
+    int64_t iter_rows = 0;
     std::shared_ptr<arrow::RecordBatch> batch;
     while (true) {
       BENCH_ASSERT_STATUS_OK(batch_reader->ReadNext(&batch), st);
       if (batch == nullptr) {
         break;
       }
-      total_rows_read += batch->num_rows();
+      iter_rows += batch->num_rows();
       total_bytes_read += CalculateRawDataSize(batch);
     }
+    if (iter_rows != expected_rows) {
+      st.SkipWithError("Row count mismatch in ReadProjection");
+      return;
+    }
+    total_rows_read += iter_rows;
   }
 
   ReportThroughput(st, total_bytes_read, total_rows_read);
+  if (origin_metrics) {
+    st.counters["read_ops"] =
+        ::benchmark::Counter(static_cast<double>(origin_metrics->GetReadCount()), ::benchmark::Counter::kAvgIterations);
+    ReportSize(st, "io_read_bytes", origin_metrics->GetReadBytes(), ::benchmark::Counter::kAvgIterations);
+  }
   st.counters["threads"] = ::benchmark::Counter(static_cast<double>(num_threads), ::benchmark::Counter::kDefaults);
   st.SetLabel(format + "/" + std::to_string(num_columns) + "cols/" + std::to_string(num_threads) + "T/" +
               GetDataDescription());
@@ -598,6 +672,10 @@ BENCHMARK_DEFINE_F(FormatReadBenchmark, ReadTake)(::benchmark::State& st) {
 
   int64_t total_rows_read = 0;
   int64_t total_bytes_read = 0;
+  auto origin_metrics = GetOriginMetrics();
+  if (origin_metrics) {
+    origin_metrics->Reset();
+  }
 
   for (auto _ : st) {
     auto reader = Reader::create(cgs, schema_, nullptr, properties_);
@@ -605,6 +683,10 @@ BENCHMARK_DEFINE_F(FormatReadBenchmark, ReadTake)(::benchmark::State& st) {
 
     BENCH_ASSERT_AND_ASSIGN(auto table, reader->take(indices), st);
 
+    if (static_cast<size_t>(table->num_rows()) != indices.size()) {
+      st.SkipWithError("Row count mismatch in ReadTake");
+      return;
+    }
     total_rows_read += table->num_rows();
     // Estimate bytes read
     arrow::TableBatchReader batch_reader(*table);
@@ -619,6 +701,11 @@ BENCHMARK_DEFINE_F(FormatReadBenchmark, ReadTake)(::benchmark::State& st) {
   }
 
   ReportThroughput(st, total_bytes_read, total_rows_read);
+  if (origin_metrics) {
+    st.counters["read_ops"] =
+        ::benchmark::Counter(static_cast<double>(origin_metrics->GetReadCount()), ::benchmark::Counter::kAvgIterations);
+    ReportSize(st, "io_read_bytes", origin_metrics->GetReadBytes(), ::benchmark::Counter::kAvgIterations);
+  }
   st.counters["rows_taken"] = ::benchmark::Counter(static_cast<double>(take_count), ::benchmark::Counter::kDefaults);
   st.counters["threads"] = ::benchmark::Counter(static_cast<double>(num_threads), ::benchmark::Counter::kDefaults);
 
@@ -732,6 +819,162 @@ BENCHMARK_REGISTER_F(FormatReadBenchmark, OpenManyFormatReadersRSS)
     ->UseRealTime();
 
 //=============================================================================
+// Async Take & Encrypted Parquet Benchmarks
+//=============================================================================
+
+// Args: [format_idx, take_count, num_threads, cache_enabled]
+BENCHMARK_DEFINE_F(FormatReadBenchmark, ReadTakeAsync)(::benchmark::State& st) {
+  auto format_idx = static_cast<size_t>(st.range(0));
+  auto take_count = static_cast<size_t>(st.range(1));
+  auto num_threads = static_cast<size_t>(st.range(2));
+  bool cache_enabled = st.range(3) != 0;
+
+  std::string format = GetFormatByIndex(format_idx);
+  if (!CheckFormatAvailable(st, format)) {
+    return;
+  }
+
+  api::Properties read_props_raw = *properties_;
+  api::SetValue(read_props_raw, PROPERTY_READER_METADATA_CACHE_ENABLE, cache_enabled ? "true" : "false");
+  auto read_props = std::make_shared<const api::Properties>(std::move(read_props_raw));
+
+  std::shared_ptr<ColumnGroups> cgs;
+  std::string path;
+  BENCH_ASSERT_STATUS_OK(PrepareTestData(format, cgs, path), st);
+
+  auto indices = GenerateIndices(static_cast<IndexDistribution>(1), take_count, GetLoaderNumRows());
+  folly::CPUThreadPoolExecutor executor(std::max<size_t>(1, num_threads));
+
+  int64_t total_rows_read = 0;
+  int64_t total_bytes_read = 0;
+  auto origin_metrics = GetOriginMetrics();
+  if (origin_metrics) {
+    origin_metrics->Reset();
+  }
+
+  for (auto _ : st) {
+    auto reader = Reader::create(cgs, schema_, nullptr, read_props);
+    BENCH_ASSERT_NOT_NULL(reader, st);
+    BENCH_ASSERT_AND_ASSIGN(auto table, reader->take_async(indices, num_threads).via(&executor).get(), st);
+    if (static_cast<size_t>(table->num_rows()) != indices.size()) {
+      st.SkipWithError("Row count mismatch in ReadTakeAsync");
+      return;
+    }
+    total_rows_read += table->num_rows();
+    arrow::TableBatchReader batch_reader(*table);
+    std::shared_ptr<arrow::RecordBatch> batch;
+    while (true) {
+      BENCH_ASSERT_STATUS_OK(batch_reader.ReadNext(&batch), st);
+      if (batch == nullptr) {
+        break;
+      }
+      total_bytes_read += CalculateRawDataSize(batch);
+    }
+  }
+
+  ReportThroughput(st, total_bytes_read, total_rows_read);
+  if (origin_metrics) {
+    st.counters["read_ops"] =
+        ::benchmark::Counter(static_cast<double>(origin_metrics->GetReadCount()), ::benchmark::Counter::kAvgIterations);
+    ReportSize(st, "io_read_bytes", origin_metrics->GetReadBytes(), ::benchmark::Counter::kAvgIterations);
+  }
+  st.counters["rows_taken"] = ::benchmark::Counter(static_cast<double>(take_count), ::benchmark::Counter::kDefaults);
+  st.counters["threads"] = ::benchmark::Counter(static_cast<double>(num_threads), ::benchmark::Counter::kDefaults);
+  st.SetLabel(format + "/async/" + std::to_string(take_count) + "rows/" + std::to_string(num_threads) + "T/" +
+              (cache_enabled ? "cache_on" : "cache_off"));
+}
+
+BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadTakeAsync)
+    ->ArgsProduct({
+        {0},          // Parquet
+        {100, 1000},  // Take count
+        {1, 4},       // Executor threads
+        {0, 1},       // Metadata cache off / on
+    })
+    ->Unit(::benchmark::kMillisecond)
+    ->UseRealTime();
+
+// Args: [format_idx, num_threads]
+BENCHMARK_DEFINE_F(FormatReadBenchmark, ReadEncrypted)(::benchmark::State& st) {
+  auto format_idx = static_cast<size_t>(st.range(0));
+  auto num_threads = static_cast<size_t>(st.range(1));
+  std::string format = GetFormatByIndex(format_idx);
+  if (format != LOON_FORMAT_PARQUET) {
+    st.SkipWithError("ReadEncrypted benchmark supports parquet only");
+    return;
+  }
+
+  ThreadPoolHolder::WithSingleton(static_cast<int>(num_threads));
+
+  // Deterministic 32-byte AES-256-GCM key ("0123456789abcdef0123456789abcdef" in base64).
+  const std::string raw_key = "0123456789abcdef0123456789abcdef";
+  const std::string b64_key = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+  const std::string key_meta = "bench-aes256-key";
+
+  api::Properties enc_write_props = *properties_;
+  api::SetValue(enc_write_props, PROPERTY_WRITER_ENC_ENABLE, "true");
+  api::SetValue(enc_write_props, PROPERTY_WRITER_ENC_KEY, b64_key.c_str());
+  api::SetValue(enc_write_props, PROPERTY_WRITER_ENC_META, key_meta.c_str());
+  api::SetValue(enc_write_props, PROPERTY_WRITER_ENC_ALGORITHM, ENCRYPTION_ALGORITHM_AES_GCM_V1);
+
+  std::shared_ptr<ColumnGroups> cgs;
+  std::string path;
+  BENCH_ASSERT_STATUS_OK(
+      PrepareTestData(format, cgs, path, std::make_shared<const api::Properties>(std::move(enc_write_props))), st);
+
+  auto retriever = [raw_key, key_meta](const std::string& meta) -> std::string {
+    return meta == key_meta ? raw_key : std::string();
+  };
+
+  int64_t total_rows_read = 0;
+  int64_t total_bytes_read = 0;
+  const int64_t expected_rows = GetLoaderNumRows();
+  auto origin_metrics = GetOriginMetrics();
+  if (origin_metrics) {
+    origin_metrics->Reset();
+  }
+
+  for (auto _ : st) {
+    auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+    BENCH_ASSERT_NOT_NULL(reader, st);
+    reader->set_keyretriever(retriever);
+    BENCH_ASSERT_AND_ASSIGN(auto batch_reader, reader->get_record_batch_reader(), st);
+    int64_t iter_rows = 0;
+    std::shared_ptr<arrow::RecordBatch> batch;
+    while (true) {
+      BENCH_ASSERT_STATUS_OK(batch_reader->ReadNext(&batch), st);
+      if (batch == nullptr) {
+        break;
+      }
+      iter_rows += batch->num_rows();
+      total_bytes_read += CalculateRawDataSize(batch);
+    }
+    if (iter_rows != expected_rows) {
+      st.SkipWithError("Row count mismatch in ReadEncrypted");
+      return;
+    }
+    total_rows_read += iter_rows;
+  }
+
+  ReportThroughput(st, total_bytes_read, total_rows_read);
+  if (origin_metrics) {
+    st.counters["read_ops"] =
+        ::benchmark::Counter(static_cast<double>(origin_metrics->GetReadCount()), ::benchmark::Counter::kAvgIterations);
+    ReportSize(st, "io_read_bytes", origin_metrics->GetReadBytes(), ::benchmark::Counter::kAvgIterations);
+  }
+  st.counters["threads"] = ::benchmark::Counter(static_cast<double>(num_threads), ::benchmark::Counter::kDefaults);
+  st.SetLabel("parquet/aes256gcm/" + std::to_string(num_threads) + "T/" + GetDataDescription());
+}
+
+BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadEncrypted)
+    ->ArgsProduct({
+        {0},     // Parquet
+        {1, 4},  // Threads
+    })
+    ->Unit(::benchmark::kMillisecond)
+    ->UseRealTime();
+
+//=============================================================================
 // Typical Benchmarks
 // Run with: --benchmark_filter="Typical/"
 //=============================================================================
@@ -769,6 +1012,66 @@ BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadTake)
 BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadTake)
     ->Name("Typical/ReadTake_Vortex")
     ->Args({1, 1000, 1, 8, 1})  // Vortex + 1000 rows + Random + 8 threads + Default
+    ->Unit(::benchmark::kMillisecond)
+    ->UseRealTime();
+
+//=============================================================================
+// Parquet Backend Comparison Benchmarks
+// Run with: --benchmark_filter="ParquetBackendBench/"
+// Exclude with: --benchmark_filter="-ParquetBackendBench/"
+//=============================================================================
+
+BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadFullScan)
+    ->Name("ParquetBackendBench/ReadFullScan_1T")
+    ->Args({0, 1, 1})  // Parquet + 1 thread + Default
+    ->Unit(::benchmark::kMillisecond)
+    ->UseRealTime();
+
+BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadFullScan)
+    ->Name("ParquetBackendBench/ReadFullScan_4T")
+    ->Args({0, 4, 1})  // Parquet + 4 threads + Default
+    ->Unit(::benchmark::kMillisecond)
+    ->UseRealTime();
+
+BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadProjection)
+    ->Name("ParquetBackendBench/ReadProjection_2col_1T")
+    ->Args({0, 2, 1, 1})  // Parquet + 2 cols + 1 thread + Default
+    ->Unit(::benchmark::kMillisecond)
+    ->UseRealTime();
+
+BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadProjection)
+    ->Name("ParquetBackendBench/ReadProjection_4col_1T")
+    ->Args({0, 4, 1, 1})  // Parquet + 4 cols + 1 thread + Default
+    ->Unit(::benchmark::kMillisecond)
+    ->UseRealTime();
+
+BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadTake)
+    ->Name("ParquetBackendBench/ReadTake_100_1T")
+    ->Args({0, 100, 1, 1, 1})  // Parquet + 100 rows + Random + 1 thread + Default
+    ->Unit(::benchmark::kMillisecond)
+    ->UseRealTime();
+
+BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadTake)
+    ->Name("ParquetBackendBench/ReadTake_1000_1T")
+    ->Args({0, 1000, 1, 1, 1})  // Parquet + 1000 rows + Random + 1 thread + Default
+    ->Unit(::benchmark::kMillisecond)
+    ->UseRealTime();
+
+BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadTakeAsync)
+    ->Name("ParquetBackendBench/ReadTakeAsync_100_4T_CacheOff")
+    ->Args({0, 100, 4, 0})  // Parquet + 100 rows + 4 threads + Metadata cache off
+    ->Unit(::benchmark::kMillisecond)
+    ->UseRealTime();
+
+BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadTakeAsync)
+    ->Name("ParquetBackendBench/ReadTakeAsync_100_4T_CacheOn")
+    ->Args({0, 100, 4, 1})  // Parquet + 100 rows + 4 threads + Metadata cache on
+    ->Unit(::benchmark::kMillisecond)
+    ->UseRealTime();
+
+BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadEncrypted)
+    ->Name("ParquetBackendBench/ReadEncrypted_AES256_1T")
+    ->Args({0, 1})  // Parquet + 1 thread
     ->Unit(::benchmark::kMillisecond)
     ->UseRealTime();
 

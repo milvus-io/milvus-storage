@@ -304,7 +304,9 @@ class MemoryTracker {
   // Returns the peak RSS (max resident set size) of the process
   int64_t GetPeakMemory() const { return GetMaxRSS(); }
 
-  void ReportToState(::benchmark::State& st) const { ReportSize(st, "peak_memory", GetPeakMemory()); }
+  void ReportToState(::benchmark::State& st) const {
+    ReportSize(st, "peak_memory", GetPeakMemory(), ::benchmark::Counter::kDefaults);
+  }
 };
 
 //=============================================================================

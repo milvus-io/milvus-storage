@@ -25,7 +25,19 @@ The benchmark executable is located at `build/Release/benchmark/benchmark`.
 
 # Exclude patterns (use - prefix)
 ./build/Release/benchmark/benchmark --benchmark_filter="-Typical/"
+
+# Run Parquet dual-backend comparison benchmarks (select backend via TEST_ENV_PARQUET_BACKEND=cpp|rust;
+# pin shared read corpus writer via TEST_ENV_PARQUET_WRITE_BACKEND=cpp|rust)
+TEST_ENV_PARQUET_BACKEND=cpp TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
+  ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/"
+TEST_ENV_PARQUET_BACKEND=rust TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
+  ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/"
+
+# Exclude Parquet dual-backend comparison benchmarks
+./build/Release/benchmark/benchmark --benchmark_filter="-ParquetBackendBench/"
 ```
+
+See [docs/parquet-backend-benchmark-plan.md](../../docs/parquet-backend-benchmark-plan.md) for acceptance gates, matrix design, and remote CRT instructions.
 
 ## Benchmark Files
 

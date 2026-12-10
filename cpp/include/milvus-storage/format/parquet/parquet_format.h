@@ -14,13 +14,49 @@
 
 #pragma once
 
+#include <memory>
+#include <string>
+
 #include "milvus-storage/format/format.h"
+#include "milvus-storage/properties.h"
 
 namespace milvus_storage {
 
+namespace parquet {
+
+enum class Backend { Cpp, Rust };
+
+inline arrow::Result<Backend> GetBackend(const std::shared_ptr<const api::Properties>& properties) {
+  ARROW_ASSIGN_OR_RAISE(auto backend, api::GetValue<std::string>(properties, PROPERTY_PARQUET_BACKEND));
+  if (backend == "cpp") {
+    return Backend::Cpp;
+  }
+  if (backend == "rust") {
+    return Backend::Rust;
+  }
+  return arrow::Status::Invalid("Invalid parquet.backend: ", backend);
+}
+
+// Always appends an explicit ";backend=<value>" suffix derived from the same
+// validated backend used for dispatch: omitted or "cpp" maps to ";backend=cpp",
+// "rust" maps to ";backend=rust", and invalid or non-string values map to
+// ";backend=invalid" so they never collide with a warm valid cache entry.
+inline std::string BackendCacheKeySuffix(const std::shared_ptr<const api::Properties>& properties) {
+  if (!properties) {
+    return ";backend=cpp";
+  }
+  auto backend_res = GetBackend(properties);
+  if (!backend_res.ok()) {
+    return ";backend=invalid";
+  }
+  return *backend_res == Backend::Rust ? ";backend=rust" : ";backend=cpp";
+}
+
+}  // namespace parquet
+
 class ParquetFormat final : public PlainFormat {
   protected:
-  [[nodiscard]] std::shared_ptr<FormatReader> make_reader(
+  [[nodiscard]] arrow::Result<std::shared_ptr<FormatReader>> make_reader(
       const std::shared_ptr<arrow::fs::FileSystem>& fs,
       const std::shared_ptr<arrow::Schema>& read_schema,
       const std::string& resolved_path,

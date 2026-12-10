@@ -486,7 +486,8 @@ behavior is:
 
 | Format | Cache-disabled factory/open | Range/take |
 |---|---|---|
-| Parquet | Deferred `PlainFormat` factory; `open_async()` defers blocking `open()` to the consumed Folly context | Native async Arrow generator path |
+| Parquet (`cpp`, default) | Deferred `PlainFormat` factory; `open_async()` uses native Arrow async open on caller executor | Native async Arrow generator path on caller Folly executor (`FollyArrowExecutor`) |
+| Parquet (`rust`) | Deferred `PlainFormat` factory; `open_async()` lazily submits native Tokio open | Native async Rust/Tokio prebuffered scan and collection path |
 | Vortex | Deferred `PlainFormat` factory; `open_async()` submits the native file open to Tokio | Native async Rust/Tokio scan and collection path |
 | Lance | Synchronous `Format` fallback | Synchronous compatibility default |
 | Iceberg | Synchronous `Format` fallback | Synchronous compatibility default |
@@ -512,7 +513,11 @@ path instead runs when the Folly chain is consumed.
 
 ## Parquet Execution Model
 
-Parquet defers generator startup until its `SemiFuture` is consumed:
+Parquet supports two selectable V3 backends via `parquet.backend` (`"cpp"` default, `"rust"` opt-in). Both preserve lazy `SemiFuture` startup and cache-key isolation, but they use distinct async execution models.
+
+### C++ Backend (`parquet.backend=cpp`, default)
+
+The C++ Parquet backend defers generator startup until its `SemiFuture` is consumed:
 
 ```text
 ParquetFormatReader::{read_with_range_async,take_async}
@@ -546,6 +551,8 @@ Storage never chooses the Folly executor:
   nested deferred executors through `collectAll()`.
 - If the consumer calls `.get()` directly, Folly's wait executor drives the
   deferred work on the waiting thread.
+- `folly::InlineExecutor` is rejected on the C++ backend because re-entrant
+  inline Arrow generator callbacks can deadlock or starve progress.
 
 Therefore, `parallelism=N` alone does not create N Folly worker threads. Under the
 default policy it asks the splitter to reach N task units when possible; the final
@@ -554,12 +561,58 @@ task count already exceeds N. CPU parallelism requires a multi-thread executor
 supplied by the caller. Consuming the async future directly with `.get()` does not
 provide that multi-thread executor.
 
-Parquet enables Arrow pre-buffering. For CRT-backed S3 files, network I/O is driven
-by CRT async requests; the Folly adapter is used for Arrow generator work such as
-decode/materialization, not for the CRT network event loop. Other filesystems use
-their own Arrow/file implementation behavior.
+The C++ backend enables Arrow pre-buffering. For CRT-backed S3 files, network I/O
+is driven by CRT async requests; the Folly adapter is used for Arrow generator work
+such as decode/materialization, not for the CRT network event loop. Other
+filesystems use their own Arrow/file implementation behavior.
 
-The async generator path does not use `arrow::internal::GetCpuThreadPool()`.
+The C++ async generator path does not use `arrow::internal::GetCpuThreadPool()`.
+
+### Rust Backend (`parquet.backend=rust`)
+
+When `parquet.backend=rust` is configured, `ParquetFormatReader` delegates async
+open and row-group reads to the Rust bridge (`RustReaderBridge`), using the same
+process-wide Tokio runtime (`TOKIO_RT`) shared with Vortex:
+
+```text
+ParquetFormatReader::{open_async,read_with_range_async,take_async}
+  -> folly::makeSemiFuture().deferValue(...)   (preserves lazy startup)
+  -> RustReaderBridge::{OpenAsync,ReadRowGroupsAsync}
+  -> TOKIO_RT.spawn(AssertUnwindSafe(async open / prebuffered read).catch_unwind())
+  -> C callback imports Arrow stream / reader handle and fulfills Folly Promise
+```
+
+Key differences from the C++ backend:
+
+- **Tokio-driven execution**: Footer open, byte-range coalescing, and Arrow batch
+  decoding run on `TOKIO_RT` rather than on the caller's Folly executor. Attaching
+  `.via(&executor)` schedules downstream Folly continuations on the caller
+  executor, and `folly::InlineExecutor` is supported because Tokio owns the async
+  read task.
+- **Physical I/O**: `FilesystemParquetReader` inspects filesystem capabilities. For
+  CRT/native-async readers it calls `loon_filesystem_reader_read_at_async` and
+  `loon_filesystem_reader_get_size_async` without blocking Tokio worker threads;
+  otherwise it offloads synchronous `ReadAt`/`GetSize` to Tokio's blocking pool
+  (sized by `ConfigureStorageRuntime(cpu_threads, io_threads)`).
+- **Pre-buffering and batch boundaries**: `PrebufferedReader` plans coalesced
+  column-chunk byte spans across all requested row groups (honoring
+  `hole_size_limit` and `range_size_limit`). With `lazy == false`, all planned
+  spans are fetched concurrently up front; with `lazy == true` (default), spans
+  are fetched on demand per row group with all missing spans for that call
+  issued concurrently, while retaining cross-row-group coalesced buffers for
+  subsequent row groups. Decoding sets `batch_size = usize::MAX` so each row
+  group decodes into a single `RecordBatch` for
+  `ColumnGroupReaderImpl::read_chunks_from_files()`.
+- **Talon `open_only`**: Regular Parquet files route footer reads through Talon
+  during open and disable Talon on the reader handle immediately after footer
+  parsing (or immediately upon `OpenWithMetadata` cache hits). Iceberg positional
+  delete files pass `disable_talon_before_open = true` so both footer and data
+  bypass Talon.
+- **Encryption scope**: The Rust backend supports `AES_GCM_V1` with 16-byte and
+  32-byte keys (including binary keys with embedded NUL bytes) across encrypted
+  and signed plaintext footers, plus `plaintext_files_allowed`. Historical
+  `AES-192` (24-byte) and `AES_GCM_CTR_V1` files are rejected explicitly without
+  leaking key material and remain supported by the default C++ backend.
 
 ## Vortex Execution Model
 
@@ -652,12 +705,22 @@ file open to the shared Tokio runtime, and immutable metadata is snapshotted aft
 that open succeeds. On a cache hit, `create_from_metadata()` reuses the cached
 `VortexFile` and does not submit another Tokio open.
 
-Parquet cache hits also bypass `open_async()`, but synchronous
-`create_from_metadata()` constructs a new Arrow `FileReader`. When no key
-retriever is configured, cached Parquet footer metadata is reused. When a key
-retriever is configured, footer metadata is intentionally not cached, so reader
-construction may perform footer I/O again even if the underlying file is
-plaintext.
+Parquet cache hits also bypass `open_async()`, and synchronous
+`create_from_metadata()` constructs a new backend reader matching the cached
+entry:
+
+- Metadata cache keys include an explicit backend suffix (`;backend=cpp` for
+  omitted or `"cpp"`, `;backend=rust` for `"rust"`) in `ParquetFormatReader` and
+  Parquet-backed external tables (`IcebergFormatReader`, `DeltaLakeFormatReader`,
+  `PaimonFormatReader`). Default and explicit `"cpp"` share one entry, while
+  `"rust"` caches its own `RustParquetMetadataHandle` (`Arc<ArrowReaderMetadata>`)
+  independently of Arrow C++'s `::parquet::FileMetaData`.
+- When no key retriever is configured, cached footer metadata is reused with zero
+  footer I/O (C++ constructs a `::parquet::arrow::FileReader` from cached
+  `FileMetaData`; Rust calls `RustReaderBridge::OpenWithMetadata(...)` and
+  immediately disables Talon for `open_only`).
+- When a key retriever is configured, footer metadata is intentionally not cached
+  on either backend, so reader construction re-opens and re-verifies the footer.
 
 Consequently, `Reader::get_chunk_reader_async()` has cache- and format-dependent
 behavior. Cold/no-cache Vortex opens natively on Tokio; cold/no-cache Parquet
@@ -749,11 +812,14 @@ Relevant tests include:
   propagation, and deferred reader creation from cached metadata
 - `cpp/test/format/parquet/folly_arrow_executor_test.cpp`: Folly-to-Arrow executor
   routing, `TransferAlways`, and direct `.get()` behavior
-- `cpp/test/format/format_reader_test.cpp`: Parquet/Vortex async open behavior,
-  deferred `PlainFormat` creation, async metadata loading, Parquet executor
-  routing, and synchronous creation of the Vortex large-window cached view
+- `cpp/test/format/format_reader_test.cpp`: Parquet (C++ & Rust)/Vortex async open
+  behavior, deferred `PlainFormat` creation, async metadata loading, C++ Parquet
+  executor routing, Rust Parquet Tokio sync/async/projection/encryption/Talon
+  `open_only` coverage, and synchronous creation of the Vortex large-window cached
+  view
 - `cpp/test/format/format_reader_cache_test.cpp`: deferred cache loading,
-  same-key singleflight, sync/async interaction, lifetime, and failure retry
+  same-key singleflight, sync/async interaction, cross-backend (`cpp` vs `rust`)
+  cache isolation, lifetime, and failure retry
 - `cpp/test/format/vortex/vortex_basic_test.cpp`: Tokio scan panic propagated
   through the async callback
 - `cpp/test/format/vortex/vortex_v2_test.cpp`: async row-index validation before

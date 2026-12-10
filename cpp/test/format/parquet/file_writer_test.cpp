@@ -18,6 +18,8 @@
 #include <mutex>
 #include <vector>
 #include <arrow/array.h>
+#include <arrow/util/base64.h>
+#include <arrow/util/compression.h>
 #include <arrow/builder.h>
 #include <arrow/record_batch.h>
 #include <arrow/table.h>
@@ -27,7 +29,6 @@
 #include <arrow/filesystem/filesystem.h>
 #include <parquet/column_page.h>
 #include <parquet/column_reader.h>
-#include <parquet/file_reader.h>
 #include <parquet/arrow/reader.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/file_reader.h>
@@ -36,14 +37,19 @@
 
 #include "test_env.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/format/format.h"
+#include "milvus-storage/format/parquet/parquet_format.h"
+#include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_writer.h"
 #include "milvus-storage/format/parquet/parquet_writer.h"
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/config.h"
+#include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/layout.h"
 #include "milvus-storage/packed/writer.h"
-#include "milvus-storage/format/parquet/parquet_format_reader.h"
 
 namespace milvus_storage::test {
 namespace {
@@ -872,6 +878,303 @@ TEST_F(ParquetFileWriterTest, FileLevelCompressionDoesNotPreventVectorUncompress
   auto reader = ::parquet::ParquetFileReader::Open(file);
   auto metadata = reader->metadata();
   EXPECT_EQ(metadata->RowGroup(0)->ColumnChunk(0)->compression(), ::parquet::Compression::UNCOMPRESSED);
+}
+
+static arrow::Result<std::shared_ptr<arrow::Table>> ReadParquetTable(
+    const std::shared_ptr<arrow::io::RandomAccessFile>& input) {
+  std::unique_ptr<::parquet::arrow::FileReader> reader;
+  ARROW_RETURN_NOT_OK(::parquet::arrow::OpenFile(input, arrow::default_memory_pool(), &reader));
+  std::shared_ptr<arrow::Table> table;
+  ARROW_RETURN_NOT_OK(reader->ReadTable(&table));
+  return table;
+}
+
+TEST_F(ParquetFileWriterTest, V3BackendsProduceCompatibleCodecsAndRowGroups) {
+  ASSERT_AND_ASSIGN(auto schema, CreateTestSchema());
+  schema = schema->WithMetadata(arrow::key_value_metadata({"application"}, {"roundtrip"}));
+  ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema, 0, false, 30000));
+  ASSERT_AND_ASSIGN(auto expected, arrow::Table::FromRecordBatches({batch}));
+  for (const auto& [name, codec] :
+       std::vector<std::pair<const char*, ::parquet::Compression::type>>{{"uncompressed", ::parquet::Compression::ZSTD},
+                                                                         {"lz4", ::parquet::Compression::LZ4},
+                                                                         {"snappy", ::parquet::Compression::SNAPPY},
+                                                                         {"gzip", ::parquet::Compression::GZIP},
+                                                                         {"brotli", ::parquet::Compression::BROTLI},
+                                                                         {"zstd", ::parquet::Compression::ZSTD}}) {
+    if (!arrow::util::Codec::IsAvailable(codec))
+      continue;
+    std::vector<int64_t> cpp_groups;
+    for (const std::string backend : {"cpp", "rust"}) {
+      SCOPED_TRACE(backend + "/" + name);
+      auto props = std::make_shared<api::Properties>(properties_);
+      ASSERT_FALSE(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, backend.c_str()));
+      ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_COMPRESSION, name));
+      if (codec == ::parquet::Compression::SNAPPY) {
+        ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_COMPRESSION_LEVEL, "-1"));
+      }
+      auto path = base_path_ + "/data/" + backend + name + ".parquet";
+      api::ColumnGroupFile descriptor;
+      size_t tell_pos = 0;
+      auto run_writer = [&](auto& writer) {
+        ASSERT_STATUS_OK(writer->Write(batch));
+        ASSERT_GT(writer->GetRetainedBufferSize(), 0);
+        ASSERT_STATUS_OK(writer->Flush());
+        ASSERT_STATUS_OK(writer->AppendKVMetadata("user", "value"));
+        ASSERT_AND_ASSIGN(descriptor, writer->Close());
+        ASSERT_AND_ASSIGN(tell_pos, writer->Tell());
+      };
+      if (backend == "rust") {
+        ASSERT_AND_ASSIGN(auto writer, parquet::ParquetRustFileWriter::Make(fs_, schema, path, props));
+        ASSERT_NO_FATAL_FAILURE(run_writer(writer));
+      } else {
+        ASSERT_AND_ASSIGN(auto writer, parquet::ParquetFileWriter::Make(fs_, schema, path, props));
+        ASSERT_NO_FATAL_FAILURE(run_writer(writer));
+      }
+      ASSERT_EQ(descriptor.end_index, batch->num_rows());
+      ASSERT_AND_ASSIGN(auto input, fs_->OpenInputFile(path));
+      ASSERT_AND_ASSIGN(auto length, input->GetSize());
+      EXPECT_EQ(descriptor.Get<uint64_t>(api::kPropertyFileSize), length);
+      EXPECT_EQ(tell_pos, length);
+      ASSERT_AND_ASSIGN(auto trailer, input->ReadAt(length - 8, 8));
+      uint32_t footer_len;
+      std::memcpy(&footer_len, trailer->data(), sizeof(footer_len));
+      EXPECT_EQ(descriptor.Get<uint64_t>(api::kPropertyFooterSize), footer_len + 8);
+      auto meta = ::parquet::ParquetFileReader::Open(input)->metadata();
+      ASSERT_NE(meta->key_value_metadata(), nullptr);
+      ASSERT_AND_ASSIGN(auto user_value, meta->key_value_metadata()->Get("user"));
+      EXPECT_EQ(user_value, "value");
+      ASSERT_GT(meta->num_row_groups(), 1);
+      std::vector<int64_t> sizes;
+      for (int i = 0; i < meta->num_row_groups(); ++i) {
+        auto group = meta->RowGroup(i);
+        EXPECT_EQ(group->ColumnChunk(0)->compression(), codec);
+        sizes.push_back(group->num_rows());
+      }
+      if (backend == "cpp") {
+        cpp_groups = sizes;
+      } else {
+        EXPECT_EQ(sizes, cpp_groups);
+        EXPECT_TRUE(meta->key_value_metadata()->Contains("ARROW:schema"));
+      }
+      ASSERT_AND_ASSIGN(auto table, ReadParquetTable(input));
+      EXPECT_TRUE(table->Equals(*expected));
+      if (backend == "rust") {
+        ASSERT_NE(table->schema()->metadata(), nullptr);
+        ASSERT_AND_ASSIGN(auto application, table->schema()->metadata()->Get("application"));
+        EXPECT_EQ(application, "roundtrip");
+      }
+    }
+  }
+}
+
+TEST_F(ParquetFileWriterTest, SnappyCompressionLevelValidationMatchesAcrossBackends) {
+  if (!arrow::util::Codec::IsAvailable(::parquet::Compression::SNAPPY)) {
+    GTEST_SKIP() << "Snappy codec not available";
+  }
+  ASSERT_AND_ASSIGN(auto schema, CreateTestSchema());
+  ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema, 0, false, 64));
+
+  for (const std::string backend : {"cpp", "rust"}) {
+    SCOPED_TRACE(backend);
+
+    // Omitting writer.compression_level uses the registry default (3), which Snappy rejects on both backends.
+    auto default_level_props = std::make_shared<api::Properties>(properties_);
+    ASSERT_FALSE(api::SetValue(*default_level_props, PROPERTY_PARQUET_BACKEND, backend.c_str()));
+    ASSERT_FALSE(api::SetValue(*default_level_props, PROPERTY_WRITER_COMPRESSION, "snappy"));
+    auto rejected_path = base_path_ + "/data/" + backend + "_snappy_default_level.parquet";
+    ASSERT_AND_ASSIGN(auto parquet_fmt, Format::get(LOON_FORMAT_PARQUET));
+    auto rejected = parquet_fmt->create_writer(fs_, schema, rejected_path, "", default_level_props);
+    ASSERT_FALSE(rejected.ok());
+    EXPECT_TRUE(rejected.status().IsInvalid()) << rejected.status().ToString();
+    EXPECT_NE(rejected.status().message().find("compression level"), std::string::npos) << rejected.status().ToString();
+    ASSERT_AND_ASSIGN(auto rejected_info, fs_->GetFileInfo(rejected_path));
+    EXPECT_EQ(rejected_info.type(), arrow::fs::FileType::NotFound);
+
+    // Explicitly passing writer.compression_level=-1 succeeds on both backends.
+    auto valid_props = std::make_shared<api::Properties>(*default_level_props);
+    ASSERT_FALSE(api::SetValue(*valid_props, PROPERTY_WRITER_COMPRESSION_LEVEL, "-1"));
+    auto ok_path = base_path_ + "/data/" + backend + "_snappy_minus_one.parquet";
+    ASSERT_AND_ASSIGN(auto writer, parquet_fmt->create_writer(fs_, schema, ok_path, "", valid_props));
+    ASSERT_STATUS_OK(writer->Write(batch));
+    ASSERT_STATUS_OK(writer->Flush());
+    ASSERT_AND_ASSIGN(auto descriptor, writer->Close());
+    EXPECT_EQ(descriptor.end_index, batch->num_rows());
+
+    ASSERT_AND_ASSIGN(auto input, fs_->OpenInputFile(ok_path));
+    auto meta = ::parquet::ParquetFileReader::Open(input)->metadata();
+    ASSERT_EQ(meta->num_row_groups(), 1);
+    EXPECT_EQ(meta->RowGroup(0)->ColumnChunk(0)->compression(), ::parquet::Compression::SNAPPY);
+  }
+}
+
+TEST_F(ParquetFileWriterTest, RustRewriteWithStaleSchemaMetadataPrefersFreshKvEntries) {
+  auto props = std::make_shared<api::Properties>(properties_);
+  ASSERT_FALSE(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, "rust"));
+
+  ASSERT_AND_ASSIGN(auto base_schema, CreateTestSchema());
+  auto initial_schema = base_schema->WithMetadata(arrow::key_value_metadata({"application", "keep"}, {"old", "yes"}));
+  ASSERT_AND_ASSIGN(auto two_row_batch, CreateTestData(initial_schema, 0, false, 2));
+
+  const auto first_path = base_path_ + "/data/rewrite_first.parquet";
+  ASSERT_AND_ASSIGN(auto first_writer, parquet::ParquetRustFileWriter::Make(fs_, initial_schema, first_path, props));
+  ASSERT_STATUS_OK(first_writer->Write(two_row_batch));
+  ASSERT_AND_ASSIGN(auto first_file, first_writer->Close());
+  ASSERT_EQ(first_file.end_index, 2);
+
+  // Read back through Arrow FileReader so the resulting schema carries the old
+  // file's row_group_metadata (2 rows), storage_version, and user keys.
+  ASSERT_AND_ASSIGN(auto first_input, fs_->OpenInputFile(first_path));
+  ASSERT_AND_ASSIGN(auto first_table, ReadParquetTable(first_input));
+  auto stale_schema = first_table->schema();
+  ASSERT_NE(stale_schema->metadata(), nullptr);
+  ASSERT_TRUE(stale_schema->metadata()->Contains(ROW_GROUP_META_KEY));
+  ASSERT_TRUE(stale_schema->metadata()->Contains(STORAGE_VERSION_KEY));
+
+  // Rewrite only 1 row using the stale schema and override a user KV key.
+  ASSERT_AND_ASSIGN(auto one_row_batch, CreateTestData(stale_schema, 0, false, 1));
+  const auto rewritten_path = base_path_ + "/data/rewrite_second.parquet";
+  ASSERT_AND_ASSIGN(auto second_writer, parquet::ParquetRustFileWriter::Make(fs_, stale_schema, rewritten_path, props));
+  ASSERT_STATUS_OK(second_writer->Write(one_row_batch));
+  ASSERT_STATUS_OK(second_writer->AppendKVMetadata("application", "new"));
+  ASSERT_AND_ASSIGN(auto rewritten_file, second_writer->Close());
+  ASSERT_EQ(rewritten_file.end_index, 1);
+
+  // Verify physical footer has no duplicate keys and fresh values win.
+  ASSERT_AND_ASSIGN(auto second_input, fs_->OpenInputFile(rewritten_path));
+  auto meta = ::parquet::ParquetFileReader::Open(second_input)->metadata();
+  EXPECT_EQ(meta->num_rows(), 1);
+  ASSERT_NE(meta->key_value_metadata(), nullptr);
+  const auto& kv = *meta->key_value_metadata();
+  auto count_key = [&](const std::string& target) {
+    int count = 0;
+    for (int64_t i = 0; i < kv.size(); ++i) {
+      if (kv.key(i) == target)
+        ++count;
+    }
+    return count;
+  };
+  EXPECT_EQ(count_key(ROW_GROUP_META_KEY), 1);
+  EXPECT_EQ(count_key(STORAGE_VERSION_KEY), 1);
+  EXPECT_EQ(count_key("application"), 1);
+  EXPECT_EQ(count_key("keep"), 1);
+  ASSERT_AND_ASSIGN(auto app_val, kv.Get("application"));
+  EXPECT_EQ(app_val, "new");
+  ASSERT_AND_ASSIGN(auto keep_val, kv.Get("keep"));
+  EXPECT_EQ(keep_val, "yes");
+
+  // Verify C++ ParquetFormatReader sees the 1-row row_group_metadata (not stale 2 rows).
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  auto format_reader = parquet::ParquetFormatReader(
+      fs_, rewritten_path, cpp_props, /*needed_columns=*/{}, /*key_retriever=*/nullptr,
+      rewritten_file.Get<uint64_t>(api::kPropertyFileSize), rewritten_file.Get<uint64_t>(api::kPropertyFooterSize));
+  ASSERT_STATUS_OK(format_reader.open());
+  ASSERT_AND_ASSIGN(auto rg_infos, format_reader.get_chunk_metadatas());
+  ASSERT_EQ(rg_infos.size(), 1u);
+  EXPECT_EQ(rg_infos[0].start_offset, 0u);
+  EXPECT_EQ(rg_infos[0].end_offset, 1u);
+  ASSERT_AND_ASSIGN(auto chunk, format_reader.get_chunk(0));
+  EXPECT_EQ(chunk->num_rows(), 1);
+
+  // Verify Arrow FileReader also sees the overridden user key and preserved key.
+  ASSERT_AND_ASSIGN(auto second_table, ReadParquetTable(second_input));
+  ASSERT_NE(second_table->schema()->metadata(), nullptr);
+  ASSERT_AND_ASSIGN(auto table_app, second_table->schema()->metadata()->Get("application"));
+  EXPECT_EQ(table_app, "new");
+  ASSERT_AND_ASSIGN(auto table_keep, second_table->schema()->metadata()->Get("keep"));
+  EXPECT_EQ(table_keep, "yes");
+}
+
+TEST_F(ParquetFileWriterTest, RustEmptyParquetAndEncryptionRejectionBeforeOpen) {
+  auto props = std::make_shared<api::Properties>(properties_);
+  ASSERT_FALSE(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, "rust"));
+  const auto path = base_path_ + "/data/empty.parquet";
+  ASSERT_AND_ASSIGN(auto empty, parquet::ParquetRustFileWriter::Make(fs_, schema_, path, props));
+  ASSERT_AND_ASSIGN(auto file, empty->Close());
+  EXPECT_EQ(file.end_index, 0);
+  ASSERT_AND_ASSIGN(auto input, fs_->OpenInputFile(path));
+  auto metadata = ::parquet::ParquetFileReader::Open(input)->metadata();
+  EXPECT_EQ(metadata->num_rows(), 0);
+  EXPECT_EQ(metadata->num_row_groups(), 0);
+  EXPECT_EQ(metadata->schema()->Column(0)->schema_node()->field_id(), 0);
+  ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_ENC_ENABLE, "true"));
+  for (auto length : {16, 24}) {
+    auto encoded = arrow::util::base64_encode(std::string(length, 'x'));
+    ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_ENC_KEY, encoded.c_str()));
+    auto algorithm = length == 16 ? "AES_GCM_CTR_V1" : "AES_GCM_V1";
+    ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_ENC_ALGORITHM, algorithm));
+    auto target = base_path_ + "/data/rejected.parquet";
+    auto result = parquet::ParquetRustFileWriter::Make(fs_, schema_, target, props);
+    ASSERT_FALSE(result.ok());
+    const auto reason = length == 16 ? "AES_GCM_CTR_V1" : std::to_string(length) + " bytes";
+    EXPECT_NE(result.status().ToString().find(reason), std::string::npos);
+    EXPECT_EQ(result.status().ToString().find(std::string(length, 'x')), std::string::npos);
+    EXPECT_EQ(result.status().ToString().find(encoded), std::string::npos);
+    ASSERT_AND_ASSIGN(auto info, fs_->GetFileInfo(target));
+    EXPECT_EQ(info.type(), arrow::fs::FileType::NotFound);
+  }
+}
+
+#ifdef BUILD_WITH_FIU
+TEST_F(ParquetFileWriterTest, RustCloseFailureIsSticky) {
+  if (!IsLocalFileSystem(fs_))
+    GTEST_SKIP() << "Requires local filesystem close fault";
+  auto props = std::make_shared<api::Properties>(properties_);
+  ASSERT_FALSE(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, "rust"));
+  ASSERT_AND_ASSIGN(auto writer,
+                    parquet::ParquetRustFileWriter::Make(fs_, schema_, base_path_ + "/data/fail.parquet", props));
+  {
+    ScopedFiuFault fault(FIUKEY_LOCAL_OUTPUT_CLOSE_FAIL);
+    auto closed = writer->Close();
+    ASSERT_FALSE(closed.ok());
+    EXPECT_EQ(writer->Close().status(), closed.status());
+  }
+  EXPECT_FALSE(writer->Close().ok());
+  EXPECT_FALSE(writer->Flush().ok());
+}
+#endif
+
+TEST_F(ParquetFileWriterTest, VectorOnlySchemaSkipsUnusedDefaultCodecWhileMixedValidatesIt) {
+  auto vector_only_schema = arrow::schema({arrow::field("vec", arrow::fixed_size_binary(16), false)});
+  auto mixed_schema = arrow::schema(
+      {arrow::field("id", arrow::int64(), false), arrow::field("vec", arrow::fixed_size_binary(16), false)});
+
+  arrow::FixedSizeBinaryBuilder vec_b(arrow::fixed_size_binary(16));
+  std::string payload(16, 'v');
+  ASSERT_STATUS_OK(vec_b.Append(payload));
+  ASSERT_AND_ASSIGN(auto vec_arr, vec_b.Finish());
+  auto vec_batch = arrow::RecordBatch::Make(vector_only_schema, 1, {vec_arr});
+
+  for (const std::string backend : {"cpp", "rust"}) {
+    SCOPED_TRACE(backend);
+    auto props = std::make_shared<api::Properties>(properties_);
+    ASSERT_FALSE(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, backend.c_str()));
+    ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_COMPRESSION, "gzip"));
+    ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_COMPRESSION_LEVEL, "10"));
+
+    // All columns override to UNCOMPRESSED: invalid gzip level 10 is unused and succeeds.
+    const auto vec_path = base_path_ + "/data/vec_only_gzip10_" + backend + ".parquet";
+    ASSERT_AND_ASSIGN(auto parquet_fmt, Format::get(LOON_FORMAT_PARQUET));
+    ASSERT_AND_ASSIGN(auto vec_writer, parquet_fmt->create_writer(fs_, vector_only_schema, vec_path, "", props));
+    ASSERT_STATUS_OK(vec_writer->Write(vec_batch));
+    ASSERT_AND_ASSIGN(auto file, vec_writer->Close());
+    EXPECT_EQ(file.end_index, 1);
+
+    // Mixed schema actually uses gzip on `id`: invalid level 10 must fail on both backends
+    // (eagerly on Rust open, or during flush/close when Arrow C++ instantiates the codec).
+    arrow::Int64Builder id_b;
+    ASSERT_STATUS_OK(id_b.Append(1));
+    ASSERT_AND_ASSIGN(auto id_arr, id_b.Finish());
+    auto mixed_batch = arrow::RecordBatch::Make(mixed_schema, 1, {id_arr, vec_arr});
+    const auto mixed_path = base_path_ + "/data/mixed_gzip10_" + backend + ".parquet";
+    auto mixed_status = [&]() -> arrow::Status {
+      ARROW_ASSIGN_OR_RAISE(auto mixed_writer, parquet_fmt->create_writer(fs_, mixed_schema, mixed_path, "", props));
+      ARROW_RETURN_NOT_OK(mixed_writer->Write(mixed_batch));
+      ARROW_ASSIGN_OR_RAISE(auto ignored, mixed_writer->Close());
+      (void)ignored;
+      return arrow::Status::OK();
+    }();
+    EXPECT_FALSE(mixed_status.ok());
+  }
 }
 
 TEST_F(ParquetFileWriterTest, FooterSizeNotMatch) {

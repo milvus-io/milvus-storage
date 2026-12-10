@@ -187,6 +187,9 @@ struct PropertyInfo {
 #define PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY "reader.async.task_split_strategy"
 #define PROPERTY_READER_ASYNC_TASK_SPLIT_SIZE_BYTES "reader.async.task_split_size_bytes"
 
+// Backend selection shared by V3 Parquet readers and writers.
+#define PROPERTY_PARQUET_BACKEND "parquet.backend"
+
 // --- Define external table common property keys ---
 #define PROPERTY_READER_EXTTABLE_SNAPSHOT_ID "reader.exttable.snapshot_id"
 
