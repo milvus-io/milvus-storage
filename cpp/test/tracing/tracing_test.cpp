@@ -602,6 +602,7 @@ class SharedParquetFileSystem final : public arrow::fs::LocalFileSystem {
 };
 
 TEST_F(ParquetReadTracingTest, SameTraceTasksAttributeReadsOnTheSameFile) {
+  using namespace milvus_storage::api;
   using FormatReader = milvus_storage::parquet::ParquetFormatReader;
   using Trait = FormatReader::MetaTrait;
   const auto& group = groups->front();
