@@ -32,6 +32,7 @@
 #include <folly/futures/Future.h>
 #include <folly/futures/SharedPromise.h>
 
+#include "milvus-storage/format/footer_bundle.h"
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/format/parquet/parquet_format.h"
 
@@ -62,27 +63,16 @@ namespace vortex {
 class VortexFormatReader;
 }  // namespace vortex
 
-// Thread-safe metadata cache for one concrete FormatReader type.
-// Cached metadata is immutable and can be reused to create independent
-// stateful readers with different projections or predicates.
-template <typename ReaderT>
-class FormatReaderMetadataCache final : public std::enable_shared_from_this<FormatReaderMetadataCache<ReaderT>> {
-  static_assert(FormatReaderWithMetadata<ReaderT>,
-                "ReaderT must derive from FormatReader and define MetaTrait with Payload, Metadata, MetadataPtr, "
-                "cache_key, load_metadata, and create_from_metadata.");
+namespace detail {
 
+// Shared per-key cache and singleflight for decoded metadata and raw footer shards.
+template <typename ValuePtr>
+class SingleFlightCache : public std::enable_shared_from_this<SingleFlightCache<ValuePtr>> {
   public:
-  using ReaderType = ReaderT;
-  using Trait = typename FormatReader::template MetaTrait<ReaderT>;
-  using MetadataPtr = typename Trait::MetadataPtr;
+  using MetadataPtr = ValuePtr;
   using MetadataResult = arrow::Result<MetadataPtr>;
   using MetadataLoader = std::function<arrow::Result<MetadataPtr>()>;
   using AsyncMetadataLoader = std::function<folly::SemiFuture<MetadataResult>()>;
-
-  // Construct with shared ownership required by get_or_open_async().
-  [[nodiscard]] static std::shared_ptr<FormatReaderMetadataCache> Make() {
-    return std::shared_ptr<FormatReaderMetadataCache>(new FormatReaderMetadataCache());
-  }
 
   std::optional<MetadataPtr> get(const std::string& key) const;
 
@@ -95,9 +85,6 @@ class FormatReaderMetadataCache final : public std::enable_shared_from_this<Form
   folly::SemiFuture<MetadataResult> get_or_open_async(const std::string& key, const AsyncMetadataLoader& load_fn);
 
   private:
-  // Force callers through Make() so shared_from_this() is always valid.
-  FormatReaderMetadataCache() = default;
-
   struct Entry {
     MetadataPtr metadata;
   };
@@ -136,6 +123,24 @@ class FormatReaderMetadataCache final : public std::enable_shared_from_this<Form
   std::unordered_map<std::string, Entry> entries_;
   std::unordered_map<std::string, std::shared_ptr<InFlightLoad>> in_flight_loads_;
 };
+
+}  // namespace detail
+
+template <typename ReaderT>
+class FormatReaderMetadataCache final : public detail::SingleFlightCache<FormatReader::MetadataPtr<ReaderT>> {
+  public:
+  static_assert(FormatReaderWithMetadata<ReaderT>);
+  using ReaderType = ReaderT;
+  using Trait = FormatReader::MetaTrait<ReaderT>;
+  static std::shared_ptr<FormatReaderMetadataCache> Make() {
+    return std::shared_ptr<FormatReaderMetadataCache>(new FormatReaderMetadataCache());
+  }
+
+  private:
+  FormatReaderMetadataCache() = default;
+};
+
+class FooterBundleCache;
 
 // Owns one typed metadata cache for each ReaderT in the template list.
 // Callers still retrieve caches statically with get<ReaderT>(); this class only
@@ -179,6 +184,20 @@ class MetadataCache final {
     return std::static_pointer_cast<FormatReaderMetadataCache<ReaderT>>(it->second);
   }
 
+  template <typename ReaderT>
+  arrow::Result<FormatReader::MetadataPtr<ReaderT>> load_metadata(
+      const api::ColumnGroup& column_group,
+      const api::ColumnGroupFile& file,
+      const std::shared_ptr<const api::Properties>& properties,
+      const KeyRetriever& key_retriever) const;
+
+  template <typename ReaderT>
+  folly::SemiFuture<arrow::Result<FormatReader::MetadataPtr<ReaderT>>> load_metadata_async(
+      const api::ColumnGroup& column_group,
+      const api::ColumnGroupFile& file,
+      const std::shared_ptr<const api::Properties>& properties,
+      const KeyRetriever& key_retriever) const;
+
   template <typename Visitor>
   auto dispatch(const std::string& format,
                 Visitor&& visitor,
@@ -217,7 +236,19 @@ class MetadataCache final {
   }
 
   private:
+  static std::vector<api::FooterBundleInfo> matching_bundles(const std::vector<api::FooterBundleInfo>& bundles,
+                                                             const std::string& path,
+                                                             const std::shared_ptr<const api::Properties>& properties);
+  arrow::Result<FooterBytes> take_footer(const api::FooterBundleInfo& bundle,
+                                         const std::string& path,
+                                         const std::shared_ptr<const api::Properties>& properties) const;
+  folly::SemiFuture<arrow::Result<FooterBytes>> take_footer_async(
+      const api::FooterBundleInfo& bundle,
+      const std::string& path,
+      const std::shared_ptr<const api::Properties>& properties) const;
+
   struct State {
+    std::shared_ptr<FooterBundleCache> footer_bundles;
     mutable std::mutex mutex;
     std::unordered_map<std::type_index, std::shared_ptr<void>> caches;
   };

@@ -62,6 +62,12 @@ static void export_column_group_file(const ColumnGroupFile* cgf, LoonColumnGroup
   }
 }
 
+static char* copy_string(const std::string& value) {
+  auto* result = new char[value.size() + 1];
+  std::memcpy(result, value.c_str(), value.size() + 1);
+  return result;
+}
+
 static void export_column_group(const ColumnGroup* cg, LoonColumnGroup* ccg) {
   assert(cg != nullptr && ccg != nullptr);
 
@@ -93,6 +99,21 @@ static void export_column_group(const ColumnGroup* cg, LoonColumnGroup* ccg) {
   }
   ccg->files = files;
   ccg->num_of_files = num_of_files;
+
+  ccg->footer_bundles = nullptr;
+  ccg->num_of_footer_bundles = 0;
+  if (!cg->footer_bundles.empty()) {
+    ccg->footer_bundles = new LoonFooterBundleInfo[cg->footer_bundles.size()]{};
+    ccg->num_of_footer_bundles = cg->footer_bundles.size();
+    for (size_t i = 0; i < cg->footer_bundles.size(); ++i) {
+      const auto& src = cg->footer_bundles[i];
+      auto& dst = ccg->footer_bundles[i];
+      dst.path = copy_string(src.path);
+      dst.file_size = src.file_size;
+      dst.min_path = copy_string(src.min_path);
+      dst.max_path = copy_string(src.max_path);
+    }
+  }
 }
 
 static void import_column_group_file(const LoonColumnGroupFile* in_ccgf, ColumnGroupFile* cgf) {
@@ -106,7 +127,7 @@ static void import_column_group_file(const LoonColumnGroupFile* in_ccgf, ColumnG
   }
 }
 
-static void import_column_group(const LoonColumnGroup* in_ccg, ColumnGroup* cg) {
+static arrow::Status import_column_group(const LoonColumnGroup* in_ccg, ColumnGroup* cg) {
   assert(in_ccg != nullptr && cg != nullptr);
   for (size_t i = 0; i < in_ccg->num_of_columns; i++) {
     cg->columns.emplace_back(in_ccg->columns[i]);
@@ -118,6 +139,15 @@ static void import_column_group(const LoonColumnGroup* in_ccg, ColumnGroup* cg) 
     import_column_group_file(&in_ccg->files[i], &cgf);
     cg->files.emplace_back(std::move(cgf));
   }
+  if (in_ccg->num_of_footer_bundles && !in_ccg->footer_bundles) {
+    return arrow::Status::Invalid("Missing footer bundle array");
+  }
+  for (size_t i = 0; i < in_ccg->num_of_footer_bundles; ++i) {
+    const auto& b = in_ccg->footer_bundles[i];
+    cg->footer_bundles.push_back(
+        {b.path ? b.path : "", b.file_size, b.min_path ? b.min_path : "", b.max_path ? b.max_path : ""});
+  }
+  return arrow::Status::OK();
 }
 
 // Core logic to populate an already-allocated LoonColumnGroups structure
@@ -171,16 +201,10 @@ arrow::Status column_groups_import(const LoonColumnGroups* ccgs, ColumnGroups* o
   out_cgs->reserve(ccgs->num_of_column_groups);
   for (size_t i = 0; i < ccgs->num_of_column_groups; i++) {
     std::shared_ptr<ColumnGroup> cg = std::make_shared<ColumnGroup>();
-    import_column_group(&ccgs->column_group_array[i], cg.get());
+    ARROW_RETURN_NOT_OK(import_column_group(&ccgs->column_group_array[i], cg.get()));
     out_cgs->push_back(cg);
   }
   return arrow::Status::OK();
-}
-
-static char* copy_string(const std::string& value) {
-  auto* result = new char[value.size() + 1];
-  std::memcpy(result, value.c_str(), value.size() + 1);
-  return result;
 }
 
 arrow::Status lob_file_import(const LoonLobFileInfo& in_file, LobFileInfo* out_file) {
@@ -431,7 +455,7 @@ arrow::Status manifest_import(const LoonManifest* cmanifest,
   cgs.reserve(cmanifest->column_groups.num_of_column_groups);
   for (size_t i = 0; i < cmanifest->column_groups.num_of_column_groups; i++) {
     std::shared_ptr<ColumnGroup> cg = std::make_shared<ColumnGroup>();
-    import_column_group(&cmanifest->column_groups.column_group_array[i], cg.get());
+    ARROW_RETURN_NOT_OK(import_column_group(&cmanifest->column_groups.column_group_array[i], cg.get()));
     cgs.push_back(cg);
   }
 

@@ -105,6 +105,35 @@ class TransactionTest : public ::testing::Test {
   std::string base_path_;
 };
 
+TEST_F(TransactionTest, FooterBundleAppendCopiesAndSorts) {
+  auto group = std::make_shared<ColumnGroup>(ColumnGroup{{"id"}, LOON_FORMAT_PARQUET, {{"data", 0, 1}}});
+  group->footer_bundles = {{"later", 23, "m", "z"}, {"first", 17, "a", "m"}};
+  Updates first;
+  first.AppendFiles({group});
+  ASSERT_AND_ASSIGN(auto base, applyUpdates(std::make_shared<Manifest>(), first));
+  ASSERT_NE(base->columnGroups().front(), group);
+  EXPECT_EQ(base->columnGroups()[0]->footer_bundles[0].path, "first");
+  group->footer_bundles = {{"overlap", 19, "b", "n"}};
+  Updates second;
+  second.AppendFiles({group});
+  ASSERT_AND_ASSIGN(auto merged, applyUpdates(base, second));
+  auto& bundles = merged->columnGroups()[0]->footer_bundles;
+  ASSERT_EQ(bundles.size(), 3);
+  EXPECT_EQ(bundles[1].path, "overlap");
+  EXPECT_EQ(bundles[2].path, "later");
+  bundles.clear();
+  EXPECT_EQ(base->columnGroups()[0]->footer_bundles.size(), 2);
+  EXPECT_EQ(group->footer_bundles.size(), 1);
+
+  ASSERT_STATUS_OK(fs_->CreateDir(get_manifest_path(base_path_)));
+  ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(get_manifest_path(base_path_) + "footers-999.parquet"));
+  ASSERT_STATUS_OK(sink->Close());
+  ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_));
+  EXPECT_EQ(txn->GetReadVersion(), 0);
+  ASSERT_AND_ASSIGN(auto version, txn->AppendFiles({group}).Commit());
+  EXPECT_EQ(version, 1);
+}
+
 TEST_F(TransactionTest, CommitReturnsManifestSize) {
   ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
   transaction->AddDeltaLog({get_delta_filepath(base_path_, "delete"), DeltaLogType::PRIMARY_KEY, 7});

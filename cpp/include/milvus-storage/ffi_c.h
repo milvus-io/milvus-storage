@@ -141,6 +141,8 @@ FFI_EXPORT extern const char* loon_properties_writer_vortex_enable_statistics;
 FFI_EXPORT extern const char* loon_properties_reader_record_batch_max_rows;
 FFI_EXPORT extern const char* loon_properties_reader_record_batch_max_size;
 FFI_EXPORT extern const char* loon_properties_reader_logical_chunk_rows;
+FFI_EXPORT extern const char* loon_properties_segment_footer_bundle_enable;
+FFI_EXPORT extern const char* loon_properties_reader_footer_bundle_enable;
 FFI_EXPORT extern const char* loon_properties_reader_metadata_cache_enable;
 FFI_EXPORT extern const char* loon_properties_reader_parquet_prebuffer_hole_size_limit;
 FFI_EXPORT extern const char* loon_properties_reader_parquet_prebuffer_range_size_limit;
@@ -210,6 +212,13 @@ typedef struct LoonColumnGroupFile {
   uint32_t num_properties;
 } LoonColumnGroupFile;
 
+typedef struct LoonFooterBundleInfo {
+  const char* path;
+  int64_t file_size;
+  const char* min_path;
+  const char* max_path;
+} LoonFooterBundleInfo;
+
 typedef struct LoonColumnGroup {
   const char** columns;
   uint32_t num_of_columns;
@@ -217,6 +226,8 @@ typedef struct LoonColumnGroup {
 
   LoonColumnGroupFile* files;
   uint32_t num_of_files;
+  LoonFooterBundleInfo* footer_bundles;
+  uint32_t num_of_footer_bundles;
 } LoonColumnGroup;
 
 typedef struct LoonColumnGroups {

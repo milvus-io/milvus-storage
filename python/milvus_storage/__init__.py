@@ -51,6 +51,7 @@ from .manifest import (
     ColumnGroupFile,
     ColumnGroups,
     DeltaLog,
+    FooterBundleInfo,
     Manifest,
     StatEntry,
     destroy_column_groups,
@@ -75,6 +76,7 @@ __all__ = [
     # Manifest
     "Manifest",
     "ColumnGroup",
+    "FooterBundleInfo",
     "ColumnGroupFile",
     "ColumnGroups",
     "DeltaLog",
