@@ -272,6 +272,7 @@ TEST_F(WriterMemoryTest, ParquetCountsBackingBuffersOfRetainedSlices) {
   ASSERT_OK(writer->Close().status());
   EXPECT_EQ(writer->GetRetainedBufferSize(), 0);
 }
+
 class SegmentWriterMemoryTest : public ::testing::Test {
   protected:
   void SetUp() override {
@@ -381,6 +382,50 @@ class SegmentWriterMemoryTest : public ::testing::Test {
   LoonSegmentWriteOutput output_{};
 };
 
+class SegmentWriterFlushMemoryTest : public SegmentWriterMemoryTest, public ::testing::WithParamInterface<bool> {};
+
+TEST_P(SegmentWriterFlushMemoryTest, ReleasesRawTextWhileScalarTailIsCached) {
+  constexpr int64_t rows = 8;
+  constexpr int batches = 8;
+  std::vector<std::shared_ptr<int>> id_releases;
+  std::vector<std::weak_ptr<arrow::Buffer>> id_buffers;
+  for (int batch_index = 0; batch_index < batches; ++batch_index) {
+    SCOPED_TRACE(batch_index);
+    ASSERT_OK_AND_ASSIGN(auto batch, MakeTextBatch(rows, batch_index * rows));
+    std::weak_ptr<arrow::Buffer> text_buffer = batch->column(1)->data()->buffers[2];
+    id_buffers.emplace_back(batch->column(0)->data()->buffers[1]);
+    ExportedBatch exported;
+    ASSERT_OK(arrow::ExportRecordBatch(*batch, &exported.array));
+    auto root = TrackRelease(&exported.array);
+    auto id = TrackRelease(exported.array.children[0]);
+    auto text = TrackRelease(exported.array.children[1]);
+    ASSERT_OK(CheckFFI(loon_segment_writer_write(writer_, &exported.array)));
+    batch.reset();
+    EXPECT_EQ(exported.array.release, nullptr);
+    EXPECT_EQ(*root, 1);
+    EXPECT_EQ(*text, 1);
+    EXPECT_TRUE(text_buffer.expired());
+    EXPECT_EQ(*id, 0);
+    EXPECT_FALSE(id_buffers.back().expired());
+    if (GetParam()) {
+      ASSERT_OK(CheckFFI(loon_segment_writer_flush(writer_)));
+      EXPECT_TRUE(text_buffer.expired());
+      EXPECT_EQ(*id, 0);
+      EXPECT_FALSE(id_buffers.back().expired());
+    }
+    id_releases.emplace_back(std::move(id));
+  }
+  // Build expected values separately so the test itself does not retain input.
+  ASSERT_OK_AND_ASSIGN(auto expected, MakeTextBatch(rows * batches));
+  ASSERT_NO_FATAL_FAILURE(CloseAndRead(expected));
+  for (size_t i = 0; i < id_releases.size(); ++i) {
+    EXPECT_EQ(*id_releases[i], 1);
+    EXPECT_TRUE(id_buffers[i].expired());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(WithAndWithoutFlush, SegmentWriterFlushMemoryTest, ::testing::Bool());
+
 TEST_F(SegmentWriterMemoryTest, SlicedNullableAndInlineTextRoundTrip) {
   ASSERT_OK_AND_ASSIGN(auto original, MakeTextBatch(10, 0, true));
   auto batch = original->Slice(2, 6);
@@ -395,6 +440,9 @@ TEST_F(SegmentWriterMemoryTest, SlicedNullableAndInlineTextRoundTrip) {
   original.reset();
   batch.reset();
   EXPECT_EQ(exported.array.release, nullptr);
+  EXPECT_EQ(*root, 1);
+  EXPECT_EQ(*text, 1);
+  EXPECT_TRUE(text_buffer.expired());
   ASSERT_OK(CheckFFI(loon_segment_writer_flush(writer_)));
   EXPECT_EQ(*id, 0);
 
@@ -431,5 +479,30 @@ TEST_F(SegmentWriterMemoryTest, TextWriteSummaryWithoutWrites) {
   EXPECT_EQ(repeated.num_text_summaries, 0);
 }
 
+TEST_F(SegmentWriterMemoryTest, ImportFailuresReleaseEachColumnExactlyOnce) {
+  ASSERT_OK_AND_ASSIGN(auto batch, MakeTextBatch(3));
+  for (int column = 0; column < batch->num_columns(); ++column) {
+    SCOPED_TRACE(column);
+    ExportedBatch exported;
+    ASSERT_OK(arrow::ExportRecordBatch(*batch, &exported.array));
+    auto root = TrackRelease(&exported.array);
+    auto id = TrackRelease(exported.array.children[0]);
+    auto text = TrackRelease(exported.array.children[1]);
+    // Exercise both failure before any column is imported and partial import.
+    exported.array.children[column]->n_buffers = 1;
+    EXPECT_FALSE(CheckFFI(loon_segment_writer_write(writer_, &exported.array)).ok());
+    EXPECT_EQ(exported.array.release, nullptr);
+    EXPECT_EQ(*root, 1);
+    EXPECT_EQ(*id, 1);
+    EXPECT_EQ(*text, 1);
+  }
+  ExportedBatch released;
+  EXPECT_FALSE(CheckFFI(loon_segment_writer_write(writer_, &released.array)).ok());
+  // A failed import must not poison subsequent writes.
+  ExportedBatch valid;
+  ASSERT_OK(arrow::ExportRecordBatch(*batch, &valid.array));
+  ASSERT_OK(CheckFFI(loon_segment_writer_write(writer_, &valid.array)));
+  ASSERT_NO_FATAL_FAILURE(CloseAndRead(batch));
+}
 }  // namespace
 }  // namespace milvus_storage::test
