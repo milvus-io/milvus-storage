@@ -141,6 +141,7 @@ struct FileSystemReadStats {
   std::atomic<int> open_info_count{0};
   std::atomic<int> async_read_into_count{0};
   std::atomic<int> async_get_size_count{0};
+  std::atomic<int> close_count{0};
   std::atomic<int64_t> first_async_read_position{-1};
   std::atomic<int64_t> first_async_read_size{-1};
   std::function<arrow::Future<std::shared_ptr<arrow::Buffer>>(
@@ -177,11 +178,33 @@ struct FileSystemReadStats {
     return async_read_threads.at(read_index);
   }
 
+  void record_close() {
+    {
+      std::lock_guard<std::mutex> lock(close_mutex);
+      close_thread = std::this_thread::get_id();
+      close_count.fetch_add(1, std::memory_order_release);
+    }
+    close_cv.notify_all();
+  }
+
+  bool wait_for_close(int expected, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(close_mutex);
+    return close_cv.wait_for(lock, timeout, [&] { return close_count.load(std::memory_order_acquire) >= expected; });
+  }
+
+  std::thread::id get_close_thread() const {
+    std::lock_guard<std::mutex> lock(close_mutex);
+    return close_thread;
+  }
+
   private:
   mutable std::mutex open_thread_mutex;
   std::thread::id open_thread;
   mutable std::mutex async_read_thread_mutex;
   std::vector<std::thread::id> async_read_threads;
+  mutable std::mutex close_mutex;
+  std::condition_variable close_cv;
+  std::thread::id close_thread;
 };
 
 struct PendingAsyncOpenState {
@@ -263,7 +286,10 @@ class AsyncCountingRandomAccessFile final : public arrow::io::RandomAccessFile,
                                 std::shared_ptr<PendingAsyncOpenState> pending_open = nullptr)
       : file_(std::move(file)), stats_(std::move(stats)), pending_open_(std::move(pending_open)) {}
 
-  arrow::Status Close() override { return file_->Close(); }
+  arrow::Status Close() override {
+    stats_->record_close();
+    return file_->Close();
+  }
   arrow::Status Abort() override { return file_->Abort(); }
   arrow::Result<int64_t> Tell() const override { return file_->Tell(); }
   bool closed() const override { return file_->closed(); }
@@ -1459,9 +1485,17 @@ TEST_P(FormatReaderTest, RustParquetLazyPrebufferIssuesWithinRowGroupRangesConcu
   ASSERT_TRUE(fail_future.wait(std::chrono::seconds(5)).isReady());
   auto fail_res = std::move(fail_future).get();
   EXPECT_FALSE(fail_res.ok());
-  // Completing the sibling after cancellation must remain memory-safe.
+  // Dropping the outer reader while a cancelled sibling read is still pending
+  // must keep the file open until the late callback finishes, then close off
+  // the callback thread.
+  reader.reset();
+  EXPECT_EQ(stats->close_count.load(std::memory_order_acquire), 0);
+  const auto callback_thread = std::this_thread::get_id();
   sibling_read.future.MarkFinished(
       sibling_read.file->ReadAt(sibling_read.position, sibling_read.nbytes, sibling_read.out));
+  ASSERT_TRUE(stats->wait_for_close(1, std::chrono::seconds(5)));
+  EXPECT_EQ(stats->close_count.load(std::memory_order_acquire), 1);
+  EXPECT_NE(stats->get_close_thread(), callback_thread);
 }
 
 TEST_P(FormatReaderTest, RustParquetReaderEncryptionCompatibilityAndRejections) {
