@@ -3311,6 +3311,205 @@ TEST_P(APIWriterReaderTest, ParquetEagerPrebufferReadsTheSameRangesAsLazy) {
   EXPECT_TRUE(eager.first->Equals(*lazy.first));
 }
 
+TEST_P(APIWriterReaderTest, ParquetCoercedTemporalTypesRoundTrip) {
+  if (format != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Parquet temporal type coercion test only applies to parquet format.";
+  }
+
+  auto ts_s_type = arrow::timestamp(arrow::TimeUnit::SECOND);
+  auto ts_s_utc_type = arrow::timestamp(arrow::TimeUnit::SECOND, "UTC");
+  auto time32_s_type = arrow::time32(arrow::TimeUnit::SECOND);
+  auto date64_type = arrow::date64();
+  auto ts_list_type = arrow::list(ts_s_type);
+  auto ts_struct_type = arrow::struct_({arrow::field("ts", ts_s_type, true)});
+  auto ts_map_type = arrow::map(arrow::utf8(), ts_s_type);
+
+  auto schema = arrow::schema({
+      arrow::field("id", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"1"})),
+      arrow::field("ts_s", ts_s_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"2"})),
+      arrow::field("ts_s_utc", ts_s_utc_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"3"})),
+      arrow::field("time32_s", time32_s_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"4"})),
+      arrow::field("date64", date64_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"5"})),
+      arrow::field("ts_list", ts_list_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"6"})),
+      arrow::field("ts_struct", ts_struct_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"7"})),
+      arrow::field("ts_map", ts_map_type, true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"8"})),
+  });
+
+  auto id_arr = [&]() {
+    arrow::Int64Builder b;
+    EXPECT_TRUE(b.AppendValues({0, 1, 2, 3, 4, 5}).ok());
+    return b.Finish().ValueOrDie();
+  }();
+  auto make_ts = [&](const std::shared_ptr<arrow::DataType>& type, const std::vector<std::optional<int64_t>>& vals) {
+    arrow::TimestampBuilder b(type, arrow::default_memory_pool());
+    for (const auto& v : vals) {
+      EXPECT_TRUE((v.has_value() ? b.Append(*v) : b.AppendNull()).ok());
+    }
+    return b.Finish().ValueOrDie();
+  };
+  auto ts_s_arr = make_ts(ts_s_type, {1, -1, 0, std::nullopt, 86401, -86401});
+  auto ts_s_utc_arr = make_ts(ts_s_utc_type, {1, -1, 0, std::nullopt, 1704067201, -3600});
+  auto time32_s_arr = [&]() {
+    arrow::Time32Builder b(time32_s_type, arrow::default_memory_pool());
+    for (const auto& v : std::vector<std::optional<int32_t>>{1, 3661, 0, std::nullopt, 86399, 42}) {
+      EXPECT_TRUE((v.has_value() ? b.Append(*v) : b.AppendNull()).ok());
+    }
+    return b.Finish().ValueOrDie();
+  }();
+  auto date64_arr = [&]() {
+    arrow::Date64Builder b;
+    for (const auto& v :
+         std::vector<std::optional<int64_t>>{0, 86400000, -86400000, std::nullopt, 1704067200000, -172800000}) {
+      EXPECT_TRUE((v.has_value() ? b.Append(*v) : b.AppendNull()).ok());
+    }
+    return b.Finish().ValueOrDie();
+  }();
+  auto ts_list_arr = [&]() {
+    auto val_b = std::make_shared<arrow::TimestampBuilder>(ts_s_type, arrow::default_memory_pool());
+    arrow::ListBuilder b(arrow::default_memory_pool(), val_b, ts_list_type);
+    std::vector<std::optional<std::vector<std::optional<int64_t>>>> rows = {
+        std::vector<std::optional<int64_t>>{1, -1, std::nullopt},
+        std::vector<std::optional<int64_t>>{},
+        std::nullopt,
+        std::vector<std::optional<int64_t>>{0, 42},
+        std::vector<std::optional<int64_t>>{86401},
+        std::vector<std::optional<int64_t>>{-86401, 1},
+    };
+    for (const auto& row : rows) {
+      if (!row.has_value()) {
+        EXPECT_TRUE(b.AppendNull().ok());
+        continue;
+      }
+      EXPECT_TRUE(b.Append().ok());
+      for (const auto& elem : *row) {
+        EXPECT_TRUE((elem.has_value() ? val_b->Append(*elem) : val_b->AppendNull()).ok());
+      }
+    }
+    return b.Finish().ValueOrDie();
+  }();
+  auto ts_struct_arr = [&]() {
+    auto child = make_ts(ts_s_type, {1, -1, std::nullopt, std::nullopt, 0, 86401});
+    arrow::BooleanBuilder vb;
+    EXPECT_TRUE(vb.AppendValues(std::vector<uint8_t>{1, 1, 0, 1, 1, 1}).ok());
+    auto valid = vb.Finish().ValueOrDie();
+    return std::static_pointer_cast<arrow::Array>(std::make_shared<arrow::StructArray>(
+        ts_struct_type, 6, arrow::ArrayVector{child}, valid->data()->buffers[1], /*null_count=*/1));
+  }();
+  auto ts_map_arr = [&]() {
+    auto key_b = std::make_shared<arrow::StringBuilder>();
+    auto item_b = std::make_shared<arrow::TimestampBuilder>(ts_s_type, arrow::default_memory_pool());
+    arrow::MapBuilder b(arrow::default_memory_pool(), key_b, item_b, ts_map_type);
+    using MapRow = std::optional<std::vector<std::pair<std::string, std::optional<int64_t>>>>;
+    std::vector<MapRow> rows = {
+        std::vector<std::pair<std::string, std::optional<int64_t>>>{{"a", 1}, {"b", -1}},
+        std::vector<std::pair<std::string, std::optional<int64_t>>>{},
+        std::nullopt,
+        std::vector<std::pair<std::string, std::optional<int64_t>>>{{"c", std::nullopt}, {"d", 42}},
+        std::vector<std::pair<std::string, std::optional<int64_t>>>{{"e", 0}},
+        std::vector<std::pair<std::string, std::optional<int64_t>>>{{"f", -86401}},
+    };
+    for (const auto& row : rows) {
+      if (!row.has_value()) {
+        EXPECT_TRUE(b.AppendNull().ok());
+        continue;
+      }
+      EXPECT_TRUE(b.Append().ok());
+      for (const auto& [k, v] : *row) {
+        EXPECT_TRUE(key_b->Append(k).ok());
+        EXPECT_TRUE((v.has_value() ? item_b->Append(*v) : item_b->AppendNull()).ok());
+      }
+    }
+    return b.Finish().ValueOrDie();
+  }();
+
+  auto expected_batch = arrow::RecordBatch::Make(
+      schema, 6, {id_arr, ts_s_arr, ts_s_utc_arr, time32_s_arr, date64_arr, ts_list_arr, ts_struct_arr, ts_map_arr});
+  ASSERT_STATUS_OK(expected_batch->ValidateFull());
+
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema));
+  auto writer =
+      Writer::create(base_path_, schema, std::move(policy), std::make_shared<const api::Properties>(properties_));
+  ASSERT_NE(writer, nullptr);
+  ASSERT_STATUS_OK(writer->write(expected_batch));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 1);
+
+  // 1. Scan via get_record_batch_reader() with max_rows=2 to exercise sliced batches.
+  auto read_props = properties_;
+  SetValue(read_props, PROPERTY_READER_RECORD_BATCH_MAX_ROWS, "2");
+  auto reader = Reader::create(cgs, schema, nullptr, std::make_shared<const api::Properties>(read_props));
+  ASSERT_NE(reader, nullptr);
+
+  // Verify the underlying Parquet file really coerced second-level temporal / date64 columns
+  // to ms (x1000) / date32, proving the round-trip below genuinely exercises type alignment.
+  ASSERT_AND_ASSIGN(auto chunk_reader, reader->get_chunk_reader(0));
+  ASSERT_AND_ASSIGN(auto raw_chunk, chunk_reader->get_chunk(0));
+  ASSERT_NE(raw_chunk, nullptr);
+  EXPECT_TRUE(raw_chunk->GetColumnByName("ts_s")->type()->Equals(*arrow::timestamp(arrow::TimeUnit::MILLI)));
+  EXPECT_EQ(std::static_pointer_cast<arrow::TimestampArray>(raw_chunk->GetColumnByName("ts_s"))->Value(0), 1000);
+  EXPECT_EQ(std::static_pointer_cast<arrow::TimestampArray>(raw_chunk->GetColumnByName("ts_s"))->Value(1), -1000);
+  EXPECT_TRUE(raw_chunk->GetColumnByName("ts_s_utc")->type()->Equals(*arrow::timestamp(arrow::TimeUnit::MILLI, "UTC")));
+  EXPECT_EQ(std::static_pointer_cast<arrow::TimestampArray>(raw_chunk->GetColumnByName("ts_s_utc"))->Value(0), 1000);
+  EXPECT_TRUE(raw_chunk->GetColumnByName("time32_s")->type()->Equals(*arrow::time32(arrow::TimeUnit::MILLI)));
+  EXPECT_EQ(std::static_pointer_cast<arrow::Time32Array>(raw_chunk->GetColumnByName("time32_s"))->Value(0), 1000);
+  EXPECT_EQ(std::static_pointer_cast<arrow::Time32Array>(raw_chunk->GetColumnByName("time32_s"))->Value(1), 3661000);
+  EXPECT_TRUE(raw_chunk->GetColumnByName("date64")->type()->Equals(*arrow::date32()));
+  EXPECT_EQ(std::static_pointer_cast<arrow::Date32Array>(raw_chunk->GetColumnByName("date64"))->Value(1), 1);
+  EXPECT_EQ(std::static_pointer_cast<arrow::Date32Array>(raw_chunk->GetColumnByName("date64"))->Value(2), -1);
+  EXPECT_TRUE(std::static_pointer_cast<arrow::ListType>(raw_chunk->GetColumnByName("ts_list")->type())
+                  ->value_type()
+                  ->Equals(*arrow::timestamp(arrow::TimeUnit::MILLI)));
+  EXPECT_TRUE(std::static_pointer_cast<arrow::StructType>(raw_chunk->GetColumnByName("ts_struct")->type())
+                  ->field(0)
+                  ->type()
+                  ->Equals(*arrow::timestamp(arrow::TimeUnit::MILLI)));
+  EXPECT_TRUE(std::static_pointer_cast<arrow::MapType>(raw_chunk->GetColumnByName("ts_map")->type())
+                  ->item_type()
+                  ->Equals(*arrow::timestamp(arrow::TimeUnit::MILLI)));
+
+  ASSERT_AND_ASSIGN(auto rb_reader, reader->get_record_batch_reader());
+  EXPECT_TRUE(rb_reader->schema()->Equals(*schema, false));
+
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+  while (true) {
+    std::shared_ptr<arrow::RecordBatch> batch;
+    ASSERT_STATUS_OK(rb_reader->ReadNext(&batch));
+    if (!batch) {
+      break;
+    }
+    ASSERT_STATUS_OK(batch->ValidateFull());
+    EXPECT_TRUE(batch->schema()->Equals(*schema, false));
+    EXPECT_LE(batch->num_rows(), 2);
+    batches.push_back(std::move(batch));
+  }
+  ASSERT_STATUS_OK(rb_reader->Close());
+  ASSERT_EQ(batches.size(), 3);
+
+  ASSERT_AND_ASSIGN(auto scanned_table, arrow::Table::FromRecordBatches(schema, batches));
+  ASSERT_AND_ASSIGN(auto scanned_batch, scanned_table->CombineChunksToBatch());
+  ASSERT_STATUS_OK(scanned_batch->ValidateFull());
+  EXPECT_TRUE(scanned_batch->Equals(*expected_batch)) << "expected:\n"
+                                                      << expected_batch->ToString() << "\nactual:\n"
+                                                      << scanned_batch->ToString();
+
+  // 2. Random access via take() and take_async() (row_indices must be sorted and unique).
+  const std::vector<int64_t> row_indices = {0, 1, 2, 3, 5};
+  ASSERT_AND_ASSIGN(auto expected_table, arrow::Table::FromRecordBatches(schema, {expected_batch}));
+  ASSERT_AND_ASSIGN(auto expected_taken, CopySelectedRows(expected_table, row_indices));
+
+  ASSERT_AND_ASSIGN(auto taken_table, reader->take(row_indices, parallelism_));
+  ASSERT_STATUS_OK(taken_table->ValidateFull());
+  EXPECT_TRUE(taken_table->schema()->Equals(*schema, false));
+  EXPECT_TRUE(taken_table->Equals(*expected_taken)) << "expected:\n"
+                                                    << expected_taken->ToString() << "\nactual:\n"
+                                                    << taken_table->ToString();
+
+  ASSERT_AND_ASSIGN(auto async_taken_table, std::move(reader->take_async(row_indices, parallelism_)).get());
+  ASSERT_STATUS_OK(async_taken_table->ValidateFull());
+  EXPECT_TRUE(async_taken_table->schema()->Equals(*schema, false));
+  EXPECT_TRUE(async_taken_table->Equals(*expected_taken));
+}
+
 INSTANTIATE_TEST_SUITE_P(APIWriterReaderTestP,
                          APIWriterReaderTest,
                          ::testing::Combine(::testing::Values(LOON_FORMAT_PARQUET, LOON_FORMAT_VORTEX),

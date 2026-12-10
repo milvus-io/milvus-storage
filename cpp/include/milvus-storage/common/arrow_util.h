@@ -86,6 +86,12 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ConvertTableToRe
 arrow::Result<std::shared_ptr<arrow::Table>> CopySelectedRows(const std::shared_ptr<arrow::Table>& table,
                                                               const std::vector<int64_t>& indices);
 
+arrow::Result<std::shared_ptr<arrow::Array>> AlignArrayToType(const std::shared_ptr<arrow::Array>& array,
+                                                              const std::shared_ptr<arrow::DataType>& target_type);
+
+arrow::Result<std::shared_ptr<arrow::ChunkedArray>> AlignChunkedArrayToType(
+    const std::shared_ptr<arrow::ChunkedArray>& chunked_array, const std::shared_ptr<arrow::DataType>& target_type);
+
 arrow::Result<std::string> GetEnvVar(const char* name);
 
 arrow::Result<std::string> GetEnvVar(const std::string& name);

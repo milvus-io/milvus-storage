@@ -211,11 +211,6 @@ class TestDataTypes:
             all_ids.extend(b.column("ids").to_pylist())
         assert all_ids == [[1, 2, 3], [], [4], [5, 6]]
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="D14: Parquet fixed_size_list scan exports an invalid Arrow buffer layout",
-        raises=pa.ArrowInvalid,
-    )
     def test_fixed_size_list_type(
         self,
         temp_case_path: str,
@@ -329,3 +324,141 @@ class TestDataTypes:
             temp_case_path, complex_schema, batch, default_properties
         )
         assert total == 3
+
+    def test_coerced_temporal_types_roundtrip(
+        self,
+        temp_case_path: str,
+        default_properties,
+    ):
+        """Parquet coerced temporal types (timestamp[s], time32[s], date64, and nested) preserve exact values."""
+        ts_s = pa.timestamp("s")
+        ts_s_utc = pa.timestamp("s", tz="UTC")
+        time32_s = pa.time32("s")
+        date64 = pa.date64()
+        ts_list = pa.list_(ts_s)
+        ts_struct = pa.struct([pa.field("ts", ts_s)])
+        ts_map = pa.map_(pa.string(), ts_s)
+
+        schema = pa.schema(
+            [
+                pa.field("id", pa.int64()),
+                pa.field("ts_s", ts_s),
+                pa.field("ts_s_utc", ts_s_utc),
+                pa.field("time32_s", time32_s),
+                pa.field("date64", date64),
+                pa.field("ts_list", ts_list),
+                pa.field("ts_struct", ts_struct),
+                pa.field("ts_map", ts_map),
+            ]
+        )
+
+        # Build from integer storage values so seconds / days are exact and unambiguous.
+        ts_s_arr = pa.array([1, -1, 0, None, 86401, -86401], type=pa.int64()).cast(ts_s)
+        ts_s_utc_arr = pa.array([1, -1, 0, None, 1704067201, -3600], type=pa.int64()).cast(ts_s_utc)
+        time32_s_arr = pa.array([1, 3661, 0, None, 86399, 42], type=pa.int32()).cast(time32_s)
+        date64_arr = pa.array(
+            [0, 86400000, -86400000, None, 1704067200000, -172800000], type=pa.int64()
+        ).cast(date64)
+        ts_list_arr = pa.array(
+            [
+                [ts_s_arr[0].as_py(), ts_s_arr[1].as_py(), None],
+                [],
+                None,
+                [ts_s_arr[2].as_py(), ts_s_arr[4].as_py()],
+                [ts_s_arr[0].as_py()],
+                [ts_s_arr[5].as_py(), ts_s_arr[0].as_py()],
+            ],
+            type=ts_list,
+        )
+        ts_struct_arr = pa.array(
+            [
+                {"ts": ts_s_arr[0].as_py()},
+                {"ts": ts_s_arr[1].as_py()},
+                None,
+                {"ts": None},
+                {"ts": ts_s_arr[2].as_py()},
+                {"ts": ts_s_arr[4].as_py()},
+            ],
+            type=ts_struct,
+        )
+        ts_map_arr = pa.array(
+            [
+                [("a", ts_s_arr[0].as_py()), ("b", ts_s_arr[1].as_py())],
+                [],
+                None,
+                [("c", None), ("d", ts_s_arr[4].as_py())],
+                [("e", ts_s_arr[2].as_py())],
+                [("f", ts_s_arr[5].as_py())],
+            ],
+            type=ts_map,
+        )
+
+        batch = pa.RecordBatch.from_arrays(
+            [
+                pa.array([0, 1, 2, 3, 4, 5], type=pa.int64()),
+                ts_s_arr,
+                ts_s_utc_arr,
+                time32_s_arr,
+                date64_arr,
+                ts_list_arr,
+                ts_struct_arr,
+                ts_map_arr,
+            ],
+            schema=schema,
+        )
+        batch.validate(full=True)
+
+        write_props = {**default_properties, "writer.format": "parquet"}
+        with Writer(temp_case_path, schema, write_props) as writer:
+            writer.write(batch)
+            groups = writer.close()
+
+        # Verify the underlying Parquet file really stores coerced ms (x1000) / date32 types.
+        if default_properties.get("fs.storage_type", "local") == "local":
+            import os
+            import pyarrow.parquet as pq
+
+            cg_list = groups.to_list()
+            assert len(cg_list) == 1 and len(cg_list[0].files) == 1
+            rel_or_abs_path = cg_list[0].files[0].path
+            parquet_path = (
+                rel_or_abs_path
+                if os.path.isabs(rel_or_abs_path)
+                else os.path.join(default_properties["fs.root_path"], rel_or_abs_path)
+            )
+            raw_table = pq.read_table(parquet_path)
+            assert raw_table.schema.field("ts_s").type == pa.timestamp("ms")
+            assert raw_table.column("ts_s").cast(pa.int64()).to_pylist()[:2] == [1000, -1000]
+            assert raw_table.schema.field("ts_s_utc").type == pa.timestamp("ms", tz="UTC")
+            assert raw_table.column("ts_s_utc").cast(pa.int64()).to_pylist()[:2] == [1000, -1000]
+            assert raw_table.schema.field("time32_s").type == pa.time32("ms")
+            assert raw_table.column("time32_s").cast(pa.int32()).to_pylist()[:2] == [1000, 3661000]
+            assert raw_table.schema.field("date64").type == pa.date32()
+            assert raw_table.column("date64").cast(pa.int32()).to_pylist()[:3] == [0, 1, -1]
+            assert raw_table.schema.field("ts_list").type.value_type == pa.timestamp("ms")
+            assert raw_table.schema.field("ts_struct").type.field("ts").type == pa.timestamp("ms")
+            assert raw_table.schema.field("ts_map").type.item_type == pa.timestamp("ms")
+
+        read_props = {**write_props, "reader.record_batch_max_rows": "2"}
+        with groups, Reader(groups, schema, properties=read_props) as reader:
+            scanned_batches = list(reader.scan())
+            assert len(scanned_batches) == 3
+            for rb in scanned_batches:
+                rb.validate(full=True)
+                assert rb.schema.equals(schema)
+            scanned_table = pa.Table.from_batches(scanned_batches, schema=schema)
+            scanned_table.validate(full=True)
+            expected_table = pa.Table.from_batches([batch], schema=schema)
+            assert scanned_table.equals(expected_table)
+            assert scanned_table.column("ts_s").cast(pa.int64()).to_pylist()[:2] == [1, -1]
+            assert scanned_table.column("time32_s").cast(pa.int32()).to_pylist()[:2] == [1, 3661]
+
+            indices = [0, 1, 2, 3, 5]
+            taken_batches = reader.take(indices)
+            for rb in taken_batches:
+                rb.validate(full=True)
+                assert rb.schema.equals(schema)
+            taken_table = pa.Table.from_batches(taken_batches, schema=schema)
+            taken_table.validate(full=True)
+            assert taken_table.schema.equals(schema)
+            assert taken_table.equals(expected_table.take(indices))
