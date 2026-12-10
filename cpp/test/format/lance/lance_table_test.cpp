@@ -71,7 +71,6 @@
 #include "milvus-storage/format/lance/lance_common.h"
 #include "milvus-storage/reader.h"
 #include "test_env.h"
-#include "tracing/filesystem.h"
 
 namespace milvus_storage {
 
@@ -305,8 +304,7 @@ class AsyncReaderLifecycleState {
 };
 
 class CallbackThreadRandomAccessFile final : public arrow::io::RandomAccessFile,
-                                             public milvus_storage::NonBlockingRandomAccessFile,
-                                             public milvus_storage::tracing::ReadIntoProducer {
+                                             public milvus_storage::NonBlockingRandomAccessFile {
   public:
   CallbackThreadRandomAccessFile(std::shared_ptr<arrow::io::RandomAccessFile> file,
                                  std::shared_ptr<AsyncReaderLifecycleState> state)
@@ -347,15 +345,6 @@ class CallbackThreadRandomAccessFile final : public arrow::io::RandomAccessFile,
   }
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
     auto future = arrow::Future<int64_t>::Make();
-    SubmitReadInto(position, nbytes, out, false, future, {});
-    return future;
-  }
-  void SubmitReadInto(int64_t position,
-                      int64_t nbytes,
-                      uint8_t* out,
-                      bool,
-                      arrow::Future<int64_t> future,
-                      milvus_storage::tracing::ReadTrace) override {
     auto file = file_;
     auto state = state_;
     auto worker =
@@ -369,6 +358,7 @@ class CallbackThreadRandomAccessFile final : public arrow::io::RandomAccessFile,
           state->ReadCompleted();
         });
     state_->AddWorker(std::move(worker));
+    return future;
   }
   arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsync(const arrow::io::IOContext& io_context,
                                                           int64_t position,

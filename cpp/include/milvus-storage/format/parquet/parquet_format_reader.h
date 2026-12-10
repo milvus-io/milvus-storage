@@ -28,10 +28,6 @@
 #include "milvus-storage/properties.h"
 #include "milvus-storage/format/format_reader.h"
 
-namespace milvus_storage::tracing {
-class OperationTrace;
-}
-
 namespace milvus_storage::parquet {
 
 class ParquetFormatReader final : public FormatReader, public std::enable_shared_from_this<ParquetFormatReader> {
@@ -125,19 +121,6 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
   [[nodiscard]] std::shared_ptr<arrow::Schema> get_schema() const override;
 
   private:
-  arrow::Status open_impl();
-  folly::SemiFuture<arrow::Status> open_async_impl(const tracing::OperationTrace& trace);
-  arrow::Result<std::shared_ptr<arrow::RecordBatch>> get_chunk_impl(const int& row_group_index);
-  arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> get_chunks_impl(
-      const std::vector<int>& rg_indices_in_file);
-  arrow::Result<std::shared_ptr<arrow::Table>> take_impl(const std::vector<int64_t>& row_indices);
-  arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> read_with_range_impl(const uint64_t& start_offset,
-                                                                                const uint64_t& end_offset);
-  folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> read_with_range_async_impl(
-      uint64_t start_offset, uint64_t end_offset, const tracing::OperationTrace& trace);
-  folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> take_async_impl(
-      const std::vector<int64_t>& row_indices, const tracing::OperationTrace& trace);
-
   // Read the selected row groups into one Arrow table using the current
   // Parquet leaf-column projection.
   [[nodiscard]] arrow::Result<std::shared_ptr<arrow::Table>> get_chunks_internal(

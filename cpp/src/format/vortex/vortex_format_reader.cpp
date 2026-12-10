@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "tracing/runtime.h"
-
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 
 #include "milvus-storage/common/arrow_util.h"
@@ -390,29 +388,16 @@ static std::optional<MemorySizeEstimate> estimate_memory_sizes(const VortexFile&
 }
 
 struct VortexOpenAsyncContext {
-  VortexOpenAsyncContext(tracing::OperationTrace trace, bool load_statistics)
-      : trace(std::move(trace)), load_statistics(load_statistics) {}
-  tracing::OperationTrace trace;
-  bool load_statistics;
-  void Complete(arrow::Status result) {
-    if (!load_statistics || !result.ok()) {
-      trace.Finish(result);
-    }
-    promise.setValue(std::move(result));
-  }
   folly::Promise<arrow::Status> promise;
   std::function<arrow::Status(uintptr_t)> initialize;
 };
 
 template <typename T>
 static void set_vortex_callback_exception(folly::Promise<T>& promise,
-                                          const tracing::OperationTrace& trace,
                                           const char* operation,
                                           const char* message) noexcept {
   try {
-    auto result = T(arrow::Status::IOError(fmt::format("{}: {}", operation, message)));
-    trace.Finish(arrow::internal::GenericToStatus(result));
-    promise.setValue(std::move(result));
+    promise.setValue(T(arrow::Status::IOError(fmt::format("{}: {}", operation, message))));
   } catch (...) {
     // No further error reporting is safe from a callback crossing the C ABI.
   }
@@ -426,22 +411,21 @@ static void vortex_open_async_callback(void* ctx_raw, uintptr_t handle, const ch
                                                                    &vortex_free_error_string);
 
   try {
-    tracing::ContextScope scope(ctx->trace.context());
     if (error) {
-      ctx->Complete(MakeBridgeErrorStatus("Failed to open vortex file", error.get()));
+      ctx->promise.setValue(MakeBridgeErrorStatus("Failed to open vortex file", error.get()));
       return;
     }
 
     if (handle == 0) {
-      ctx->Complete(arrow::Status::IOError("Vortex async open returned a null file handle"));
+      ctx->promise.setValue(arrow::Status::IOError("Vortex async open returned a null file handle"));
       return;
     }
 
-    ctx->Complete(ctx->initialize(handle));
+    ctx->promise.setValue(ctx->initialize(handle));
   } catch (const std::exception& e) {
-    set_vortex_callback_exception(ctx->promise, ctx->trace, "Failed to import opened vortex file", e.what());
+    set_vortex_callback_exception(ctx->promise, "Failed to import opened vortex file", e.what());
   } catch (...) {
-    set_vortex_callback_exception(ctx->promise, ctx->trace, "Failed to import opened vortex file", "unknown exception");
+    set_vortex_callback_exception(ctx->promise, "Failed to import opened vortex file", "unknown exception");
   }
 }
 
@@ -609,10 +593,6 @@ VortexFormatReader::VortexFormatReader(MetaTrait::MetadataPtr metadata,
 }
 
 arrow::Status VortexFormatReader::open() {
-  return tracing::Run("storage.format.open", [&]() { return open_impl(); }, false, "open", "vortex");
-}
-
-arrow::Status VortexFormatReader::open_impl() {
   assert(!vxfile_);
 
   ARROW_ASSIGN_OR_RAISE(logical_chunk_rows_, api::GetValue<uint64_t>(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS));
@@ -648,12 +628,6 @@ arrow::Status VortexFormatReader::open_impl() {
 }
 
 folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
-  return tracing::RunAsync(
-      "storage.format.open", [&](tracing::OperationTrace trace) { return open_async_impl(std::move(trace)); },
-      "open_async", "vortex");
-}
-
-folly::SemiFuture<arrow::Status> VortexFormatReader::open_async_impl(tracing::OperationTrace trace) {
   assert(!vxfile_);
 
   // Keep the reader alive until the asynchronous open finishes.
@@ -686,7 +660,7 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async_impl(tracing::Op
 
   FOLLY_ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
                               api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
-  auto ctx = std::make_unique<VortexOpenAsyncContext>(trace, enable_statistics);
+  auto ctx = std::make_unique<VortexOpenAsyncContext>();
   auto semi_future = ctx->promise.getSemiFuture();
   // The callback imports the owned Rust handle and publishes reader state only
   // after schema and logical chunk metadata have both been derived successfully.
@@ -720,24 +694,15 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async_impl(tracing::Op
   if (!enable_statistics) {
     return semi_future;
   }
-  // A successful footer open is only the first stage when statistics are requested.
   return std::move(semi_future)
-      .deferValue([self](arrow::Status status) -> folly::SemiFuture<arrow::Status> {
+      .deferValue([self = std::move(self)](arrow::Status status) -> folly::SemiFuture<arrow::Status> {
         FOLLY_ARROW_RETURN_NOT_OK(status);
-        return self->load_statistics_async();
-      })
-      .defer([self = std::move(self), trace](folly::Try<arrow::Status>&& result) {
-        if (result.hasException()) {
-          self->vxfile_.reset();
-          trace.FinishException();
-        } else {
-          const auto& status = result.value();
+        return self->load_statistics_async().deferValue([self](arrow::Status status) {
           if (!status.ok()) {
             self->vxfile_.reset();
           }
-          trace.Finish(status);
-        }
-        return std::move(result);
+          return status;
+        });
       });
 }
 
@@ -791,11 +756,6 @@ arrow::Result<std::vector<uint64_t>> VortexFormatReader::get_rg_column_memsz(int
 }
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> VortexFormatReader::get_chunk(const int& row_group_index) {
-  return tracing::Run(
-      "storage.format.read", [&]() { return get_chunk_impl(row_group_index); }, false, "get_chunk", "vortex");
-}
-
-arrow::Result<std::shared_ptr<arrow::RecordBatch>> VortexFormatReader::get_chunk_impl(const int& row_group_index) {
   assert(vxfile_);
   if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= row_group_infos_.size()) {
     return arrow::Status::Invalid(
@@ -818,12 +778,6 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> VortexFormatReader::get_chunk
 }
 
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> VortexFormatReader::get_chunks(
-    const std::vector<int>& rg_indices_in_file) {
-  return tracing::Run(
-      "storage.format.read", [&]() { return get_chunks_impl(rg_indices_in_file); }, false, "get_chunks", "vortex");
-}
-
-arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> VortexFormatReader::get_chunks_impl(
     const std::vector<int>& rg_indices_in_file) {
   assert(vxfile_);
   std::vector<std::shared_ptr<arrow::RecordBatch>> rbs;
@@ -990,10 +944,6 @@ arrow::Result<std::shared_ptr<arrow::ChunkedArray>> VortexFormatReader::blocking
 }
 
 arrow::Result<std::shared_ptr<arrow::Table>> VortexFormatReader::take(const std::vector<int64_t>& row_indices) {
-  return tracing::Run("storage.format.read", [&]() { return take_impl(row_indices); }, false, "take", "vortex");
-}
-
-arrow::Result<std::shared_ptr<arrow::Table>> VortexFormatReader::take_impl(const std::vector<int64_t>& row_indices) {
   assert(vxfile_);
   ARROW_ASSIGN_OR_RAISE(auto scan_builder, vxfile_->CreateScanBuilder(kSmallCoalescingWindow));
   if (!proj_cols_.empty()) {
@@ -1036,13 +986,8 @@ arrow::Result<std::shared_ptr<arrow::Table>> VortexFormatReader::take_impl(const
 
 arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> VortexFormatReader::read_with_range(
     const uint64_t& start_offset, const uint64_t& end_offset) {
-  return tracing::Run(
-      "storage.format.read",
-      [&]() -> arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> {
-        assert(vxfile_);
-        return streaming_read(start_offset, end_offset, kLargeCoalescingWindow);
-      },
-      false, "read_with_range", "vortex");
+  assert(vxfile_);
+  return streaming_read(start_offset, end_offset, kLargeCoalescingWindow);
 }
 
 arrow::Result<uint64_t> VortexFormatReader::total_mem_usage() {
@@ -1053,12 +998,6 @@ arrow::Result<uint64_t> VortexFormatReader::total_mem_usage() {
 
 template <typename T>
 struct VortexAsyncContext {
-  explicit VortexAsyncContext(tracing::OperationTrace trace) : trace(std::move(trace)) {}
-  tracing::OperationTrace trace;
-  void Complete(arrow::Result<T> result) {
-    trace.Finish(result.status());
-    promise.setValue(std::move(result));
-  }
   folly::Promise<arrow::Result<T>> promise;
   // Rust writes the owned C stream here before invoking a success callback.
   ArrowArrayStream stream{};
@@ -1082,9 +1021,8 @@ static void vortex_take_async_callback(void* ctx_raw,
                                                                    &vortex_free_error_string);
 
   try {
-    tracing::ContextScope scope(ctx->trace.context());
     if (error) {
-      ctx->Complete(MakeBridgeErrorStatus("Failed to take from vortex file", error.get()));
+      ctx->promise.setValue(MakeBridgeErrorStatus("Failed to take from vortex file", error.get()));
       return;
     }
 
@@ -1092,13 +1030,13 @@ static void vortex_take_async_callback(void* ctx_raw,
     // context. Importing it transfers the stream into Arrow-owned objects.
     auto result = arrow::ImportChunkedArray(&ctx->stream);
     if (!result.ok()) {
-      ctx->Complete(MakeBridgeErrorStatus("Failed to import vortex take result", result.status()));
+      ctx->promise.setValue(MakeBridgeErrorStatus("Failed to import vortex take result", result.status()));
       return;
     }
 
     auto chunked_array = result.ValueUnsafe();
     if (chunked_array->num_chunks() == 0) {
-      ctx->Complete(arrow::Status::Invalid("take_async: empty result"));
+      ctx->promise.setValue(arrow::Status::Invalid("take_async: empty result"));
       return;
     }
 
@@ -1109,18 +1047,17 @@ static void vortex_take_async_callback(void* ctx_raw,
     for (int i = 0; i < chunked_array->num_chunks(); ++i) {
       auto rb = arrow::RecordBatch::FromStructArray(chunked_array->chunk(i));
       if (!rb.ok()) {
-        ctx->Complete(rb.status());
+        ctx->promise.setValue(rb.status());
         return;
       }
       rbs.emplace_back(rb.ValueUnsafe());
     }
 
-    ctx->Complete(arrow::Table::FromRecordBatches(rbs));
+    ctx->promise.setValue(arrow::Table::FromRecordBatches(rbs));
   } catch (const std::exception& e) {
-    set_vortex_callback_exception(ctx->promise, ctx->trace, "Failed to process vortex take result", e.what());
+    set_vortex_callback_exception(ctx->promise, "Failed to process vortex take result", e.what());
   } catch (...) {
-    set_vortex_callback_exception(ctx->promise, ctx->trace, "Failed to process vortex take result",
-                                  "unknown exception");
+    set_vortex_callback_exception(ctx->promise, "Failed to process vortex take result", "unknown exception");
   }
 }
 
@@ -1134,9 +1071,8 @@ static void vortex_record_batch_reader_async_callback(void* ctx_raw,
                                                                    &vortex_free_error_string);
 
   try {
-    tracing::ContextScope scope(ctx->trace.context());
     if (error) {
-      ctx->Complete(MakeBridgeErrorStatus("Failed to read vortex file", error.get()));
+      ctx->promise.setValue(MakeBridgeErrorStatus("Failed to read vortex file", error.get()));
       return;
     }
 
@@ -1144,15 +1080,15 @@ static void vortex_record_batch_reader_async_callback(void* ctx_raw,
     // therefore exposes materialized batches rather than a live Tokio stream.
     auto reader_result = arrow::ImportRecordBatchReader(&ctx->stream);
     if (!reader_result.ok()) {
-      ctx->Complete(MakeBridgeErrorStatus("Failed to import vortex record batch reader", reader_result.status()));
+      ctx->promise.setValue(
+          MakeBridgeErrorStatus("Failed to import vortex record batch reader", reader_result.status()));
       return;
     }
-    ctx->Complete(internal::WrapVortexRecordBatchReader(reader_result.ValueOrDie()));
+    ctx->promise.setValue(internal::WrapVortexRecordBatchReader(reader_result.ValueOrDie()));
   } catch (const std::exception& e) {
-    set_vortex_callback_exception(ctx->promise, ctx->trace, "Failed to process vortex record batch result", e.what());
+    set_vortex_callback_exception(ctx->promise, "Failed to process vortex record batch result", e.what());
   } catch (...) {
-    set_vortex_callback_exception(ctx->promise, ctx->trace, "Failed to process vortex record batch result",
-                                  "unknown exception");
+    set_vortex_callback_exception(ctx->promise, "Failed to process vortex record batch result", "unknown exception");
   }
 }
 
@@ -1176,7 +1112,7 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::load_statistics_async() {
   }
 
   using Context = VortexAsyncContext<std::shared_ptr<arrow::RecordBatchReader>>;
-  auto ctx = std::make_unique<Context>(tracing::OperationTrace{});
+  auto ctx = std::make_unique<Context>();
   auto future = ctx->promise.getSemiFuture();
   auto* raw = ctx.release();
   auto submitted = vxfile_->ReadRowGroupZoneMapsAsync(raw->stream, vortex_record_batch_reader_async_callback, raw);
@@ -1198,14 +1134,6 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::load_statistics_async() {
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatReader::take_async(
     const std::vector<int64_t>& row_indices) {
-  return tracing::RunAsync(
-      "storage.format.read",
-      [&](tracing::OperationTrace trace) { return take_async_impl(row_indices, std::move(trace)); }, "take_async",
-      "vortex");
-}
-
-folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatReader::take_async_impl(
-    const std::vector<int64_t>& row_indices, tracing::OperationTrace trace) {
   assert(vxfile_);
 
   // Configure one native scan from the already-open Vortex file. Actual scan
@@ -1230,7 +1158,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatRead
                               validate_and_cast_row_indices(row_indices, vxfile_->RowCount(), path_));
   scan_builder.WithIncludeByIndex(include_indices.data(), include_indices.size());
 
-  auto ctx = std::make_unique<VortexAsyncContext<std::shared_ptr<arrow::Table>>>(trace);
+  auto ctx = std::make_unique<VortexAsyncContext<std::shared_ptr<arrow::Table>>>();
   auto semi_future = ctx->promise.getSemiFuture();
   // Rust consumes the scan handle and may invoke the callback synchronously on
   // setup failure, so hand off the callback context before the FFI call.
@@ -1245,18 +1173,6 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatRead
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> VortexFormatReader::read_with_range_async(
     uint64_t start_offset, uint64_t end_offset) {
-  return tracing::RunAsync(
-      "storage.format.read",
-      [&](tracing::OperationTrace trace) {
-        return read_with_range_async_impl(start_offset, end_offset, std::move(trace));
-      },
-      "read_with_range_async", "vortex");
-}
-
-folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>>
-VortexFormatReader::read_with_range_async_impl(uint64_t start_offset,
-                                               uint64_t end_offset,
-                                               tracing::OperationTrace trace) {
   assert(vxfile_);
 
   // Match the synchronous range path's I/O coalescing. The first call may
@@ -1281,7 +1197,7 @@ VortexFormatReader::read_with_range_async_impl(uint64_t start_offset,
   // Vortex interprets this as the file-local interval [start_offset, end_offset).
   scan_builder.WithRowRange(start_offset, end_offset);
 
-  auto ctx = std::make_unique<VortexAsyncContext<std::shared_ptr<arrow::RecordBatchReader>>>(trace);
+  auto ctx = std::make_unique<VortexAsyncContext<std::shared_ptr<arrow::RecordBatchReader>>>();
   auto semi_future = ctx->promise.getSemiFuture();
   // Rust consumes the scan handle and may invoke the callback synchronously on
   // setup failure, so hand off the callback context before the FFI call.

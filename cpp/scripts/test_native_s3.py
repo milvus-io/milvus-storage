@@ -155,12 +155,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.reply(503, b"<Error><Code>SlowDown</Code></Error>")
         if key == "root/denied":
             return self.reply(403, b"<Error><Code>AccessDenied</Code></Error>")
-        if self.command == "HEAD" and key in ("root/minio-marker", "root/minio-marker/"):
-            self.server_version = "MinIO"
-            return self.reply(200 if key.endswith("/") else 404)
-        if self.command == "HEAD" and key in ("root/minio-throttled", "root/minio-throttled/"):
-            self.server_version = "MinIO"
-            return self.reply(429 if key.endswith("/") else 404)
         if self.command in ("PUT", "POST", "DELETE"):
             body = self.read_body()
             if key.startswith("root/upload-release/") and self.command == "DELETE":
@@ -316,14 +310,10 @@ def main():
     thread.start()
     env = dict(os.environ, NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost", AWS_EC2_METADATA_DISABLED="true", STORAGE_NATIVE_S3_ENDPOINT=f"127.0.0.1:{server.server_port}")
     try:
-        # The native shutdown suite finalizes AWS globally. Run the upload and
-        # tracing tests in separate processes, before the native suites.
+        # The native shutdown suite finalizes AWS globally. Run parallel upload tests
+        # in their own process so upload tests cannot follow shutdown.
         commands = [sys.argv[1:]] if sys.argv[1:] else [
             ["cpp/build/Release/test/milvus_test", "--gtest_filter=ParallelUploadS3Test.*"],
-            ["cpp/build/Release/test/milvus_test",
-             "--gtest_filter=StorageTracingTest.SdkHeadAndAsyncGetKeepTheSubmittingTrace:"
-             "StorageTracingTest.MinioDirectoryMarkerHeadGetsItsOwnSpan:"
-             "StorageTracingTest.NativeCrtHeadAndGetEndBeforePublishingResult"],
             ["cpp/build/Release/test/milvus_test", "--gtest_filter=NativeS3*"],
         ]
         for command in commands:

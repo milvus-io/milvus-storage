@@ -38,8 +38,6 @@ namespace milvus_storage::talon::internal {
 
 class TalonInputFile : public arrow::io::RandomAccessFile, public NonBlockingRandomAccessFile {
   public:
-  virtual bool ControlTalon(bool enable) = 0;
-
   /// Request Talon's exact-range read policy for this call. Talon can use an
   /// exact-range request when routing is active, open-only mode is enabled, and
   /// the requested length before EOF clamping is below the SDK exact-read limit.

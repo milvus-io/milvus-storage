@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "tracing/runtime.h"
-
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
 
 #include <algorithm>
@@ -202,15 +200,6 @@ arrow::Result<IcebergFormatReader::MetaTrait::MetadataPtr> IcebergFormatReader::
     const api::ColumnGroupFile& file,
     const std::shared_ptr<const api::Properties>& properties,
     const milvus_storage::KeyRetriever& key_retriever) {
-  return tracing::Run(
-      "storage.format.open", [&] { return load_metadata_impl(file, properties, key_retriever); }, false, "open",
-      "iceberg");
-}
-
-arrow::Result<IcebergFormatReader::MetaTrait::MetadataPtr> IcebergFormatReader::MetaTrait::load_metadata_impl(
-    const api::ColumnGroupFile& file,
-    const std::shared_ptr<const api::Properties>& properties,
-    const milvus_storage::KeyRetriever& key_retriever) {
   ARROW_ASSIGN_OR_RAISE(auto data_metadata,
                         parquet::ParquetFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
   if (!data_metadata) {
@@ -308,10 +297,6 @@ IcebergFormatReader::IcebergFormatReader(std::shared_ptr<parquet::ParquetFormatR
       logical_row_group_infos_(std::move(logical_row_group_infos)) {}
 
 arrow::Status IcebergFormatReader::open() {
-  return tracing::Run("storage.format.open", [&]() { return open_impl(); }, false, "open", "iceberg");
-}
-
-arrow::Status IcebergFormatReader::open_impl() {
   ARROW_RETURN_NOT_OK(inner_reader_->open());
   ARROW_ASSIGN_OR_RAISE(projected_schema_, build_projected_schema(inner_reader_->get_schema(), needed_columns_));
   ARROW_ASSIGN_OR_RAISE(deleted_positions_, load_positional_deletes());
@@ -464,11 +449,6 @@ arrow::Result<std::vector<uint64_t>> IcebergFormatReader::get_rg_column_memsz(in
 }
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> IcebergFormatReader::get_chunk(const int& row_group_index) {
-  return tracing::Run(
-      "storage.format.read", [&]() { return get_chunk_impl(row_group_index); }, false, "get_chunk", "iceberg");
-}
-
-arrow::Result<std::shared_ptr<arrow::RecordBatch>> IcebergFormatReader::get_chunk_impl(const int& row_group_index) {
   // Check if this logical row group has zero rows (e.g. all rows deleted)
   if (row_group_index >= 0 && static_cast<size_t>(row_group_index) < logical_row_group_infos_.size()) {
     const auto& lrg = logical_row_group_infos_[row_group_index];
@@ -494,12 +474,6 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> IcebergFormatReader::get_chun
 
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> IcebergFormatReader::get_chunks(
     const std::vector<int>& rg_indices_in_file) {
-  return tracing::Run(
-      "storage.format.read", [&]() { return get_chunks_impl(rg_indices_in_file); }, false, "get_chunks", "iceberg");
-}
-
-arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> IcebergFormatReader::get_chunks_impl(
-    const std::vector<int>& rg_indices_in_file) {
   ARROW_ASSIGN_OR_RAISE(auto batches, inner_reader_->get_chunks(rg_indices_in_file));
 
   if (!deleted_positions_ || deleted_positions_->empty()) {
@@ -520,10 +494,6 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> IcebergFormatRea
 }
 
 arrow::Result<std::shared_ptr<arrow::Table>> IcebergFormatReader::take(const std::vector<int64_t>& row_indices) {
-  return tracing::Run("storage.format.read", [&]() { return take_impl(row_indices); }, false, "take", "iceberg");
-}
-
-arrow::Result<std::shared_ptr<arrow::Table>> IcebergFormatReader::take_impl(const std::vector<int64_t>& row_indices) {
   if (row_indices.empty()) {
     return arrow::Table::MakeEmpty(output_schema());
   }
@@ -544,13 +514,6 @@ arrow::Result<std::shared_ptr<arrow::Table>> IcebergFormatReader::take_impl(cons
 }
 
 arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> IcebergFormatReader::read_with_range(
-    const uint64_t& start_offset, const uint64_t& end_offset) {
-  return tracing::Run(
-      "storage.format.read", [&]() { return read_with_range_impl(start_offset, end_offset); }, false, "read_with_range",
-      "iceberg");
-}
-
-arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> IcebergFormatReader::read_with_range_impl(
     const uint64_t& start_offset, const uint64_t& end_offset) {
   // Empty range — return immediately (e.g. all rows deleted)
   if (start_offset >= end_offset) {

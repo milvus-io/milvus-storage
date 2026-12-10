@@ -479,7 +479,7 @@ arrow::Result<std::vector<int64_t>> ColumnGroupReaderImpl<ReaderT>::get_chunk_in
 
 template <typename ReaderT>
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> ColumnGroupReaderImpl<ReaderT>::get_chunk(int64_t chunk_index) {
-  return tracing::Run("storage.read", [&]() { return get_chunk_impl(chunk_index); }, false, "get_chunk", nullptr);
+  return tracing::Run("storage.read", [&]() { return get_chunk_impl(chunk_index); }, false, {.operation = "get_chunk"});
 }
 
 template <typename ReaderT>
@@ -563,9 +563,8 @@ static std::vector<std::vector<int64_t>> split_chunks(const std::vector<int64_t>
 
 template <typename ReaderT>
 ChunkRBMapResult ColumnGroupReaderImpl<ReaderT>::read_chunks_from_files(const std::vector<int64_t>& task_indices) {
-  return tracing::Run(
-      "storage.read_task", [&]() { return read_chunks_from_files_impl(task_indices); }, false, "read_chunks_from_files",
-      nullptr);
+  return tracing::Run("storage.read_task", [&]() { return read_chunks_from_files_impl(task_indices); }, false,
+                      {.operation = "read_chunks_from_files"});
 }
 
 template <typename ReaderT>
@@ -656,8 +655,8 @@ ChunkRBMapResult ColumnGroupReaderImpl<ReaderT>::read_chunks_from_files_impl(con
 template <typename ReaderT>
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ColumnGroupReaderImpl<ReaderT>::get_chunks(
     const std::vector<int64_t>& chunk_indices, size_t parallelism) {
-  return tracing::Run(
-      "storage.read", [&]() { return get_chunks_impl(chunk_indices, parallelism); }, false, "get_chunks", nullptr);
+  return tracing::Run("storage.read", [&]() { return get_chunks_impl(chunk_indices, parallelism); }, false,
+                      {.operation = "get_chunks"});
 }
 
 template <typename ReaderT>
@@ -996,7 +995,11 @@ folly::SemiFuture<arrow::Result<std::unique_ptr<ColumnGroupReader>>> ColumnGroup
         });
   };
 
-  return cache_enabled ? create_reader(cache) : create_reader(milvus_storage::MetadataCache(false));
+  if (!cache_enabled) {
+    return create_reader(milvus_storage::MetadataCache(false));
+  }
+
+  return create_reader(cache);
 }
 
 }  // namespace milvus_storage::api

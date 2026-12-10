@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "filesystem/filesystem_opendal.rs"]
+mod filesystem_opendal;
 #[path = "deltalake/deltalake_bridgeimpl.rs"]
 mod deltalake_bridgeimpl;
 #[path = "deltalake/deltalake_engine.rs"]
@@ -24,8 +26,6 @@ mod deltalake_projection;
 mod deltalake_reader;
 #[path = "deltalake/deltalake_testutil.rs"]
 mod deltalake_testutil;
-#[path = "filesystem/filesystem_opendal.rs"]
-mod filesystem_opendal;
 #[path = "iceberg/iceberg_bridgeimpl.rs"]
 mod iceberg_bridgeimpl;
 #[path = "iceberg/iceberg_opendal.rs"]
@@ -78,6 +78,7 @@ use vortex_bridgeimpl::*;
 use std::sync::LazyLock;
 
 use vortex::VortexSessionDefault;
+use vortex::io::runtime::BlockingRuntime;
 use vortex::io::runtime::tokio::TokioRuntime;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::LayoutEncodingRef;
@@ -96,7 +97,7 @@ static VORTEX_RT: LazyLock<TokioRuntime> =
     LazyLock::new(|| TokioRuntime::new(TOKIO_RT.handle().clone()));
 
 static VORTEX_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    let session = VortexSession::default().with_handle(storage_tracing::vortex_task_handle());
+    let session = VortexSession::default().with_handle(VORTEX_RT.handle());
     session.layouts().register(LayoutEncodingRef::new_ref(
         RowGroupZoneMapLayoutEncoding.as_ref(),
     ));

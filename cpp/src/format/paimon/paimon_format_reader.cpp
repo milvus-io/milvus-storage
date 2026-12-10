@@ -10,8 +10,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "tracing/runtime.h"
-
 #include "milvus-storage/format/paimon/paimon_format_reader.h"
 
 #include <algorithm>
@@ -229,24 +227,21 @@ class DirectDeletionReader final : public arrow::RecordBatchReader {
   std::shared_ptr<arrow::Schema> schema() const override { return source_->schema(); }
 
   arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch>* batch) override {
-    return tracing::Run(
-        "storage.format.read",
-        [&]() -> arrow::Status {
-          while (true) {
-            ARROW_RETURN_NOT_OK(source_->ReadNext(batch));
-            if (!*batch) {
-              return arrow::Status::OK();
-            }
-            auto physical_start = physical_position_;
-            physical_position_ += static_cast<uint64_t>((*batch)->num_rows());
-            ARROW_ASSIGN_OR_RAISE(*batch, FilterBatch(*batch, physical_start, *deletions_));
-            // A physical batch may be completely deleted between two live logical ranges.
-            if ((*batch)->num_rows() != 0) {
-              return arrow::Status::OK();
-            }
-          }
-        },
-        false, "read_next", "paimon");
+    while (true) {
+      ARROW_RETURN_NOT_OK(source_->ReadNext(batch));
+      if (!*batch) {
+        return arrow::Status::OK();
+      }
+      auto physical_start = physical_position_;
+      physical_position_ += static_cast<uint64_t>((*batch)->num_rows());
+      ARROW_ASSIGN_OR_RAISE(*batch, FilterBatch(*batch, physical_start, *deletions_));
+      // A physical batch may be completely deleted between two live logical
+      // ranges. Do not expose that intermediate empty batch: callers consume
+      // this reader as one contiguous logical range.
+      if ((*batch)->num_rows() != 0) {
+        return arrow::Status::OK();
+      }
+    }
   }
 
   private:
@@ -408,19 +403,14 @@ class DataSplitRangeReader final : public arrow::RecordBatchReader {
   std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
 
   arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch>* output) override {
-    return tracing::Run(
-        "storage.format.read",
-        [&]() -> arrow::Status {
-          *output = nullptr;
-          if (next_range_ == ranges_.size()) {
-            return arrow::Status::OK();
-          }
-          const auto [start, end] = ranges_[next_range_++];
-          ARROW_ASSIGN_OR_RAISE(auto batches, cursor_->ReadRange(start, end));
-          ARROW_ASSIGN_OR_RAISE(*output, CombineBatches(batches, schema_));
-          return arrow::Status::OK();
-        },
-        false, "read_next", "paimon");
+    *output = nullptr;
+    if (next_range_ == ranges_.size()) {
+      return arrow::Status::OK();
+    }
+    const auto [start, end] = ranges_[next_range_++];
+    ARROW_ASSIGN_OR_RAISE(auto batches, cursor_->ReadRange(start, end));
+    ARROW_ASSIGN_OR_RAISE(*output, CombineBatches(batches, schema_));
+    return arrow::Status::OK();
   }
 
   private:
@@ -438,15 +428,6 @@ std::string PaimonFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile&
 }
 
 arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::MetaTrait::load_metadata(
-    const api::ColumnGroupFile& file,
-    const std::shared_ptr<const api::Properties>& properties,
-    const KeyRetriever& key_retriever) {
-  return tracing::Run(
-      "storage.format.open", [&] { return load_metadata_impl(file, properties, key_retriever); }, false, "open",
-      "paimon");
-}
-
-arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::MetaTrait::load_metadata_impl(
     const api::ColumnGroupFile& file,
     const std::shared_ptr<const api::Properties>& properties,
     const KeyRetriever& key_retriever) {
@@ -634,8 +615,9 @@ bool PaimonFormatReader::is_data_split() const { return metadata_->payload.read_
 
 arrow::Status PaimonFormatReader::open() {
   if (is_data_split()) {
-    if (!split_reader_)
+    if (!split_reader_) {
       return arrow::Status::Invalid("Paimon data-split reader is unavailable");
+    }
   } else if (!direct_file_reader_) {
     return arrow::Status::Invalid("Paimon direct-file reader is unavailable");
   }
@@ -671,11 +653,6 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> PaimonFormatReader::filter_di
 }
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> PaimonFormatReader::get_chunk(const int& row_group_index) {
-  return tracing::Run(
-      "storage.format.read", [&]() { return get_chunk_impl(row_group_index); }, false, "get_chunk", "paimon");
-}
-
-arrow::Result<std::shared_ptr<arrow::RecordBatch>> PaimonFormatReader::get_chunk_impl(const int& row_group_index) {
   if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= metadata_->row_group_infos.size()) {
     return arrow::Status::Invalid("Paimon row group index out of range: ", row_group_index);
   }
@@ -705,11 +682,6 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> PaimonFormatReader::get_chunk
 }
 
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> PaimonFormatReader::get_chunks(
-    const std::vector<int>& indices) {
-  return tracing::Run("storage.format.read", [&]() { return get_chunks_impl(indices); }, false, "get_chunks", "paimon");
-}
-
-arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> PaimonFormatReader::get_chunks_impl(
     const std::vector<int>& indices) {
   std::vector<std::shared_ptr<arrow::RecordBatch>> output;
   output.reserve(indices.size());
@@ -778,10 +750,6 @@ arrow::Result<std::vector<int64_t>> PaimonFormatReader::logical_to_physical(
 }
 
 arrow::Result<std::shared_ptr<arrow::Table>> PaimonFormatReader::take(const std::vector<int64_t>& indices) {
-  return tracing::Run("storage.format.read", [&]() { return take_impl(indices); }, false, "take", "paimon");
-}
-
-arrow::Result<std::shared_ptr<arrow::Table>> PaimonFormatReader::take_impl(const std::vector<int64_t>& indices) {
   if (indices.empty()) {
     return arrow::Table::MakeEmpty(output_schema_);
   }
@@ -796,12 +764,6 @@ arrow::Result<std::shared_ptr<arrow::Table>> PaimonFormatReader::take_impl(const
 
 arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> PaimonFormatReader::read_with_range(const uint64_t& start,
                                                                                              const uint64_t& end) {
-  return tracing::Run(
-      "storage.format.read", [&]() { return read_with_range_impl(start, end); }, false, "read_with_range", "paimon");
-}
-
-arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> PaimonFormatReader::read_with_range_impl(const uint64_t& start,
-                                                                                                  const uint64_t& end) {
   if (end < start || end > metadata_->payload.record_count) {
     return arrow::Status::Invalid("Invalid Paimon logical range");
   }

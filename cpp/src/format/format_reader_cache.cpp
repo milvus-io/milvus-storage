@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include "milvus-storage/format/format_reader_cache.h"
-#include "tracing/runtime.h"
 
 #include <exception>
 #include <utility>
@@ -59,12 +58,6 @@ arrow::Status FormatReaderMetadataCache<ReaderT>::add(
 template <typename ReaderT>
 arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatReaderMetadataCache<ReaderT>::get_or_open(
     const std::string& key, const typename FormatReaderMetadataCache<ReaderT>::MetadataLoader& load_fn) {
-  auto caller = tracing::Capture();
-  const char* role = nullptr;
-  auto annotate = folly::makeGuard([&] {
-    if (role)
-      tracing::AnnotateCache(caller, role);
-  });
   std::shared_ptr<InFlightLoad> in_flight_load;
   bool owns_in_flight_load = false;
   {
@@ -73,7 +66,6 @@ arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
     // Return cached immutable metadata without entering the singleflight path.
     auto cached = entries_.find(key);
     if (cached != entries_.end()) {
-      role = "hit";
       return cached->second.metadata;
     }
 
@@ -88,7 +80,6 @@ arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
       // condition_variable::wait releases mutex_ while sleeping, so other keys
       // and the leader can still update the cache. The current thread remains blocked.
       in_flight_load->cv.wait(lock, [&in_flight_load]() { return in_flight_load->done; });
-      role = "follower";
       if (!in_flight_load->status.ok()) {
         return in_flight_load->status;
       }
@@ -123,14 +114,12 @@ arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
   // followers. An independent sync load must leave the async leader's marker
   // and promise untouched, otherwise that leader could complete them twice.
   if (owns_in_flight_load) {
-    role = "leader";
     if (!status.ok()) {
       return complete_load(key, in_flight_load, status);
     }
     return complete_load(key, in_flight_load, std::move(metadata));
   }
 
-  role = "independent";
   if (!status.ok()) {
     // This bypass is intentionally independent of the async flight. Return its
     // own load error without waiting for or completing the async leader.
@@ -153,36 +142,32 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
   // not start until the returned SemiFuture is consumed.
   auto self = this->shared_from_this();
 
-  return folly::makeSemiFuture().deferValue([self = std::move(self), key, load_fn, caller = tracing::Capture()](
-                                                folly::Unit) -> folly::SemiFuture<MetadataResult> {
+  return folly::makeSemiFuture().deferValue([self = std::move(self), key,
+                                             load_fn](folly::Unit) -> folly::SemiFuture<MetadataResult> {
     std::shared_ptr<InFlightLoad> in_flight_load;
-    MetadataPtr cached_metadata;
-    bool leader = false;
     {
       std::lock_guard<std::mutex> lock(self->mutex_);
+
+      // Recheck the cache at execution time because another caller may have
+      // populated it after get_or_open_async() returned its deferred future.
       auto cached = self->entries_.find(key);
       if (cached != self->entries_.end()) {
-        cached_metadata = cached->second.metadata;
-      } else {
-        auto [it, inserted] = self->in_flight_loads_.try_emplace(key, std::make_shared<InFlightLoad>());
-        in_flight_load = it->second;
-        leader = inserted;
+        return folly::makeSemiFuture(MetadataResult(cached->second.metadata));
+      }
+
+      // Async followers subscribe to the leader's SharedPromise instead of
+      // blocking a thread. Only the caller that inserts the marker runs load_fn.
+      auto [it, inserted] = self->in_flight_loads_.try_emplace(key, std::make_shared<InFlightLoad>());
+      in_flight_load = it->second;
+      if (!inserted) {
+        return in_flight_load->async_result.getSemiFuture();
       }
     }
 
-    tracing::AnnotateCache(caller, cached_metadata ? "hit" : (leader ? "leader" : "follower"));
-    if (cached_metadata)
-      return folly::makeSemiFuture(MetadataResult(std::move(cached_metadata)));
-    if (!leader)
-      return in_flight_load->async_result.getSemiFuture();
-
-    // Start the loader outside the cache lock. The flight holds only metadata
-    // results, and each caller annotates its own span before receiving them.
+    // Start the async loader outside mutex_. Its continuation normalizes and
+    // publishes the result through the same path used by the synchronous leader.
     try {
-      auto load_future = [&] {
-        tracing::ContextScope scope(caller);
-        return load_fn();
-      }();
+      auto load_future = load_fn();
       // Timed SemiFuture waits can discard their deferred continuation. Release
       // its flight and notify followers even when that continuation never runs.
       auto cleanup = folly::makeGuard([self, key, in_flight_load]() noexcept {

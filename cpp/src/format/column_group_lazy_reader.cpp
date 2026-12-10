@@ -167,8 +167,8 @@ ColumnGroupLazyReaderImpl<ReaderT>::open_reader_for_file_async(size_t file_index
 template <typename ReaderT>
 arrow::Result<std::shared_ptr<arrow::Table>> ColumnGroupLazyReaderImpl<ReaderT>::take_files(
     std::span<const TakeTask> tasks) {
-  return tracing::Run(
-      "storage.read_task", [&]() { return take_files_impl(tasks); }, false, "take_rows_from_files", nullptr);
+  return tracing::Run("storage.read_task", [&]() { return take_files_impl(tasks); }, false,
+                      {.operation = "take_rows_from_files"});
 }
 
 template <typename ReaderT>
@@ -189,7 +189,8 @@ arrow::Result<std::shared_ptr<arrow::Table>> ColumnGroupLazyReaderImpl<ReaderT>:
 template <typename ReaderT>
 arrow::Result<std::shared_ptr<arrow::Table>> ColumnGroupLazyReaderImpl<ReaderT>::take(
     const std::vector<int64_t>& row_indices, size_t parallelism) {
-  return tracing::Run("storage.read", [&]() { return take_impl(row_indices, parallelism); }, false, "take", nullptr);
+  return tracing::Run("storage.read", [&]() { return take_impl(row_indices, parallelism); }, false,
+                      {.operation = "take"});
 }
 
 template <typename ReaderT>
