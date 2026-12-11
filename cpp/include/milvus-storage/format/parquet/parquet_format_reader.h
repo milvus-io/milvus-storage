@@ -38,6 +38,7 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
       std::shared_ptr<::parquet::FileMetaData> parquet_metadata;
       std::shared_ptr<const api::Properties> properties;
       milvus_storage::KeyRetriever key_retriever;
+      uint64_t file_size = 0;
     };
 
     using Metadata = FormatReaderMetadata<Payload>;
@@ -48,6 +49,16 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
     static arrow::Result<MetadataPtr> load_metadata(const api::ColumnGroupFile& file,
                                                     const std::shared_ptr<const api::Properties>& properties,
                                                     const milvus_storage::KeyRetriever& key_retriever);
+    static folly::SemiFuture<arrow::Result<FooterBytes>> extract_footer_async(
+        const std::string& path,
+        const std::shared_ptr<const api::Properties>& properties,
+        uint64_t max_bytes,
+        uint64_t known_file_size = 0);
+    static arrow::Result<MetadataPtr> load_metadata_from_footer(
+        const api::ColumnGroupFile& file,
+        const FooterBytes& footer,
+        const std::shared_ptr<const api::Properties>& properties,
+        const milvus_storage::KeyRetriever& key_retriever);
     // Defer footer/schema loading and return immutable metadata suitable for the cache.
     static folly::SemiFuture<arrow::Result<MetadataPtr>> load_metadata_async(
         const api::ColumnGroupFile& file,

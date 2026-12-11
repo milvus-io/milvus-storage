@@ -716,7 +716,70 @@ static void test_exttable_explore_file_paths_valid(void) {
   loon_properties_free(&rp);
 }
 
+static void test_exttable_build_footer_bundle(void) {
+  const char* keys[500] = {loon_properties_segment_footer_bundle_enable, loon_properties_reader_footer_bundle_enable};
+  const char* vals[500] = {"true", "true"};
+  size_t count = init_test_props(keys, vals, 2, 500, TEST_ROOT_PATH);
+  LoonProperties props = {0};
+  LoonFFIResult rc = loon_properties_create(keys, vals, count, &props);
+  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
+  const char* base = "external-footer-bundle";
+  FileSystemHandle fs = get_fs(&props);
+  clean_test_dir(fs, base);
+  rc = create_testfile(base, 10, &props);
+  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
+  char path[512];
+  ck_assert(find_first_file(fs, "external-footer-bundle/_data", ".parquet", path, sizeof(path)));
+  LoonColumnGroupFile file = {.path = path, .end_index = 10};
+  const char* cols[] = {"int64_field"};
+  LoonColumnGroup group = {
+      .columns = cols, .num_of_columns = 1, .format = "parquet", .files = &file, .num_of_files = 1};
+  LoonColumnGroups input = {&group, 1};
+  LoonColumnGroups* output = &input;
+  rc = loon_exttable_build_footer_bundle(NULL, &input, &props, &output);
+  ck_assert(!loon_ffi_is_success(&rc));
+  ck_assert(output == NULL);
+  loon_ffi_free_result(&rc);
+
+  rc = loon_exttable_build_footer_bundle(base, &input, &props, &output);
+  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
+  ck_assert_int_eq(group.num_of_footer_bundles, 0);
+  ck_assert_int_eq(file.num_properties, 0);
+  LoonColumnGroup* result = output->column_group_array;
+  ck_assert_int_eq(result->num_of_footer_bundles, 1);
+  ck_assert_int_eq(result->files[0].num_properties, 2);
+  LoonFooterBundleInfo* bundle = result->footer_bundles;
+  ck_assert(bundle->file_size > 0);
+  ck_assert(strstr(bundle->path, "external-footer-bundle/_metadata/footers-") == bundle->path);
+  ck_assert(strcmp(bundle->min_path, path) == 0 && strcmp(bundle->max_path, path) == 0);
+
+  LoonReaderHandle reader;
+  struct ArrowSchema* schema = create_test_struct_schema();
+  rc = loon_reader_new(output, schema, cols, 1, &props, &reader);
+  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
+  LoonChunkReaderHandle chunks;
+  rc = loon_get_chunk_reader(reader, 0, NULL, 0, &chunks);
+  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
+  struct ArrowArray array = {0};
+  struct ArrowSchema out_schema = {0};
+  rc = loon_get_chunk(chunks, 0, &array, &out_schema);
+  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
+  ck_assert_int_eq(array.length, 10);
+  array.release(&array);
+  out_schema.release(&out_schema);
+  loon_chunk_reader_destroy(chunks);
+  loon_reader_destroy(reader);
+  if (schema->release)
+    schema->release(schema);
+  free(schema);
+  loon_column_groups_destroy(output);
+  clean_test_dir(fs, base);
+  loon_filesystem_destroy(fs);
+  loon_properties_free(&props);
+}
+
 void run_external_suite(void) {
+  RUN_TEST(test_exttable_build_footer_bundle);
   RUN_TEST(test_exttable_explore_and_read);
   RUN_TEST(test_exttable_explore_file_paths_valid);
   RUN_TEST(test_exttable_get_file_info_single_file_parquet);

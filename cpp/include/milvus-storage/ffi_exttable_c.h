@@ -25,6 +25,17 @@ extern "C" {
 #include "milvus-storage/ffi_c.h"
 
 /**
+ * @brief Build optional Parquet footer bundles for a persistent segment.
+ *
+ * On success, `*out_cgs` receives a standalone copy of the column groups that
+ * the caller releases with `loon_column_groups_destroy`.
+ */
+FFI_EXPORT LoonFFIResult loon_exttable_build_footer_bundle(const char* base_path,
+                                                           const LoonColumnGroups* in_cgs,
+                                                           const LoonProperties* properties,
+                                                           LoonColumnGroups** out_cgs);
+
+/**
  * @brief Import external files into a dataset
  *
  * @param columns Array of column names

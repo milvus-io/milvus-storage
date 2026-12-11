@@ -21,6 +21,8 @@
 #include <folly/Try.h>
 #include <glog/raw_logging.h>
 
+#include "milvus-storage/common/log.h"
+
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
 #include "milvus-storage/format/deltalake/deltalake_format_reader.h"
 #include "milvus-storage/format/paimon/paimon_format_reader.h"
@@ -31,10 +33,12 @@
 
 namespace milvus_storage {
 
-MetadataCache::MetadataCache(bool enabled) : enabled_(enabled) {}
+struct FooterBundleShard;
 
-template <typename ReaderT>
-std::optional<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatReaderMetadataCache<ReaderT>::get(
+namespace detail {
+
+template <typename ValuePtr>
+std::optional<typename SingleFlightCache<ValuePtr>::MetadataPtr> SingleFlightCache<ValuePtr>::get(
     const std::string& key) const {
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = entries_.find(key);
@@ -44,9 +48,9 @@ std::optional<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
   return it->second.metadata;
 }
 
-template <typename ReaderT>
-arrow::Status FormatReaderMetadataCache<ReaderT>::add(
-    std::string key, typename FormatReaderMetadataCache<ReaderT>::MetadataPtr metadata) {
+template <typename ValuePtr>
+arrow::Status SingleFlightCache<ValuePtr>::add(std::string key,
+                                               typename SingleFlightCache<ValuePtr>::MetadataPtr metadata) {
   if (!metadata) {
     return arrow::Status::Invalid("Cannot add null format reader metadata to cache");
   }
@@ -56,9 +60,9 @@ arrow::Status FormatReaderMetadataCache<ReaderT>::add(
   return arrow::Status::OK();
 }
 
-template <typename ReaderT>
-arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatReaderMetadataCache<ReaderT>::get_or_open(
-    const std::string& key, const typename FormatReaderMetadataCache<ReaderT>::MetadataLoader& load_fn) {
+template <typename ValuePtr>
+arrow::Result<typename SingleFlightCache<ValuePtr>::MetadataPtr> SingleFlightCache<ValuePtr>::get_or_open(
+    const std::string& key, const typename SingleFlightCache<ValuePtr>::MetadataLoader& load_fn) {
   std::shared_ptr<InFlightLoad> in_flight_load;
   bool owns_in_flight_load = false;
   {
@@ -135,10 +139,9 @@ arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
   return it->second.metadata;
 }
 
-template <typename ReaderT>
-folly::SemiFuture<typename FormatReaderMetadataCache<ReaderT>::MetadataResult>
-FormatReaderMetadataCache<ReaderT>::get_or_open_async(
-    const std::string& key, const typename FormatReaderMetadataCache<ReaderT>::AsyncMetadataLoader& load_fn) {
+template <typename ValuePtr>
+folly::SemiFuture<typename SingleFlightCache<ValuePtr>::MetadataResult> SingleFlightCache<ValuePtr>::get_or_open_async(
+    const std::string& key, const typename SingleFlightCache<ValuePtr>::AsyncMetadataLoader& load_fn) {
   // Keep the cache alive for the whole deferred operation. Lookup and loading do
   // not start until the returned SemiFuture is consumed.
   auto self = this->shared_from_this();
@@ -216,11 +219,11 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
   });
 }
 
-template <typename ReaderT>
-typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadataCache<ReaderT>::complete_load(
+template <typename ValuePtr>
+typename SingleFlightCache<ValuePtr>::MetadataResult SingleFlightCache<ValuePtr>::complete_load(
     const std::string& key,
     const std::shared_ptr<InFlightLoad>& in_flight_load,
-    typename FormatReaderMetadataCache<ReaderT>::MetadataResult load_result) {
+    typename SingleFlightCache<ValuePtr>::MetadataResult load_result) {
   // Normalize a successful-but-null loader result into an error before exposing
   // it to the cache or any waiter.
   auto status = load_result.status();
@@ -292,12 +295,120 @@ typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadata
   return metadata;
 }
 
-template class FormatReaderMetadataCache<parquet::ParquetFormatReader>;
-template class FormatReaderMetadataCache<parquet::ParquetRustFormatReader>;
-template class FormatReaderMetadataCache<vortex::VortexFormatReader>;
-template class FormatReaderMetadataCache<lance::LanceTableReader>;
-template class FormatReaderMetadataCache<iceberg::IcebergFormatReader>;
-template class FormatReaderMetadataCache<paimon::PaimonFormatReader>;
-template class FormatReaderMetadataCache<deltalake::DeltaLakeFormatReader>;
+template class SingleFlightCache<FormatReader::MetadataPtr<parquet::ParquetFormatReader>>;
+template class SingleFlightCache<FormatReader::MetadataPtr<parquet::ParquetRustFormatReader>>;
+template class SingleFlightCache<FormatReader::MetadataPtr<vortex::VortexFormatReader>>;
+template class SingleFlightCache<FormatReader::MetadataPtr<lance::LanceTableReader>>;
+template class SingleFlightCache<FormatReader::MetadataPtr<iceberg::IcebergFormatReader>>;
+template class SingleFlightCache<FormatReader::MetadataPtr<paimon::PaimonFormatReader>>;
+template class SingleFlightCache<FormatReader::MetadataPtr<deltalake::DeltaLakeFormatReader>>;
+
+template class SingleFlightCache<std::shared_ptr<FooterBundleShard>>;
+}  // namespace detail
+
+template <typename ReaderT>
+static arrow::Result<FormatReader::MetadataPtr<ReaderT>> decode_footer(
+    arrow::Result<FooterBytes> footer,
+    const api::FooterBundleInfo& bundle,
+    const api::ColumnGroupFile& file,
+    const std::shared_ptr<const api::Properties>& properties,
+    const KeyRetriever& key_retriever) {
+  auto result = footer.Map([&](const FooterBytes& bytes) {
+    return ReaderT::MetaTrait::load_metadata_from_footer(file, bytes, properties, key_retriever);
+  });
+  if (!result.ok()) {
+    LOG_STORAGE_WARNING_ << "Skipping " << bundle.path << " for " << file.path << ": " << result.status();
+  }
+  return result;
+}
+
+template <typename ReaderT>
+arrow::Result<FormatReader::MetadataPtr<ReaderT>> MetadataCache::load_metadata(
+    const api::ColumnGroup& column_group,
+    const api::ColumnGroupFile& file,
+    const std::shared_ptr<const api::Properties>& properties,
+    const KeyRetriever& key_retriever) const {
+  if (!enabled()) {
+    return FormatReader::load_metadata<ReaderT>(file, properties, key_retriever);
+  }
+  return get<ReaderT>()->get_or_open(
+      ReaderT::MetaTrait::cache_key(file, properties), [&]() -> arrow::Result<FormatReader::MetadataPtr<ReaderT>> {
+        if constexpr (FormatReaderWithFooterBundle<ReaderT>) {
+          for (const auto& bundle : matching_bundles(column_group.footer_bundles, file.path, properties)) {
+            auto result = decode_footer<ReaderT>(take_footer(bundle, file.path, properties), bundle, file, properties,
+                                                 key_retriever);
+            if (result.ok()) {
+              return result;
+            }
+          }
+        }
+        return FormatReader::load_metadata<ReaderT>(file, properties, key_retriever);
+      });
+}
+
+template <typename ReaderT>
+folly::SemiFuture<arrow::Result<FormatReader::MetadataPtr<ReaderT>>> MetadataCache::load_metadata_async(
+    const api::ColumnGroup& column_group,
+    const api::ColumnGroupFile& file,
+    const std::shared_ptr<const api::Properties>& properties,
+    const KeyRetriever& key_retriever) const {
+  using Result = arrow::Result<FormatReader::MetadataPtr<ReaderT>>;
+  auto native = [file, properties, key_retriever]() {
+    if constexpr (FormatReaderWithAsyncMetadata<ReaderT>) {
+      return ReaderT::MetaTrait::load_metadata_async(file, properties, key_retriever);
+    } else {
+      return folly::makeSemiFuture(FormatReader::load_metadata<ReaderT>(file, properties, key_retriever));
+    }
+  };
+  if (!enabled()) {
+    return native();
+  }
+  auto cache = get<ReaderT>();
+  auto key = ReaderT::MetaTrait::cache_key(file, properties);
+  if constexpr (!FormatReaderWithFooterBundle<ReaderT>) {
+    return cache->get_or_open_async(key, native);
+  } else {
+    auto candidates = matching_bundles(column_group.footer_bundles, file.path, properties);
+    if (candidates.empty()) {
+      return cache->get_or_open_async(key, native);
+    }
+    return cache->get_or_open_async(
+        key, [self = *this, candidates = std::move(candidates), file, properties, key_retriever, native] {
+          auto pending = folly::makeSemiFuture(Result(arrow::Status::KeyError("No matching footer bundle")));
+          for (const auto& bundle : candidates) {
+            pending = std::move(pending).deferValue(
+                [self, bundle, file, properties, key_retriever](Result previous) -> folly::SemiFuture<Result> {
+                  if (previous.ok()) {
+                    return folly::makeSemiFuture(std::move(previous));
+                  }
+                  return self.take_footer_async(bundle, file.path, properties)
+                      .deferValue([bundle, file, properties, key_retriever](arrow::Result<FooterBytes> footer) {
+                        return decode_footer<ReaderT>(std::move(footer), bundle, file, properties, key_retriever);
+                      });
+                });
+          }
+          return std::move(pending).deferValue(
+              [native](Result result) { return result.ok() ? folly::makeSemiFuture(std::move(result)) : native(); });
+        });
+  }
+}
+
+#define INSTANTIATE_LOAD(Reader)                                                                                 \
+  template arrow::Result<FormatReader::MetadataPtr<Reader>> MetadataCache::load_metadata<Reader>(                \
+      const api::ColumnGroup&, const api::ColumnGroupFile&, const std::shared_ptr<const api::Properties>&,       \
+      const KeyRetriever&) const;                                                                                \
+  template folly::SemiFuture<arrow::Result<FormatReader::MetadataPtr<Reader>>>                                   \
+  MetadataCache::load_metadata_async<Reader>(const api::ColumnGroup&, const api::ColumnGroupFile&,               \
+                                             const std::shared_ptr<const api::Properties>&, const KeyRetriever&) \
+      const;
+
+INSTANTIATE_LOAD(parquet::ParquetFormatReader)
+INSTANTIATE_LOAD(parquet::ParquetRustFormatReader)
+INSTANTIATE_LOAD(vortex::VortexFormatReader)
+INSTANTIATE_LOAD(lance::LanceTableReader)
+INSTANTIATE_LOAD(iceberg::IcebergFormatReader)
+INSTANTIATE_LOAD(paimon::PaimonFormatReader)
+INSTANTIATE_LOAD(deltalake::DeltaLakeFormatReader)
+#undef INSTANTIATE_LOAD
 
 }  // namespace milvus_storage

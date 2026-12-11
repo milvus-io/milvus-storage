@@ -1,0 +1,552 @@
+// Copyright 2023 Zilliz
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <numeric>
+#include <sstream>
+
+#include <arrow/api.h>
+#include <arrow/io/api.h>
+#include <avro/Compiler.hh>
+#include <avro/DataFile.hh>
+#include <avro/Generic.hh>
+#include <boost/uuid/uuid_generators.hpp>
+#include <boost/uuid/uuid_io.hpp>
+#include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/executors/InlineExecutor.h>
+#include <nlohmann/json.hpp>
+#include <parquet/arrow/reader.h>
+#include <parquet/arrow/writer.h>
+#include <parquet/encryption/encryption.h>
+#include <parquet/statistics.h>
+
+#include "milvus-storage/format/footer_bundle.h"
+#include "milvus-storage/format/format_reader_cache.h"
+#include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/manifest.h"
+#include "milvus-storage/reader.h"
+#include "test_env.h"
+
+namespace milvus_storage::test {
+namespace {
+using namespace api;
+using PR = parquet::ParquetFormatReader;
+using namespace std::chrono_literals;
+
+struct Counts {
+  std::atomic<int> gets{0}, heads{0}, plaintext_heads{0}, plaintext_tail_reads{0};
+  std::function<void()> on_bundle_read;
+};
+
+class CountedInput : public arrow::io::RandomAccessFile {
+  public:
+  CountedInput(std::shared_ptr<arrow::io::RandomAccessFile> input, Counts& counts, bool bundle, int64_t size)
+      : input_(std::move(input)), counts_(counts), bundle_(bundle), size_(size) {}
+  arrow::Status Close() override { return input_->Close(); }
+  bool closed() const override { return input_->closed(); }
+  arrow::Result<int64_t> Tell() const override { return input_->Tell(); }
+  arrow::Status Seek(int64_t pos) override { return input_->Seek(pos); }
+  arrow::Result<int64_t> GetSize() override {
+    if (bundle_)
+      ++counts_.heads;
+    return input_->GetSize();
+  }
+  arrow::Result<int64_t> Read(int64_t n, void* out) override { return input_->Read(n, out); }
+  arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t n) override { return input_->Read(n); }
+  arrow::Result<int64_t> ReadAt(int64_t pos, int64_t n, void* out) override {
+    record(pos, n);
+    return input_->ReadAt(pos, n, out);
+  }
+  arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t pos, int64_t n) override {
+    record(pos, n);
+    return input_->ReadAt(pos, n);
+  }
+
+  private:
+  void record(int64_t pos, int64_t n) {
+    if (bundle_) {
+      ++counts_.gets;
+      EXPECT_EQ(pos, 0);
+      EXPECT_EQ(n, size_);
+      if (counts_.on_bundle_read)
+        counts_.on_bundle_read();
+    } else if (pos + n >= size_) {
+      ++counts_.plaintext_tail_reads;
+    }
+  }
+  std::shared_ptr<arrow::io::RandomAccessFile> input_;
+  Counts& counts_;
+  bool bundle_;
+  int64_t size_;
+};
+
+class CloseFailure : public arrow::io::OutputStream {
+  public:
+  explicit CloseFailure(std::shared_ptr<arrow::io::OutputStream> sink) : sink_(std::move(sink)) {}
+  arrow::Status Close() override {
+    ARROW_RETURN_NOT_OK(sink_->Close());
+    return arrow::Status::IOError("injected close failure");
+  }
+  bool closed() const override { return sink_->closed(); }
+  arrow::Result<int64_t> Tell() const override { return sink_->Tell(); }
+  arrow::Status Write(const void* data, int64_t n) override { return sink_->Write(data, n); }
+
+  private:
+  std::shared_ptr<arrow::io::OutputStream> sink_;
+};
+
+class CountingFs : public arrow::fs::SubTreeFileSystem {
+  public:
+  using SubTreeFileSystem::SubTreeFileSystem;
+  // Decorate only this fixture's cached local root, before any readers start.
+  static std::shared_ptr<CountingFs> install(FileSystemProxy& proxy) {
+    auto& underlying = proxy.*(&CountingFs::base_fs_);
+    auto counting = std::make_shared<CountingFs>("", underlying);
+    underlying = counting;
+    return counting;
+  }
+  std::string type_name() const override { return base_fs()->type_name(); }
+  arrow::Result<arrow::fs::FileInfo> GetFileInfo(const std::string& path) override {
+    if (is_bundle(path)) {
+      ++counts.heads;
+    } else if (!path.ends_with("encrypted.parquet")) {
+      ++counts.plaintext_heads;
+    }
+    return base_fs()->GetFileInfo(path);
+  }
+  arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(const std::string& path) override {
+    ARROW_ASSIGN_OR_RAISE(auto info, GetFileInfo(path));
+    return OpenInputFile(info);
+  }
+  arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(const arrow::fs::FileInfo& info) override {
+    ARROW_ASSIGN_OR_RAISE(auto input, base_fs()->OpenInputFile(info));
+    if (info.path().ends_with("encrypted.parquet"))
+      return input;
+    return std::make_shared<CountedInput>(input, counts, is_bundle(info.path()), info.size());
+  }
+  arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenOutputStream(
+      const std::string& path, const std::shared_ptr<const arrow::KeyValueMetadata>& kv) override {
+    ARROW_ASSIGN_OR_RAISE(auto sink, base_fs()->OpenOutputStream(path, kv));
+    if (fail_close && is_bundle(path))
+      return std::make_shared<CloseFailure>(sink);
+    return sink;
+  }
+  static bool is_bundle(const std::string& path) {
+    return std::filesystem::path(path).filename().string().starts_with("footers-");
+  }
+  Counts counts;
+  bool fail_close = false;
+};
+
+class FooterBundleTest : public ::testing::Test {
+  protected:
+  void SetUp() override {
+    std::filesystem::create_directories(root);
+    (*props)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+    (*props)[PROPERTY_FS_ROOT_PATH] = root.string();
+    (*props)[PROPERTY_SEGMENT_FOOTER_BUNDLE_ENABLE] = true;
+    ASSERT_AND_ASSIGN(fs, FilesystemCache::getInstance().get(props));
+    counting = CountingFs::install(*fs);
+  }
+  void TearDown() override {
+    ASSERT_STATUS_OK(FilesystemCache::getInstance().evict(props));
+    std::filesystem::remove_all(root);
+  }
+  void add(std::string path, int value, int rows = 1, std::shared_ptr<::parquet::FileEncryptionProperties> enc = {}) {
+    std::filesystem::create_directories((root / path).parent_path());
+    arrow::Int32Builder builder;
+    for (int i = 0; i < rows; ++i) ASSERT_STATUS_OK(builder.Append(value));
+    ASSERT_AND_ASSIGN(auto array, builder.Finish());
+    auto table = arrow::Table::Make(schema, {array});
+    ASSERT_AND_ASSIGN(auto sink, fs->OpenOutputStream(path));
+    ::parquet::WriterProperties::Builder writer;
+    if (enc)
+      writer.encryption(enc);
+    ASSERT_STATUS_OK(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, 1024, writer.build(),
+                                                  ::parquet::ArrowWriterProperties::Builder().store_schema()->build()));
+    ASSERT_STATUS_OK(sink->Close());
+    group->files.push_back({path, 0, rows});
+  }
+  arrow::Status build(FooterBundleBuildOptions options = {}) {
+    return FooterBundleBuilder::BuildForColumnGroups("segment", groups, props, options);
+  }
+  std::unique_ptr<Reader> reader(bool keyed = false) {
+    auto result = Reader::create(std::make_shared<ColumnGroups>(groups), schema,
+                                 std::make_shared<std::vector<std::string>>(group->columns), props);
+    if (keyed)
+      result->set_keyretriever([this](auto&) { return aes_key; });
+    return result;
+  }
+  std::filesystem::path root =
+      std::filesystem::temp_directory_path() / boost::uuids::to_string(boost::uuids::random_generator()());
+  std::shared_ptr<Properties> props = std::make_shared<Properties>();
+  std::shared_ptr<FileSystemProxy> fs;
+  std::shared_ptr<CountingFs> counting;
+  std::shared_ptr<arrow::Schema> schema = arrow::schema({arrow::field("id", arrow::int32())});
+  std::shared_ptr<ColumnGroup> group = std::make_shared<ColumnGroup>(ColumnGroup{{"id"}, "parquet", {}});
+  ColumnGroups groups{group};
+  const std::string aes_key = "0123456789abcdef";
+};
+
+TEST_F(FooterBundleTest, WriteContract) {
+  // A long logical bucket exercises path statistics without exceeding local path limits.
+  std::string bucket(4300, 'a');
+  std::string prefix = "s3://origin/" + bucket + "/";
+  (*props)["extfs.source.storage_type"] = std::string("local");
+  (*props)["extfs.source.address"] = std::string("origin");
+  (*props)["extfs.source.bucket_name"] = bucket;
+  (*props)["extfs.source.root_path"] = (root / "external").string();
+  add("external/z", 0, 0);
+  group->files.back().path = prefix + "z";
+  add("external/a", 1);
+  group->files.back().path = prefix + "a";
+  group->files.push_back(group->files[1]);
+  group->files.push_back({"missing", 0, 1});
+  std::ofstream(root / "corrupt") << "PAR1bad-data";
+  group->files.push_back({"corrupt", 0, 1});
+  for (bool plaintext_footer : {false, true}) {
+    ::parquet::FileEncryptionProperties::Builder enc(aes_key);
+    enc.footer_key_metadata("aes");
+    if (plaintext_footer)
+      enc.set_plaintext_footer();
+    add(plaintext_footer ? "column-encrypted" : "encrypted.parquet", 2, 1, enc.build());
+  }
+  groups.push_back(std::make_shared<ColumnGroup>(ColumnGroup{{}, "vortex", group->files}));
+  groups.push_back(std::make_shared<ColumnGroup>(ColumnGroup{{}, "parquet", {}}));
+  group->footer_bundles.push_back({"old", 1, "a", "z"});
+  props->erase(PROPERTY_SEGMENT_FOOTER_BUNDLE_ENABLE);
+  ASSERT_STATUS_OK(build());
+  EXPECT_EQ(group->footer_bundles.front().path, "old");
+  (*props)[PROPERTY_SEGMENT_FOOTER_BUNDLE_ENABLE] = true;
+  ASSERT_STATUS_OK(build({.max_single_footer_bytes = 8}));
+  EXPECT_TRUE(group->footer_bundles.empty());
+  EXPECT_FALSE(std::filesystem::exists(root / "segment"));
+  ASSERT_STATUS_OK(build({.parallelism = 0, .row_group_bytes = 1}));
+  ASSERT_EQ(group->footer_bundles.size(), 1);
+  EXPECT_TRUE(groups[1]->footer_bundles.empty());
+  EXPECT_TRUE(groups[2]->footer_bundles.empty());
+  auto b = group->footer_bundles.front();
+  EXPECT_EQ(b.min_path, prefix + "a");
+  EXPECT_EQ(b.max_path, prefix + "z");
+  EXPECT_EQ(b.file_size, std::filesystem::file_size(root / b.path));
+  std::unique_ptr<::parquet::arrow::FileReader> file;
+  ASSERT_AND_ASSIGN(auto input, arrow::io::ReadableFile::Open((root / b.path).string()));
+  ASSERT_STATUS_OK(::parquet::arrow::OpenFile(input, arrow::default_memory_pool(), &file));
+  auto md = file->parquet_reader()->metadata();
+  EXPECT_EQ(md->num_row_groups(), 2);
+  EXPECT_EQ(md->key_value_metadata()->Get("milvus.footer_bundle.format_version").ValueOr(""), "1");
+  EXPECT_EQ(md->key_value_metadata()->Get("milvus.footer_bundle.encoding").ValueOr(""), "raw_tail_v1");
+  std::shared_ptr<arrow::Table> table;
+  ASSERT_STATUS_OK(file->ReadTable(&table));
+  EXPECT_TRUE(table->schema()->Equals(
+      *arrow::schema({arrow::field("path", arrow::utf8(), false), arrow::field("file_size", arrow::uint64(), false),
+                      arrow::field("footer_bytes", arrow::binary(), false)})));
+  ASSERT_EQ(table->num_rows(), 2);
+  for (int i = 0; i < 2; ++i) {
+    auto path = i ? b.max_path : b.min_path;
+    auto rg = md->RowGroup(i);
+    ASSERT_TRUE(rg->ColumnChunk(0)->is_stats_set());
+    EXPECT_EQ(rg->ColumnChunk(0)->statistics()->EncodeMin(), path);
+    EXPECT_EQ(rg->ColumnChunk(0)->statistics()->EncodeMax(), path);
+    EXPECT_FALSE(rg->ColumnChunk(1)->is_stats_set());
+    EXPECT_FALSE(rg->ColumnChunk(2)->is_stats_set());
+    ASSERT_AND_ASSIGN(auto item, table->column(2)->GetScalar(i));
+    auto tail = static_cast<const arrow::BinaryScalar&>(*item).value;
+    auto& source = group->files[1 - i];
+    auto size = source.Get<uint64_t>(kPropertyFileSize);
+    EXPECT_EQ(size, std::filesystem::file_size(root / "external" / path.substr(prefix.size())));
+    EXPECT_EQ(source.Get<uint64_t>(kPropertyFooterSize), tail->size());
+    ASSERT_AND_ASSIGN(auto data, fs->OpenInputFile("external/" + path.substr(prefix.size())));
+    ASSERT_AND_ASSIGN(auto exact, data->ReadAt(size - tail->size(), tail->size()));
+    EXPECT_TRUE(exact->Equals(*tail));
+  }
+  EXPECT_EQ(group->files[1].properties, group->files[2].properties);
+  for (size_t i = 3; i < group->files.size(); ++i) EXPECT_TRUE(group->files[i].properties.empty());
+}
+
+TEST_F(FooterBundleTest, CloseFailureDoesNotPublish) {
+  EXPECT_TRUE(FooterBundleBuilder::BuildForColumnGroups("", groups, props).IsInvalid());
+  EXPECT_TRUE(FooterBundleBuilder::BuildForColumnGroups("segment", groups, nullptr).IsInvalid());
+  add("a", 1);
+  group->files[0].properties["existing"] = "keep";
+  auto original = group->files[0].properties;
+  counting->fail_close = true;
+  ASSERT_STATUS_OK(build());
+  EXPECT_TRUE(group->footer_bundles.empty());
+  EXPECT_EQ(group->files[0].properties, original);
+}
+
+TEST_F(FooterBundleTest, MixedEncryptedReaderMatrix) {
+  for (int i = 0; i < 20; ++i) add(fmt::format("plain-{:02}", i), i);
+  ::parquet::FileEncryptionProperties::Builder enc(aes_key);
+  add("encrypted.parquet", 20, 1, enc.footer_key_metadata("aes")->build());
+  ASSERT_STATUS_OK(build());
+  for (auto& file : group->files) file.properties.clear();  // Exercise the size carried by the bundle.
+  auto encrypted = group->files.back();
+  for (bool keyed : {false, true}) {
+    if (!keyed)
+      group->files.pop_back();
+    else
+      group->files.push_back(encrypted);
+    std::vector<int64_t> rows(group->files.size());
+    std::iota(rows.begin(), rows.end(), 0);
+    for (bool async : {false, true}) {
+      for (bool open : {false, true}) {
+        auto r = reader(keyed);
+        auto before = counting->counts.gets.load();
+        counting->counts.plaintext_heads = 0;
+        counting->counts.plaintext_tail_reads = 0;
+        if (open) {
+          ASSERT_AND_ASSIGN(auto chunks,
+                            async ? std::move(r->get_chunk_reader_async(0)).get() : r->get_chunk_reader(0));
+          EXPECT_EQ(chunks->total_number_of_chunks(), rows.size());
+        }
+        for (int round = 0; round < 2; ++round) {
+          ASSERT_AND_ASSIGN(auto table, async ? std::move(r->take_async(rows, 4)).get() : r->take(rows, 4));
+          ASSERT_EQ(table->num_rows(), rows.size());
+          for (int i = 0; i < rows.size(); ++i) {
+            ASSERT_AND_ASSIGN(auto value, table->column(0)->GetScalar(i));
+            EXPECT_EQ(static_cast<const arrow::Int32Scalar&>(*value).value, i);
+          }
+        }
+        EXPECT_EQ(counting->counts.gets, before + 1);
+        EXPECT_EQ(counting->counts.heads, 0);
+        EXPECT_EQ(counting->counts.plaintext_heads, 0);
+        EXPECT_EQ(counting->counts.plaintext_tail_reads, 0);
+      }
+    }
+    if (!keyed) {
+      group->files.push_back(encrypted);
+      EXPECT_FALSE(reader()->get_chunk_reader(0).ok());
+      EXPECT_FALSE(std::move(reader()->get_chunk_reader_async(0)).get().ok());
+      EXPECT_FALSE(reader()->take({20}).ok());
+      EXPECT_FALSE(std::move(reader()->take_async({20})).get().ok());
+      group->files.pop_back();
+    }
+  }
+}
+
+TEST_F(FooterBundleTest, CacheAndReaderSwitches) {
+  add("a", 7);
+  ASSERT_STATUS_OK(build());
+  for (auto key : {PROPERTY_READER_METADATA_CACHE_ENABLE, PROPERTY_READER_FOOTER_BUNDLE_ENABLE}) {
+    (*props)[key] = false;
+    ASSERT_AND_ASSIGN(auto chunks, reader()->get_chunk_reader(0));
+    ASSERT_AND_ASSIGN(auto table, std::move(reader()->take_async({0})).get());
+    EXPECT_EQ(table->num_rows(), 1);
+    EXPECT_EQ(counting->counts.gets, 0);
+    EXPECT_EQ(counting->counts.heads, 0);
+    props->erase(key);
+  }
+}
+
+TEST_F(FooterBundleTest, OverlapConsumeAndFallback) {
+  add("b", 1);
+  ASSERT_STATUS_OK(build());
+  auto original = group->footer_bundles.front();
+  group->files.clear();
+  add("a", 2);
+  add("c", 3);
+  ASSERT_STATUS_OK(build());
+  auto overlap = group->footer_bundles.front();
+  original.min_path = "a";
+  group->footer_bundles = {original, overlap};
+  ColumnGroupFile file{"b", 0, 1};
+  MetadataCache cache;
+  auto tail_before = counting->counts.plaintext_tail_reads.load();
+  ASSERT_AND_ASSIGN(auto hit, std::move(cache.load_metadata_async<PR>(*group, file, props, {})).get());
+  EXPECT_EQ(counting->counts.plaintext_tail_reads, tail_before);
+  EXPECT_EQ(counting->counts.gets, 2);
+  file.properties[kPropertyMetadata] = "different hot key";
+  ASSERT_AND_ASSIGN(auto consumed, cache.load_metadata<PR>(*group, file, props, {}));
+  EXPECT_GT(counting->counts.plaintext_tail_reads, tail_before);
+  EXPECT_EQ(counting->counts.gets, 2);
+
+  for (const auto& fault : {"oversize", "missing", "size-conflict", "corrupt", "version"}) {
+    SCOPED_TRACE(fault);
+    auto bundle = original;
+    file.properties.clear();
+    if (std::string_view(fault) == "oversize")
+      bundle.file_size = 16 * 1024 * 1024 + 1;
+    if (std::string_view(fault) == "missing")
+      bundle.path += "-missing";
+    if (std::string_view(fault) == "corrupt") {
+      bundle.path += fault;
+      std::ofstream(root / bundle.path) << "corrupt";
+      bundle.file_size = 7;
+    }
+    if (std::string_view(fault) == "size-conflict" || std::string_view(fault) == "version") {
+      ASSERT_AND_ASSIGN(auto input, arrow::io::ReadableFile::Open((root / original.path).string()));
+      std::unique_ptr<::parquet::arrow::FileReader> src;
+      ASSERT_STATUS_OK(::parquet::arrow::OpenFile(input, arrow::default_memory_pool(), &src));
+      std::shared_ptr<arrow::Table> table;
+      ASSERT_STATUS_OK(src->ReadTable(&table));
+      auto kv = src->parquet_reader()->metadata()->key_value_metadata()->Copy();
+      if (std::string_view(fault) == "version") {
+        ASSERT_STATUS_OK(kv->Set("milvus.footer_bundle.format_version", "2"));
+      } else {
+        auto size = std::filesystem::file_size(root / "b");
+        file.Set(kPropertyFileSize, size);
+        arrow::UInt64Builder sizes;
+        ASSERT_STATUS_OK(sizes.Append(size + 1));
+        ASSERT_AND_ASSIGN(auto wrong, sizes.Finish());
+        ASSERT_AND_ASSIGN(table, table->SetColumn(1, table->field(1), std::make_shared<arrow::ChunkedArray>(wrong)));
+      }
+      bundle.path += fault;
+      ASSERT_AND_ASSIGN(auto sink, fs->OpenOutputStream(bundle.path));
+      ASSERT_AND_ASSIGN(auto writer,
+                        ::parquet::arrow::FileWriter::Open(*table->schema(), arrow::default_memory_pool(), sink));
+      ASSERT_STATUS_OK(writer->AddKeyValueMetadata(kv));
+      ASSERT_STATUS_OK(writer->WriteTable(*table));
+      ASSERT_STATUS_OK(writer->Close());
+      ASSERT_AND_ASSIGN(bundle.file_size, sink->Tell());
+      ASSERT_STATUS_OK(sink->Close());
+    }
+    group->footer_bundles = {bundle};
+    auto before = counting->counts.gets.load();
+    for (bool async : {false, true}) {
+      MetadataCache fresh;
+      auto tails = counting->counts.plaintext_tail_reads.load();
+      ASSERT_AND_ASSIGN(auto md, async ? std::move(fresh.load_metadata_async<PR>(*group, file, props, {})).get()
+                                       : fresh.load_metadata<PR>(*group, file, props, {}));
+      EXPECT_GT(counting->counts.plaintext_tail_reads, tails);
+      EXPECT_EQ(md->file_schema->num_fields(), 1);
+    }
+    if (std::string_view(fault) == "oversize")
+      EXPECT_EQ(counting->counts.gets, before);
+  }
+}
+
+TEST_F(FooterBundleTest, LargeTailsAndFailedShardRetry) {
+  schema = schema->WithMetadata(arrow::key_value_metadata({"padding"}, {std::string(70000, 'x')}));
+  add("a", 1);
+  add("b", 2);
+  ASSERT_STATUS_OK(build({.max_single_footer_bytes = 64 * 1024}));
+  ASSERT_TRUE(group->footer_bundles.empty());
+  ASSERT_STATUS_OK(build());
+  ASSERT_GT(group->files[0].Get<uint64_t>(kPropertyFooterSize), 64 * 1024);
+  const auto path = root / group->footer_bundles.at(0).path;
+  auto backup = path.string() + ".backup";
+  std::filesystem::rename(path, backup);
+  MetadataCache cache;
+  auto tails = counting->counts.plaintext_tail_reads.load();
+  ASSERT_AND_ASSIGN(auto fallback, cache.load_metadata<PR>(*group, group->files[0], props, {}));
+  EXPECT_GT(counting->counts.plaintext_tail_reads, tails);
+  std::filesystem::rename(backup, path);
+  tails = counting->counts.plaintext_tail_reads.load();
+  ASSERT_AND_ASSIGN(auto retry, std::move(cache.load_metadata_async<PR>(*group, group->files[1], props, {})).get());
+  EXPECT_EQ(counting->counts.plaintext_tail_reads, tails);
+  EXPECT_TRUE(retry->file_schema->Equals(*schema, true));
+}
+
+TEST_F(FooterBundleTest, SingleThreadAndAbandonment) {
+  add("a", 1);
+  add("b", 2);
+  add("c", 3);
+  ASSERT_STATUS_OK(build());
+  folly::CPUThreadPoolExecutor executor(1);
+  MetadataCache cache;
+  auto load = [&](int i) { return cache.load_metadata_async<PR>(*group, group->files[i], props, {}); };
+  { auto unstarted = load(0); }
+  EXPECT_EQ(counting->counts.gets, 0);
+  auto inline_result = load(0).via(&folly::InlineExecutor::instance()).get();
+  EXPECT_TRUE(inline_result.status().IsInvalid()) << inline_result.status();
+  EXPECT_EQ(counting->counts.gets, 0);
+  std::promise<void> entered, release;
+  auto gate = release.get_future().share();
+  counting->counts.on_bundle_read = [&] {
+    if (counting->counts.gets == 1) {
+      entered.set_value();
+      gate.wait_for(5s);
+    }
+  };
+  auto leader = load(0).via(&executor);
+  ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+  auto follower = folly::via(&executor, [&] { return cache.load_metadata<PR>(*group, group->files[1], props, {}); });
+  auto independent = std::move(follower).get(3s);
+  release.set_value();
+  ASSERT_TRUE(independent.ok()) << independent.status();
+  ASSERT_TRUE(std::move(leader).get(3s).ok());
+  EXPECT_EQ(counting->counts.gets, 2);
+
+  MetadataCache retry;
+  std::promise<void> unblock;
+  auto blocked = unblock.get_future().share();
+  counting->counts.on_bundle_read = [blocked] { blocked.wait_for(2s); };
+  EXPECT_THROW((void)std::move(retry.load_metadata_async<PR>(*group, group->files[0], props, {})).get(100ms),
+               folly::FutureTimeout);
+  unblock.set_value();
+  ASSERT_AND_ASSIGN(auto md, std::move(retry.load_metadata_async<PR>(*group, group->files[1], props, {})).get(3s));
+  // A follower racing abandonment may share that flight's failure and use native metadata.
+  EXPECT_EQ(md->file_schema->num_fields(), 1);
+  auto tails = counting->counts.plaintext_tail_reads.load();
+  ASSERT_AND_ASSIGN(auto next, std::move(retry.load_metadata_async<PR>(*group, group->files[2], props, {})).get(3s));
+  EXPECT_EQ(counting->counts.plaintext_tail_reads, tails);
+  EXPECT_EQ(next->file_schema->num_fields(), 1);
+}
+
+TEST_F(FooterBundleTest, ManifestRoundTripAndV6Resolution) {
+  const std::string path = "segment/_metadata/manifest-1.avro";
+  group->footer_bundles = {{"segment/_metadata/z", 20, "z", "z"},
+                           {"", 1, "a", "b"},
+                           {"bad", 0, "a", "a"},
+                           {"bad", 1, "", "a"},
+                           {"bad", 1, "a", ""},
+                           {"bad", 1, "z", "a"},
+                           {"segment/_metadata/a", 10, "a", "c"},
+                           {"segment/_metadata/b", 10, "a", "b"}};
+  Manifest manifest;
+  manifest.columnGroups() = groups;
+  ASSERT_STATUS_OK(Manifest::WriteTo(fs, path, manifest));
+  ASSERT_AND_ASSIGN(auto restored, Manifest::ReadFrom(fs, path));
+  EXPECT_EQ(restored->version(), MANIFEST_VERSION);
+  const auto& valid = restored->columnGroups()[0]->footer_bundles;
+  ASSERT_EQ(valid.size(), 3);
+  EXPECT_EQ(valid[0].path, "segment/_metadata/a");
+  EXPECT_EQ(valid[1].path, "segment/_metadata/b");
+  EXPECT_EQ(valid[2].path, "segment/_metadata/z");
+
+  auto disk = (root / path).string();
+  avro::DataFileReader<avro::GenericDatum> raw(disk.c_str());
+  avro::GenericDatum datum(raw.dataSchema());
+  ASSERT_TRUE(raw.read(datum));
+  auto& cg = datum.value<avro::GenericRecord>().field("column_groups").value<avro::GenericArray>().value()[0];
+  auto& bundles = cg.value<avro::GenericRecord>().field("footer_bundles").value<avro::GenericArray>().value();
+  EXPECT_EQ(bundles[0].value<avro::GenericRecord>().field("path").value<std::string>(), "a");
+  auto json = nlohmann::json::parse(raw.dataSchema().toJson());
+  auto& fields = json["fields"][0]["type"]["items"]["fields"];
+  fields.erase(fields.end() - 1);
+  auto v6 = avro::compileJsonSchemaFromString(json.dump());
+  avro::DataFileReader<avro::GenericDatum> old_reader(disk.c_str(), v6);
+  avro::GenericDatum old(v6);
+  ASSERT_TRUE(old_reader.read(old));
+  std::stringstream stream;
+  {
+    avro::DataFileWriter<avro::GenericDatum> writer(avro::ostreamOutputStream(stream), v6);
+    writer.write(old);
+    writer.close();
+  }
+  Manifest upgraded;
+  ASSERT_STATUS_OK(upgraded.deserialize(stream));
+  ASSERT_EQ(upgraded.columnGroups().size(), 1);
+  EXPECT_EQ(upgraded.columnGroups()[0]->format, "parquet");
+  EXPECT_TRUE(upgraded.columnGroups()[0]->footer_bundles.empty());
+}
+}  // namespace
+}  // namespace milvus_storage::test

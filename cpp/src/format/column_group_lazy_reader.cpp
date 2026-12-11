@@ -96,10 +96,8 @@ arrow::Result<std::shared_ptr<ReaderT>> ColumnGroupLazyReaderImpl<ReaderT>::open
     }
     return typed_reader;
   } else {
-    auto key = ReaderT::MetaTrait::cache_key(file, properties_);
-    ARROW_ASSIGN_OR_RAISE(auto metadata, cache_.get<ReaderT>()->get_or_open(key, [this, file]() {
-      return FormatReader::load_metadata<ReaderT>(file, properties_, key_retriever_);
-    }));
+    ARROW_ASSIGN_OR_RAISE(auto metadata,
+                          cache_.load_metadata<ReaderT>(*column_group_, file, properties_, key_retriever_));
     return FormatReader::create_from_metadata<ReaderT>(metadata, file, schema_, needed_columns_, "");
   }
 
@@ -136,13 +134,7 @@ ColumnGroupLazyReaderImpl<ReaderT>::open_reader_for_file_async(size_t file_index
   if constexpr (FormatReaderWithAsyncMetadata<ReaderT>) {
     // Cache immutable file metadata only; every take task still receives its
     // own reader with task-specific projection state.
-    auto typed_cache = cache_.get<ReaderT>();
-    auto key = ReaderT::MetaTrait::cache_key(file, properties_);
-    return typed_cache
-        ->get_or_open_async(key,
-                            [file, properties = properties_, key_retriever = key_retriever_]() {
-                              return ReaderT::MetaTrait::load_metadata_async(file, properties, key_retriever);
-                            })
+    return cache_.load_metadata_async<ReaderT>(*column_group_, file, properties_, key_retriever_)
         .deferValue([file, read_schema = schema_, needed_columns = needed_columns_,
                      cancellation](arrow::Result<typename ReaderT::MetaTrait::MetadataPtr>&& metadata_result)
                         -> folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> {
