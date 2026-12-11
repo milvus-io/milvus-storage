@@ -1,10 +1,12 @@
 """End-to-end Parquet encryption through the Python API."""
 
 import base64
+import threading
+import time
 
 import pyarrow as pa
 import pytest
-from milvus_storage import Reader, Transaction, Writer
+from milvus_storage import Reader, ThreadPool, Transaction, Writer
 from milvus_storage.exceptions import FFIError
 from milvus_storage.manifest import ColumnGroups
 
@@ -90,6 +92,62 @@ def test_rust_writer_rejects_unsupported_encryption(
         with Writer(temp_case_path, batch.schema, props) as writer:
             writer.write(batch)
     assert encoded not in str(error.value)
+
+
+def test_parallel_encrypted_groups_share_one_key_callback(
+    temp_case_path, simple_schema, batch_generator, default_properties
+):
+    key = bytes(range(16))
+    properties = dict(default_properties)
+    properties.update(
+        {
+            "writer.policy": "schema_based",
+            "writer.split.schema_based.patterns": "id|name,value",
+            "writer.enc.enable": "true",
+            "writer.enc.key": base64.b64encode(key).decode("ascii"),
+            "writer.enc.meta": "scan-key",
+        }
+    )
+    batch = batch_generator(10)
+    with Writer(temp_case_path, simple_schema, properties) as writer:
+        writer.write(batch)
+        groups = writer.close()
+
+    active = threading.Lock()
+    calls = []
+    overlap = threading.Event()
+
+    def lookup(metadata):
+        if not active.acquire(blocking=False):
+            overlap.set()
+            return None
+        try:
+            calls.append(metadata)
+            # Release the GIL while the other column group opens its file.
+            time.sleep(0.01)
+            return key
+        finally:
+            active.release()
+
+    read_properties = dict(default_properties)
+    read_properties["reader.metadata_cache.enable"] = "false"
+    with groups:
+        assert len(groups.to_list()) == 2
+        owns_pool = not ThreadPool.is_initialized()
+        if owns_pool:
+            ThreadPool.init(2)
+        try:
+            with Reader(groups, simple_schema, properties=read_properties) as reader:
+                reader.set_key_retriever(lookup)
+                for _ in range(2):
+                    with reader.scan() as scan:
+                        assert scan.read_all().equals(pa.Table.from_batches([batch]))
+        finally:
+            if owns_pool:
+                ThreadPool.release()
+    assert not overlap.is_set()
+    assert len(calls) >= 4
+    assert set(calls) == {"scan-key"}
 
 
 @pytest.mark.parametrize("cache_enabled", ["true", "false"])

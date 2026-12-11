@@ -112,6 +112,54 @@ arrow::Result<std::vector<ChunkMetadata>> try_build_row_group_infos_from_kv(cons
   }
 }
 
+arrow::Status restore_packed_field_names(std::shared_ptr<arrow::Schema>& schema) {
+  if (std::none_of(schema->fields().begin(), schema->fields().end(),
+                   [](const auto& field) { return field->name().empty(); })) {
+    return arrow::Status::OK();
+  }
+
+  // A stored Arrow schema can predate the packed metadata added to the footer.
+  // In that case the original field IDs are still present on the fields.
+  if ((!schema->metadata() || !schema->metadata()->Contains(GROUP_FIELD_ID_LIST_META_KEY)) &&
+      !std::all_of(schema->fields().begin(), schema->fields().end(), [](const auto& field) {
+        return field->metadata() && field->metadata()->Contains(ARROW_FIELD_ID_KEY);
+      })) {
+    return arrow::Status::OK();
+  }
+  ARROW_ASSIGN_OR_RAISE(auto ids, FieldIDList::Make(schema));
+  auto names = schema->field_names();
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (names[i].empty()) {
+      names[i] = std::to_string(ids.Get(i));
+    }
+  }
+  ARROW_ASSIGN_OR_RAISE(schema, schema->WithNames(names));
+  return arrow::Status::OK();
+}
+
+arrow::Status restore_packed_field_names(std::shared_ptr<arrow::Table>& table) {
+  auto schema = table->schema();
+  ARROW_RETURN_NOT_OK(restore_packed_field_names(schema));
+  if (schema != table->schema()) {
+    table = arrow::Table::Make(std::move(schema), table->columns(), table->num_rows());
+  }
+  return arrow::Status::OK();
+}
+
+arrow::Status restore_packed_field_names(std::vector<std::shared_ptr<arrow::RecordBatch>>& batches) {
+  if (batches.empty()) {
+    return arrow::Status::OK();
+  }
+  auto schema = batches.front()->schema();
+  ARROW_RETURN_NOT_OK(restore_packed_field_names(schema));
+  if (schema != batches.front()->schema()) {
+    for (auto& batch : batches) {
+      ARROW_ASSIGN_OR_RAISE(batch, batch->ReplaceSchema(schema));
+    }
+  }
+  return arrow::Status::OK();
+}
+
 int get_leaf_column_count(const std::shared_ptr<arrow::DataType>& type) {
   if (type->id() == arrow::Type::EXTENSION) {
     const auto& extension_type = static_cast<const arrow::ExtensionType&>(*type);
@@ -192,6 +240,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> slice_batches_to_range_
   if (batches.empty()) {
     return arrow::RecordBatchReader::Make({}, std::move(projected_schema));
   }
+  ARROW_RETURN_NOT_OK(restore_packed_field_names(batches));
   if (first_rg_slice_offset > 0) {
     batches[0] = batches[0]->Slice(static_cast<int64_t>(first_rg_slice_offset));
   }

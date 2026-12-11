@@ -1097,6 +1097,68 @@ TEST_P(FormatReaderTest, ParquetFooterFastPathUsesCrtReadAtAsyncInto) {
   ASSERT_EQ(batch->num_rows(), test_batch_->num_rows());
 }
 
+TEST_P(FormatReaderTest, ParquetPackedFieldNames) {
+  if (GetParam() != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Test parquet only.";
+  }
+
+  // Older packed writers stored field IDs but left the physical names empty.
+  auto schema = arrow::schema({
+      arrow::field("", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"42"})),
+      arrow::field("", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"17"})),
+      arrow::field("label", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"23"})),
+  });
+  arrow::Int64Builder builder;
+  ASSERT_STATUS_OK(builder.AppendValues({10, 20, 30, 40}));
+  ASSERT_AND_ASSIGN(auto values, builder.Finish());
+  auto batch = arrow::RecordBatch::Make(schema, 2, {values->Slice(0, 2), values->Slice(1, 2), values->Slice(2, 2)});
+  const auto path = base_path_ + "/unnamed.parquet";
+  ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(path));
+  ASSERT_AND_ASSIGN(auto writer,
+                    ::parquet::arrow::FileWriter::Open(
+                        *schema, arrow::default_memory_pool(), sink, ::parquet::default_writer_properties(),
+                        ::parquet::ArrowWriterProperties::Builder().store_schema()->build()));
+  ASSERT_STATUS_OK(writer->WriteRecordBatch(*batch));
+  ASSERT_STATUS_OK(
+      writer->AddKeyValueMetadata(arrow::key_value_metadata({GROUP_FIELD_ID_LIST_META_KEY}, {"42,17,23"})));
+  ASSERT_STATUS_OK(writer->Close());
+  ASSERT_STATUS_OK(sink->Close());
+
+  const std::vector<std::string> projection{"17", "label"};
+  const std::vector<std::string> names{"42", "17", "label"};
+  ASSERT_AND_ASSIGN(auto logical_schema, schema->WithNames(names));
+  api::ColumnGroupFile file{path, 0, 2, {}};
+  folly::CPUThreadPoolExecutor executor{2};
+  for (const auto* backend : {"cpp", "rust"}) {
+    SCOPED_TRACE(backend);
+    auto props = std::make_shared<api::Properties>(properties_);
+    ASSERT_EQ(SetValue(*props, PROPERTY_PARQUET_BACKEND, backend), std::nullopt);
+    for (bool async : {false, true}) {
+      SCOPED_TRACE(async);
+      ASSERT_AND_ASSIGN(
+          auto reader,
+          async ? FormatReader::create_async(logical_schema, LOON_FORMAT_PARQUET, file, props, projection, nullptr)
+                      .via(&executor)
+                      .get()
+                : FormatReader::create(logical_schema, LOON_FORMAT_PARQUET, file, props, projection, nullptr));
+      EXPECT_EQ(reader->get_schema()->field_names(), names);
+      ASSERT_AND_ASSIGN(auto chunks, reader->get_chunks({0}));
+      ASSERT_EQ(chunks.size(), 1);
+      EXPECT_EQ(chunks[0]->schema()->field_names(), projection);
+      EXPECT_TRUE(chunks[0]->column(0)->Equals(batch->column(1)));
+      ASSERT_AND_ASSIGN(
+          auto range, async ? reader->read_with_range_async(0, 2).via(&executor).get() : reader->read_with_range(0, 2));
+      ASSERT_AND_ASSIGN(auto scan, range->Next());
+      ASSERT_NE(scan, nullptr);
+      EXPECT_EQ(scan->schema()->field_names(), projection);
+      EXPECT_TRUE(scan->column(0)->Equals(batch->column(1)));
+      ASSERT_AND_ASSIGN(auto taken, async ? reader->take_async({1}).via(&executor).get() : reader->take({1}));
+      EXPECT_EQ(taken->schema()->field_names(), projection);
+      EXPECT_TRUE(taken->column(0)->chunk(0)->Equals(batch->column(1)->Slice(1)));
+    }
+  }
+}
+
 TEST_P(FormatReaderTest, RustParquetReaderSyncAsyncRangeTakeProjectionAndClone) {
   if (GetParam() != LOON_FORMAT_PARQUET) {
     GTEST_SKIP() << "Test parquet only.";

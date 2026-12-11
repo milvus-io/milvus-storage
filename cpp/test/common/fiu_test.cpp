@@ -291,6 +291,28 @@ TEST_F(FaultInjectionTest, RecoveryAfterReaderFault) {
   EXPECT_EQ(chunk->num_rows(), test_batch_->num_rows());
 }
 
+TEST_F(FaultInjectionTest, PackedReadRetryKeepsAllColumnGroups) {
+  ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy("id|name,value|vector", LOON_FORMAT_PARQUET, schema_));
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
+  ASSERT_STATUS_OK(writer->write(test_batch_));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 2);
+  ASSERT_AND_ASSIGN(auto expected, arrow::Table::FromRecordBatches({test_batch_}));
+
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_RECORD_BATCH_MAX_SIZE, "1"), std::nullopt);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
+  ASSERT_AND_ASSIGN(auto scan, reader->get_record_batch_reader());
+  FIU_ENABLE_FAULT_ONETIME(FIUKEY_COLUMN_GROUP_READ_FAIL);
+  std::shared_ptr<arrow::RecordBatch> batch;
+  auto status = scan->ReadNext(&batch);
+  ASSERT_TRUE(status.IsIOError()) << status.ToString();
+  ASSERT_AND_ASSIGN(auto actual, scan->ToTable());
+  EXPECT_TRUE(actual->Equals(*expected));
+  ASSERT_STATUS_OK(scan->ReadNext(&batch));
+  EXPECT_EQ(batch, nullptr);
+}
+
 TEST_F(FaultInjectionTest, GetChunksFail) {
   // First write valid data
   ASSERT_AND_ASSIGN(auto cgs, WriteTestData());

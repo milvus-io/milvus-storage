@@ -129,6 +129,51 @@ TEST(AsyncTasksTest, ChunkTaskBuildGroupsByFileAndMergesContiguousRanges) {
   EXPECT_EQ(tasks[2].range_end, 7);
 }
 
+TEST(AsyncTasksTest, ChunkTasksSplitAcrossReadersUsingTheirOwnMetadata) {
+  std::vector<std::vector<ChunkInfo>> infos(3);
+  for (size_t i : {0, 2}) {
+    const size_t rows = i == 0 ? 10 : 7;
+    for (size_t j = 0; j < 8; ++j) {
+      infos[i].push_back(
+          {.file_index = 0, .row_offset_in_file = j * rows, .number_of_rows = rows, .read_size = i == 0 ? 2 : 4});
+    }
+  }
+  auto lookup = [&](size_t reader, int64_t index) -> const ChunkInfo& { return infos.at(reader).at(index); };
+  const ChunkTask::SplitTraits traits{lookup};
+  auto single = ChunkTask::Build({{}, {}, {0, 1, 2, 3, 4, 5, 6, 7}}, lookup);
+  ASSERT_EQ(single.size(), 1);
+  SplitAsyncTasks(single, 4, traits, AsyncTaskSplitStrategy::kSplitToParallelism);
+  ASSERT_EQ(single.size(), 4);
+  for (const auto& task : single) {
+    EXPECT_EQ(task.reader_index, 2);
+    ASSERT_EQ(task.chunk_indices.size(), 2);
+    EXPECT_EQ(task.range_start, task.chunk_indices.front() * 7);
+    EXPECT_EQ(task.range_end, task.range_start + 14);
+  }
+
+  // Both groups use file 0 and identical chunk indices but different row and byte sizes.
+  const auto natural = ChunkTask::Build({{0, 1, 2, 3}, {}, {0, 1, 2, 3}}, lookup);
+  ASSERT_EQ(natural.size(), 2);
+  auto tasks = natural;
+  SplitAsyncTasks(tasks, 4, traits, AsyncTaskSplitStrategy::kSplitToParallelism);
+  ASSERT_EQ(tasks.size(), 4);
+  for (const auto& task : tasks) {
+    EXPECT_EQ(task.chunk_indices.size(), 2);
+    EXPECT_EQ(task.range_end - task.range_start, task.reader_index == 0 ? 20 : 14);
+  }
+
+  tasks = natural;
+  SplitAsyncTasks(tasks, 4, traits, AsyncTaskSplitStrategy::kSplitByBytes, 8);
+  ASSERT_EQ(tasks.size(), 3);
+  EXPECT_EQ(tasks[0].reader_index, 0);
+  EXPECT_EQ(tasks[0].range_end, 40);
+  EXPECT_EQ(tasks[1].reader_index, 2);
+  EXPECT_EQ(tasks[1].range_end, 14);
+  EXPECT_EQ(tasks[2].reader_index, 2);
+  EXPECT_EQ(tasks[2].range_start, 14);
+  EXPECT_EQ(tasks[2].range_end, 28);
+}
+
 TEST(AsyncTasksTest, TakeTaskBuildGroupsRowsByColumnGroupAndFile) {
   auto group = std::make_shared<ColumnGroup>();
   group->files = {

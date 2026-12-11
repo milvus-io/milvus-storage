@@ -45,15 +45,19 @@ AsyncTaskSplitStrategy GetAsyncTaskSplitStrategy(const std::shared_ptr<const Pro
 // One natural chunk task covers a contiguous half-open row range in one file.
 // Splitting preserves the file and range-continuity invariant.
 struct ChunkTask {
+  using ChunkInfoGetter = std::function<const ChunkInfo&(size_t reader_index, int64_t chunk_index)>;
+
   size_t file_index;
   std::vector<int64_t> chunk_indices;
   uint64_t range_start;
   uint64_t range_end;
   folly::CancellationToken cancellation;  // Bound by the submitting reader, after planning.
+  size_t reader_index = 0;                // Column group in the request, independent of file_index.
 
   class SplitTraits {
  public:
     // Bind the chunk metadata lookup used to place splits on chunk boundaries.
+    explicit SplitTraits(ChunkInfoGetter get_chunk_info);
     explicit SplitTraits(std::function<const ChunkInfo&(int64_t)> get_chunk_info);
 
     // Return the number of logical chunks used as this task's split weight.
@@ -67,13 +71,17 @@ struct ChunkTask {
     bool split_by_bytes(std::vector<ChunkTask>& tasks, uint64_t target_bytes) const;
 
  private:
-    std::function<const ChunkInfo&(int64_t)> get_chunk_info_;
+    ChunkInfoGetter get_chunk_info_;
   };
 
   // Build one natural task per contiguous chunk range in each file. Callers
   // provide sorted, unique, validated chunk indices.
   static std::vector<ChunkTask> Build(const std::vector<int64_t>& chunk_indices,
                                       const std::function<const ChunkInfo&(int64_t)>& get_chunk_info);
+
+  // Plan a single round across column groups, including groups with no new chunks.
+  static std::vector<ChunkTask> Build(const std::vector<std::vector<int64_t>>& chunks_by_reader,
+                                      const ChunkInfoGetter& get_chunk_info);
 };
 
 // One task reads one file and covers consecutive positions in the input request.

@@ -38,4 +38,8 @@ arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenDurableLocalOutput(c
                                                                                bool append,
                                                                                const std::string& root);
 
+// Publish a complete file at Close, without replacing a concurrent writer.
+arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenConditionalLocalOutput(const std::string& path,
+                                                                                   const std::string& root);
+
 }  // namespace milvus_storage
