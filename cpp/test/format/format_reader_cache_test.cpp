@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -1501,6 +1502,101 @@ INSTANTIATE_TEST_SUITE_P(Formats,
                                            LOON_FORMAT_LANCE_TABLE,
                                            LOON_FORMAT_ICEBERG_TABLE,
                                            LOON_FORMAT_DELTALAKE_TABLE));
+
+TEST_P(FormatReaderMetadataCacheIOTest, RustParquetTakePrunesPagesAndSharesOffsetIndex) {
+  if (GetParam() != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Test parquet only.";
+  }
+
+  constexpr int kRows = 512;
+  auto vector_type = arrow::fixed_size_binary(3072);
+  auto schema = arrow::schema({arrow::field("vector", vector_type), arrow::field("tag", arrow::utf8())});
+  arrow::FixedSizeBinaryBuilder vectors(vector_type);
+  arrow::StringBuilder tags;
+  for (int i = 0; i < kRows; ++i) {
+    std::string bytes(3072, 'x');
+    std::memcpy(bytes.data(), &i, sizeof(i));
+    ASSERT_STATUS_OK(vectors.Append(bytes));
+    ASSERT_STATUS_OK(tags.Append(std::to_string(i % 7)));
+  }
+  ASSERT_AND_ASSIGN(auto values, vectors.Finish());
+  ASSERT_AND_ASSIGN(auto labels, tags.Finish());
+  auto batch = arrow::RecordBatch::Make(schema, kRows, {values, labels});
+  ASSERT_AND_ASSIGN(auto projected, batch->SelectColumns({1, 0}));
+  const std::vector<int64_t> rows{19, 490};
+  ASSERT_AND_ASSIGN(auto expected,
+                    arrow::Table::FromRecordBatches({projected->Slice(rows[0], 1), projected->Slice(rows[1], 1)}));
+
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  auto props = std::make_shared<const api::Properties>(properties_);
+  auto observable = std::dynamic_pointer_cast<Observable>(fs_);
+  ASSERT_NE(observable, nullptr);
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
+
+  for (bool indexed : {false, true}) {
+    SCOPED_TRACE(indexed);
+    const auto path = base_path_ + (indexed ? "/indexed.parquet" : "/plain.parquet");
+    ::parquet::WriterProperties::Builder options;
+    options.disable_dictionary("vector")->write_batch_size(8)->data_pagesize(8192);
+    if (indexed) {
+      options.enable_write_page_index();
+    } else {
+      options.disable_write_page_index();
+    }
+    ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(path));
+    ASSERT_AND_ASSIGN(auto writer,
+                      ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink, options.build()));
+    ASSERT_STATUS_OK(writer->WriteRecordBatch(*batch));
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+
+    using Reader = parquet::ParquetRustFormatReader;
+    auto cache = FormatReaderMetadataCache<Reader>::Make();
+    const api::ColumnGroupFile file{path, 0, kRows};
+    std::vector<std::shared_ptr<Reader>> readers;
+    metrics->Reset();
+    for (int i = 0; i < 4; ++i) {
+      ASSERT_AND_ASSIGN(auto meta, cache->get_or_open(Reader::MetaTrait::cache_key(file, props), [&] {
+        return Reader::MetaTrait::load_metadata(file, props, nullptr);
+      }));
+      ASSERT_AND_ASSIGN(auto reader,
+                        Reader::MetaTrait::create_from_metadata(meta, file, schema, {"tag", "vector"}, ""));
+      readers.push_back(std::move(reader));
+    }
+    EXPECT_EQ(metrics->GetReadCount(), 1);
+
+    metrics->Reset();
+    ASSERT_AND_ASSIGN(auto full, readers[0]->get_chunk(0));
+    ASSERT_TRUE(full->Equals(*projected));
+    const auto full_bytes = metrics->GetReadBytes();
+    ASSERT_GE(full_bytes, kRows * 3072);
+
+    metrics->Reset();
+    std::vector<folly::Future<arrow::Result<std::shared_ptr<arrow::Table>>>> pending;
+    for (const auto& reader : readers) {
+      pending.push_back(reader->take_async(rows).toUnsafeFuture());
+    }
+    for (auto& future : pending) {
+      ASSERT_AND_ASSIGN(auto result, std::move(future).get());
+      EXPECT_TRUE(result->Equals(*expected));
+    }
+    const auto cold_reads = metrics->GetReadCount();
+    const auto cold_bytes = metrics->GetReadBytes();
+
+    metrics->Reset();
+    ASSERT_AND_ASSIGN(auto result, readers[0]->take(rows));
+    EXPECT_TRUE(result->Equals(*expected));
+    EXPECT_EQ(cold_reads, readers.size() * metrics->GetReadCount() + (indexed ? 1 : 0));
+    if (indexed) {
+      RecordProperty("full_read_bytes", std::to_string(full_bytes));
+      RecordProperty("take_read_bytes", std::to_string(metrics->GetReadBytes()));
+      EXPECT_LT(metrics->GetReadBytes(), full_bytes / 8);
+      EXPECT_LT(cold_bytes, readers.size() * full_bytes / 8);
+    } else {
+      EXPECT_EQ(metrics->GetReadBytes(), full_bytes);
+    }
+  }
+}
 
 TEST_P(FormatReaderMetadataCacheIOTest, ParquetMetadataCacheIsolatesCppAndRustBackends) {
   if (GetParam() != LOON_FORMAT_PARQUET || fs_config_.storage_type != "local") {

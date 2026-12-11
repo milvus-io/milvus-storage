@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cassert>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
@@ -550,14 +551,6 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> ParquetRustFormatReader::get_
   return milvus_storage::ConvertTableToRecordBatch(table, false);
 }
 
-arrow::Result<std::shared_ptr<arrow::Table>> ParquetRustFormatReader::get_chunks_internal(
-    const std::vector<int>& rg_indices_in_file) {
-  assert(rust_reader_);
-  ARROW_ASSIGN_OR_RAISE(auto rb_reader,
-                        rust_reader_->ReadRowGroups(rg_indices_in_file, projected_root_column_indices_));
-  return rb_reader->ToTable();
-}
-
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ParquetRustFormatReader::get_chunks(
     const std::vector<int>& rg_indices_in_file) {
   if (rg_indices_in_file.empty()) {
@@ -582,18 +575,25 @@ arrow::Result<std::vector<int>> ParquetRustFormatReader::get_chunk_indices(const
   return internal::resolve_chunk_indices(row_group_infos_, row_indices, path_);
 }
 
+arrow::Status ParquetRustFormatReader::validate_take_indices(const std::vector<int64_t>& row_indices) const {
+  if (row_indices.empty()) {
+    return arrow::Status::OK();
+  }
+  if (std::adjacent_find(row_indices.begin(), row_indices.end(), std::greater_equal<>()) != row_indices.end()) {
+    return arrow::Status::Invalid("Parquet take row indices must be strictly increasing: ", path_);
+  }
+  if (row_indices.front() < 0 || row_group_infos_.empty() ||
+      static_cast<uint64_t>(row_indices.back()) >= row_group_infos_.back().end_offset) {
+    return arrow::Status::Invalid("Parquet take row index out of range: ", path_);
+  }
+  return arrow::Status::OK();
+}
+
 arrow::Result<std::shared_ptr<arrow::Table>> ParquetRustFormatReader::take(const std::vector<int64_t>& row_indices) {
-  ARROW_ASSIGN_OR_RAISE(auto chunk_indices, get_chunk_indices(row_indices));
-  assert(chunk_indices.size() == row_indices.size());
-
-  auto unique_chunk_indices = chunk_indices;
-  unique_chunk_indices.erase(std::unique(unique_chunk_indices.begin(), unique_chunk_indices.end()),
-                             unique_chunk_indices.end());
-
-  ARROW_ASSIGN_OR_RAISE(auto table, get_chunks_internal(unique_chunk_indices));
-  auto table_take_indices =
-      internal::compute_take_indices(row_group_infos_, row_indices, chunk_indices, unique_chunk_indices);
-  return CopySelectedRows(table, table_take_indices);
+  assert(rust_reader_);
+  ARROW_RETURN_NOT_OK(validate_take_indices(row_indices));
+  ARROW_ASSIGN_OR_RAISE(auto reader, rust_reader_->TakeRows(row_indices, projected_root_column_indices_));
+  return reader->ToTable();
 }
 
 class RustRangeRecordBatchReader final : public arrow::RecordBatchReader {
@@ -701,29 +701,15 @@ ParquetRustFormatReader::read_with_range_async(uint64_t start_offset, uint64_t e
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ParquetRustFormatReader::take_async(
     const std::vector<int64_t>& row_indices) {
-  FOLLY_ARROW_ASSIGN_OR_RAISE(auto chunk_indices, get_chunk_indices(row_indices));
-
-  auto unique_chunk_indices = chunk_indices;
-  unique_chunk_indices.erase(std::unique(unique_chunk_indices.begin(), unique_chunk_indices.end()),
-                             unique_chunk_indices.end());
-
   assert(rust_reader_);
+  FOLLY_ARROW_RETURN_NOT_OK(validate_take_indices(row_indices));
   return folly::makeSemiFuture().deferValue(
-      [rust_reader = rust_reader_, row_indices, chunk_indices = std::move(chunk_indices),
-       unique_chunk_indices = std::move(unique_chunk_indices), root_column_indices = projected_root_column_indices_,
-       row_group_infos =
-           row_group_infos_](folly::Unit) mutable -> folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> {
-        return rust_reader->ReadRowGroupsAsync(unique_chunk_indices, root_column_indices)
-            .deferValue([row_indices = std::move(row_indices), chunk_indices = std::move(chunk_indices),
-                         unique_chunk_indices = std::move(unique_chunk_indices),
-                         row_group_infos = std::move(row_group_infos)](
-                            arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>&& reader_result)
+      [reader = rust_reader_, row_indices, columns = projected_root_column_indices_](folly::Unit) {
+        return reader->TakeRowsAsync(row_indices, columns)
+            .deferValue([](arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>&& result)
                             -> arrow::Result<std::shared_ptr<arrow::Table>> {
-              ARROW_ASSIGN_OR_RAISE(auto rb_reader, std::move(reader_result));
-              ARROW_ASSIGN_OR_RAISE(auto table, rb_reader->ToTable());
-              auto table_take_indices =
-                  internal::compute_take_indices(row_group_infos, row_indices, chunk_indices, unique_chunk_indices);
-              return CopySelectedRows(table, table_take_indices);
+              ARROW_ASSIGN_OR_RAISE(auto rb_reader, std::move(result));
+              return rb_reader->ToTable();
             });
       });
 }

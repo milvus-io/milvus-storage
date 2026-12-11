@@ -115,8 +115,7 @@ class ParquetRustFormatReader final : public FormatReader,
   [[nodiscard]] std::shared_ptr<arrow::Schema> get_schema() const override;
 
   private:
-  [[nodiscard]] arrow::Result<std::shared_ptr<arrow::Table>> get_chunks_internal(
-      const std::vector<int>& rg_indices_in_file);
+  [[nodiscard]] arrow::Status validate_take_indices(const std::vector<int64_t>& row_indices) const;
 
   [[nodiscard]] arrow::Status finish_open(std::shared_ptr<RustReaderBridge> rust_reader);
 

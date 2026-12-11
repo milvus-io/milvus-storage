@@ -144,7 +144,18 @@ struct OpenReaderAsyncContext {
   folly::Promise<arrow::Result<std::shared_ptr<RustReaderBridge>>> promise;
 };
 
-struct ReadRowGroupsAsyncContext {
+template <typename Read>
+arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> read_batches(std::string_view operation, Read read) {
+  ArrowArrayStream stream{};
+  ArrowCDataReleaseGuard guard(&stream);
+  ARROW_RETURN_NOT_OK(CatchRustStatus(operation, [&] { read(reinterpret_cast<uint8_t*>(&stream)); }));
+  ARROW_ASSIGN_OR_RAISE(auto rb_reader, arrow::ImportRecordBatchReader(&stream));
+  guard.Disarm();
+  return rb_reader;
+}
+
+struct ReadBatchesAsyncContext {
+  const char* operation = "read Rust Parquet row groups";
   folly::Promise<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> promise;
   ArrowArrayStream stream{};
 
@@ -187,23 +198,23 @@ void open_reader_async_callback(void* ctx_raw, uint64_t handle, const char* erro
   }
 }
 
-void read_row_groups_async_callback(void* ctx_raw, uint64_t /*unused*/, const char* error_msg) noexcept {
-  std::unique_ptr<ReadRowGroupsAsyncContext> ctx(static_cast<ReadRowGroupsAsyncContext*>(ctx_raw));
+void read_batches_async_callback(void* ctx_raw, uint64_t /*unused*/, const char* error_msg) noexcept {
+  std::unique_ptr<ReadBatchesAsyncContext> ctx(static_cast<ReadBatchesAsyncContext*>(ctx_raw));
   try {
     if (error_msg != nullptr) {
-      ctx->promise.setValue(MakeBridgeErrorStatus("read Rust Parquet row groups", error_msg));
+      ctx->promise.setValue(MakeBridgeErrorStatus(ctx->operation, error_msg));
       return;
     }
     auto reader_result = arrow::ImportRecordBatchReader(&ctx->stream);
     if (!reader_result.ok()) {
-      ctx->promise.setValue(MakeBridgeErrorStatus("import Rust Parquet record batches", reader_result.status()));
+      ctx->promise.setValue(MakeBridgeErrorStatus(ctx->operation, reader_result.status()));
       return;
     }
     ctx->promise.setValue(std::move(reader_result).ValueOrDie());
   } catch (const std::exception& e) {
-    ctx->promise.setValue(MakeBridgeErrorStatus("read Rust Parquet row groups", e.what()));
+    ctx->promise.setValue(MakeBridgeErrorStatus(ctx->operation, e.what()));
   } catch (...) {
-    ctx->promise.setValue(arrow::Status::IOError("read Rust Parquet row groups: unknown exception"));
+    ctx->promise.setValue(arrow::Status::IOError(ctx->operation, ": unknown exception"));
   }
 }
 
@@ -448,24 +459,36 @@ std::shared_ptr<RustParquetMetadataHandle> RustReaderBridge::Metadata() const {
 
 arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> RustReaderBridge::ReadRowGroups(
     const std::vector<int>& rg_indices, const std::vector<int>& root_col_indices) const {
-  ArrowArrayStream c_stream{};
-  ArrowCDataReleaseGuard guard(&c_stream);
-  ARROW_RETURN_NOT_OK(CatchRustStatus("read Rust Parquet row groups", [&] {
+  return read_batches("read Rust Parquet row groups", [&](uint8_t* stream) {
     reader_->read_row_groups(rust::Slice<const int32_t>(rg_indices), rust::Slice<const int32_t>(root_col_indices),
-                             reinterpret_cast<uint8_t*>(&c_stream));
-  }));
-  ARROW_ASSIGN_OR_RAISE(auto rb_reader, arrow::ImportRecordBatchReader(&c_stream));
-  guard.Disarm();
-  return rb_reader;
+                             stream);
+  });
 }
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> RustReaderBridge::ReadRowGroupsAsync(
     const std::vector<int>& rg_indices, const std::vector<int>& root_col_indices) const {
-  return submit_async<ReadRowGroupsAsyncContext>("read Rust Parquet row groups async", [&](auto* ctx) {
+  return submit_async<ReadBatchesAsyncContext>("read Rust Parquet row groups async", [&](auto* ctx) {
     reader_->read_row_groups_async(rust::Slice<const int32_t>(rg_indices), rust::Slice<const int32_t>(root_col_indices),
                                    reinterpret_cast<uint8_t*>(&ctx->stream),
-                                   reinterpret_cast<size_t>(&read_row_groups_async_callback),
+                                   reinterpret_cast<size_t>(&read_batches_async_callback),
                                    reinterpret_cast<size_t>(ctx));
+  });
+}
+
+arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> RustReaderBridge::TakeRows(
+    const std::vector<int64_t>& row_indices, const std::vector<int>& root_col_indices) const {
+  return read_batches("take Rust Parquet rows", [&](uint8_t* stream) {
+    reader_->take_rows(rust::Slice<const int64_t>(row_indices), rust::Slice<const int32_t>(root_col_indices), stream);
+  });
+}
+
+folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> RustReaderBridge::TakeRowsAsync(
+    const std::vector<int64_t>& row_indices, const std::vector<int>& root_col_indices) const {
+  return submit_async<ReadBatchesAsyncContext>("take Rust Parquet rows async", [&](auto* ctx) {
+    ctx->operation = "take Rust Parquet rows";
+    reader_->take_rows_async(rust::Slice<const int64_t>(row_indices), rust::Slice<const int32_t>(root_col_indices),
+                             reinterpret_cast<uint8_t*>(&ctx->stream),
+                             reinterpret_cast<size_t>(&read_batches_async_callback), reinterpret_cast<size_t>(ctx));
   });
 }
 
