@@ -231,6 +231,20 @@ pub mod parquet_ffi {
             callback: usize,
             context: usize,
         ) -> Result<()>;
+        unsafe fn take_rows(
+            self: &RustParquetReader,
+            row_indices: &[i64],
+            root_col_indices: &[i32],
+            out_stream: *mut u8,
+        ) -> Result<()>;
+        unsafe fn take_rows_async(
+            self: &RustParquetReader,
+            row_indices: &[i64],
+            root_col_indices: &[i32],
+            out_stream: *mut u8,
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
 
         fn cache_size(self: &RustParquetMetadata) -> usize;
         unsafe fn export_schema(self: &RustParquetMetadata, out_schema: *mut u8) -> Result<()>;

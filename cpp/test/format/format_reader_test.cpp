@@ -1219,6 +1219,16 @@ TEST_P(FormatReaderTest, RustParquetReaderSyncAsyncRangeTakeProjectionAndClone) 
     ASSERT_AND_ASSIGN(auto async_take_t, async_reader->take_async(take_ids).via(&counting_exec).get());
     EXPECT_TRUE(async_take_t->Equals(*cpp_take));
 
+    for (const std::vector<int64_t>& invalid : std::vector<std::vector<int64_t>>{{1, 1}, {7, 2}, {-1}, {kRows}}) {
+      EXPECT_TRUE(rust_reader->take(invalid).status().IsInvalid());
+      EXPECT_TRUE(rust_reader->take_async(invalid).via(inline_exec).get().status().IsInvalid());
+    }
+    ASSERT_AND_ASSIGN(auto empty, rust_reader->take({}));
+    ASSERT_AND_ASSIGN(auto empty_async, rust_reader->take_async({}).via(inline_exec).get());
+    EXPECT_EQ(empty->num_rows(), 0);
+    EXPECT_TRUE(empty->schema()->Equals(*rust_take->schema(), true));
+    EXPECT_TRUE(empty_async->Equals(*empty, true));
+
     // clone_reader() works and shares metadata without breaking reads.
     ASSERT_AND_ASSIGN(auto cpp_c1, cpp_reader->get_chunk(1));
     ASSERT_AND_ASSIGN(auto cloned, rust_reader->clone_reader());
@@ -1508,7 +1518,13 @@ TEST_P(FormatReaderTest, RustParquetReaderEncryptionCompatibilityAndRejections) 
     if (plaintext_footer) {
       enc_builder.set_plaintext_footer();
     }
-    auto writer_props = ::parquet::WriterProperties::Builder().encryption(enc_builder.build())->build();
+    auto writer_props = ::parquet::WriterProperties::Builder()
+                            .encryption(enc_builder.build())
+                            ->enable_write_page_index()
+                            ->disable_dictionary()
+                            ->write_batch_size(4)
+                            ->data_pagesize(16)
+                            ->build();
     ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(path));
     ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink,
                                                                       std::move(writer_props)));
@@ -1553,6 +1569,9 @@ TEST_P(FormatReaderTest, RustParquetReaderEncryptionCompatibilityAndRejections) 
       ASSERT_STATUS_OK(async_rust->open_async().via(&exec).get());
       ASSERT_AND_ASSIGN(auto async_chunk, async_rust->get_chunk(0));
       EXPECT_TRUE(async_chunk->Equals(*batch));
+      ASSERT_AND_ASSIGN(auto taken, async_rust->take_async({7, 28}).via(&exec).get());
+      ASSERT_AND_ASSIGN(auto expected_take, arrow::Table::FromRecordBatches({batch->Slice(7, 1), batch->Slice(28, 1)}));
+      EXPECT_TRUE(taken->Equals(*expected_take));
     }
   }
 
@@ -3733,6 +3752,25 @@ TEST_P(FormatReaderTest, NestedProjectionPreservesTopLevelColumns) {
   ASSERT_AND_ASSIGN(auto extension_reader, parquet::ParquetFormatReader::MetaTrait::create_from_metadata(
                                                metadata, extension_file, extension_expected_storage_batch->schema(),
                                                extension_needed_columns, ""));
+
+  const auto indexed_path = base_path_ + "/indexed_extension.parquet";
+  ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(indexed_path));
+  ASSERT_AND_ASSIGN(
+      auto writer_with_schema,
+      ::parquet::arrow::FileWriter::Open(*extension_schema, arrow::default_memory_pool(), sink,
+                                         ::parquet::WriterProperties::Builder().enable_write_page_index()->build(),
+                                         ::parquet::ArrowWriterProperties::Builder().store_schema()->build()));
+  ASSERT_STATUS_OK(writer_with_schema->WriteRecordBatch(*extension_batch));
+  ASSERT_STATUS_OK(writer_with_schema->Close());
+  ASSERT_STATUS_OK(sink->Close());
+  auto rust_reader = std::make_shared<parquet::ParquetRustFormatReader>(
+      fs_, indexed_path, std::make_shared<const api::Properties>(properties_), extension_needed_columns, nullptr);
+  ASSERT_STATUS_OK(rust_reader->open());
+  ASSERT_AND_ASSIGN(auto taken, rust_reader->take({1, 3}));
+  ASSERT_AND_ASSIGN(auto expected_take,
+                    arrow::Table::FromRecordBatches({extension_expected_logical_batch->Slice(1, 1),
+                                                     extension_expected_logical_batch->Slice(3, 1)}));
+  EXPECT_TRUE(taken->Equals(*expected_take));
 
   ASSERT_AND_ASSIGN(auto extension_chunk, extension_reader->get_chunk(0));
   if (extension_chunk->schema()->field(1)->type()->id() == arrow::Type::EXTENSION) {
