@@ -18,6 +18,9 @@
 #include <unistd.h>
 
 #include <arrow/io/file.h>
+#include <boost/filesystem/operations.hpp>
+
+#include "milvus-storage/common/extend_status.h"
 
 #include "milvus-storage/common/fiu_local.h"
 
@@ -41,12 +44,13 @@ arrow::Status SyncFD(int fd, const std::string& path, bool directory) {
   return result == 0 ? arrow::Status::OK() : IOError("fsync", path, errno);
 }
 
-// Keep the filesystem's existing direct-write behavior. A failed or abandoned
-// write can leave an incomplete file; callers must not commit its metadata.
 class SyncOnCloseOutput final : public arrow::io::OutputStream {
   public:
-  SyncOnCloseOutput(std::shared_ptr<arrow::io::FileOutputStream> stream, std::string path, std::string root)
-      : stream_(std::move(stream)), path_(std::move(path)), root_(std::move(root)) {}
+  SyncOnCloseOutput(std::shared_ptr<arrow::io::FileOutputStream> stream,
+                    std::string path,
+                    std::string root,
+                    std::string pending = {})
+      : stream_(std::move(stream)), path_(std::move(path)), root_(std::move(root)), pending_(std::move(pending)) {}
 
   ~SyncOnCloseOutput() override { (void)Abort(); }
 
@@ -72,7 +76,10 @@ class SyncOnCloseOutput final : public arrow::io::OutputStream {
     if (closed())
       return arrow::Status::OK();
     status_ = arrow::Status::Cancelled("Local output aborted: ", path_);
-    return stream_->Close();
+    auto result = stream_->Close();
+    if (!pending_.empty())
+      ::unlink(pending_.c_str());
+    return result;
   }
 
   arrow::Status Close() override {
@@ -87,6 +94,16 @@ class SyncOnCloseOutput final : public arrow::io::OutputStream {
     auto close_status = stream_->Close();
     if (status_.ok())
       status_ = close_status;
+    if (!pending_.empty()) {
+      // link publishes the synced inode atomically and never replaces a winning commit.
+      if (status_.ok() && ::link(pending_.c_str(), path_.c_str()) != 0) {
+        status_ = errno == EEXIST
+                      ? MakeExtendError(ExtendStatusCode::AwsErrorConflict, "File already exists: " + path_, "")
+                      : IOError("link", path_, errno);
+      }
+      if (::unlink(pending_.c_str()) != 0 && status_.ok())
+        status_ = IOError("unlink", pending_, errno);
+    }
     if (status_.ok())
       status_ = SyncLocalDirectoryTree(std::filesystem::path(path_).parent_path().string(), root_);
     return status_;
@@ -96,6 +113,7 @@ class SyncOnCloseOutput final : public arrow::io::OutputStream {
   std::shared_ptr<arrow::io::FileOutputStream> stream_;
   std::string path_;
   std::string root_;
+  std::string pending_;
   arrow::Status status_;
 };
 
@@ -165,6 +183,23 @@ arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenDurableLocalOutput(c
                                                                                const std::string& root) {
   ARROW_ASSIGN_OR_RAISE(auto stream, arrow::io::FileOutputStream::Open(path, append));
   return std::make_shared<SyncOnCloseOutput>(std::move(stream), path, root);
+}
+
+arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenConditionalLocalOutput(const std::string& path,
+                                                                                   const std::string& root) {
+  const auto pending = (std::filesystem::path(path).parent_path() /
+                        boost::filesystem::unique_path(".pending-%%%%-%%%%-%%%%-%%%%").string())
+                           .string();
+  int fd = ::open(pending.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+  if (fd == -1)
+    return IOError("open", pending, errno);
+  auto stream = arrow::io::FileOutputStream::Open(fd);
+  if (!stream.ok()) {
+    ::close(fd);
+    ::unlink(pending.c_str());
+    return stream.status();
+  }
+  return std::make_shared<SyncOnCloseOutput>(std::move(stream).ValueUnsafe(), path, root, pending);
 }
 
 }  // namespace milvus_storage

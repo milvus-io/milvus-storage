@@ -113,12 +113,19 @@ arrow::Result<std::vector<ChunkMetadata>> try_build_row_group_infos_from_kv(cons
 }
 
 arrow::Status restore_packed_field_names(std::shared_ptr<arrow::Schema>& schema) {
-  if (!schema->metadata() || !schema->metadata()->Contains(GROUP_FIELD_ID_LIST_META_KEY) ||
-      std::none_of(schema->fields().begin(), schema->fields().end(),
+  if (std::none_of(schema->fields().begin(), schema->fields().end(),
                    [](const auto& field) { return field->name().empty(); })) {
     return arrow::Status::OK();
   }
 
+  // A stored Arrow schema can predate the packed metadata added to the footer.
+  // In that case the original field IDs are still present on the fields.
+  if ((!schema->metadata() || !schema->metadata()->Contains(GROUP_FIELD_ID_LIST_META_KEY)) &&
+      !std::all_of(schema->fields().begin(), schema->fields().end(), [](const auto& field) {
+        return field->metadata() && field->metadata()->Contains(ARROW_FIELD_ID_KEY);
+      })) {
+    return arrow::Status::OK();
+  }
   ARROW_ASSIGN_OR_RAISE(auto ids, FieldIDList::Make(schema));
   auto names = schema->field_names();
   for (size_t i = 0; i < names.size(); ++i) {

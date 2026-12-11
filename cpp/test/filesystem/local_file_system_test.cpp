@@ -100,6 +100,42 @@ TEST_F(LocalFsTest, UploadConditional) {
   (void)fs_->DeleteFile(file_to);
 }
 
+TEST_F(LocalFsTest, ConditionalWritePublishesOnlyOnClose) {
+  auto conditional = std::dynamic_pointer_cast<UploadConditional>(fs_);
+  ASSERT_NE(conditional, nullptr);
+  const auto path = base_path_ + "/manifest";
+  ASSERT_AND_ASSIGN(auto first, conditional->OpenConditionalOutputStream(path, nullptr));
+  ASSERT_STATUS_OK(first->Write("partial", 7));
+  ASSERT_AND_ASSIGN(auto info, fs_->GetFileInfo(path));
+  ASSERT_EQ(info.type(), arrow::fs::FileType::NotFound);
+
+  ASSERT_AND_ASSIGN(auto second, conditional->OpenConditionalOutputStream(path, nullptr));
+  ASSERT_STATUS_OK(second->Write("complete", 8));
+  ASSERT_STATUS_OK(second->Close());
+  auto conflict = first->Close();
+  ASSERT_TRUE(conflict.IsIOError());
+  auto detail = ExtendStatusDetail::UnwrapStatus(conflict);
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->code(), ExtendStatusCode::AwsErrorConflict);
+  ASSERT_AND_ASSIGN(auto input, fs_->OpenInputFile(path));
+  ASSERT_AND_ASSIGN(auto data, input->Read(8));
+  EXPECT_EQ(data->ToString(), "complete");
+}
+
+TEST_F(LocalFsTest, AbortedConditionalWriteLeavesNoFiles) {
+  auto conditional = std::dynamic_pointer_cast<UploadConditional>(fs_);
+  ASSERT_NE(conditional, nullptr);
+  const auto dir = base_path_ + "/aborted";
+  ASSERT_STATUS_OK(fs_->CreateDir(dir));
+  ASSERT_AND_ASSIGN(auto output, conditional->OpenConditionalOutputStream(dir + "/manifest", nullptr));
+  ASSERT_STATUS_OK(output->Write("partial", 7));
+  ASSERT_STATUS_OK(output->Abort());
+  arrow::fs::FileSelector selector;
+  selector.base_dir = dir;
+  ASSERT_AND_ASSIGN(auto files, fs_->GetFileInfo(selector));
+  EXPECT_TRUE(files.empty());
+}
+
 TEST_F(LocalFsTest, Observable) {
   auto observable = std::dynamic_pointer_cast<Observable>(fs_);
   ASSERT_NE(observable, nullptr);

@@ -14,7 +14,6 @@
 
 #include "milvus-storage/filesystem/local_fs_producer.h"
 
-#include <mutex>
 #include <filesystem>
 #include <boost/filesystem/path.hpp>
 #include <boost/filesystem/operations.hpp>
@@ -154,10 +153,6 @@ class LocalFileSystemWrapper : public arrow::fs::LocalFileSystem, public UploadC
 
   arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenConditionalOutputStream(
       const std::string& path, std::shared_ptr<arrow::KeyValueMetadata> metadata) override {
-    // This lock is only for testing purposes.
-    static std::mutex local_conditional_write_mutex;
-    std::scoped_lock lock(local_conditional_write_mutex);
-
     auto file_info_result = arrow::fs::LocalFileSystem::GetFileInfo(path);
     if (!file_info_result.ok()) {
       metrics_->IncrementFailedCount();
@@ -168,7 +163,7 @@ class LocalFileSystemWrapper : public arrow::fs::LocalFileSystem, public UploadC
       metrics_->IncrementFailedCount();
       return MakeExtendError(ExtendStatusCode::AwsErrorConflict, "File already exists: " + path, "");
     }
-    return OpenOutputStream(path, metadata);
+    TRACK_METRICS_AND_WRAP(IncrementWriteCount, OpenConditionalLocalOutput(path, root_), MetricsOutputStream);
   }
 
   private:
