@@ -506,7 +506,8 @@ TEST_F(BridgeTest, DeserializeManifestRejectsUnrepresentableDeltaLogs) {
       {"delete.log", DeltaLogType::POSITIONAL, 1},
       {"delete.log", DeltaLogType::EQUALITY, 1},
       {"delete.log", DeltaLogType::PRIMARY_KEY, -1},
-      {"delete.log", DeltaLogType::PRIMARY_KEY, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) + 1}};
+      {"delete.log", DeltaLogType::PRIMARY_KEY, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) + 1},
+      {"delete.log", DeltaLogType::PRIMARY_KEY, 1, {{"codec", "zstd"}}}};
   for (const auto& delta : unsupported) {
     const Manifest manifest({}, {delta});
     std::ostringstream stream;
@@ -582,6 +583,7 @@ TEST_F(BridgeTest, DeserializeLegacyManifestBytes) {
   ASSERT_EQ(restored->delta_logs.num_delta_logs, 1);
   EXPECT_STREQ(restored->delta_logs.delta_log_paths[0], "delete.log");
   EXPECT_EQ(restored->delta_logs.delta_log_num_entries[0], 7);
+  EXPECT_EQ(restored->delta_logs.delta_log_file_sizes[0], 0);
   ASSERT_EQ(restored->stats.num_stats, 1);
   EXPECT_STREQ(restored->stats.stat_keys[0], "rows");
   ASSERT_EQ(restored->stats.stat_file_counts[0], 1);

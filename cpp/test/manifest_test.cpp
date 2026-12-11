@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -234,8 +235,10 @@ TEST_F(ManifestTest, ColumnGroupsRoundTrip) {
 TEST_F(ManifestTest, DeltaLogsRoundTrip) {
   DeltaLog d1{
       .path = get_delta_filepath(base_path_, "del1.parquet"), .type = DeltaLogType::PRIMARY_KEY, .num_entries = 50};
-  DeltaLog d2{
-      .path = get_delta_filepath(base_path_, "del2.parquet"), .type = DeltaLogType::POSITIONAL, .num_entries = 30};
+  DeltaLog d2{.path = get_delta_filepath(base_path_, "del2.parquet"),
+              .type = DeltaLogType::POSITIONAL,
+              .num_entries = 30,
+              .properties = {{kPropertyFileSize, "5000000000"}, {"codec", "zstd"}}};
   DeltaLog d3{
       .path = get_delta_filepath(base_path_, "del3.parquet"), .type = DeltaLogType::EQUALITY, .num_entries = 10};
 
@@ -245,10 +248,42 @@ TEST_F(ManifestTest, DeltaLogsRoundTrip) {
   ASSERT_EQ(read_back->deltaLogs().size(), 3);
   EXPECT_EQ(read_back->deltaLogs()[0].type, DeltaLogType::PRIMARY_KEY);
   EXPECT_EQ(read_back->deltaLogs()[0].num_entries, 50);
+  EXPECT_TRUE(read_back->deltaLogs()[0].properties.empty());
   EXPECT_EQ(read_back->deltaLogs()[1].type, DeltaLogType::POSITIONAL);
   EXPECT_EQ(read_back->deltaLogs()[1].num_entries, 30);
+  EXPECT_EQ(read_back->deltaLogs()[1].properties, d2.properties);
+  ASSERT_AND_ASSIGN(auto size, read_back->deltaLogs()[1].GetFileSizeBytes());
+  EXPECT_EQ(size, INT64_C(5000000000));
   EXPECT_EQ(read_back->deltaLogs()[2].type, DeltaLogType::EQUALITY);
   EXPECT_EQ(read_back->deltaLogs()[2].num_entries, 10);
+
+  for (const auto* invalid_size : {"-1", "10bytes"}) {
+    manifest.deltaLogs()[1].properties[kPropertyFileSize] = invalid_size;
+    std::ostringstream output;
+    EXPECT_TRUE(manifest.serialize(output).IsInvalid());
+    EXPECT_TRUE(output.str().empty());
+  }
+}
+
+TEST_F(ManifestTest, DeltaFileSizesFromV6Manifest) {
+  // Written by the v6 DeltaLogsRoundTrip test, before delta logs had properties.
+  std::ifstream input(std::filesystem::path(__FILE__).parent_path() / "data/manifest-v6.avro", std::ios::binary);
+  ASSERT_TRUE(input.is_open());
+  Manifest manifest;
+  ASSERT_STATUS_OK(manifest.deserialize(input));
+  ASSERT_EQ(manifest.deltaLogs().size(), 3);
+  EXPECT_EQ(manifest.deltaLogs()[0].num_entries, 50);
+  EXPECT_EQ(manifest.deltaLogs()[1].num_entries, 30);
+  EXPECT_EQ(manifest.deltaLogs()[2].num_entries, 10);
+  for (const auto& delta : manifest.deltaLogs()) {
+    EXPECT_TRUE(delta.properties.empty());
+  }
+
+  manifest.deltaLogs().push_back({"new.log", DeltaLogType::PRIMARY_KEY, 1, {{kPropertyFileSize, "512"}}});
+  const auto upgraded = RoundTrip(manifest);
+  ASSERT_EQ(upgraded->deltaLogs().size(), 4);
+  EXPECT_TRUE(upgraded->deltaLogs()[0].properties.empty());
+  EXPECT_EQ(upgraded->deltaLogs()[3].properties.at(kPropertyFileSize), "512");
 }
 
 TEST_F(ManifestTest, StatsRoundTrip) {

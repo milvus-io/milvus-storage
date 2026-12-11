@@ -87,11 +87,12 @@ LoonFFIResult loon_manifest_deserialize(const uint8_t* data, const size_t size, 
     const auto status = manifest->deserialize(stream);
     RETURN_ARROW_ERROR_IF(status, LOON_ARROW_ERROR, status.ToString());
 
-    // The existing FFI bridge filters delta types and narrows counts. Backup/restore
-    // must fail explicitly if exporting would lose metadata.
+    // Backup/restore must fail if the FFI representation would lose metadata.
     for (const auto& delta : manifest->deltaLogs()) {
+      const bool supported_properties =
+          delta.properties.empty() || (delta.properties.size() == 1 && delta.properties.contains(kPropertyFileSize));
       if (delta.type != DeltaLogType::PRIMARY_KEY || delta.num_entries < 0 ||
-          delta.num_entries > std::numeric_limits<uint32_t>::max()) {
+          delta.num_entries > std::numeric_limits<uint32_t>::max() || !supported_properties) {
         RETURN_ERROR(LOON_NOT_SUPPORT, "Delta log cannot be represented by LoonManifest: ", delta.path);
       }
     }
@@ -288,9 +289,15 @@ LoonFFIResult loon_transaction_append_files(LoonTransactionHandle handle, const 
   RETURN_UNREACHABLE();
 }
 
-LoonFFIResult loon_transaction_add_delta_log(LoonTransactionHandle handle, const char* path, int64_t num_entries) {
+LoonFFIResult loon_transaction_add_delta_log(LoonTransactionHandle handle,
+                                             const char* path,
+                                             int64_t num_entries,
+                                             int64_t file_size_bytes) {
   if (!handle || !path) {
     RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments: handle and path must not be null");
+  }
+  if (file_size_bytes < 0) {
+    RETURN_ERROR(LOON_INVALID_ARGS, "Delta log file size must be nonnegative");
   }
   try {
     auto* cpp_transaction = reinterpret_cast<Transaction*>(handle);
@@ -300,6 +307,9 @@ LoonFFIResult loon_transaction_add_delta_log(LoonTransactionHandle handle, const
     delta_log.path = path;
     delta_log.type = DeltaLogType::PRIMARY_KEY;
     delta_log.num_entries = num_entries;
+    if (file_size_bytes > 0) {
+      delta_log.properties.emplace(kPropertyFileSize, std::to_string(file_size_bytes));
+    }
 
     cpp_transaction->AddDeltaLog(delta_log);
     RETURN_SUCCESS();
@@ -455,6 +465,7 @@ void loon_manifest_destroy(LoonManifest* cmanifest) {
     delete[] cmanifest->delta_logs.delta_log_num_entries;
     cmanifest->delta_logs.delta_log_num_entries = nullptr;
   }
+  delete[] cmanifest->delta_logs.delta_log_file_sizes;
   cmanifest->delta_logs.num_delta_logs = 0;
 
   // Destroy stats
