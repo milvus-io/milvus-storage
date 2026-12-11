@@ -16,6 +16,14 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable( milvus-common )
 
+# The pinned embedded library hardcodes CXX17 in both its build and interface.
+# Its tracing code calls the same SDK as Storage, so use the SDK target's ABI.
+foreach(_property COMPILE_DEFINITIONS INTERFACE_COMPILE_DEFINITIONS)
+    get_target_property(_definitions milvus-common ${_property})
+    list(FILTER _definitions EXCLUDE REGEX "^OPENTELEMETRY_STL_VERSION=")
+    set_property(TARGET milvus-common PROPERTY ${_property} "${_definitions}")
+endforeach()
+
 # milvus-common's own CMakeLists never declares nlohmann_json even though
 # src/common/Tracer.cpp #includes it unconditionally; without this declaration
 # the source build resolves nlohmann/json.hpp from whatever system header is
@@ -31,6 +39,28 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 set( MILVUS_COMMON_INCLUDE_DIR ${milvus-common_SOURCE_DIR}/include CACHE INTERNAL "Path to milvus-common include directory" )
+
+if(STORAGE_OTEL_STL_VERSION GREATER_EQUAL 2020)
+    # std::span's fixed-extent pointer/size constructor is explicit. Generate
+    # compatible copies for this pin without changing the fetched checkout.
+    set(_otel_overlay "${CMAKE_CURRENT_BINARY_DIR}/milvus-common-otel")
+    foreach(_file include/common/Tracer.h src/common/Tracer.cpp)
+        set(_source "${milvus-common_SOURCE_DIR}/${_file}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_source}")
+        file(READ "${_source}" _contents)
+        foreach(_id TraceId SpanId)
+            string(REGEX REPLACE "${_id}\\(\\{([^,]+), ([A-Za-z0-9_:]+::kSize)\\}\\)"
+                "${_id}(opentelemetry::nostd::span<const uint8_t, \\2>(\\1, \\2))" _contents "${_contents}")
+        endforeach()
+        file(CONFIGURE OUTPUT "${_otel_overlay}/${_file}" CONTENT "${_contents}" @ONLY)
+    endforeach()
+    get_target_property(_common_sources milvus-common SOURCES)
+    list(REMOVE_ITEM _common_sources "${milvus-common_SOURCE_DIR}/src/common/Tracer.cpp")
+    set_property(TARGET milvus-common PROPERTY SOURCES "${_common_sources}")
+    target_sources(milvus-common PRIVATE "${_otel_overlay}/src/common/Tracer.cpp")
+    target_include_directories(milvus-common BEFORE PUBLIC "${_otel_overlay}/include")
+    install(FILES "${_otel_overlay}/include/common/Tracer.h" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/common")
+endif()
 
 # The source-built target does not carry interface include directories (its own
 # CMakeLists uses directory-level include_directories), but every consumer of

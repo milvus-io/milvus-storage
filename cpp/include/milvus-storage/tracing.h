@@ -1,0 +1,64 @@
+// Copyright 2026 Zilliz
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include <opentelemetry/trace/span_context.h>
+#include <opentelemetry/trace/tracer_provider.h>
+
+namespace milvus_storage::tracing {
+
+struct TraceParent {
+  TraceParent() = default;
+  explicit TraceParent(const opentelemetry::trace::SpanContext& upstream);
+  std::array<uint8_t, 16> trace_id{};
+  std::array<uint8_t, 8> span_id{};
+  uint8_t trace_flags = 0;
+  std::string tracestate;
+  bool is_remote = false;
+};
+
+using ProviderPtr = opentelemetry::nostd::shared_ptr<opentelemetry::trace::TracerProvider>;
+
+enum class TraceConfigResult { kOk, kOutOfMemory, kError };
+// Storage starts and ends spans on its calling, executor, and I/O completion
+// threads. Use a non-blocking processor such as BatchSpanProcessor. Processor
+// callbacks and Folly RequestContext watchers must return normally without
+// reentering Storage. Processors that block on synchronous export are unsupported.
+//
+// Replacing or clearing the provider affects new spans. Outstanding spans keep
+// their original provider. The host must retain each provider until its Storage
+// work and callbacks are quiescent, then flush and shut down the provider.
+// Clear the provider and quiesce all Storage work before unloading the library.
+TraceConfigResult SetTracerProvider(ProviderPtr provider) noexcept;
+
+struct TraceOptions {
+  bool io_spans = true;
+};
+TraceConfigResult SetTraceOptions(const TraceOptions& options) noexcept;
+
+// Monotonic count of failures in optional tracing work.
+uint64_t GetTraceFailures() noexcept;
+
+class ParentAttachment {
+  public:
+  ~ParentAttachment();
+  ParentAttachment(const ParentAttachment&) = delete;
+  ParentAttachment& operator=(const ParentAttachment&) = delete;
+
+  private:
+  explicit ParentAttachment(const TraceParent& parent) noexcept;
+  friend ParentAttachment AttachParent(const TraceParent& parent) noexcept;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Attach a Storage parent for the current execution flow. Destroy the
+// attachment on that flow in stack order. An invalid parent masks an outer one.
+[[nodiscard]] ParentAttachment AttachParent(const TraceParent& parent) noexcept;
+
+}  // namespace milvus_storage::tracing

@@ -1,0 +1,127 @@
+// Copyright 2026 Zilliz
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "milvus-storage/tracing.h"
+
+#include <optional>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
+#include <arrow/status.h>
+#include <arrow/util/future.h>
+#include <folly/ScopeGuard.h>
+#include <folly/futures/Future.h>
+#include <folly/io/async/Request.h>
+
+namespace milvus_storage::tracing {
+
+void RecordFailure() noexcept;
+struct Context;
+using ContextPtr = std::shared_ptr<const Context>;
+ContextPtr Capture() noexcept;
+
+class ContextScope {
+  public:
+  explicit ContextScope(ContextPtr context) noexcept;
+  ~ContextScope();
+  ContextScope(const ContextScope&) = delete;
+  ContextScope& operator=(const ContextScope&) = delete;
+
+  private:
+  std::shared_ptr<folly::RequestContext> previous_;
+  bool installed_ = false;
+};
+
+struct SpanAttributes {
+  const char* operation = nullptr;
+  std::string_view backend;
+  std::optional<int64_t> offset;
+  std::optional<int64_t> requested;
+  std::optional<int64_t> ranges;
+};
+
+struct SpanState;
+class OperationTrace {
+  public:
+  OperationTrace(const char* name, bool io = false, SpanAttributes attributes = {}) noexcept;
+
+  ContextPtr context() const { return context_; }
+  bool NeedsCompletion() const { return static_cast<bool>(state_); }
+  void Finish(const arrow::Status& status) const noexcept;
+  void Finish(arrow::StatusCode code, const arrow::StatusDetail* detail = nullptr) const noexcept;
+  void FinishRead(const arrow::Status& status, int64_t returned, bool short_read) const noexcept;
+  void FinishRead(arrow::StatusCode code,
+                  const arrow::StatusDetail* detail,
+                  int64_t returned,
+                  bool short_read) const noexcept;
+  void FinishException() const noexcept;
+  void Abandon() const noexcept;
+
+  private:
+  ContextPtr context_;
+  std::shared_ptr<SpanState> state_;
+};
+
+template <typename F>
+auto Bind(F&& fn) {
+  return [context = Capture(), fn = std::forward<F>(fn)]() mutable {
+    ContextScope scope(context);
+    return fn();
+  };
+}
+
+// Finish at a business result boundary. A pending future's own producer or
+// continuation carries the trace to its result, without an extra observer.
+template <typename F>
+auto FinishOnReturn(const OperationTrace& trace, F&& fn) {
+  SCOPE_FAIL { trace.FinishException(); };
+  auto result = fn();
+  if (trace.NeedsCompletion()) {
+    if constexpr (folly::isFutureOrSemiFuture<decltype(result)>::value) {
+      if (result.isReady()) {
+        if (result.result().hasException())
+          trace.FinishException();
+        else
+          trace.Finish(arrow::internal::GenericToStatus(result.result().value()));
+      }
+    } else {
+      trace.Finish(arrow::internal::GenericToStatus(result));
+    }
+  }
+  return result;
+}
+
+template <typename F>
+auto Run(const char* name, F&& fn, bool io = false, SpanAttributes attributes = {}) -> decltype(fn()) {
+  OperationTrace trace(name, io, attributes);
+  ContextScope scope(trace.context());
+  return FinishOnReturn(trace, std::forward<F>(fn));
+}
+
+// Wrap an existing Folly continuation so it sees both incoming failures and
+// the result of its own business logic.
+template <typename F>
+auto CompleteAsync(const OperationTrace& trace, F&& fn) {
+  return [trace, fn = std::forward<F>(fn)](auto&& input) mutable {
+    auto complete = [&] { return FinishOnReturn(trace, [&] { return fn(std::move(input).value()); }); };
+    using Result = decltype(complete());
+    using Carrier = std::conditional_t<folly::isFutureOrSemiFuture<Result>::value, Result, folly::Try<Result>>;
+    if (input.hasException()) {
+      trace.FinishException();
+      return Carrier(std::move(input).exception());
+    }
+    ContextScope scope(trace.context());
+    return Carrier(complete());
+  };
+}
+
+template <typename F>
+auto RunAsync(const char* name, F&& fn, const char* operation) {
+  OperationTrace trace(name, false, {.operation = operation});
+  ContextScope scope(trace.context());
+  return FinishOnReturn(trace, [&] { return fn(trace); });
+}
+
+}  // namespace milvus_storage::tracing

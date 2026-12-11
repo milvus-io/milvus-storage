@@ -50,6 +50,9 @@
 #define FIUKEY_READER_OPEN_FAIL "reader.open.fail"
 #define FIUKEY_MEMORY_SIZE_ESTIMATION_FAIL "memory_size_estimation.fail"
 
+// Optional tracing must never replace the business operation's result.
+#define FIUKEY_TRACING_CONTEXT_LOOKUP_FAIL "tracing.context.lookup.fail"
+
 // Transaction/Manifest fault points
 #define FIUKEY_MANIFEST_COMMIT_FAIL "manifest.commit.fail"
 #define FIUKEY_MANIFEST_READ_FAIL "manifest.read.fail"

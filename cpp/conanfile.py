@@ -104,11 +104,13 @@ class StorageConan(ConanFile):
         "include/*",
         "thirdparty/*",
         "test/*",
+        "tools/*",
         "benchmark/*",
         "CMakeLists.txt",
-        "*.cmake",
+        "ExtendS3CrtClient.cmake",
+        "cmake/*",
         "conanfile.py",
-        "ffi_exports.map",
+        "ffi_exports*.map",
     )
 
     @property
@@ -190,7 +192,7 @@ class StorageConan(ConanFile):
         # operators vs libc++'s C++20 std::chrono operator<< (clang-17),
         # thrift's missing TEnumIterator operator== (new libc++), and
         # apache/arrow#35692 (PR #50271) nullable FixedSizeList parquet reads.
-        self.requires("arrow/17.0.0@milvus/dev#468ab7fc880f40c4a57ad7d5dad80729")
+        self.requires("arrow/17.0.0@milvus/dev#468ab7fc880f40c4a57ad7d5dad80729", transitive_headers=True)
         # thrift recipe revision from milvus-io/conanfiles#273: TEnumIterator
         # only defined operator!=; new libc++ (llvm 21+/clang-23) std::map
         # range-insert requires operator==, breaking arrow's generated
@@ -214,7 +216,13 @@ class StorageConan(ConanFile):
         # clang-23, see zilliztech/milvus-common#155) plus the later
         # compiler-compat fixes; latest @milvus/dev revision per the conanfiles
         # BUILD_MATRIX. force=True keeps the whole graph on this revision.
-        self.requires("folly/2026.04.20.00@milvus/dev#7af84eb7ee82c6db7a4d659999b8f586", force=True)
+        # The public Reader futures use Folly types and their inline implementations.
+        self.requires(
+            "folly/2026.04.20.00@milvus/dev#7af84eb7ee82c6db7a4d659999b8f586",
+            force=True,
+            transitive_headers=True,
+            transitive_libs=True,
+        )
         # libavrocpp revision from milvus-io/conanfiles#263 (compiler-compat
         # fix); latest @milvus/dev revision per the conanfiles BUILD_MATRIX.
         self.requires("libavrocpp/1.12.1.1@milvus/dev#ce1f01c75fd37e4d265227499d2b2677")
@@ -222,7 +230,12 @@ class StorageConan(ConanFile):
         # opentelemetry-cpp revision from milvus-io/conanfiles#307: no longer
         # propagates OPENTELEMETRY_STL_VERSION to consumers; published on the
         # @milvus/dev channel.
-        self.requires("opentelemetry-cpp/1.23.0@milvus/dev#130f7c74648bcd0cf6a3a141387e5539")
+        self.requires(
+            "opentelemetry-cpp/1.23.0@milvus/dev#130f7c74648bcd0cf6a3a141387e5539",
+            transitive_headers=True,
+            transitive_libs=True,
+            package_id_mode="full_package_mode",
+        )
         # azure-sdk-for-cpp is a transitive dep of Arrow, but must be declared
         # as a direct dep so CMakeDeps generates standalone cmake config files.
         # Without this, find_package(Azure) can't find include directories.
@@ -285,8 +298,18 @@ class StorageConan(ConanFile):
     def layout(self):
         cmake_layout(self)
 
+    def _otel_stl_version(self):
+        # Match the pinned OTel recipe's WITH_STL mapping using the selected
+        # dependency's settings (which can differ from Storage's own settings).
+        otel = self.dependencies["opentelemetry-cpp"]
+        if not otel.options.with_stl:
+            raise ConanInvalidConfiguration("Storage's embedded milvus-common requires OpenTelemetry WITH_STL")
+        cppstd = str(otel.settings.get_safe("compiler.cppstd") or "")
+        return {"14": 2014, "17": 2017, "20": 2020, "23": 2023}.get(cppstd.replace("gnu", ""), 2017)
+
     def generate(self):
         tc = CMakeToolchain(self)
+        tc.cache_variables["STORAGE_OTEL_STL_VERSION"] = str(self._otel_stl_version())
         tc.variables["CMAKE_POSITION_INDEPENDENT_CODE"] = self.options.get_safe(
             "fPIC", True
         )
@@ -369,21 +392,30 @@ class StorageConan(ConanFile):
         copy(self, "*_c.h", src=self.source_folder, dst=os.path.join(self.package_folder, "include"))
 
     def package_info(self):
+        otel_stl_version = self._otel_stl_version()
         self.cpp_info.set_property("cmake_file_name", "storage")
         self.cpp_info.set_property("cmake_target_name", "storage::storage")
         self.cpp_info.set_property("pkg_config_name", "libstorage")
+        self.cpp_info.set_property("cmake_build_modules", ["lib/cmake/storage/StorageTracingFeatures.cmake"])
 
-        self.cpp_info.components["libstorage"].libs = ["milvus-storage"]
-
-        if self.options.with_ut:
-            self.cpp_info.components["libstorage"].requires.append("gtest::gtest")
-
-        self.cpp_info.components["libstorage"].set_property(
-            "cmake_target_name", "storage::storage"
-        )
-        self.cpp_info.components["libstorage"].set_property(
-            "pkg_config_name", "libstorage"
-        )
+        component = self.cpp_info.components["libstorage"]
+        component.set_property("cmake_target_name", "storage::libstorage")
+        component.set_property("pkg_config_name", "libstorage")
+        component.set_property("pkg_config_custom_content", {
+            "cxx_standard": "23" if otel_stl_version >= 2023 else str(self._minimum_cpp_standard)
+        })
+        component.libs = ["milvus-storage"]
+        component.defines = [
+            "HAVE_CPP_STDLIB", "OPENTELEMETRY_STL_VERSION={}".format(otel_stl_version)
+        ]
+        # Keep the package target's dependency surface when restoring the
+        # legacy component. Conan validates coverage of every direct host
+        # requirement, including the optional test and benchmark dependencies.
+        component.requires = [
+            "{0}::{0}".format(require.ref.name)
+            for require, _ in self.dependencies.direct_host.items()
+            if require.visible and not require.override
+        ]
 
         if self.options.with_jni:
             self.cpp_info.builddirs = ["build"]

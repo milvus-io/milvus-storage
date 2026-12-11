@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "milvus-storage/filesystem/fs.h"
+#include "tracing/filesystem.h"
 
 #include <functional>
 #include <memory>
@@ -233,7 +234,7 @@ arrow::Result<FileSystemPtr> CreateArrowFileSystem(const ArrowFileSystemConfig& 
       auto proxy = std::dynamic_pointer_cast<FileSystemProxy>(filesystem);
       if (!proxy)
         return arrow::Status::Invalid("Local producer must return FileSystemProxy");
-      return proxy;
+      return tracing::WrapFileSystem(std::move(proxy));
     }
     case StorageType::Remote: {
       // Create the raw provider filesystem first. Remote producers must not
@@ -268,7 +269,7 @@ arrow::Result<FileSystemPtr> CreateArrowFileSystem(const ArrowFileSystemConfig& 
         ARROW_ASSIGN_OR_RAISE(raw_fs, TalonFileSystemProducer(config, std::move(raw_fs)).Make());
       }
       // Apply the bucket subtree exactly once, after all optional decorators.
-      return std::make_shared<FileSystemProxy>(config.bucket_name, std::move(raw_fs));
+      return tracing::WrapFileSystem(std::make_shared<FileSystemProxy>(config.bucket_name, std::move(raw_fs)));
     }
     default: {
       return arrow::Status::Invalid("Unsupported storage type: " + config.storage_type);
