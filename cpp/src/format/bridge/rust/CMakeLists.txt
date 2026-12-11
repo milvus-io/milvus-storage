@@ -1,4 +1,6 @@
-cmake_policy(SET CMP0135 NEW)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
 
 include(FetchContent)
 FetchContent_Declare(
@@ -8,15 +10,30 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(Corrosion)
 
+if (MILVUS_FIPS_ENABLED)
+    if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_CROSSCOMPILING OR
+        NOT _CORROSION_RUST_CARGO_TARGET MATCHES "^(x86_64|aarch64)-unknown-linux-gnu$")
+        message(FATAL_ERROR "The AWS-LC FIPS build requires native Linux GNU on x86-64 or arm64")
+    endif()
+    include(fips/FipsRust.cmake)
+    list(APPEND CORROSION_FEATURES fips)
+    set(storage_cargo_lock LOCKED)
+endif()
+
 corrosion_import_crate(
-    MANIFEST_PATH ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
+    MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
     FEATURES ${CORROSION_FEATURES}
     CRATES rust-bridge
+    ${storage_cargo_lock}
 )
 
 corrosion_set_env_vars(rust_bridge
     "RUSTFLAGS=-C force-frame-pointers=yes"
 )
+
+if (MILVUS_FIPS_ENABLED)
+    link_storage_rust_fips()
+endif()
 
 # corrosion_add_cxxbridge can only import a single static library;
 # otherwise, `rlib` will conflict.
