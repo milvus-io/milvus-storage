@@ -38,6 +38,8 @@ arrow-schema = "58.0.0"
 # once Lance, Vortex, and Paimon upgrade to Arrow 59+.
 parquet = { version = "59.0.0", features = ["arrow", "async", "encryption"] }
 parquet-arrow-array = { package = "arrow-array", version = "59.0.0", features = ["ffi"] }
+parquet-arrow-buffer = { package = "arrow-buffer", version = "59.0.0" }
+parquet-arrow-data = { package = "arrow-data", version = "59.0.0" }
 parquet-arrow-schema = { package = "arrow-schema", version = "59.0.0" }
 
 # Delta uses Arrow 59 internally and shares the existing object_store 0.13

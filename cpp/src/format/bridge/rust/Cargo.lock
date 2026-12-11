@@ -7631,6 +7631,8 @@ dependencies = [
  "arrow 58.3.0",
  "arrow-array 58.3.0",
  "arrow-array 59.3.2",
+ "arrow-buffer 59.3.2",
+ "arrow-data 59.3.2",
  "arrow-schema 58.3.0",
  "arrow-schema 59.3.2",
  "async-compat",

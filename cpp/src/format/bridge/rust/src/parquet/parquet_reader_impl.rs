@@ -7,7 +7,7 @@ use std::future::Future;
 use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::ptr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
@@ -26,10 +26,12 @@ use parquet::file::metadata::{
 use parquet_arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema, to_ffi};
 use parquet_arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use parquet_arrow_array::{
-    Array, ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, StructArray,
+    Array, ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, StructArray, make_array,
 };
+use parquet_arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
+use parquet_arrow_data::ArrayData;
 use parquet_arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
-use tokio::sync::OnceCell;
+use tokio::sync::watch;
 
 use crate::TOKIO_RT;
 use crate::lance_ffi::FileSystemWrapper;
@@ -217,6 +219,7 @@ struct PrebufferedReader<R> {
 }
 
 impl<R: AsyncFileReader> PrebufferedReader<R> {
+    // Page pruning needs a complete OffsetIndex. Native writer defaults omit it, so RowSelection decodes from whole chunks.
     async fn prepare(
         mut fallback: R,
         prebuffer_config: PrebufferConfig,
@@ -486,6 +489,56 @@ fn has_wide_fixed_width(mut dt: &DataType) -> bool {
     elements.saturating_mul(bytes) >= 256
 }
 
+fn oversized(buf: &Buffer) -> bool {
+    buf.capacity() > buf.len().saturating_mul(2) && buf.capacity() > 4096
+}
+
+fn compact_data(data: &ArrayData) -> Result<Option<ArrayData>> {
+    let mut children = None;
+    for (i, child) in data.child_data().iter().enumerate() {
+        if let Some(compact) = compact_data(child)? {
+            children.get_or_insert_with(|| data.child_data().to_vec())[i] = compact;
+        }
+    }
+    let nulls = data.nulls().filter(|n| oversized(n.buffer()));
+    if children.is_none() && nulls.is_none() && !data.buffers().iter().any(oversized) {
+        return Ok(None);
+    }
+    let buffers = data
+        .buffers()
+        .iter()
+        .map(|buf| {
+            if oversized(buf) {
+                Buffer::from(buf.as_slice())
+            } else {
+                buf.clone()
+            }
+        })
+        .collect();
+    let mut builder = data.clone().into_builder().buffers(buffers);
+    if let Some(children) = children {
+        builder = builder.child_data(children);
+    }
+    if let Some(n) = nulls {
+        let bits = BooleanBuffer::new(Buffer::from(n.buffer().as_slice()), n.offset(), n.len());
+        builder = builder.nulls(Some(NullBuffer::new(bits)));
+    }
+    Ok(Some(builder.build()?))
+}
+
+fn compact_take_batch(batch: &mut RecordBatch) -> Result<()> {
+    let mut columns = None;
+    for (i, column) in batch.columns().iter().enumerate() {
+        if let Some(data) = compact_data(&column.to_data())? {
+            columns.get_or_insert_with(|| batch.columns().to_vec())[i] = make_array(data);
+        }
+    }
+    if let Some(columns) = columns {
+        *batch = RecordBatch::try_new(batch.schema(), columns)?;
+    }
+    Ok(())
+}
+
 async fn read_batches(
     mut io: impl AsyncFileReader + Unpin + 'static,
     prebuffer_config: PrebufferConfig,
@@ -497,8 +550,11 @@ async fn read_batches(
     if groups.is_empty() {
         return Ok((projection.projected_schema, Vec::new()));
     }
-    if selections.is_some() {
-        cached.load_offset_index(&mut io).await?;
+    if selections
+        .as_ref()
+        .is_some_and(|sels| sels.iter().any(|s| s.skipped_row_count() != 0))
+    {
+        cached.load_offset_index(&mut io).await;
     }
     let metadata = cached.snapshot();
     let batch_size = match &selections {
@@ -529,6 +585,9 @@ async fn read_batches(
         .with_batch_size(batch_size)
         .with_row_groups(groups)
         .with_projection(projection.mask);
+    let expected_rows = selections
+        .as_ref()
+        .map(|sels| sels.iter().map(RowSelection::row_count).sum::<usize>());
     if let Some(selections) = selections {
         let policy = if projection
             .projected_schema
@@ -545,6 +604,15 @@ async fn read_batches(
             .with_row_selection_policy(policy);
     }
     let mut raw_batches: Vec<RecordBatch> = builder.build()?.try_collect().await?;
+    if let Some(expected_rows) = expected_rows {
+        let actual_rows: usize = raw_batches.iter().map(RecordBatch::num_rows).sum();
+        if actual_rows != expected_rows {
+            bail!("Parquet take decoded {actual_rows} rows, expected {expected_rows}");
+        }
+        for batch in &mut raw_batches {
+            compact_take_batch(batch)?;
+        }
+    }
     if let Some(permutation) = projection.output_permutation.as_deref() {
         for batch in &mut raw_batches {
             *batch = reorder_batch(batch, &projection.projected_schema, permutation)?;
@@ -600,14 +668,37 @@ pub struct RustParquetMetadata(Arc<MetadataState>);
 
 struct MetadataState {
     metadata: RwLock<ArrowReaderMetadata>,
-    offset_index: OnceCell<()>,
+    offset_index: Mutex<OffsetIndexState>,
+}
+
+enum OffsetIndexState {
+    Unloaded,
+    Loading(watch::Receiver<()>),
+    Loaded,
+}
+
+struct OffsetIndexLoad<'a> {
+    state: &'a Mutex<OffsetIndexState>,
+    loaded: bool,
+    // Closing the channel wakes waiters after Drop publishes the outcome, including on cancellation.
+    _done: watch::Sender<()>,
+}
+
+impl Drop for OffsetIndexLoad<'_> {
+    fn drop(&mut self) {
+        *self.state.lock().unwrap() = if self.loaded {
+            OffsetIndexState::Loaded
+        } else {
+            OffsetIndexState::Unloaded
+        };
+    }
 }
 
 impl RustParquetMetadata {
     fn new(metadata: ArrowReaderMetadata) -> Self {
         Self(Arc::new(MetadataState {
             metadata: RwLock::new(metadata),
-            offset_index: OnceCell::new(),
+            offset_index: Mutex::new(OffsetIndexState::Unloaded),
         }))
     }
 
@@ -615,34 +706,52 @@ impl RustParquetMetadata {
         self.0.metadata.read().unwrap().clone()
     }
 
-    async fn load_offset_index(&self, io: &mut impl AsyncFileReader) -> Result<()> {
-        self.0
-            .offset_index
-            .get_or_try_init(|| async {
-                let footer = self.0.metadata.read().unwrap().metadata().clone();
-                let groups = footer.row_groups();
-                if !groups.iter().any(|rg| rg.num_columns() > 0)
-                    || !groups.iter().flat_map(|rg| rg.columns()).all(|col| {
-                        col.offset_index_offset().is_some_and(|o| o >= 0)
-                            && col.offset_index_length().is_some_and(|l| l >= 0)
+    async fn load_offset_index(&self, io: &mut impl AsyncFileReader) {
+        let attempt = {
+            let mut state = self.0.offset_index.lock().unwrap();
+            match &*state {
+                OffsetIndexState::Loaded => return,
+                OffsetIndexState::Loading(rx) => Err(rx.clone()),
+                OffsetIndexState::Unloaded => {
+                    let (done, rx) = watch::channel(());
+                    *state = OffsetIndexState::Loading(rx);
+                    Ok(OffsetIndexLoad {
+                        state: &self.0.offset_index,
+                        loaded: false,
+                        _done: done,
                     })
-                {
-                    return Ok(());
                 }
-                let mut reader = ParquetMetaDataReader::new_with_metadata(footer.as_ref().clone())
-                    .with_offset_index_policy(PageIndexPolicy::Optional);
-                reader.load_page_index(io).await?;
-                let indexed = ArrowReaderMetadata::try_new(
-                    Arc::new(reader.finish()?),
-                    ArrowReaderOptions::new(),
-                )?;
-                *self.0.metadata.write().unwrap() = indexed;
-                Ok::<(), anyhow::Error>(())
+            }
+        };
+        match attempt {
+            Ok(mut leader) => leader.loaded = self.try_load_offset_index(io).await.is_ok(),
+            Err(mut waiter) => {
+                let _ = waiter.changed().await;
+            }
+        }
+    }
+
+    async fn try_load_offset_index(&self, io: &mut impl AsyncFileReader) -> Result<()> {
+        let footer = self.0.metadata.read().unwrap().metadata().clone();
+        let groups = footer.row_groups();
+        if !groups.iter().any(|rg| rg.num_columns() > 0)
+            || !groups.iter().flat_map(|rg| rg.columns()).all(|col| {
+                col.offset_index_offset().is_some_and(|o| o >= 0)
+                    && col.offset_index_length().is_some_and(|l| l >= 0)
             })
-            .await?;
+        {
+            return Ok(());
+        }
+        let mut reader = ParquetMetaDataReader::new_with_metadata(footer.as_ref().clone())
+            .with_offset_index_policy(PageIndexPolicy::Optional);
+        reader.load_page_index(io).await?;
+        let indexed =
+            ArrowReaderMetadata::try_new(Arc::new(reader.finish()?), ArrowReaderOptions::new())?;
+        *self.0.metadata.write().unwrap() = indexed;
         Ok(())
     }
 
+    // C++ FormatReaderMetadata::cache_size captures the footer estimate at open; this includes any index loaded since.
     pub fn cache_size(&self) -> usize {
         self.snapshot().metadata().memory_size()
     }
@@ -1031,7 +1140,7 @@ mod tests {
     use parquet_arrow_array::{ArrayRef, Int64Array, StringArray, StructArray};
     use parquet_arrow_schema::{DataType, Field, Fields, Schema};
     use std::collections::VecDeque;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn write_parquet_batch(batch: &RecordBatch, row_group_size: usize) -> Bytes {
         let props = WriterProperties::builder()
@@ -1040,6 +1149,26 @@ mod tests {
         let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
         writer.write(batch).unwrap();
         Bytes::from(writer.into_inner().unwrap())
+    }
+
+    async fn take_from_io(
+        io: impl AsyncFileReader + Unpin + 'static,
+        cached: &RustParquetMetadata,
+        rows: &[i64],
+    ) -> Result<Vec<RecordBatch>> {
+        let metadata = cached.snapshot();
+        let projection = resolve_projection_by_root_indices(&metadata, &[0])?;
+        let (groups, selections) = select_rows(metadata.metadata(), rows)?;
+        let (_, batches) = read_batches(
+            io,
+            PrebufferConfig::new(1, 8192, false)?,
+            cached,
+            groups,
+            Some(selections),
+            projection,
+        )
+        .await?;
+        Ok(batches)
     }
 
     fn read_two_row_groups(
@@ -1299,6 +1428,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_density_take_compacts_singleton_vector_buffer() -> Result<()> {
+        use parquet_arrow_array::FixedSizeBinaryArray;
+
+        let vectors = FixedSizeBinaryArray::try_from_iter((0..256).map(|row| [row as u8; 3072]))?;
+        let batch = RecordBatch::try_from_iter([("vector", Arc::new(vectors) as ArrayRef)])?;
+        let bytes = write_parquet_batch(&batch, 128);
+        let cached = RustParquetMetadata::new(ArrowReaderMetadata::load(
+            &bytes,
+            ArrowReaderOptions::new(),
+        )?);
+        let rows = (0..128).chain([255]).collect::<Vec<_>>();
+        let taken = take_from_io(std::io::Cursor::new(bytes), &cached, &rows).await?;
+        assert_eq!(taken, [batch.slice(0, 128), batch.slice(255, 1)]);
+        let capacity = taken[1].column(0).to_data().buffers()[0].capacity();
+        assert!(capacity <= 6144, "retained {capacity} bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_preserves_nested_sliced_nulls_and_untouched_columns() -> Result<()> {
+        let mut bitmap = Vec::with_capacity(8192);
+        bitmap.push(0b0001_0100u8);
+        let child = ArrayData::builder(DataType::UInt8)
+            .len(3)
+            .offset(1)
+            .add_buffer(Buffer::from(&[0, 10, 20, 30][..]))
+            .nulls(Some(NullBuffer::new(BooleanBuffer::new(
+                Buffer::from_vec(bitmap),
+                2,
+                3,
+            ))))
+            .build()?;
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("child", DataType::UInt8, true)),
+            make_array(child),
+        )]);
+        let ids = Arc::new(Int64Array::from(vec![0, 1, 2])) as ArrayRef;
+        let original = RecordBatch::try_from_iter([
+            ("nested", Arc::new(nested) as ArrayRef),
+            ("id", ids.clone()),
+        ])?;
+        let mut compact = original.clone();
+        compact_take_batch(&mut compact)?;
+        assert_eq!(compact, original);
+        assert!(Arc::ptr_eq(compact.column(1), &ids));
+        let data = compact.column(0).to_data();
+        let nulls = data.child_data()[0].nulls().unwrap();
+        assert_eq!(nulls.offset(), 2);
+        assert!(nulls.buffer().capacity() <= 4096);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_group_take_rejects_short_data_pages() -> Result<()> {
+        use parquet::file::metadata::ParquetMetaDataWriter;
+        use parquet::file::properties::EnabledStatistics;
+
+        let ids = Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("id", ids)])?;
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_offset_index_disabled(true)
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        let bytes = Bytes::from(writer.into_inner()?);
+        let metadata = ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new())?;
+        let mut footer = metadata.metadata().as_ref().clone().into_builder();
+        let group = footer
+            .take_row_groups()
+            .pop()
+            .unwrap()
+            .into_builder()
+            .set_num_rows(3)
+            .build()?;
+        let mut bytes = bytes.to_vec();
+        ParquetMetaDataWriter::new(&mut bytes, &footer.add_row_group(group).build()).finish()?;
+        let bytes = Bytes::from(bytes);
+        let cached = RustParquetMetadata::new(ArrowReaderMetadata::load(
+            &bytes,
+            ArrowReaderOptions::new(),
+        )?);
+        let err = take_from_io(std::io::Cursor::new(bytes), &cached, &[0, 1, 2])
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Parquet take decoded 2 rows, expected 3");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn encrypted_take_loads_page_indexes_with_original_row_group_ordinals() -> Result<()> {
         use parquet::encryption::encrypt::FileEncryptionProperties;
         use parquet_arrow_array::{FixedSizeListArray, types::Int32Type};
@@ -1335,7 +1554,8 @@ mod tests {
         let old_footer = Arc::downgrade(metadata.metadata());
         let cached = RustParquetMetadata::new(metadata);
         let mut unavailable = std::io::Cursor::new(Bytes::new());
-        assert!(cached.load_offset_index(&mut unavailable).await.is_err());
+        cached.load_offset_index(&mut unavailable).await;
+        assert!(cached.snapshot().metadata().offset_index().is_none());
 
         let (_, taken) = read_batches(
             std::io::Cursor::new(bytes),
@@ -1409,6 +1629,113 @@ mod tests {
         let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
 
         (write_parquet_batch(&batch, 8), c0_vals, c2_vals)
+    }
+
+    #[derive(Clone)]
+    struct IndexReadProbe {
+        data: Bytes,
+        index_offset: u64,
+        attempts: Arc<AtomicUsize>,
+        fail_index: bool,
+    }
+
+    impl AsyncFileReader for IndexReadProbe {
+        fn get_bytes(
+            &mut self,
+            range: Range<u64>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+            async move {
+                if range.contains(&self.index_offset) {
+                    self.attempts.fetch_add(1, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                    if self.fail_index {
+                        return Err(parquet::errors::ParquetError::General(
+                            "index unavailable".into(),
+                        ));
+                    }
+                }
+                Ok(self.data.slice(range.start as usize..range.end as usize))
+            }
+            .boxed()
+        }
+
+        fn get_metadata<'a>(
+            &'a mut self,
+            _: Option<&'a ArrowReaderOptions>,
+        ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+            unreachable!("metadata already loaded")
+        }
+    }
+
+    fn indexed_take_fixture() -> Result<(IndexReadProbe, RustParquetMetadata)> {
+        let (data, _, _) = make_wide_non_adjacent_parquet_bytes(false);
+        let metadata = ArrowReaderMetadata::load(&data, ArrowReaderOptions::new())?;
+        let index_offset = metadata
+            .metadata()
+            .row_group(0)
+            .column(0)
+            .offset_index_offset()
+            .unwrap() as u64;
+        Ok((
+            IndexReadProbe {
+                data,
+                index_offset,
+                attempts: Arc::default(),
+                fail_index: true,
+            },
+            RustParquetMetadata::new(metadata),
+        ))
+    }
+
+    #[tokio::test]
+    async fn complete_group_take_skips_offset_index() -> Result<()> {
+        let (io, cached) = indexed_take_fixture()?;
+        let rows: Vec<_> = (8..16).collect();
+        let taken = take_from_io(io.clone(), &cached, &rows).await?;
+        assert_eq!(int64_values(&taken, 0), rows);
+        assert_eq!(io.attempts.load(Ordering::Relaxed), 0);
+        assert!(cached.snapshot().metadata().offset_index().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapping_sparse_takes_share_failed_index_read_and_later_take_retries() -> Result<()>
+    {
+        let (mut io, cached) = indexed_take_fixture()?;
+        let mut leader = Box::pin(take_from_io(io.clone(), &cached, &[1]));
+        let mut waiter = Box::pin(take_from_io(io.clone(), &cached, &[9]));
+        assert!(futures::poll!(&mut leader).is_pending());
+        assert!(futures::poll!(&mut waiter).is_pending());
+        let (first, second) = futures::try_join!(leader, waiter)?;
+        assert_eq!(int64_values(&first, 0), [1]);
+        assert_eq!(int64_values(&second, 0), [9]);
+        assert_eq!(io.attempts.load(Ordering::Relaxed), 1);
+        assert!(cached.snapshot().metadata().offset_index().is_none());
+
+        io.fail_index = false;
+        let taken = take_from_io(io.clone(), &cached, &[2]).await?;
+        assert_eq!(int64_values(&taken, 0), [2]);
+        assert_eq!(io.attempts.load(Ordering::Relaxed), 2);
+        assert!(cached.snapshot().metadata().offset_index().is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_index_load_releases_waiters_and_allows_retry() -> Result<()> {
+        let (mut io, cached) = indexed_take_fixture()?;
+        let mut leader = Box::pin(take_from_io(io.clone(), &cached, &[1]));
+        let mut waiter = Box::pin(take_from_io(io.clone(), &cached, &[2]));
+        assert!(futures::poll!(&mut leader).is_pending());
+        assert!(futures::poll!(&mut waiter).is_pending());
+        drop(leader);
+        let taken = tokio::time::timeout(std::time::Duration::from_secs(2), waiter).await??;
+        assert_eq!(int64_values(&taken, 0), [2]);
+        assert_eq!(io.attempts.load(Ordering::Relaxed), 1);
+        io.fail_index = false;
+        take_from_io(io.clone(), &cached, &[3]).await?;
+        assert_eq!(io.attempts.load(Ordering::Relaxed), 2);
+        assert!(cached.snapshot().metadata().offset_index().is_some());
+        Ok(())
     }
 
     struct RecordingConcurrentReader {
