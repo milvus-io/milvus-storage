@@ -51,6 +51,13 @@ on:
         description: 'extra conan options appended to the generated profile [options] section (e.g. -o \&:with_asan=True)'
         required: false
         default: ''
+        # Debug tip: on Debug builds, OpenBLAS (openblas/0.3.30, ConanCenter
+        # recipe) may fail compiling its AVX-512 kernels with "inlining failed
+        # in call to 'always_inline' ... target specific option mismatch". It
+        # is runner-CPU dependent (AMD runners pass) and does not affect
+        # Release builds. Pin a fixed target to make it deterministic and
+        # independent of the runner, e.g. dispatch with:
+        # -o openblas/*:target=ZEN
 
 concurrency:
   # run_id makes every manual dispatch its own group, so different
