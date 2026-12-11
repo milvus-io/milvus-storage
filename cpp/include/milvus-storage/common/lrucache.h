@@ -37,10 +37,10 @@ class LRUCache {
   void set_capacity(size_t capacity) {
     std::unique_lock lock(mutex_);
     capacity_ = capacity;
-    // evict if current size exceeds new capacity
+    // evict if current size exceeds new capacity; erase by reference so that
+    // eviction does not allocate
     while (cache_.size() > capacity_) {
-      auto last_key = lru_list_.back();
-      cache_.erase(last_key);
+      cache_.erase(lru_list_.back());
       lru_list_.pop_back();
     }
   }
