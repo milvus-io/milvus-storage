@@ -23,10 +23,12 @@
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/file.h>
 #include <arrow/util/io_util.h>
+#include <fmt/format.h>
 #include <folly/File.h>
 #include <folly/ScopeGuard.h>
 #include <folly/Subprocess.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/hash/FnvHash.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/encryption/encryption.h>
 
@@ -229,8 +231,20 @@ arrow::Status WriteCorpusFile(const Layout& layout, const std::filesystem::path&
   return sink->Close();
 }
 
+std::string CorpusFilename(const Layout& layout) {
+  // Bump the version when the data generator or writer changes independently of the layout.
+  auto identity =
+      fmt::format("v1|{}|{}|{}|{}|{}|{}|{}|{}", kSeed, layout.groups, layout.rows_per_group, layout.page_index,
+                  layout.page_size, layout.write_batch, static_cast<int>(layout.compression), layout.encrypted);
+  for (const auto& col : layout.columns) {
+    identity += fmt::format("|{:?}|{:?}|{}|{}", col.name, col.type->ToString(), col.text_bytes, col.dictionary);
+  }
+  return fmt::format("{}_{:016x}.parquet", std::filesystem::path(layout.filename).stem().string(),
+                     folly::hash::fnva64(identity));
+}
+
 arrow::Status EnsureCorpusFile(const Layout& layout, const std::filesystem::path& dir) {
-  const auto path = dir / layout.filename;
+  const auto path = dir / CorpusFilename(layout);
   if (std::filesystem::exists(path)) {
     return arrow::Status::OK();
   }
@@ -286,17 +300,21 @@ arrow::Result<Source> Prepare(const Layout& layout, const std::filesystem::path&
   }
   auto props = std::make_shared<const api::Properties>(std::move(properties));
   ARROW_ASSIGN_OR_RAISE(auto fs, GetFileSystem(props));
-  std::string path = layout.filename;
+  const auto filename = CorpusFilename(layout);
+  std::string path = filename;
   if (remote) {
     const auto prefix = dir.relative_path();
-    path = (prefix / layout.filename).string();
+    path = (prefix / filename).string();
+    // Move is unconditional. Prepare immutable keys once per shared prefix or isolate with PARQUET_TAKE_BENCH_DIR.
+    folly::File directory(dir.c_str());
+    std::lock_guard lock(directory);
     ARROW_ASSIGN_OR_RAISE(auto info, fs->GetFileInfo(path));
     if (info.type() == arrow::fs::FileType::NotFound) {
       ARROW_RETURN_NOT_OK(fs->CreateDir(prefix.string()));
       auto local = std::make_shared<arrow::fs::LocalFileSystem>();
       const auto temp = (prefix / get_data_filename(0, "tmp")).string();
       auto cleanup = folly::makeGuard([&] { (void)fs->DeleteFile(temp); });
-      ARROW_RETURN_NOT_OK(arrow::fs::CopyFiles({{local, (dir / layout.filename).string()}}, {{fs, temp}}));
+      ARROW_RETURN_NOT_OK(arrow::fs::CopyFiles({{local, (dir / filename).string()}}, {{fs, temp}}));
       ARROW_RETURN_NOT_OK(fs->Move(temp, path));
       cleanup.dismiss();
     }
@@ -440,12 +458,13 @@ arrow::Status MeasureRetained(State& st, const Source& source) {
   st.counters["live_rss_delta"] = delta;
   st.counters["peak_rss"] = peak;
   Report(st, source.metrics->GetReadBytes(), source.metrics->GetReadCount(), kTakes * kRows);
-  int64_t retained = 0;
+  // GetTableMemorySize sums exposed Arrow buffer lengths for 16 sequential sync takes. Rust tests check spare capacity.
+  int64_t exposed_table_bytes = 0;
   for (int i = 0; i < kTakes; ++i) {
-    retained += GetTableMemorySize(tables[i]);
+    exposed_table_bytes += GetTableMemorySize(tables[i]);
     ARROW_RETURN_NOT_OK(Verify(tables[i], source.projection, selections[i]));
   }
-  st.counters["retained_table_bytes"] = retained;
+  st.counters["exposed_table_bytes"] = exposed_table_bytes;
   return arrow::Status::OK();
 }
 
@@ -454,19 +473,20 @@ enum class Mode { Warm, Async, Cold, Retained };
 // ru_maxrss is a process high-water mark. On first use, keep the corpus writer's allocations in a child.
 arrow::Status PrepareRetainedCorpus(State& st, const Layout& layout, const std::filesystem::path& dir) {
   constexpr char kPrepareOnly[] = "PARQUET_TAKE_BENCH_PREPARE_ONLY";
-  if (GetEnvVar(kPrepareOnly).ValueOr("") == layout.filename) {
+  const auto filename = CorpusFilename(layout);
+  if (GetEnvVar(kPrepareOnly).ValueOr("") == filename) {
     ARROW_RETURN_NOT_OK(EnsureCorpusFile(layout, dir));
     st.SkipWithMessage("Corpus prepared");
-  } else if (!std::filesystem::exists(dir / layout.filename)) {
+  } else if (!std::filesystem::exists(dir / filename)) {
     folly::Subprocess writer(
-        {"/usr/bin/env", std::string(kPrepareOnly) + "=" + layout.filename,
+        {"/usr/bin/env", std::string(kPrepareOnly) + "=" + filename,
          ::benchmark::BenchmarkReporter::Context::executable_name, "--benchmark_filter=^" + st.name() + "/",
          "--benchmark_out=", "--benchmark_repetitions=1"},
         folly::Subprocess::Options().pipeStdout().pipeStderr());
     auto [out, err] = writer.communicate();
     auto result = writer.wait();
-    if (!result.succeeded() || !std::filesystem::exists(dir / layout.filename)) {
-      return arrow::Status::IOError("Could not prepare ", layout.filename, " (", result.str(), "): ", out, err);
+    if (!result.succeeded() || !std::filesystem::exists(dir / filename)) {
+      return arrow::Status::IOError("Could not prepare ", filename, " (", result.str(), "): ", out, err);
     }
   }
   return arrow::Status::OK();
