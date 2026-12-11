@@ -15,6 +15,7 @@
  */
 
 #include "milvus-storage/filesystem/s3/provider/TencentCloudSTSClient.h"
+#include "milvus-storage/filesystem/s3/provider/STSClientUtils.h"
 
 #include "milvus-storage/common/log.h"
 
@@ -60,23 +61,29 @@ Aws::Auth::AWSCredentials ParseCredentials(const Aws::String& body) {
     return {};
   auto fields = response.at("Credentials").GetAllObjects();
   for (const char* name : {"TmpSecretId", "TmpSecretKey", "Token"}) {
-    if (!fields.count(name) || !fields.at(name).IsString() || fields.at(name).AsString().empty())
+    if (!fields.count(name) || !fields.at(name).IsString() ||
+        Aws::Utils::StringUtils::Trim(fields.at(name).AsString().c_str()).empty())
       return {};
   }
   Aws::Utils::DateTime expiration;
-  if (response.count("ExpiredTime") && response.at("ExpiredTime").IsIntegerType()) {
+  if (response.count("ExpiredTime")) {
+    if (!response.at("ExpiredTime").IsIntegerType())
+      return {};
     expiration = Aws::Utils::DateTime(static_cast<double>(response.at("ExpiredTime").AsInt64()));
-  } else if (response.count("Expiration") && response.at("Expiration").IsString()) {
-    expiration = Aws::Utils::DateTime(response.at("Expiration").AsString(), Aws::Utils::DateFormat::ISO_8601);
+  } else if (response.count("Expiration")) {
+    if (!response.at("Expiration").IsString())
+      return {};
+    const auto trimmed = Aws::Utils::StringUtils::Trim(response.at("Expiration").AsString().c_str());
+    if (trimmed.empty())
+      return {};
+    expiration = Aws::Utils::DateTime(trimmed.c_str(), Aws::Utils::DateFormat::ISO_8601);
   } else {
     return {};
   }
   if (!expiration.WasParseSuccessful() || expiration <= Aws::Utils::DateTime::Now())
     return {};
-  Aws::Auth::AWSCredentials credentials(fields.at("TmpSecretId").AsString(), fields.at("TmpSecretKey").AsString(),
-                                        fields.at("Token").AsString());
-  credentials.SetExpiration(expiration);
-  return credentials;
+  return Aws::Auth::AWSCredentials(fields.at("TmpSecretId").AsString(), fields.at("TmpSecretKey").AsString(),
+                                   fields.at("Token").AsString(), expiration);
 }
 }  // namespace
 
@@ -148,10 +155,7 @@ Aws::Auth::AWSCredentials TencentCloudSTSCredentialsClient::SendRequest(const Aw
   } else {
     request->SetHeaderValue("Authorization", "SKIP");
   }
-  auto stream = Aws::MakeShared<Aws::StringStream>(kLogTag);
-  *stream << body;
-  request->AddContentBody(stream);
-  request->SetContentLength(std::to_string(body.size()));
+  SetResendableBody(*request, body, kLogTag);
   auto credentials = ParseCredentials(GetResourceWithAWSWebServiceResult(request).GetPayload());
   if (credentials.IsEmpty())
     LOG_STORAGE_WARNING_ << "Tencent STS " << action << " returned no valid credentials";
