@@ -266,6 +266,15 @@ TEST_F(NativeS3Test, FactoryAndCacheReturnTheSameSyncAsyncHandle) {
 
 TEST_F(NativeS3Test, HeadAndReadUseCallerExecutorWithoutNetworkWait) {
   CompletesWithoutBlockingWorker<arrow::fs::FileInfo>([this] { return Stat(fs_, "slow"); });
+
+  // Both HEADs use CRT with max_connections set to one.
+  auto first = Stat(fs_, "slow");
+  ASSERT_FALSE(first.is_finished());
+  auto second = Stat(fs_, "slow");
+  ASSERT_OK_AND_ASSIGN(auto first_info, Await(std::move(first)));
+  ASSERT_OK_AND_ASSIGN(auto second_info, Await(std::move(second)));
+  EXPECT_EQ(first_info, second_info);
+
   auto subtree = std::make_shared<arrow::fs::SubTreeFileSystem>("", fs_);
   auto view = std::make_shared<FileSystemProxy>("", subtree);
   CompletesWithoutBlockingWorker<arrow::fs::FileInfoVector>(
