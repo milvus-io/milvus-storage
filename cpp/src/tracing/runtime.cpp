@@ -99,6 +99,11 @@ struct Context {
   ot::SpanContext identity;
 };
 
+struct TalonTrace {
+  std::shared_ptr<const Configuration> config;
+  ot::SpanContext parent;
+};
+
 void RecordFailure() noexcept { failures.fetch_add(1, std::memory_order_relaxed); }
 
 uint64_t GetTraceFailures() noexcept { return failures.load(std::memory_order_relaxed); }
@@ -110,6 +115,30 @@ ContextPtr Capture() noexcept {
     RecordFailure();
     return {};
   }
+}
+
+std::shared_ptr<TalonTrace> CaptureTalonTrace() noexcept {
+  auto context = Capture();
+  if (!context || !context->identity.IsValid())
+    return nullptr;
+  auto config = std::atomic_load(&configuration);
+  if (!config)
+    return nullptr;
+  try {
+    return std::make_shared<TalonTrace>(TalonTrace{std::move(config), context->identity});
+  } catch (...) {
+    RecordFailure();
+    return nullptr;
+  }
+}
+
+const ot::SpanContext& TalonParent(const TalonTrace& trace) noexcept { return trace.parent; }
+
+opentelemetry::nostd::shared_ptr<ot::Span> StartTalonSpan(const TalonTrace& trace,
+                                                          opentelemetry::nostd::string_view name,
+                                                          const opentelemetry::common::KeyValueIterable& attributes,
+                                                          const ot::StartSpanOptions& options) noexcept {
+  return trace.config->tracer->StartSpan(name, attributes, options);
 }
 
 ContextScope::ContextScope(ContextPtr context) noexcept {

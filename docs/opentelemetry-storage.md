@@ -49,13 +49,33 @@ request context. Talon file reads use the original file handle because Talon
 control requires its concrete identity. Its filesystem opens and stats can
 still produce spans.
 
+Talon SDK stat, read, load, and batch load capture the current Storage parent
+and provider before submission to Tokio. Shared clients and readers keep no
+request trace state. The Rust bridge activates the context and recording
+subscriber for each poll. The host provider samples SDK spans under the
+`milvus-storage` scope, and Talon uses the resulting span IDs and sampling
+flags in RPCs. An unsampled upstream parent can propagate without recording.
+Without a provider or a valid parent, the request has no Talon trace. Background
+membership discovery remains independent of the caller.
+
+Set `TALON_TELEMETRY_V2_ENDPOINTS` to a comma-separated list of endpoints
+that support Talon v2, or `*` when all endpoints support it. Talon reads this
+setting at the first traced request. The allowlist controls wire propagation
+independently of local recording. Existing namespace and credential broker
+protocol requirements still apply.
+
 Use a nonblocking, nonreentrant processor such as `BatchSpanProcessor`, and
 have Folly request-context watchers return normally without reentering
 Storage. Pending async filesystem reads, metadata, and size operations use
 the Arrow callback time as the span end time and hand span finalization off to
 an existing Arrow pool when available.
-`SetTracerProvider(nullptr)` stops new spans. Keep a previous provider alive
+`SetTracerProvider(nullptr)` stops new spans. Submitted Talon requests retain
+their provider snapshot through completion. Keep a previous provider alive
 until its outstanding work and callbacks finish, then flush and shut it down.
+
+The Rust bridge and the Talon SDK share the upstream `talon-telemetry` crate
+in request-scoped mode. Storage supplies a subscriber for each recording
+request and keeps span export with the host provider.
 
 Conan targets `storage::storage` and `storage::libstorage` and the
 `libstorage.pc` package carry the selected OpenTelemetry STL ABI. Build the
