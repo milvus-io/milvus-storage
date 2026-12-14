@@ -211,7 +211,7 @@ class RecordingTalonServer {
       const bool membership = header[3] == 0 && payload.size() >= metadata_end + 3 && payload[metadata_end + 2] == 4;
       std::vector<uint8_t> body;
       if (membership) {
-        body = {6, 0, 5, 0, 0, 0};
+        body = {7, 0, 5, 0, 0, 0};
         auto append_u64 = [&body](uint64_t value) {
           for (int i = 0; i < 8; ++i) {
             body.push_back(static_cast<uint8_t>(value >> (8 * i)));
@@ -224,6 +224,7 @@ class RecordingTalonServer {
         append_u64(1);
         append_u64(1);
         append_u64(30000);
+        body.insert(body.end(), {0, 0});  // zone_affinity=false, client_zone=None
         append_u64(1);
         append_string("worker");
         body.insert(body.end(), {0, 0, 2, 0, 0, 0});
