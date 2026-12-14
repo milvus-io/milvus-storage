@@ -21,7 +21,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -179,6 +181,23 @@ TEST_F(S3ClientConfigTest, KeepsHttpsVerificationWithCustomCa) {
   check_ca(aws, aws_ca.c_str());
   check_ca(gcp, gcp_ca.c_str());
   check_ca(defaults, "");
+
+  // Mounted CA bundles can be symlinks to regular files.
+  config.ssl_ca_cert = dir->path().ToString() + "linked.pem";
+  std::filesystem::create_symlink(aws_ca, config.ssl_ca_cert);
+  ASSERT_AND_ASSIGN(auto linked, CreateOptions(config));
+  check_ca(linked, config.ssl_ca_cert.c_str());
+
+  config.ssl_ca_cert = dir->path().ToString();
+  ASSERT_AND_ASSIGN(auto directory, CreateOptions(config));
+  check_ca(directory, "");
+
+  config.ssl_ca_cert = aws_ca + "/invalid.pem";
+  EXPECT_EQ(arrow::internal::ErrnoFromStatus(CreateOptions(config).status()), ENOTDIR);
+
+  config.ssl_ca_cert = dir->path().ToString() + "loop";
+  std::filesystem::create_symlink("loop", config.ssl_ca_cert);
+  EXPECT_EQ(arrow::internal::ErrnoFromStatus(CreateOptions(config).status()), ELOOP);
 
   config.ssl_ca_cert = dir->path().ToString() + "missing.pem";
   for (const auto* provider : {kCloudProviderAWS, kCloudProviderGCP}) {
