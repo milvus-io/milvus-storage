@@ -64,6 +64,8 @@ use parquet_writer_impl::{RustParquetWriter, open_parquet_writer};
 mod predicate_parser;
 #[path = "runtime/rust_runtime.rs"]
 mod rust_runtime;
+#[path = "runtime/storage_tracing.rs"]
+mod storage_tracing;
 #[cfg(feature = "talon")]
 #[path = "talon/talon_bridge.rs"]
 mod talon_bridge;
@@ -118,6 +120,11 @@ static VORTEX_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 
 #[cxx::bridge(namespace = "milvus_storage::rust_bridge::ffi")]
 pub mod rust_runtime_ffi {
+    unsafe extern "C++" {
+        include!("tracing_bridge.h");
+        type TraceContext;
+        fn capture_trace_context() -> SharedPtr<TraceContext>;
+    }
     extern "Rust" {
         fn configure_rust_runtime(worker_threads: u32, max_blocking_threads: u32) -> Result<()>;
     }
