@@ -292,14 +292,43 @@ TEST_F(StorageTracingTest, FilesystemDecorationRequiresProviderAndIoSpans) {
   auto wrapped = WrapFileSystem(proxy);
   ASSERT_NE(wrapped, proxy);
   auto parent = AttachParent(Parent(1));
-  ASSERT_TRUE(wrapped->GetFileInfo("file").ok());
+  ASSERT_AND_ASSIGN(auto file, wrapped->OpenInputFile("file"));
+  ASSERT_AND_ASSIGN(auto buffer, file->ReadAt(0, 8));
+  EXPECT_EQ(buffer->ToString(), "ordinary");
   auto spans = Spans();
-  ASSERT_EQ(spans.size(), 1);
-  EXPECT_EQ(spans.front()->GetName(), "storage.fs.head");
+  ASSERT_EQ(spans.size(), 2);
+  EXPECT_EQ(spans[0]->GetName(), "storage.fs.open");
+  EXPECT_EQ(spans[1]->GetName(), "storage.fs.read");
 
   ASSERT_EQ(SetTraceOptions({.io_spans = false}), TraceConfigResult::kOk);
-  ASSERT_TRUE(wrapped->GetFileInfo("file").ok());
+  ASSERT_AND_ASSIGN(buffer, file->ReadAt(0, 8));
+  EXPECT_EQ(buffer->ToString(), "ordinary");
   EXPECT_TRUE(Spans().empty());
+}
+
+TEST_F(StorageTracingTest, FilesystemDecorationStaysOffBetweenDisabledConfigurations) {
+  auto proxy = std::make_shared<FileSystemProxy>("root", std::make_shared<AsyncFileSystem>());
+  ASSERT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
+  std::barrier start(2);
+  std::atomic<bool> finished{false};
+  std::thread writer([&] {
+    start.arrive_and_wait();
+    for (int i = 0; i < 10000; ++i) {
+      // Clear one setting before enabling the other.
+      EXPECT_EQ(SetTraceOptions({.io_spans = false}), TraceConfigResult::kOk);
+      EXPECT_EQ(SetTracerProvider(provider), TraceConfigResult::kOk);
+      EXPECT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
+      EXPECT_EQ(SetTraceOptions({}), TraceConfigResult::kOk);
+    }
+    finished.store(true, std::memory_order_release);
+  });
+  start.arrive_and_wait();
+  bool decorated;
+  do {
+    decorated = WrapFileSystem(proxy) != proxy;
+  } while (!decorated && !finished.load(std::memory_order_acquire));
+  writer.join();
+  EXPECT_FALSE(decorated);
 }
 
 TEST_F(StorageTracingTest, FilesystemDecorationAgreesWithSettledConcurrentProviderUpdates) {

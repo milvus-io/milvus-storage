@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <exception>
 #include <mutex>
 
@@ -24,9 +25,10 @@ struct Configuration {
 
 std::shared_ptr<const Configuration> configuration;
 std::mutex configuration_mutex;
-static_assert(std::atomic<bool>::is_always_lock_free);
-std::atomic<bool> provider_configured{false};
-std::atomic<bool> io_spans{true};
+constexpr uint32_t kProviderConfigured = 1u << 0;
+constexpr uint32_t kIoSpansEnabled = 1u << 1;
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+std::atomic<uint32_t> configuration_flags{kIoSpansEnabled};
 std::atomic<uint64_t> failures{0};
 const folly::RequestToken storage_key("milvus-storage.tracing.v1");
 
@@ -183,7 +185,11 @@ TraceConfigResult SetTracerProvider(ProviderPtr provider) noexcept {
       std::lock_guard lock(configuration_mutex);
       const bool configured = static_cast<bool>(next);
       previous = std::atomic_exchange(&configuration, std::move(next));
-      provider_configured.store(configured, std::memory_order_release);
+      if (configured) {
+        configuration_flags.fetch_or(kProviderConfigured, std::memory_order_release);
+      } else {
+        configuration_flags.fetch_and(~kProviderConfigured, std::memory_order_release);
+      }
     }
     return TraceConfigResult::kOk;
   } catch (const std::bad_alloc&) {
@@ -194,16 +200,21 @@ TraceConfigResult SetTracerProvider(ProviderPtr provider) noexcept {
 }
 
 TraceConfigResult SetTraceOptions(const TraceOptions& options) noexcept {
-  io_spans.store(options.io_spans, std::memory_order_relaxed);
+  if (options.io_spans) {
+    configuration_flags.fetch_or(kIoSpansEnabled, std::memory_order_relaxed);
+  } else {
+    configuration_flags.fetch_and(~kIoSpansEnabled, std::memory_order_relaxed);
+  }
   return TraceConfigResult::kOk;
 }
 
 bool ShouldWrapFileSystem() noexcept {
-  return provider_configured.load(std::memory_order_acquire) && io_spans.load(std::memory_order_relaxed);
+  constexpr uint32_t required_flags = kProviderConfigured | kIoSpansEnabled;
+  return (configuration_flags.load(std::memory_order_acquire) & required_flags) == required_flags;
 }
 
 OperationTrace::OperationTrace(const char* name, bool io, SpanAttributes attributes) noexcept : context_(Capture()) {
-  if (!context_ || (io && !io_spans.load(std::memory_order_relaxed)))
+  if (!context_ || (io && !(configuration_flags.load(std::memory_order_relaxed) & kIoSpansEnabled)))
     return;
   auto config = std::atomic_load(&configuration);
   if (!config)
