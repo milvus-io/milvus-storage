@@ -57,6 +57,7 @@
 #include "milvus-storage/format/format_statistics.h"
 #include "milvus-storage/format/parquet/folly_arrow_executor.h"
 #include "milvus-storage/format/parquet/key_retriever.h"
+#include "tracing/runtime.h"
 
 namespace milvus_storage::parquet {
 
@@ -1007,8 +1008,8 @@ folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async() {
       if (auto* async_file = dynamic_cast<milvus_storage::NonBlockingRandomAccessFile*>(file.get())) {
         file_size_future = transfer_arrow_future(async_file->GetSizeAsync(), arrow_executor);
       } else {
-        FOLLY_ARROW_ASSIGN_OR_RAISE(auto submitted_size_future,
-                                    file->io_context().executor()->Submit([file] { return file->GetSize(); }));
+        FOLLY_ARROW_ASSIGN_OR_RAISE(auto submitted_size_future, file->io_context().executor()->Submit(
+                                                                    tracing::Bind([file] { return file->GetSize(); })));
         file_size_future = transfer_arrow_future(std::move(submitted_size_future), arrow_executor);
       }
       file_reader_future =

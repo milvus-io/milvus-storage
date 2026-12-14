@@ -565,7 +565,7 @@ static std::vector<std::vector<int64_t>> split_chunks(const std::vector<int64_t>
 template <typename ReaderT>
 ChunkRBMapResult ColumnGroupReaderImpl<ReaderT>::read_chunks_from_files(const std::vector<int64_t>& task_indices) {
   return tracing::Run("storage.read_task", [&]() { return read_chunks_from_files_impl(task_indices); }, false,
-                      {.operation = "read_chunks_from_files"});
+                      {.operation = "read_chunks_from_files", .format = column_group_->format.c_str()});
 }
 
 template <typename ReaderT>
@@ -791,7 +791,7 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>
 ColumnGroupReaderImpl<ReaderT>::get_chunks_async(const ChunkTask& task) {
   return tracing::RunAsync(
       "storage.read_task", [&](const tracing::OperationTrace& trace) { return get_chunks_async_impl(task, trace); },
-      "get_chunks_async");
+      "get_chunks_async", column_group_->format.c_str());
 }
 
 template <typename ReaderT>

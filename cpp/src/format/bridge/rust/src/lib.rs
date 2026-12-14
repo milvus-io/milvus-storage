@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "filesystem/filesystem_opendal.rs"]
-mod filesystem_opendal;
 #[path = "deltalake/deltalake_bridgeimpl.rs"]
 mod deltalake_bridgeimpl;
 #[path = "deltalake/deltalake_engine.rs"]
@@ -26,6 +24,8 @@ mod deltalake_projection;
 mod deltalake_reader;
 #[path = "deltalake/deltalake_testutil.rs"]
 mod deltalake_testutil;
+#[path = "filesystem/filesystem_opendal.rs"]
+mod filesystem_opendal;
 #[path = "iceberg/iceberg_bridgeimpl.rs"]
 mod iceberg_bridgeimpl;
 #[path = "iceberg/iceberg_opendal.rs"]

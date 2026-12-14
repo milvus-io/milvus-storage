@@ -49,7 +49,8 @@ struct SpanState {
               const arrow::StatusDetail* detail,
               std::optional<int64_t> returned = {},
               bool short_read = false,
-              bool unobserved = false) noexcept {
+              bool unobserved = false,
+              std::chrono::steady_clock::time_point end_time = {}) noexcept {
     std::shared_ptr<const Configuration> retained;
     opentelemetry::nostd::shared_ptr<ot::Span> completed;
     {
@@ -77,7 +78,10 @@ struct SpanState {
     } catch (...) {
       RecordFailure();
     }
-    completed->End();
+    ot::EndSpanOptions options;
+    options.end_steady_time = opentelemetry::common::SteadyTimestamp{
+        std::chrono::duration_cast<std::chrono::nanoseconds>(end_time.time_since_epoch())};
+    completed->End(options);
   }
 
   std::mutex mutex;
@@ -195,10 +199,12 @@ OperationTrace::OperationTrace(const char* name, bool io, SpanAttributes attribu
     ot::StartSpanOptions options;
     options.parent = context_->identity;
     using Attribute = std::pair<opentelemetry::nostd::string_view, opentelemetry::common::AttributeValue>;
-    std::array<Attribute, 5> values;
+    std::array<Attribute, 6> values;
     size_t count = 0;
     if (attributes.operation)
       values[count++] = {"storage.operation", attributes.operation};
+    if (attributes.format)
+      values[count++] = {"storage.format", opentelemetry::nostd::string_view(attributes.format)};
     if (!attributes.backend.empty())
       values[count++] = {"storage.backend",
                          opentelemetry::nostd::string_view(attributes.backend.data(), attributes.backend.size())};
@@ -224,21 +230,17 @@ void OperationTrace::Finish(const arrow::Status& status) const noexcept {
   Finish(status.code(), status.detail().get());
 }
 
-void OperationTrace::Finish(arrow::StatusCode code, const arrow::StatusDetail* detail) const noexcept {
+void OperationTrace::Finish(arrow::StatusCode code,
+                            const arrow::StatusDetail* detail,
+                            std::optional<int64_t> returned,
+                            bool short_read,
+                            std::chrono::steady_clock::time_point end_time) const noexcept {
   if (state_)
-    state_->Finish(code, detail);
+    state_->Finish(code, detail, returned, short_read, false, end_time);
 }
 
 void OperationTrace::FinishRead(const arrow::Status& status, int64_t returned, bool short_read) const noexcept {
-  FinishRead(status.code(), status.detail().get(), returned, short_read);
-}
-
-void OperationTrace::FinishRead(arrow::StatusCode code,
-                                const arrow::StatusDetail* detail,
-                                int64_t returned,
-                                bool short_read) const noexcept {
-  if (state_)
-    state_->Finish(code, detail, returned, short_read);
+  Finish(status.code(), status.detail().get(), returned, short_read);
 }
 
 void OperationTrace::FinishException() const noexcept { Finish(arrow::StatusCode::UnknownError); }

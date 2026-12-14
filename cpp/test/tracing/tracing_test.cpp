@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdlib>
 #include <future>
 #include <string_view>
+#include <thread>
 
 #include <arrow/array/array_primitive.h>
 #include <arrow/c/bridge.h>
@@ -16,11 +19,13 @@
 #include <opentelemetry/sdk/trace/batch_span_processor.h>
 #include <opentelemetry/sdk/trace/samplers/always_on.h>
 #include <opentelemetry/sdk/trace/samplers/parent.h>
+#include <opentelemetry/sdk/trace/span_data.h>
 #include <opentelemetry/sdk/trace/tracer_provider.h>
 #include <opentelemetry/trace/trace_state.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/metadata.h>
 
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/filesystem/ffi/filesystem_internal.h"
@@ -204,9 +209,15 @@ class AsyncFile final : public arrow::io::BufferReader, public NonBlockingRandom
   }
 
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t offset, int64_t length, uint8_t* out) override {
+    if (into.is_valid())
+      return into;
     return ReadAt(offset, length, out);
   }
   arrow::Future<int64_t> GetSizeAsync() override { return size; }
+  arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>> ReadMetadataAsync(
+      const arrow::io::IOContext&) override {
+    return metadata;
+  }
 
   arrow::internal::Executor* seen_executor = nullptr;
   int many_calls = 0;
@@ -214,6 +225,9 @@ class AsyncFile final : public arrow::io::BufferReader, public NonBlockingRandom
   arrow::Future<Buffer> first = arrow::Future<Buffer>::Make();
   arrow::Future<Buffer> second = arrow::Future<Buffer>::Make();
   arrow::Future<int64_t> size = arrow::Future<int64_t>::Make();
+  arrow::Future<int64_t> into;
+  arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>> metadata =
+      arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>>::Make();
 };
 
 class AsyncFileSystem final : public arrow::fs::LocalFileSystem {
@@ -235,6 +249,157 @@ class AsyncFileSystem final : public arrow::fs::LocalFileSystem {
   arrow::Future<File> open = arrow::Future<File>::Make();
   arrow::Future<arrow::fs::FileInfoVector> info = arrow::Future<arrow::fs::FileInfoVector>::Make();
 };
+
+void DrainFilesystemTracing(const arrow::io::IOContext& io) {
+  auto* io_pool = dynamic_cast<arrow::internal::ThreadPool*>(io.executor());
+  ASSERT_NE(io_pool, nullptr);
+  io_pool->WaitForIdle();
+  arrow::internal::GetCpuThreadPool()->WaitForIdle();
+}
+
+struct CompletedSpans {
+  struct Entry {
+    std::unique_ptr<sdk::Recordable> span;
+    std::thread::id thread;
+  };
+  std::array<Entry, 6> entries;
+  std::atomic<size_t> count{0};
+};
+
+class CompletionProcessor final : public sdk::SpanProcessor {
+  public:
+  explicit CompletionProcessor(CompletedSpans& completed) : completed_(completed) {}
+  std::unique_ptr<sdk::Recordable> MakeRecordable() noexcept override { return std::make_unique<sdk::SpanData>(); }
+  void OnStart(sdk::Recordable&, const ot::SpanContext&) noexcept override {}
+  void OnEnd(std::unique_ptr<sdk::Recordable>&& span) noexcept override {
+    const auto index = completed_.count.fetch_add(1);
+    if (index < completed_.entries.size())
+      completed_.entries[index] = {std::move(span), std::this_thread::get_id()};
+  }
+  bool ForceFlush(std::chrono::microseconds) noexcept override { return true; }
+  bool Shutdown(std::chrono::microseconds) noexcept override { return true; }
+
+  private:
+  CompletedSpans& completed_;
+};
+
+TEST_F(StorageTracingTest, PendingArrowCompletionsKeepProducerTimeAndEndOnThePool) {
+  using Clock = std::chrono::steady_clock;
+  CompletedSpans completed;
+  auto reset_provider = folly::makeGuard([] { SetTracerProvider(nullptr); });
+  ASSERT_EQ(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::make_unique<CompletionProcessor>(completed)))),
+            TraceConfigResult::kOk);
+  auto backend = std::make_shared<AsyncFileSystem>();
+  auto fs = WrapFileSystem(std::make_shared<FileSystemProxy>("root", backend));
+  ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile(arrow::fs::FileInfo("file", arrow::fs::FileType::File)));
+  auto* capable = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
+  ASSERT_NE(capable, nullptr);
+  backend->async->into = arrow::Future<int64_t>::Make();
+
+  auto& io = arrow::io::default_io_context();
+  auto* pool = dynamic_cast<arrow::internal::ThreadPool*>(io.executor());
+  ASSERT_NE(pool, nullptr);
+  pool->WaitForIdle();
+  const auto capacity = pool->GetCapacity();
+  ASSERT_STATUS_OK(pool->SetCapacity(1));
+  auto restore_capacity = folly::makeGuard([&] { EXPECT_TRUE(pool->SetCapacity(capacity).ok()); });
+  std::promise<void> release;
+  auto gate = release.get_future();
+  ASSERT_STATUS_OK(pool->Spawn([gate = std::move(gate)] { gate.wait(); }));
+  auto release_pool = folly::makeGuard([&] {
+    release.set_value();
+    DrainFilesystemTracing(io);
+  });
+
+  auto parent = AttachParent(Parent(1));
+  const auto before_submission = Clock::now();
+  auto read = file->ReadAsync(io, 10, 3);
+  auto many = file->ReadManyAsync(io, {{0, 1}, {1, 2}});
+  uint8_t out[3]{};
+  auto into = capable->ReadAtAsyncInto(20, sizeof(out), out);
+  auto metadata = file->ReadMetadataAsync(io);
+  auto size = capable->GetSizeAsync();
+  auto producer_finished = before_submission;
+  std::thread::id producer_id;
+  std::weak_ptr<arrow::Buffer> released_buffer;
+  std::thread producer([&] {
+    producer_id = std::this_thread::get_id();
+    auto buffer = arrow::Buffer::FromString("abc");
+    released_buffer = buffer;
+    backend->async->read.MarkFinished(std::move(buffer));
+    backend->async->first.MarkFinished(arrow::Buffer::FromString("a"));
+    backend->async->into.MarkFinished(2);
+    backend->async->metadata.MarkFinished(std::shared_ptr<const arrow::KeyValueMetadata>{});
+    backend->async->size.MarkFinished(6);
+    backend->async->second.MarkFinished(arrow::Buffer::FromString("bc"));
+    producer_finished = Clock::now();
+  });
+  producer.join();
+  EXPECT_TRUE(read.is_finished());
+  EXPECT_TRUE(many.back().is_finished());
+  EXPECT_TRUE(into.is_finished());
+  EXPECT_TRUE(metadata.is_finished());
+  EXPECT_TRUE(size.is_finished());
+  EXPECT_EQ(completed.count.load(), 0);
+
+  EXPECT_TRUE(capable->GetSizeAsync().is_finished());
+  EXPECT_EQ(completed.count.load(), 1);
+  read = {};
+  backend->async->read = {};
+  EXPECT_TRUE(released_buffer.expired());
+  ASSERT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
+  // The whole producer phase bounds every recorded duration. Delay the worker
+  // past that bound so using its End() timestamp would fail this check.
+  const auto producer_window = producer_finished - before_submission;
+  std::this_thread::sleep_until(producer_finished + producer_window + std::chrono::milliseconds(1));
+  EXPECT_EQ(completed.count.load(), 1);
+  release.set_value();
+  release_pool.dismiss();
+  DrainFilesystemTracing(io);
+  ASSERT_EQ(completed.count.load(), completed.entries.size());
+  EXPECT_EQ(completed.entries.front().thread, std::this_thread::get_id());
+  for (size_t i = 1; i < completed.entries.size(); ++i) {
+    const auto& entry = completed.entries[i];
+    const auto& span = static_cast<const sdk::SpanData&>(*entry.span);
+    EXPECT_NE(entry.thread, producer_id);
+    EXPECT_EQ(span.GetParentSpanId(), ExpectedSpan(1));
+    EXPECT_LE(span.GetDuration(), producer_window);
+  }
+}
+
+using StorageTracingDeathTest = StorageTracingTest;
+
+TEST_F(StorageTracingDeathTest, RejectedCompletionPreservesTheCancellationResultAndSpan) {
+  // Shut down the global pool only in a fresh process.
+  const auto style = GTEST_FLAG_GET(death_test_style);
+  auto restore_style = folly::makeGuard([&] { GTEST_FLAG_SET(death_test_style, style); });
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        auto backend = std::make_shared<AsyncFileSystem>();
+        auto fs = WrapFileSystem(std::make_shared<FileSystemProxy>("root", backend));
+        auto file = fs->OpenInputFile(arrow::fs::FileInfo("file", arrow::fs::FileType::File));
+        auto* pool = dynamic_cast<arrow::internal::ThreadPool*>(arrow::io::default_io_context().executor());
+        if (!file.ok() || !pool)
+          std::_Exit(1);
+        auto* capable = dynamic_cast<NonBlockingRandomAccessFile*>(file->get());
+        if (!capable)
+          std::_Exit(1);
+        auto parent = AttachParent(Parent(1));
+        auto size = capable->GetSizeAsync();
+        if (size.is_finished() || !pool->Shutdown().ok())
+          std::_Exit(1);
+        const auto failures = GetTraceFailures();
+        auto cancelled = arrow::Status::Cancelled("cancelled size request");
+        backend->async->size.MarkFinished(cancelled);
+        auto spans = Spans();
+        const bool finished = size.status() == cancelled && GetTraceFailures() > failures && spans.size() == 1 &&
+                              spans[0]->GetParentSpanId() == ExpectedSpan(1) &&
+                              spans[0]->GetStatus() == ot::StatusCode::kError;
+        std::_Exit(finished ? 0 : 1);
+      },
+      testing::ExitedWithCode(0), "");
+}
 
 TEST_F(StorageTracingTest, ReadSpansIncludeOffsetsOnlyForPositionalReads) {
   auto fs = WrapFileSystem(std::make_shared<FileSystemProxy>("root", std::make_shared<AsyncFileSystem>()));
@@ -304,8 +469,9 @@ TEST_F(StorageTracingTest, ArrowDecoratorsPreservePublicOperations) {
   auto pending = file->ReadAsync(io, 1, 3);
   EXPECT_EQ(backend->async->seen_executor, executor.get());
   EXPECT_FALSE(pending.is_finished());
-  backend->async->read.MarkFinished(arrow::Status::IOError("async backend failure"));
-  EXPECT_EQ(pending.status(), arrow::Status::IOError("async backend failure"));
+  auto failure = MakeExtendError(ExtendStatusCode::StorageTransientTimeout, "async backend failure");
+  backend->async->read.MarkFinished(failure);
+  EXPECT_EQ(pending.status(), failure);
 
   auto many = file->ReadManyAsync(io, {{0, 1}, {1, 2}});
   ASSERT_EQ(many.size(), 2);
@@ -324,15 +490,20 @@ TEST_F(StorageTracingTest, ArrowDecoratorsPreservePublicOperations) {
   EXPECT_EQ(read, 2);
   EXPECT_EQ(std::string_view(reinterpret_cast<char*>(out), read), "ef");
 
+  DrainFilesystemTracing(fs->io_context());
   auto spans = Spans();
   EXPECT_TRUE(std::all_of(spans.begin(), spans.end(),
                           [](const auto& span) { return span->GetParentSpanId() == ExpectedSpan(1); }));
   EXPECT_EQ(
       std::count_if(spans.begin(), spans.end(), [](const auto& span) { return span->GetName() == "storage.fs.head"; }),
       4);
-  EXPECT_EQ(std::count_if(spans.begin(), spans.end(),
-                          [](const auto& span) { return span->GetStatus() == ot::StatusCode::kError; }),
-            1);
+  auto failed = std::find_if(spans.begin(), spans.end(),
+                             [](const auto& span) { return span->GetStatus() == ot::StatusCode::kError; });
+  ASSERT_NE(failed, spans.end());
+  const auto& error_attributes = (*failed)->GetAttributes();
+  EXPECT_EQ(opentelemetry::nostd::get<std::string>(error_attributes.at("error.type")),
+            ExtendStatusDetail(ExtendStatusCode::StorageTransientTimeout).CodeAsString());
+  EXPECT_TRUE(opentelemetry::nostd::get<bool>(error_attributes.at("error.retryable")));
   EXPECT_EQ(std::count_if(spans.begin(), spans.end(),
                           [](const auto& span) {
                             const auto& attributes = span->GetAttributes();
@@ -451,10 +622,18 @@ TEST_F(StorageTracingTest, ColumnGroupEntriesKeepSeparateParentsWithSharedMetada
     ASSERT_AND_ASSIGN(auto sync, chunk->get_chunk(0));
     EXPECT_TRUE(sync->Equals(*batches[0]));
   }
-  // Arrow can make read results available before its tracing callbacks finish.
-  auto* io_pool = dynamic_cast<arrow::internal::ThreadPool*>(fs->io_context().executor());
-  ASSERT_NE(io_pool, nullptr);
-  io_pool->WaitForIdle();
+  {
+    auto parent = AttachParent(Parent(5));
+    ASSERT_AND_ASSIGN(auto sync, chunk->get_chunks({0}));
+    ASSERT_EQ(sync.size(), 1);
+    EXPECT_TRUE(sync[0]->Equals(*batches[0]));
+  }
+  {
+    auto parent = AttachParent(Parent(6));
+    ASSERT_AND_ASSIGN(auto sync, lazy->take({0, 3, 7}));
+    EXPECT_TRUE(sync->Equals(*taken));
+  }
+  DrainFilesystemTracing(fs->io_context());
   auto spans = Spans();
   EXPECT_TRUE(std::none_of(spans.begin(), spans.end(),
                            [](const auto& span) { return span->GetTraceId() == ExpectedTrace(4); }));
@@ -470,6 +649,15 @@ TEST_F(StorageTracingTest, ColumnGroupEntriesKeepSeparateParentsWithSharedMetada
              span->GetParentSpanId() == (*entry)->GetSpanId();
     })) << +id;
   }
+  for (uint8_t id : {1, 2, 5, 6}) {
+    auto task = std::find_if(spans.begin(), spans.end(), [id](const auto& span) {
+      return span->GetName() == "storage.read_task" && span->GetTraceId() == ExpectedTrace(id);
+    });
+    ASSERT_NE(task, spans.end()) << +id;
+    const auto& attributes = (*task)->GetAttributes();
+    ASSERT_TRUE(attributes.contains("storage.format"));
+    EXPECT_EQ(opentelemetry::nostd::get<std::string>(attributes.at("storage.format")), "parquet");
+  }
   ASSERT_STATUS_OK(DeleteTestDir(fs, dir));
 }
 
@@ -481,6 +669,7 @@ class ParquetReadTracingTest : public StorageTracingTest {
     Properties options;
     ASSERT_EQ(SetValue(options, PROPERTY_FS_STORAGE_TYPE, "local"), std::nullopt);
     ASSERT_EQ(SetValue(options, PROPERTY_FS_ROOT_PATH, "/tmp/milvus-storage-test"), std::nullopt);
+    ASSERT_EQ(SetValue(options, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
     ASSERT_EQ(SetValue(options, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
     properties = std::make_shared<const Properties>(std::move(options));
     ASSERT_AND_ASSIGN(fs, GetFileSystem(properties));
@@ -511,12 +700,7 @@ class ParquetReadTracingTest : public StorageTracingTest {
     StorageTracingTest::TearDown();
   }
 
-  void DrainIo() {
-    // Arrow may resolve the read result before its tracing callbacks finish.
-    auto* io_pool = dynamic_cast<arrow::internal::ThreadPool*>(fs->io_context().executor());
-    ASSERT_NE(io_pool, nullptr);
-    io_pool->WaitForIdle();
-  }
+  void DrainIo() { DrainFilesystemTracing(fs->io_context()); }
 
   std::shared_ptr<const api::Properties> properties;
   ArrowFileSystemPtr fs;
@@ -524,6 +708,35 @@ class ParquetReadTracingTest : public StorageTracingTest {
   std::shared_ptr<arrow::Schema> schema;
   std::shared_ptr<api::ColumnGroups> groups;
 };
+
+TEST_F(ParquetReadTracingTest, ColdAsyncUnknownSizeHeadBelongsToSubmittingTask) {
+  using namespace milvus_storage::api;
+  const auto& group = groups->front();
+  ASSERT_EQ(group->files.front().Get<uint64_t>(kPropertyFileSize), 0);
+  ASSERT_AND_ASSIGN(auto chunk,
+                    ColumnGroupReader::create(schema, group, group->columns, properties, {}, "", MetadataCache(false)));
+  const auto tasks = ChunkTask::Build({0}, [&](int64_t i) -> const ChunkInfo& { return chunk->get_chunk_info(i); });
+  ASSERT_EQ(tasks.size(), 1);
+
+  auto parent = AttachParent(Parent(1));
+  folly::CPUThreadPoolExecutor pool(1);
+  ASSERT_AND_ASSIGN(auto batches, chunk->get_chunks_async(tasks.front()).via(&pool).get());
+  ASSERT_EQ(batches.size(), 1);
+  EXPECT_GT(batches[0]->num_rows(), 0);
+  DrainIo();
+
+  auto spans = Spans();
+  auto task = std::find_if(spans.begin(), spans.end(), [](const auto& span) {
+    return span->GetName() == "storage.read_task" && span->GetParentSpanId() == ExpectedSpan(1);
+  });
+  ASSERT_NE(task, spans.end());
+  EXPECT_EQ(std::count_if(spans.begin(), spans.end(),
+                          [&](const auto& span) {
+                            return span->GetName() == "storage.fs.head" && span->GetTraceId() == ExpectedTrace(1) &&
+                                   span->GetParentSpanId() == (*task)->GetSpanId();
+                          }),
+            1);
+}
 
 TEST_F(ParquetReadTracingTest, ReaderEntriesEncloseResults) {
   auto reader = api::Reader::create(groups, schema, nullptr, properties);

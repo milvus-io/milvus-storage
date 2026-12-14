@@ -8,6 +8,7 @@
 #include <optional>
 
 #include <arrow/buffer.h>
+#include <arrow/util/thread_pool.h>
 
 #include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/filesystem/fs.h"
@@ -18,9 +19,46 @@ namespace milvus_storage::tracing {
 namespace {
 using File = std::shared_ptr<arrow::io::RandomAccessFile>;
 using Buffer = std::shared_ptr<arrow::Buffer>;
+using Clock = std::chrono::steady_clock;
 
 int64_t Bytes(int64_t value) { return value; }
 int64_t Bytes(const Buffer& buffer) { return buffer ? buffer->size() : 0; }
+
+arrow::internal::Executor* CompletionExecutor(const arrow::io::IOContext& io) noexcept {
+#ifdef ARROW_ENABLE_THREADING
+  try {
+    // IOContext only borrows its executor. The global pools have known lifetime
+    // and queue work even when the producer is already running on the pool.
+    auto* default_io = arrow::io::default_io_context().executor();
+    return io.executor() == default_io ? default_io : arrow::internal::GetCpuThreadPool();
+  } catch (...) {
+    RecordFailure();
+  }
+#endif
+  return nullptr;
+}
+
+void Complete(const OperationTrace& trace,
+              arrow::internal::Executor* executor,
+              Clock::time_point end_time,
+              arrow::StatusCode code,
+              const std::shared_ptr<arrow::StatusDetail>& detail,
+              std::optional<int64_t> returned = {},
+              bool short_read = false) noexcept {
+  const auto finish = [trace, end_time, code, detail, returned, short_read]() noexcept {
+    trace.Finish(code, detail.get(), returned, short_read, end_time);
+  };
+  if (executor) {
+    try {
+      // Spawn takes ownership even on rejection. Keep a callable for fallback.
+      if (executor->Spawn(finish).ok())
+        return;
+    } catch (...) {
+    }
+    RecordFailure();
+  }
+  finish();
+}
 
 template <typename T, typename F>
 bool TryObserve(const arrow::Future<T>& future, F&& complete) noexcept {
@@ -34,15 +72,20 @@ bool TryObserve(const arrow::Future<T>& future, F&& complete) noexcept {
 }
 
 template <typename F>
-auto Observe(const char* name, std::string_view backend, F&& submit) {
+auto Observe(const char* name, std::string_view backend, const arrow::io::IOContext& io, F&& submit) {
   OperationTrace trace(name, true, {.backend = backend});
   ContextScope scope(trace.context());
   SCOPE_FAIL { trace.FinishException(); };
   auto future = submit();
   using T = typename decltype(future)::ValueType;
-  if (trace.NeedsCompletion() &&
-      !TryObserve(future, [trace](const arrow::Result<T>& result) noexcept { trace.Finish(result.status()); })) {
-    trace.Abandon();
+  if (trace.NeedsCompletion()) {
+    auto* executor = future.is_finished() ? nullptr : CompletionExecutor(io);
+    if (!TryObserve(future, [trace, executor](const arrow::Result<T>& result) noexcept {
+          const auto end_time = Clock::now();
+          Complete(trace, executor, end_time, result.status().code(), result.status().detail());
+        })) {
+      trace.Abandon();
+    }
   }
   return future;
 }
@@ -67,7 +110,7 @@ class TracedFile : public arrow::io::RandomAccessFile {
   }
   arrow::Future<std::shared_ptr<const arrow::KeyValueMetadata>> ReadMetadataAsync(
       const arrow::io::IOContext& context) override {
-    return Observe("storage.fs.metadata", backend_, [&] { return file_->ReadMetadataAsync(context); });
+    return Observe("storage.fs.metadata", backend_, context, [&] { return file_->ReadMetadataAsync(context); });
   }
   arrow::Result<int64_t> GetSize() override {
     return Run("storage.fs.head", [&] { return file_->GetSize(); }, true, {.backend = backend_});
@@ -85,7 +128,7 @@ class TracedFile : public arrow::io::RandomAccessFile {
     return ReadSync(position, nbytes, [&] { return file_->ReadAt(position, nbytes); });
   }
   arrow::Future<Buffer> ReadAsync(const arrow::io::IOContext& context, int64_t position, int64_t nbytes) override {
-    return ReadFuture(position, nbytes, [&] { return file_->ReadAsync(context, position, nbytes); });
+    return ReadFuture(position, nbytes, context, [&] { return file_->ReadAsync(context, position, nbytes); });
   }
   std::vector<arrow::Future<Buffer>> ReadManyAsync(const arrow::io::IOContext& context,
                                                    const std::vector<arrow::io::ReadRange>& ranges) override {
@@ -111,10 +154,17 @@ class TracedFile : public arrow::io::RandomAccessFile {
       int64_t bytes = 0;
       arrow::StatusCode code = arrow::StatusCode::OK;
       std::shared_ptr<arrow::StatusDetail> detail;
+      Clock::time_point end_time = Clock::time_point::min();
 
-      void Settle(const arrow::Result<Buffer>& result, const OperationTrace& trace, int64_t requested) noexcept {
+      void Settle(const arrow::Result<Buffer>& result,
+                  const OperationTrace& trace,
+                  arrow::internal::Executor* executor,
+                  int64_t requested) noexcept {
+        const auto observed_time = Clock::now();
         {
           std::lock_guard lock(mutex);
+          // Callbacks may take the lock in a different order from their arrival.
+          end_time = std::max(end_time, observed_time);
           if (!result.ok()) {
             code = result.status().code();
             detail = result.status().detail();
@@ -124,15 +174,17 @@ class TracedFile : public arrow::io::RandomAccessFile {
           if (--remaining != 0)
             return;
         }
-        trace.FinishRead(code, detail.get(), bytes, bytes < requested);
+        Complete(trace, executor, end_time, code, detail, bytes, bytes < requested);
       }
     };
     try {
       auto completion = std::make_shared<Completion>();
       completion->remaining = futures.size();
+      const bool pending = std::any_of(futures.begin(), futures.end(), [](const auto& f) { return !f.is_finished(); });
+      auto* executor = pending ? CompletionExecutor(context) : nullptr;
       for (const auto& future : futures) {
-        if (!TryObserve(future, [completion, trace, requested](const arrow::Result<Buffer>& result) noexcept {
-              completion->Settle(result, trace, requested);
+        if (!TryObserve(future, [completion, trace, executor, requested](const arrow::Result<Buffer>& result) noexcept {
+              completion->Settle(result, trace, executor, requested);
             })) {
           trace.Abandon();
           break;
@@ -157,16 +209,22 @@ class TracedFile : public arrow::io::RandomAccessFile {
   }
 
   template <typename F>
-  auto ReadFuture(int64_t position, int64_t nbytes, F&& submit) -> decltype(submit()) {
+  auto ReadFuture(int64_t position, int64_t nbytes, const arrow::io::IOContext& io, F&& submit) -> decltype(submit()) {
     OperationTrace trace("storage.fs.read", true, {.backend = backend_, .offset = position, .requested = nbytes});
     ContextScope scope(trace.context());
     SCOPE_FAIL { trace.FinishException(); };
     auto future = submit();
     using T = typename decltype(future)::ValueType;
-    if (trace.NeedsCompletion() && !TryObserve(future, [trace, nbytes](const arrow::Result<T>& result) noexcept {
-          FinishRead(trace, result, nbytes);
-        })) {
-      trace.Abandon();
+    if (trace.NeedsCompletion()) {
+      auto* executor = future.is_finished() ? nullptr : CompletionExecutor(io);
+      if (!TryObserve(future, [trace, executor, nbytes](const arrow::Result<T>& result) noexcept {
+            const auto end_time = Clock::now();
+            const auto bytes = result.ok() ? Bytes(*result) : 0;
+            Complete(trace, executor, end_time, result.status().code(), result.status().detail(), bytes,
+                     bytes < nbytes);
+          })) {
+        trace.Abandon();
+      }
     }
     return future;
   }
@@ -187,10 +245,10 @@ class TracedAsyncFile final : public TracedFile, public NonBlockingRandomAccessF
   TracedAsyncFile(File file, std::string_view backend, NonBlockingRandomAccessFile& async)
       : TracedFile(std::move(file), backend), async_(async) {}
   arrow::Future<int64_t> ReadAtAsyncInto(int64_t position, int64_t nbytes, uint8_t* out) override {
-    return ReadFuture(position, nbytes, [&] { return async_.ReadAtAsyncInto(position, nbytes, out); });
+    return ReadFuture(position, nbytes, io_context(), [&] { return async_.ReadAtAsyncInto(position, nbytes, out); });
   }
   arrow::Future<int64_t> GetSizeAsync() override {
-    return Observe("storage.fs.head", backend_, [&] { return async_.GetSizeAsync(); });
+    return Observe("storage.fs.head", backend_, io_context(), [&] { return async_.GetSizeAsync(); });
   }
 
   private:
@@ -235,7 +293,7 @@ class TracedFileSystem final : public FileSystemProxy {
     return Run("storage.fs.list", [&] { return FileSystemProxy::GetFileInfo(selector); }, true, {.backend = backend_});
   }
   arrow::Future<arrow::fs::FileInfoVector> GetFileInfoAsync(const std::vector<std::string>& paths) override {
-    return Observe("storage.fs.head", backend_, [&] { return FileSystemProxy::GetFileInfoAsync(paths); });
+    return Observe("storage.fs.head", backend_, io_context(), [&] { return FileSystemProxy::GetFileInfoAsync(paths); });
   }
 
   private:

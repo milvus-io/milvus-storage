@@ -46,7 +46,9 @@ still produce spans.
 
 Use a nonblocking, nonreentrant processor such as `BatchSpanProcessor`, and
 have Folly request-context watchers return normally without reentering
-Storage. Async filesystem spans finish in Arrow completion callbacks.
+Storage. Pending async filesystem reads, metadata, and size operations use
+the Arrow callback time as the span end time and hand span finalization off to
+an existing Arrow pool when available.
 `SetTracerProvider(nullptr)` stops new spans. Keep a previous provider alive
 until its outstanding work and callbacks finish, then flush and shut it down.
 

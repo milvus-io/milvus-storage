@@ -169,7 +169,7 @@ template <typename ReaderT>
 arrow::Result<std::shared_ptr<arrow::Table>> ColumnGroupLazyReaderImpl<ReaderT>::take_files(
     std::span<const TakeTask> tasks) {
   return tracing::Run("storage.read_task", [&]() { return take_files_impl(tasks); }, false,
-                      {.operation = "take_rows_from_files"});
+                      {.operation = "take_rows_from_files", .format = column_group_->format.c_str()});
 }
 
 template <typename ReaderT>
@@ -245,7 +245,8 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> ColumnGroupLazyR
     TakeTask&& task) {
   return tracing::RunAsync(
       "storage.read_task",
-      [&](const tracing::OperationTrace& trace) { return take_async_impl(std::move(task), trace); }, "take_async");
+      [&](const tracing::OperationTrace& trace) { return take_async_impl(std::move(task), trace); }, "take_async",
+      column_group_->format.c_str());
 }
 
 template <typename ReaderT>

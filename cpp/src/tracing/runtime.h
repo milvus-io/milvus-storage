@@ -4,6 +4,7 @@
 
 #include "milvus-storage/tracing.h"
 
+#include <chrono>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -36,6 +37,7 @@ class ContextScope {
 
 struct SpanAttributes {
   const char* operation = nullptr;
+  const char* format = nullptr;
   std::string_view backend;
   std::optional<int64_t> offset;
   std::optional<int64_t> requested;
@@ -50,12 +52,12 @@ class OperationTrace {
   ContextPtr context() const { return context_; }
   bool NeedsCompletion() const { return static_cast<bool>(state_); }
   void Finish(const arrow::Status& status) const noexcept;
-  void Finish(arrow::StatusCode code, const arrow::StatusDetail* detail = nullptr) const noexcept;
+  void Finish(arrow::StatusCode code,
+              const arrow::StatusDetail* detail = nullptr,
+              std::optional<int64_t> returned = {},
+              bool short_read = false,
+              std::chrono::steady_clock::time_point end_time = {}) const noexcept;
   void FinishRead(const arrow::Status& status, int64_t returned, bool short_read) const noexcept;
-  void FinishRead(arrow::StatusCode code,
-                  const arrow::StatusDetail* detail,
-                  int64_t returned,
-                  bool short_read) const noexcept;
   void FinishException() const noexcept;
   void Abandon() const noexcept;
 
@@ -118,8 +120,8 @@ auto CompleteAsync(const OperationTrace& trace, F&& fn) {
 }
 
 template <typename F>
-auto RunAsync(const char* name, F&& fn, const char* operation) {
-  OperationTrace trace(name, false, {.operation = operation});
+auto RunAsync(const char* name, F&& fn, const char* operation, const char* format = nullptr) {
+  OperationTrace trace(name, false, {.operation = operation, .format = format});
   ContextScope scope(trace.context());
   return FinishOnReturn(trace, [&] { return fn(trace); });
 }
