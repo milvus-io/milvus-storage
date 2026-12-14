@@ -268,6 +268,22 @@ TEST_F(S3ClientConfigTest, PreservesMillisecondsInClientConfiguration) {
   }
 }
 
+TEST_F(S3ClientConfigTest, PreservesGcpTlsMinimumForHttps) {
+  ArrowFileSystemConfig config;
+  config.cloud_provider = kCloudProviderGCP;
+  config.address = "127.0.0.1:1";
+  config.access_key_id = "test-key";
+  config.access_key_value = "test-secret";
+  config.tls_min_version = "1.3";
+  config.use_ssl = true;
+  ASSERT_AND_ASSIGN(auto https_options, CreateOptions(config));
+  EXPECT_EQ(https_options.tls_min_version, "1.3");
+
+  config.use_ssl = false;
+  ASSERT_AND_ASSIGN(auto http_options, CreateOptions(config));
+  EXPECT_TRUE(http_options.tls_min_version.empty());
+}
+
 TEST_F(S3ClientConfigTest, KeepsHttpsVerificationWithCustomCa) {
   ASSERT_AND_ASSIGN(auto dir, arrow::internal::TemporaryDir::Make("s3-ca-"));
   const auto aws_ca = dir->path().ToString() + "aws-ca.pem";
