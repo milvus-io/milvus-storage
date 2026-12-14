@@ -103,9 +103,15 @@ arrow::Status S3Options::ConfigureTlsCaFile(const std::string& path) {
       tls_ca_file_path = path;
       return arrow::Status::OK();
     }
-    const auto* reason = std::filesystem::exists(status) ? "not a regular file" : "missing";
-    LOG_STORAGE_WARNING_ << "CA file specified by fs.ssl_ca_cert is " << reason
-                         << ". Using the SDK default trust store.";
+    // Milvus 2.6 DataCoord forwards this milvus.yaml default for minio.ssl.tlsCACert
+    // even when no CA was configured. Only ignore the missing placeholder so a
+    // failed custom CA mount cannot silently change the filesystem's trust store.
+    const bool missing_placeholder =
+        path == "/path/to/public.crt" && status.type() == std::filesystem::file_type::not_found;
+    if (!missing_placeholder) {
+      return arrow::Status::Invalid("fs.ssl_ca_cert must point to an existing regular file");
+    }
+    LOG_STORAGE_WARNING_ << "Ignoring the missing Milvus 2.6 CA placeholder. Using the SDK default trust store.";
   }
   tls_ca_file_path.clear();
   return arrow::Status::OK();
