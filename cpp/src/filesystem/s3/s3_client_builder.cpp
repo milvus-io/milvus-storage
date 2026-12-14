@@ -38,7 +38,6 @@
 #include "milvus-storage/filesystem/s3/s3_client.h"
 #include "milvus-storage/filesystem/s3/s3_global.h"
 #include "milvus-storage/filesystem/s3/s3_internal.h"
-#include "milvus-storage/filesystem/util_internal.h"
 
 using ::arrow::Result;
 using ::arrow::Status;
@@ -138,14 +137,11 @@ arrow::Status ClientBuilderBase::PrepareClientConfig(Aws::Client::ClientConfigur
   } else if (options_.scheme == "https") {
     client_config->scheme = Aws::Http::Scheme::HTTPS;
     client_config->verifySSL = true;
+    if (!options_.tls_ca_file_path.empty()) {
+      client_config->caFile = ToAwsString(options_.tls_ca_file_path);
+    }
   } else {
     return arrow::Status::Invalid("Invalid S3 connection scheme '", options_.scheme, "'");
-  }
-  if (!arrow::fs::internal::global_options.tls_ca_file_path.empty()) {
-    client_config->caFile = ToAwsString(arrow::fs::internal::global_options.tls_ca_file_path);
-  }
-  if (!arrow::fs::internal::global_options.tls_ca_dir_path.empty()) {
-    client_config->caPath = ToAwsString(arrow::fs::internal::global_options.tls_ca_dir_path);
   }
 
   // Set proxy options if provided

@@ -29,7 +29,7 @@ class GcpFileSystemProducer : public FileSystemProducer {
   arrow::Result<ArrowFileSystemPtr> Make() override;
 
   private:
-  friend class S3RequestTimeoutTest;
+  friend class S3ClientConfigTest;
 
   arrow::Result<S3Options> CreateS3Options();
 
