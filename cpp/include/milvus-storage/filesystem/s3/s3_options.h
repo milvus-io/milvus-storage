@@ -103,6 +103,9 @@ struct S3Options {
   /// S3 connection transport, default "https"
   std::string scheme = "https";
 
+  /// CA file for this filesystem's HTTPS connections. Empty uses the SDK default.
+  std::string tls_ca_file_path;
+
   /// ARN of role to assume
   std::string role_arn;
   /// Optional identifier for an assumed role session.
@@ -180,6 +183,9 @@ struct S3Options {
   bool use_crt_async_reads = true;
 
   S3Options();
+
+  /// Resolve the CA file once for both the SDK and CRT clients.
+  arrow::Status ConfigureTlsCaFile(const std::string& path);
 
   /// Configure with the default AWS credentials provider chain.
   void ConfigureDefaultCredentials();
