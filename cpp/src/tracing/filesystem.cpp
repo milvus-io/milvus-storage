@@ -333,6 +333,8 @@ class TracedFileSystem final : public FileSystemProxy {
 }  // namespace
 
 std::shared_ptr<FileSystemProxy> WrapFileSystem(std::shared_ptr<FileSystemProxy> filesystem) noexcept {
+  if (!ShouldWrapFileSystem())
+    return filesystem;
   try {
     return std::make_shared<TracedFileSystem>(*filesystem);
   } catch (...) {

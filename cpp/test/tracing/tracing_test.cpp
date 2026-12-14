@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <cstdlib>
 #include <future>
 #include <string_view>
@@ -12,6 +13,7 @@
 #include <arrow/c/bridge.h>
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/memory.h>
+#include <arrow/util/io_util.h>
 #include <arrow/util/thread_pool.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <gtest/gtest.h>
@@ -86,6 +88,12 @@ class StorageTracingTest : public testing::Test {
     EXPECT_EQ(SetTraceOptions({}), TraceConfigResult::kOk);
   }
 
+  void SetUpLocalRoot(api::Properties& options) {
+    ASSERT_AND_ASSIGN(local_root, arrow::internal::TemporaryDir::Make("storage-tracing-"));
+    ASSERT_EQ(api::SetValue(options, PROPERTY_FS_STORAGE_TYPE, "local"), std::nullopt);
+    ASSERT_EQ(api::SetValue(options, PROPERTY_FS_ROOT_PATH, local_root->path().ToString().c_str()), std::nullopt);
+  }
+
   auto Spans() {
     EXPECT_TRUE(static_cast<sdk::TracerProvider*>(provider.get())->ForceFlush(std::chrono::seconds(5)));
     return data->GetSpans();
@@ -93,6 +101,7 @@ class StorageTracingTest : public testing::Test {
 
   ProviderPtr provider;
   std::shared_ptr<Memory> data;
+  std::unique_ptr<arrow::internal::TemporaryDir> local_root;
 };
 
 arrow::Status Work(const char* name = "work") {
@@ -249,6 +258,99 @@ class AsyncFileSystem final : public arrow::fs::LocalFileSystem {
   arrow::Future<File> open = arrow::Future<File>::Make();
   arrow::Future<arrow::fs::FileInfoVector> info = arrow::Future<arrow::fs::FileInfoVector>::Make();
 };
+
+class NullTracerProvider final : public ot::TracerProvider {
+  public:
+  using StringView = opentelemetry::nostd::string_view;
+  using TracerPtr = opentelemetry::nostd::shared_ptr<ot::Tracer>;
+#if OPENTELEMETRY_ABI_VERSION_NO >= 2
+  TracerPtr GetTracer(StringView,
+                      StringView,
+                      StringView,
+                      const opentelemetry::common::KeyValueIterable*) noexcept override {
+    return {};
+  }
+#else
+  TracerPtr GetTracer(StringView, StringView, StringView) noexcept override { return {}; }
+#endif
+};
+
+TEST_F(StorageTracingTest, FilesystemDecorationRequiresProviderAndIoSpans) {
+  auto proxy = std::make_shared<FileSystemProxy>("root", std::make_shared<AsyncFileSystem>());
+  ProviderPtr invalid(new NullTracerProvider());
+  ASSERT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
+  EXPECT_EQ(WrapFileSystem(proxy), proxy);
+  EXPECT_EQ(SetTracerProvider(invalid), TraceConfigResult::kError);
+  EXPECT_EQ(WrapFileSystem(proxy), proxy);
+
+  ASSERT_EQ(SetTraceOptions({.io_spans = false}), TraceConfigResult::kOk);
+  ASSERT_EQ(SetTracerProvider(provider), TraceConfigResult::kOk);
+  EXPECT_EQ(WrapFileSystem(proxy), proxy);
+
+  ASSERT_EQ(SetTraceOptions({}), TraceConfigResult::kOk);
+  EXPECT_EQ(SetTracerProvider(invalid), TraceConfigResult::kError);
+  auto wrapped = WrapFileSystem(proxy);
+  ASSERT_NE(wrapped, proxy);
+  auto parent = AttachParent(Parent(1));
+  ASSERT_TRUE(wrapped->GetFileInfo("file").ok());
+  auto spans = Spans();
+  ASSERT_EQ(spans.size(), 1);
+  EXPECT_EQ(spans.front()->GetName(), "storage.fs.head");
+
+  ASSERT_EQ(SetTraceOptions({.io_spans = false}), TraceConfigResult::kOk);
+  ASSERT_TRUE(wrapped->GetFileInfo("file").ok());
+  EXPECT_TRUE(Spans().empty());
+}
+
+TEST_F(StorageTracingTest, FilesystemDecorationAgreesWithSettledConcurrentProviderUpdates) {
+  auto proxy = std::make_shared<FileSystemProxy>("root", std::make_shared<AsyncFileSystem>());
+  auto parent = AttachParent(Parent(1));
+  std::barrier phase(2);
+  constexpr int rounds = 128;
+  std::thread clearer([&] {
+    for (int i = 0; i < rounds; ++i) {
+      phase.arrive_and_wait();
+      EXPECT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
+      phase.arrive_and_wait();
+    }
+  });
+  for (int i = 0; i < rounds; ++i) {
+    phase.arrive_and_wait();
+    EXPECT_EQ(SetTracerProvider(provider), TraceConfigResult::kOk);
+    phase.arrive_and_wait();
+    OperationTrace trace("work");
+    EXPECT_EQ(WrapFileSystem(proxy) != proxy, trace.NeedsCompletion());
+    trace.Finish(arrow::Status::OK());
+  }
+  clearer.join();
+}
+
+TEST_F(StorageTracingTest, CachedFilesystemKeepsDecorationUntilRecreated) {
+  using namespace milvus_storage::api;
+  Properties options;
+  ASSERT_NO_FATAL_FAILURE(SetUpLocalRoot(options));
+  auto properties = std::make_shared<const Properties>(std::move(options));
+  auto& cache = FilesystemCache::getInstance();
+  auto evict = folly::makeGuard([&] { EXPECT_TRUE(cache.evict(properties).ok()); });
+  ASSERT_EQ(SetTraceOptions({.io_spans = false}), TraceConfigResult::kOk);
+  ASSERT_AND_ASSIGN(auto unwrapped, cache.get(properties));
+
+  ASSERT_EQ(SetTraceOptions({}), TraceConfigResult::kOk);
+  ASSERT_AND_ASSIGN(auto cached, cache.get(properties));
+  ASSERT_EQ(cached, unwrapped);
+  auto parent = AttachParent(Parent(1));
+  ASSERT_TRUE(cached->GetFileInfo("file").ok());
+  EXPECT_TRUE(Spans().empty());
+
+  ASSERT_STATUS_OK(cache.evict(properties));
+  ASSERT_AND_ASSIGN(auto reopened, cache.get(properties));
+  ASSERT_NE(reopened, cached);
+  ASSERT_TRUE(cached->GetFileInfo("file").ok());
+  ASSERT_TRUE(reopened->GetFileInfo("file").ok());
+  auto spans = Spans();
+  ASSERT_EQ(spans.size(), 1);
+  EXPECT_EQ(spans.front()->GetName(), "storage.fs.head");
+}
 
 void DrainFilesystemTracing(const arrow::io::IOContext& io) {
   auto* io_pool = dynamic_cast<arrow::internal::ThreadPool*>(io.executor());
@@ -576,8 +678,7 @@ TEST_F(StorageTracingTest, FollyArrowExecutorKeepsTheSelectedExecutorAndCaller) 
 TEST_F(StorageTracingTest, ColumnGroupEntriesKeepSeparateParentsWithSharedMetadata) {
   using namespace milvus_storage::api;
   Properties options;
-  ASSERT_EQ(SetValue(options, PROPERTY_FS_STORAGE_TYPE, "local"), std::nullopt);
-  ASSERT_EQ(SetValue(options, PROPERTY_FS_ROOT_PATH, "/tmp/milvus-storage-test"), std::nullopt);
+  ASSERT_NO_FATAL_FAILURE(SetUpLocalRoot(options));
   ASSERT_EQ(SetValue(options, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
   auto properties = std::make_shared<const Properties>(std::move(options));
   ASSERT_AND_ASSIGN(auto fs, GetFileSystem(properties));
@@ -667,8 +768,7 @@ class ParquetReadTracingTest : public StorageTracingTest {
     ASSERT_NO_FATAL_FAILURE(StorageTracingTest::SetUp());
     using namespace milvus_storage::api;
     Properties options;
-    ASSERT_EQ(SetValue(options, PROPERTY_FS_STORAGE_TYPE, "local"), std::nullopt);
-    ASSERT_EQ(SetValue(options, PROPERTY_FS_ROOT_PATH, "/tmp/milvus-storage-test"), std::nullopt);
+    ASSERT_NO_FATAL_FAILURE(SetUpLocalRoot(options));
     ASSERT_EQ(SetValue(options, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
     ASSERT_EQ(SetValue(options, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
     properties = std::make_shared<const Properties>(std::move(options));
@@ -768,7 +868,7 @@ TEST_F(ParquetReadTracingTest, ReaderEntriesEncloseResults) {
   auto async = Spans();
 
   auto check_chain = [&](const auto& spans, uint8_t id, bool synchronous) {
-    auto child = [&](ot::SpanId parent, std::string_view name) {
+    auto child = [&](ot::SpanId parent, opentelemetry::nostd::string_view name) {
       return std::find_if(spans.begin(), spans.end(), [&](const auto& span) {
         return span->GetTraceId() == ExpectedTrace(id) && span->GetParentSpanId() == parent && span->GetName() == name;
       });
@@ -889,8 +989,7 @@ TEST_F(ParquetReadTracingTest, SameTraceTasksAttributeReadsOnTheSameFile) {
 TEST_F(StorageTracingTest, TokioFooterCrossesFfiAndSharedDriverStaysNeutral) {
   using namespace milvus_storage::api;
   Properties options;
-  ASSERT_EQ(SetValue(options, PROPERTY_FS_STORAGE_TYPE, "local"), std::nullopt);
-  ASSERT_EQ(SetValue(options, PROPERTY_FS_ROOT_PATH, "/tmp/milvus-storage-test"), std::nullopt);
+  ASSERT_NO_FATAL_FAILURE(SetUpLocalRoot(options));
   auto properties = std::make_shared<const Properties>(std::move(options));
   ASSERT_AND_ASSIGN(auto fs, GetFileSystem(properties));
   const auto dir = GetTestBasePath("storage-tracing-tokio");

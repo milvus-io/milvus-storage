@@ -34,9 +34,13 @@ enum class TraceConfigResult { kOk, kOutOfMemory, kError };
 // their original provider. The host must retain each provider until its Storage
 // work and callbacks are quiescent, then flush and shut down the provider.
 // Clear the provider and quiesce all Storage work before unloading the library.
+// To collect filesystem spans, configure the provider and enable I/O spans
+// before creating or caching filesystems. Existing undecorated filesystems
+// stay undecorated after configuration changes.
 TraceConfigResult SetTracerProvider(ProviderPtr provider) noexcept;
 
 struct TraceOptions {
+  // Controls filesystem decoration at creation and span emission on existing decorators.
   bool io_spans = true;
 };
 TraceConfigResult SetTraceOptions(const TraceOptions& options) noexcept;

@@ -23,6 +23,9 @@ struct Configuration {
 };
 
 std::shared_ptr<const Configuration> configuration;
+std::mutex configuration_mutex;
+static_assert(std::atomic<bool>::is_always_lock_free);
+std::atomic<bool> provider_configured{false};
 std::atomic<bool> io_spans{true};
 std::atomic<uint64_t> failures{0};
 const folly::RequestToken storage_key("milvus-storage.tracing.v1");
@@ -173,7 +176,15 @@ TraceConfigResult SetTracerProvider(ProviderPtr provider) noexcept {
         return TraceConfigResult::kError;
       next = std::make_shared<Configuration>(Configuration{std::move(provider), std::move(tracer)});
     }
-    std::atomic_store(&configuration, std::move(next));
+    std::shared_ptr<const Configuration> previous;
+    {
+      // Publish both values in the same writer order. Resolve the tracer and
+      // release the previous configuration outside this lock.
+      std::lock_guard lock(configuration_mutex);
+      const bool configured = static_cast<bool>(next);
+      previous = std::atomic_exchange(&configuration, std::move(next));
+      provider_configured.store(configured, std::memory_order_release);
+    }
     return TraceConfigResult::kOk;
   } catch (const std::bad_alloc&) {
     return TraceConfigResult::kOutOfMemory;
@@ -185,6 +196,10 @@ TraceConfigResult SetTracerProvider(ProviderPtr provider) noexcept {
 TraceConfigResult SetTraceOptions(const TraceOptions& options) noexcept {
   io_spans.store(options.io_spans, std::memory_order_relaxed);
   return TraceConfigResult::kOk;
+}
+
+bool ShouldWrapFileSystem() noexcept {
+  return provider_configured.load(std::memory_order_acquire) && io_spans.load(std::memory_order_relaxed);
 }
 
 OperationTrace::OperationTrace(const char* name, bool io, SpanAttributes attributes) noexcept : context_(Capture()) {

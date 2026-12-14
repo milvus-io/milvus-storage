@@ -19,6 +19,7 @@
 namespace milvus_storage::tracing {
 
 void RecordFailure() noexcept;
+bool ShouldWrapFileSystem() noexcept;
 struct Context;
 using ContextPtr = std::shared_ptr<const Context>;
 ContextPtr Capture() noexcept;

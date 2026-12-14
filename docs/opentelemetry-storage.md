@@ -1,7 +1,9 @@
 # OpenTelemetry for Storage reads
 
 The C++ host supplies a tracer provider and attaches an upstream context before
-submitting a Storage read. The host controls sampling, export, and shutdown.
+submitting a Storage read. For filesystem spans, configure the provider with
+I/O spans enabled (the default) before creating readers or otherwise creating
+or caching filesystems. The host controls sampling, export, and shutdown.
 
 ```cpp
 #include <milvus-storage/tracing.h>
@@ -33,7 +35,10 @@ operations, and reads. A `storage.fs.read` is a child of the task that submits
 it, including when tasks share a file handle. Filesystem read spans carry the
 backend, requested and returned bytes, and offsets where available. Errors
 carry a status classification and omit diagnostic messages.
-`SetTraceOptions({.io_spans = false})` suppresses filesystem spans.
+`SetTraceOptions({.io_spans = false})` suppresses new filesystem spans on
+existing decorators and skips decoration for new filesystems. Re-enabling
+I/O spans resumes tracing on decorated filesystems. Existing undecorated
+filesystems, including cached entries, need to be recreated to emit spans.
 `GetTraceFailures()` counts optional tracing failures.
 
 Folly request data, the Folly-to-Arrow adapter, and Rust tasks carry per-call

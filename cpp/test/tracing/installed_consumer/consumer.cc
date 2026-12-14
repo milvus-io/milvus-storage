@@ -38,7 +38,8 @@ int main(int, char** argv) {
   auto processor = std::make_unique<sdk::BatchSpanProcessor>(std::move(exporter), sdk::BatchSpanProcessorOptions{});
   tracing::ProviderPtr provider(new sdk::TracerProvider(
       std::move(processor), opentelemetry::sdk::resource::Resource::Create({}), std::make_unique<ReadSampler>()));
-  if (tracing::SetTracerProvider(provider) != tracing::TraceConfigResult::kOk)
+  if (tracing::SetTracerProvider(provider) != tracing::TraceConfigResult::kOk ||
+      tracing::SetTraceOptions({.io_spans = true}) != tracing::TraceConfigResult::kOk)
     return 1;
 
   const auto executable = std::filesystem::absolute(argv[0]);
@@ -65,9 +66,10 @@ int main(int, char** argv) {
   if (!static_cast<sdk::TracerProvider*>(provider.get())->ForceFlush(std::chrono::seconds(5)))
     return 3;
   const auto spans = data->GetSpans();
-  if (spans.size() != 1 || spans[0]->GetName() != "storage.fs.read" ||
-      spans[0]->GetTraceId() != ot::TraceId(parent.trace_id) ||
-      spans[0]->GetParentSpanId() != ot::SpanId(parent.span_id) || spans[0]->GetStatus() != ot::StatusCode::kUnset)
+  const auto trace_id = ot::TraceId(nostd::span<const uint8_t, 16>(parent.trace_id.data(), parent.trace_id.size()));
+  const auto span_id = ot::SpanId(nostd::span<const uint8_t, 8>(parent.span_id.data(), parent.span_id.size()));
+  if (spans.size() != 1 || spans[0]->GetName() != "storage.fs.read" || spans[0]->GetTraceId() != trace_id ||
+      spans[0]->GetParentSpanId() != span_id || spans[0]->GetStatus() != ot::StatusCode::kUnset)
     return 3;
   const auto& attributes = spans[0]->GetAttributes();
   if (nostd::get<std::string>(attributes.at("storage.backend")) != "local" ||
