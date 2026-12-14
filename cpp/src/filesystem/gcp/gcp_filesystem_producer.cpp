@@ -26,6 +26,7 @@ arrow::Result<S3Options> GcpFileSystemProducer::CreateS3Options() {
   S3Options options;
 
   options.scheme = config_.use_ssl ? "https" : "http";
+  options.tls_min_version = config_.use_ssl ? config_.tls_min_version : "";
 
   if (config_.use_ssl && !config_.ssl_ca_cert.empty()) {
     arrow::fs::FileSystemGlobalOptions fs_global_options;
