@@ -94,14 +94,18 @@ S3Options::S3Options() { DCHECK(IsS3Initialized()) << "Must initialize S3 before
 arrow::Status S3Options::ConfigureTlsCaFile(const std::string& path) {
   if (scheme == "https" && !path.empty()) {
     std::error_code error;
-    if (std::filesystem::exists(path, error)) {
+    // Follow mounted symlinks and distinguish missing files from invalid path components.
+    const auto status = std::filesystem::status(path, error);
+    if (error && error != std::errc::no_such_file_or_directory) {
+      return arrow::internal::IOErrorFromErrno(error.value(), "Failed to check fs.ssl_ca_cert: ", error.message());
+    }
+    if (std::filesystem::is_regular_file(status)) {
       tls_ca_file_path = path;
       return arrow::Status::OK();
     }
-    if (error) {
-      return arrow::internal::IOErrorFromErrno(error.value(), "Failed to check fs.ssl_ca_cert: ", error.message());
-    }
-    LOG_STORAGE_WARNING_ << "CA file specified by fs.ssl_ca_cert is missing. Using the SDK default trust store.";
+    const auto* reason = std::filesystem::exists(status) ? "not a regular file" : "missing";
+    LOG_STORAGE_WARNING_ << "CA file specified by fs.ssl_ca_cert is " << reason
+                         << ". Using the SDK default trust store.";
   }
   tls_ca_file_path.clear();
   return arrow::Status::OK();
