@@ -162,12 +162,7 @@ arrow::Result<S3Options> S3FileSystemProducer::CreateS3Options() {
   arrow::util::Uri uri_parser;
 
   options.scheme = config_.use_ssl ? "https" : "http";
-
-  if (config_.use_ssl && !config_.ssl_ca_cert.empty()) {
-    arrow::fs::FileSystemGlobalOptions fs_global_options;
-    fs_global_options.tls_ca_file_path = config_.ssl_ca_cert;
-    ARROW_RETURN_NOT_OK(arrow::fs::Initialize(fs_global_options));
-  }
+  ARROW_RETURN_NOT_OK(options.ConfigureTlsCaFile(config_.ssl_ca_cert));
 
   options.endpoint_override = config_.address;
 

@@ -16,6 +16,9 @@
 #include "milvus-storage/filesystem/gcp/gcp_credential_provider.h"
 #include "milvus-storage/filesystem/s3/provider/AwsCredentialBrokerProvider.h"
 
+#include <filesystem>
+#include <system_error>
+
 #include <aws/core/auth/AWSCredentials.h>
 #include <aws/core/auth/STSCredentialsProvider.h>
 #include <aws/core/auth/AWSCredentialsProviderChain.h>
@@ -24,6 +27,7 @@
 #include <aws/identity-management/auth/STSAssumeRoleCredentialsProvider.h>
 
 #include "milvus-storage/common/log.h"
+#include <arrow/util/io_util.h>
 #include <arrow/util/logging.h>
 #include <arrow/util/uri.h>
 #include <arrow/filesystem/path_util.h>
@@ -86,6 +90,32 @@ std::shared_ptr<S3RetryStrategy> S3RetryStrategy::GetAwsStandardRetryStrategy(in
 // S3Options implementation
 
 S3Options::S3Options() { DCHECK(IsS3Initialized()) << "Must initialize S3 before using S3Options"; }
+
+arrow::Status S3Options::ConfigureTlsCaFile(const std::string& path) {
+  if (scheme == "https" && !path.empty()) {
+    std::error_code error;
+    // Follow mounted symlinks and distinguish missing files from invalid path components.
+    const auto status = std::filesystem::status(path, error);
+    if (error && error != std::errc::no_such_file_or_directory) {
+      return arrow::internal::IOErrorFromErrno(error.value(), "Failed to check fs.ssl_ca_cert: ", error.message());
+    }
+    if (std::filesystem::is_regular_file(status)) {
+      tls_ca_file_path = path;
+      return arrow::Status::OK();
+    }
+    // Milvus 2.6 DataCoord forwards this milvus.yaml default for minio.ssl.tlsCACert
+    // even when no CA was configured. Only ignore the missing placeholder so a
+    // failed custom CA mount cannot silently change the filesystem's trust store.
+    const bool missing_placeholder =
+        path == "/path/to/public.crt" && status.type() == std::filesystem::file_type::not_found;
+    if (!missing_placeholder) {
+      return arrow::Status::Invalid("fs.ssl_ca_cert must point to an existing regular file");
+    }
+    LOG_STORAGE_WARNING_ << "Ignoring the missing Milvus 2.6 CA placeholder. Using the SDK default trust store.";
+  }
+  tls_ca_file_path.clear();
+  return arrow::Status::OK();
+}
 
 void S3Options::ConfigureDefaultCredentials() {
   credentials_provider = std::make_shared<Aws::Auth::DefaultAWSCredentialsProviderChain>();
@@ -277,7 +307,8 @@ bool S3Options::Equals(const S3Options& other) const {
                             : (!other.default_metadata || other.default_metadata->size() == 0);
   return (region == other.region && connect_timeout == other.connect_timeout &&
           request_timeout == other.request_timeout && endpoint_override == other.endpoint_override &&
-          crt_queue_sizes == other.crt_queue_sizes && scheme == other.scheme && role_arn == other.role_arn &&
+          crt_queue_sizes == other.crt_queue_sizes && scheme == other.scheme &&
+          tls_ca_file_path == other.tls_ca_file_path && role_arn == other.role_arn &&
           session_name == other.session_name && external_id == other.external_id &&
           load_frequency == other.load_frequency && proxy_options.Equals(other.proxy_options) &&
           credentials_kind == other.credentials_kind && background_writes == other.background_writes &&
