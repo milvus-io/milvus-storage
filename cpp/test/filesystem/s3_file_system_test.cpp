@@ -17,7 +17,6 @@
 #include <arrow/buffer.h>
 #include <arrow/io/memory.h>
 #include <gtest/gtest.h>
-#include <folly/ScopeGuard.h>
 
 #include <algorithm>
 #include <array>
@@ -231,7 +230,7 @@ class S3UnitTest : public ::testing::Test {
   }
 };
 
-class S3RequestTimeoutTest : public S3UnitTest {
+class S3ClientConfigTest : public S3UnitTest {
   protected:
   static arrow::Result<S3Options> CreateOptions(const ArrowFileSystemConfig& config) {
     if (config.cloud_provider == kCloudProviderGCP) {
@@ -241,7 +240,7 @@ class S3RequestTimeoutTest : public S3UnitTest {
   }
 };
 
-TEST_F(S3RequestTimeoutTest, PreservesMillisecondsInClientConfiguration) {
+TEST_F(S3ClientConfigTest, PreservesMillisecondsInClientConfiguration) {
   ArrowFileSystemConfig config;
   config.address = "127.0.0.1:1";
   config.region = "us-east-1";
@@ -267,10 +266,12 @@ TEST_F(S3RequestTimeoutTest, PreservesMillisecondsInClientConfiguration) {
   }
 }
 
-TEST_F(S3UnitTest, KeepsHttpsVerificationWithCustomCa) {
-  auto previous_options = arrow::fs::internal::global_options;
-  const auto restore_options =
-      folly::makeGuard([&previous_options] { arrow::fs::internal::global_options = std::move(previous_options); });
+TEST_F(S3ClientConfigTest, KeepsHttpsVerificationWithCustomCa) {
+  ASSERT_AND_ASSIGN(auto dir, arrow::internal::TemporaryDir::Make("s3-ca-"));
+  const auto aws_ca = dir->path().ToString() + "aws-ca.pem";
+  const auto gcp_ca = dir->path().ToString() + "gcp-ca.pem";
+  ASSERT_TRUE(std::ofstream(aws_ca).is_open());
+  ASSERT_TRUE(std::ofstream(gcp_ca).is_open());
 
   ArrowFileSystemConfig config;
   config.address = "127.0.0.1:1";
@@ -278,18 +279,41 @@ TEST_F(S3UnitTest, KeepsHttpsVerificationWithCustomCa) {
   config.access_key_id = "test-key";
   config.access_key_value = "test-secret";
   config.use_ssl = true;
-  config.ssl_ca_cert = "custom-ca.pem";
-  ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config).CreateS3Options());
 
-  ClientBuilder<S3Client> sdk_builder(options);
-  ASSERT_STATUS_OK(sdk_builder.PrepareClientConfig(std::nullopt));
-  EXPECT_EQ(sdk_builder.config().caFile, config.ssl_ca_cert.c_str());
-  EXPECT_TRUE(sdk_builder.config().verifySSL);
+  // Interleave option creation before building clients, as on a shared worker.
+  config.cloud_provider = kCloudProviderAWS;
+  config.ssl_ca_cert = aws_ca;
+  ASSERT_AND_ASSIGN(auto aws, CreateOptions(config));
+  config.cloud_provider = kCloudProviderGCP;
+  config.ssl_ca_cert = gcp_ca;
+  ASSERT_AND_ASSIGN(auto gcp, CreateOptions(config));
+  config.cloud_provider = kCloudProviderAWS;
+  config.ssl_ca_cert.clear();
+  ASSERT_AND_ASSIGN(auto defaults, CreateOptions(config));
+  EXPECT_FALSE(aws.Equals(defaults));
 
-  ClientBuilder<Aws::S3Crt::S3CrtClient> crt_builder(std::move(options));
-  ASSERT_STATUS_OK(crt_builder.PrepareClientConfig(std::nullopt));
-  EXPECT_EQ(crt_builder.config().caFile, config.ssl_ca_cert.c_str());
-  EXPECT_TRUE(crt_builder.config().verifySSL);
+  const auto check_ca = [](const S3Options& options, const char* file) {
+    ClientBuilder<S3Client> sdk_builder(options);
+    ASSERT_STATUS_OK(sdk_builder.PrepareClientConfig(std::nullopt));
+    EXPECT_EQ(sdk_builder.config().caFile, file);
+    EXPECT_TRUE(sdk_builder.config().verifySSL);
+
+    ClientBuilder<Aws::S3Crt::S3CrtClient> crt_builder(options);
+    ASSERT_STATUS_OK(crt_builder.PrepareClientConfig(std::nullopt));
+    EXPECT_EQ(crt_builder.config().caFile, file);
+    EXPECT_TRUE(crt_builder.config().verifySSL);
+  };
+  check_ca(aws, aws_ca.c_str());
+  check_ca(gcp, gcp_ca.c_str());
+  check_ca(defaults, "");
+
+  config.ssl_ca_cert = dir->path().ToString() + "missing.pem";
+  for (const auto* provider : {kCloudProviderAWS, kCloudProviderGCP}) {
+    SCOPED_TRACE(provider);
+    config.cloud_provider = provider;
+    ASSERT_AND_ASSIGN(auto missing, CreateOptions(config));
+    check_ca(missing, "");
+  }
 }
 
 // Exercise the real SDK HTTP/error parser with controlled read and upload responses.

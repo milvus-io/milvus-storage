@@ -14,7 +14,6 @@
 
 #include "milvus-storage/filesystem/gcp/gcp_filesystem_producer.h"
 
-#include <arrow/filesystem/filesystem.h>
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/filesystem/gcp/gcp_credential_provider.h"
 #include "milvus-storage/filesystem/s3/s3_filesystem.h"
@@ -26,12 +25,7 @@ arrow::Result<S3Options> GcpFileSystemProducer::CreateS3Options() {
   S3Options options;
 
   options.scheme = config_.use_ssl ? "https" : "http";
-
-  if (config_.use_ssl && !config_.ssl_ca_cert.empty()) {
-    arrow::fs::FileSystemGlobalOptions fs_global_options;
-    fs_global_options.tls_ca_file_path = config_.ssl_ca_cert;
-    ARROW_RETURN_NOT_OK(arrow::fs::Initialize(fs_global_options));
-  }
+  ARROW_RETURN_NOT_OK(options.ConfigureTlsCaFile(config_.ssl_ca_cert));
 
   options.endpoint_override = config_.address;
   options.force_virtual_addressing = config_.use_virtual_host;

@@ -165,12 +165,7 @@ arrow::Result<S3Options> S3FileSystemProducer::CreateS3Options() {
 
   options.scheme = config_.use_ssl ? "https" : "http";
   options.tls_min_version = config_.use_ssl ? config_.tls_min_version : "";
-
-  if (config_.use_ssl && !config_.ssl_ca_cert.empty()) {
-    arrow::fs::FileSystemGlobalOptions fs_global_options;
-    fs_global_options.tls_ca_file_path = config_.ssl_ca_cert;
-    ARROW_RETURN_NOT_OK(arrow::fs::Initialize(fs_global_options));
-  }
+  ARROW_RETURN_NOT_OK(options.ConfigureTlsCaFile(config_.ssl_ca_cert));
 
   options.endpoint_override = config_.address;
 
