@@ -14,6 +14,8 @@
 
 #include "benchmark_format_common.h"
 
+#include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -80,7 +82,17 @@ const Column kPayload{"payload", arrow::utf8(), 96};
 const Column kVector{"vec", arrow::fixed_size_binary(kVectorBytes)};
 
 const Layout kT1{"t1.parquet", 2, 250000, {kId, {"cat", arrow::utf8(), 16, true}, kPayload, kScore}};
+const Layout kT1Page1M{"t1_1m.parquet",
+                       2,
+                       250000,
+                       {kId, {"cat", arrow::utf8(), 16, true}, kPayload, kScore},
+                       true,
+                       ::parquet::kDefaultDataPageSize,
+                       ::parquet::DEFAULT_WRITE_BATCH_SIZE};
 const Layout kT2{"t2.parquet", 2, 25000, {kId, kVector}, true, 64 * 1024, 16, Compression::UNCOMPRESSED};
+// write_batch=128 (~384 KiB per check) lets Arrow flush ~1.1 MiB vector pages rather than 3 MiB batches.
+const Layout kT2Page1M{"t2_1m.parquet",          2, 25000, {kId, kVector}, true, ::parquet::kDefaultDataPageSize, 128,
+                       Compression::UNCOMPRESSED};
 const Layout kT3a{"t3a.parquet", 16,
                   16384,         {kId, {"name", arrow::utf8(), 64}, {"val", arrow::float64()}},
                   false,         ::parquet::kDefaultDataPageSize};
@@ -92,6 +104,14 @@ const Layout kT3b{"t3b.parquet",
                   ::parquet::kDefaultDataPageSize,
                   ::parquet::DEFAULT_WRITE_BATCH_SIZE,
                   Compression::UNCOMPRESSED};
+const Layout kT3bWithIndex{"t3b_idx.parquet",
+                           32,
+                           340,
+                           {kVector},
+                           true,
+                           ::parquet::kDefaultDataPageSize,
+                           ::parquet::DEFAULT_WRITE_BATCH_SIZE,
+                           Compression::UNCOMPRESSED};
 const Layout kT4a{"t4a.parquet",
                   1,
                   250000,
@@ -290,7 +310,11 @@ struct Source {
 arrow::Result<Source> Prepare(const Layout& layout, const std::filesystem::path& dir) {
   api::Properties properties;
   ARROW_RETURN_NOT_OK(InitTestProperties(properties));
-  api::SetValue(properties, PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT, "0");
+  const auto hole_limit = GetEnvVar("PARQUET_TAKE_HOLE_SIZE_LIMIT").ValueOr("0");
+  if (const auto err = api::SetValue(properties, PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT, hole_limit.c_str());
+      err) {
+    return arrow::Status::Invalid(*err);
+  }
   api::SetValue(properties, PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT, "0");
   api::SetValue(properties, PROPERTY_READER_PARQUET_PREBUFFER_LAZY, "true");
 
@@ -468,7 +492,63 @@ arrow::Status MeasureRetained(State& st, const Source& source) {
   return arrow::Status::OK();
 }
 
-enum class Mode { Warm, Async, Cold, Retained };
+enum class Mode { Warm, Async, Cold, Retained, Concurrent };
+
+arrow::Status MeasureConcurrent(State& st, const Source& source, int64_t row_count, int concurrency) {
+  std::vector<Indices> selections(concurrency);
+  for (int i = 0; i < concurrency; ++i) {
+    selections[i] = GenerateRandomIndices(row_count, source.file.end_index, kSeed + i);
+  }
+  ARROW_ASSIGN_OR_RAISE(auto base_reader, source.Open());
+  {
+    ARROW_ASSIGN_OR_RAISE(auto warm, base_reader->take(selections[0]));
+    ARROW_RETURN_NOT_OK(Verify(warm, source.projection, selections[0]));
+  }
+  std::vector<std::shared_ptr<FormatReader>> readers(concurrency);
+  for (int i = 0; i < concurrency; ++i) {
+    ARROW_ASSIGN_OR_RAISE(readers[i], base_reader->clone_reader());
+  }
+  folly::CPUThreadPoolExecutor exec(concurrency);
+  std::vector<double> latencies_us;
+  source.metrics->Reset();
+  for (auto _ : st) {
+    using Clock = std::chrono::steady_clock;
+    std::vector<folly::Future<arrow::Result<std::pair<TablePtr, double>>>> futures;
+    futures.reserve(concurrency);
+    for (int i = 0; i < concurrency; ++i) {
+      const auto start = Clock::now();
+      futures.push_back(
+          readers[i]
+              ->take_async(selections[i])
+              .via(&exec)
+              .thenValue([start](arrow::Result<TablePtr> res) -> arrow::Result<std::pair<TablePtr, double>> {
+                ARROW_ASSIGN_OR_RAISE(auto table, std::move(res));
+                const auto elapsed = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+                return std::make_pair(std::move(table), elapsed);
+              }));
+    }
+    for (int i = 0; i < concurrency; ++i) {
+      ARROW_ASSIGN_OR_RAISE(auto done, std::move(futures[i]).get());
+      ARROW_RETURN_NOT_OK(CheckRows(done.first, selections[i]));
+      latencies_us.push_back(done.second);
+    }
+  }
+  const int64_t total_queries = st.iterations() * concurrency;
+  st.counters["qps"] = Counter(static_cast<double>(total_queries), Counter::kIsRate);
+  st.counters["io_read_bytes"] = Counter(static_cast<double>(source.metrics->GetReadBytes()) / total_queries);
+  st.counters["read_ops"] = Counter(static_cast<double>(source.metrics->GetReadCount()) / total_queries);
+  if (!latencies_us.empty()) {
+    std::sort(latencies_us.begin(), latencies_us.end());
+    auto pct = [&](double p) {
+      const size_t idx =
+          std::min(latencies_us.size() - 1, static_cast<size_t>(p * static_cast<double>(latencies_us.size() - 1)));
+      return latencies_us[idx];
+    };
+    st.counters["p50_us"] = Counter(pct(0.50));
+    st.counters["p99_us"] = Counter(pct(0.99));
+  }
+  return arrow::Status::OK();
+}
 
 // ru_maxrss is a process high-water mark. On first use, keep the corpus writer's allocations in a child.
 arrow::Status PrepareRetainedCorpus(State& st, const Layout& layout, const std::filesystem::path& dir) {
@@ -492,7 +572,7 @@ arrow::Status PrepareRetainedCorpus(State& st, const Layout& layout, const std::
   return arrow::Status::OK();
 }
 
-arrow::Status Run(State& st, const Layout& layout, Mode mode, Pattern pattern) {
+arrow::Status Run(State& st, const Layout& layout, Mode mode, Pattern pattern, int concurrency = 1) {
   std::filesystem::path dir = GetEnvVar("PARQUET_TAKE_BENCH_DIR").ValueOr("/tmp/parquet_take_corpus");
   if (mode == Mode::Retained) {
     ARROW_RETURN_NOT_OK(PrepareRetainedCorpus(st, layout, dir));
@@ -505,6 +585,9 @@ arrow::Status Run(State& st, const Layout& layout, Mode mode, Pattern pattern) {
   ARROW_ASSIGN_OR_RAISE(auto source, Prepare(layout, dir));
   if (mode == Mode::Retained) {
     return MeasureRetained(st, source);
+  }
+  if (mode == Mode::Concurrent) {
+    return MeasureConcurrent(st, source, st.range(0), concurrency);
   }
   auto indices = SelectRows(layout, pattern, st.range(0));
   if (mode == Mode::Cold) {
@@ -519,11 +602,15 @@ arrow::Status Run(State& st, const Layout& layout, Mode mode, Pattern pattern) {
   return MeasureWarm(st, source, indices, [&] { return reader->take(indices); });
 }
 
-auto Register(const char* name, const Layout& layout, Mode mode = Mode::Warm, Pattern pattern = Pattern::Random) {
+auto Register(const char* name,
+              const Layout& layout,
+              Mode mode = Mode::Warm,
+              Pattern pattern = Pattern::Random,
+              int concurrency = 1) {
   return ::benchmark::RegisterBenchmark(std::string("ParquetTakeBench/") + name,
-                                        [&layout, mode, pattern](State& st) {
+                                        [&layout, mode, pattern, concurrency](State& st) {
                                           try {
-                                            const auto status = Run(st, layout, mode, pattern);
+                                            const auto status = Run(st, layout, mode, pattern, concurrency);
                                             BENCH_ASSERT_STATUS_OK(status, st);
                                           } catch (const std::exception& e) {
                                             st.SkipWithError(e.what());
@@ -536,9 +623,14 @@ auto Register(const char* name, const Layout& layout, Mode mode = Mode::Warm, Pa
 const bool registered = [] {
   Register("T1_Sync", kT1)->Arg(10)->Arg(100)->Arg(1000);
   Register("T1_Async", kT1, Mode::Async)->Arg(10)->Arg(100)->Arg(1000);
+  Register("T1_Page1M", kT1Page1M)->Arg(100)->Arg(1000);
   Register("T2_Sync", kT2)->Arg(10)->Arg(100)->Arg(500);
+  Register("T2_Page1M", kT2Page1M)->Arg(100)->Arg(500);
+  Register("T2_Conc8", kT2, Mode::Concurrent, Pattern::Random, 8)->Arg(100)->Arg(500);
+  Register("T2_Conc16", kT2, Mode::Concurrent, Pattern::Random, 16)->Arg(100);
   Register("T3a_NoIndex", kT3a)->Arg(100)->Arg(1000);
   Register("T3b_NoIndex", kT3b)->Arg(100)->Arg(1000);
+  Register("T3b_WithIndex", kT3bWithIndex)->Arg(100);
   Register("T4a_Alt50", kT4a, Mode::Warm, Pattern::Alt50)->Arg(125000);
   Register("T4a_Block50", kT4a, Mode::Warm, Pattern::Block50)->Arg(125000);
   Register("T4a_Rand80", kT4a, Mode::Warm, Pattern::Rand80)->Arg(200000);
