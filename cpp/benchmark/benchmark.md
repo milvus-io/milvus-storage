@@ -25,7 +25,19 @@ The benchmark executable is located at `build/Release/benchmark/benchmark`.
 
 # Exclude patterns (use - prefix)
 ./build/Release/benchmark/benchmark --benchmark_filter="-Typical/"
+
+# Run Parquet dual-backend comparison benchmarks (select backend via TEST_ENV_PARQUET_BACKEND=cpp|rust;
+# pin shared read corpus writer via TEST_ENV_PARQUET_WRITE_BACKEND=cpp|rust)
+TEST_ENV_PARQUET_BACKEND=cpp TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
+  ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/"
+TEST_ENV_PARQUET_BACKEND=rust TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
+  ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/"
+
+# Exclude Parquet dual-backend comparison benchmarks
+./build/Release/benchmark/benchmark --benchmark_filter="-ParquetBackendBench/"
 ```
+
+See [docs/parquet-backend-benchmark-plan.md](../../docs/parquet-backend-benchmark-plan.md) for acceptance gates, matrix design, and remote CRT instructions.
 
 ## Benchmark Files
 
@@ -39,8 +51,18 @@ Tests read performance for different storage formats (Parquet, Vortex):
 | `ReadFullScan` | Full table scan, read all rows and columns | format, num_threads, memory_config |
 | `ReadProjection` | Column projection, read subset of columns | format, num_columns, num_threads, memory_config |
 | `ReadTake` | Random access by indices | format, take_count, distribution, num_threads, memory_config |
+| `TakeRouting` | Build the file routing plan for selected rows | files, selected rows, last-file distribution flag |
 
 **Format index**: 0=Parquet, 1=Vortex
+
+Run `./build/Release/benchmark/benchmark --benchmark_filter=TakeRouting` from `cpp`.
+The benchmark measures CPU time to build a routing plan. Each file exposes 2,048 rows
+starting at physical offset 19. The request selects evenly spaced rows or rows in the
+last file. To compare revisions, use the same benchmark source and build settings on both.
+
+For logical row `r`, its file number is `r / 2048` (integer division). The original
+planner visits `1 + r / 2048` files for each row. The forward pass visits that many
+files once for the last selected row and maps each selected row once.
 
 ### benchmark_format_write.cpp
 **Format Layer Write Performance**

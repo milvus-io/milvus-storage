@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Integration tests for reading external tables (Lance, Iceberg) on S3.
+// Integration tests for reading external tables, including Lance, Iceberg, and Delta Lake.
 // These tests require:
 //   STORAGE_TYPE=remote  CLOUD_PROVIDER=aws
 //   ADDRESS=<s3-endpoint>  BUCKET_NAME=<bucket>  REGION=<region>
@@ -49,12 +49,13 @@
 #include "milvus-storage/transaction/transaction.h"
 #include "lance/lance_bridge.h"
 #include "iceberg/iceberg_bridge.h"
+#include "deltalake_test_util.h"
 #include "test_env.h"
 
 namespace milvus_storage {
 
 // Validate row group infos: offsets are contiguous and sum to expected_logical_rows.
-static void ValidateRowGroupInfos(const std::vector<RowGroupInfo>& rg_infos, uint64_t expected_logical_rows) {
+static void ValidateRowGroupInfos(const std::vector<ChunkMetadata>& rg_infos, uint64_t expected_logical_rows) {
   ASSERT_FALSE(rg_infos.empty());
   ASSERT_EQ(rg_infos.front().start_offset, 0u);
   for (size_t i = 1; i < rg_infos.size(); ++i) {
@@ -119,13 +120,13 @@ static std::string PropertyValueToString(const api::PropertyVariant& value) {
       value);
 }
 
-static LoonFFIResult CreateLoonPropertiesFromApiProperties(const api::Properties& properties,
+static LoonFFIResult CreateLoonPropertiesFromApiProperties(const std::shared_ptr<const api::Properties>& properties,
                                                            LoonProperties* loon_properties) {
   std::vector<std::string> keys;
   std::vector<std::string> values;
-  keys.reserve(properties.size());
-  values.reserve(properties.size());
-  for (const auto& [key, value] : properties) {
+  keys.reserve(properties->size());
+  values.reserve(properties->size());
+  for (const auto& [key, value] : *properties) {
     keys.push_back(key);
     values.push_back(PropertyValueToString(value));
   }
@@ -168,8 +169,8 @@ class ExternalTableTest : public ::testing::TestWithParam<std::string> {
       GTEST_SKIP() << "External table tests require real cloud storage, not Azurite";
     }
     ASSERT_STATUS_OK(InitTestProperties(properties_));
-    ASSERT_AND_ASSIGN(fs_, GetFileSystem(properties_));
-    ASSERT_AND_ASSIGN(fs_config_, GetFileSystemConfig(properties_));
+    ASSERT_AND_ASSIGN(fs_, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
+    ASSERT_AND_ASSIGN(fs_config_, GetFileSystemConfig(std::make_shared<const api::Properties>(properties_)));
 
     auto address = GetEnvVar(ENV_VAR_ADDRESS).ValueOr("");
     auto bucket = GetEnvVar(ENV_VAR_BUCKET_NAME).ValueOr("");
@@ -217,6 +218,8 @@ class ExternalTableTest : public ::testing::TestWithParam<std::string> {
       return CreateLanceTable(num_rows);
     } else if (format == LOON_FORMAT_ICEBERG_TABLE) {
       return CreateIcebergTable(num_rows);
+    } else if (format == LOON_FORMAT_DELTALAKE_TABLE) {
+      return CreateDeltaTable(num_rows, {});
     }
     return arrow::Status::Invalid("Unknown format: " + format);
   }
@@ -229,6 +232,8 @@ class ExternalTableTest : public ::testing::TestWithParam<std::string> {
       return CreateLanceTableWithDeletes(num_rows, deleted_ids);
     } else if (format == LOON_FORMAT_ICEBERG_TABLE) {
       return CreateIcebergTableWithDeletes(num_rows, deleted_ids);
+    } else if (format == LOON_FORMAT_DELTALAKE_TABLE) {
+      return CreateDeltaTable(num_rows, deleted_ids);
     }
     return arrow::Status::Invalid("Unknown format: " + format);
   }
@@ -253,11 +258,23 @@ class ExternalTableTest : public ::testing::TestWithParam<std::string> {
   std::string test_base_;
 
   private:
+  arrow::Result<WriteResult> CreateDeltaTable(uint64_t num_rows, std::span<const int64_t> deleted_ids) {
+    const auto path = test_base_ + "/delta";
+    ARROW_ASSIGN_OR_RAISE(auto schema, deltalake::test::WriteTable(fs_, path, num_rows, 1, deleted_ids));
+    ARROW_ASSIGN_OR_RAISE(auto uri, deltalake::test::ExploreUri(fs_config_, path));
+    ARROW_ASSIGN_OR_RAISE(auto* format, Format::get(LOON_FORMAT_DELTALAKE_TABLE));
+    ARROW_ASSIGN_OR_RAISE(auto files, format->explore(uri, std::make_shared<const api::Properties>(properties_)));
+    if (files.size() != 1) {
+      return arrow::Status::Invalid("Expected exactly one Delta data file, got ", files.size());
+    }
+    return WriteResult{std::move(files.front()), std::move(schema), num_rows};
+  }
+
   arrow::Result<WriteResult> CreateLanceTable(uint64_t num_rows) {
     ARROW_ASSIGN_OR_RAISE(auto schema, CreateTestSchema({true, true, true, false}));
     ARROW_ASSIGN_OR_RAISE(auto batch, CreateTestData(schema, 0, false, num_rows, 4, 50, {true, true, true, false}));
     auto path = test_base_ + "/lance";
-    lance::LanceTableWriter writer(path, schema, properties_);
+    lance::LanceTableWriter writer(path, schema, std::make_shared<const api::Properties>(properties_));
     ARROW_RETURN_NOT_OK(writer.Write(batch));
     ARROW_ASSIGN_OR_RAISE(auto cgfile, writer.Close());
     return WriteResult{std::move(cgfile), schema, num_rows};
@@ -274,7 +291,8 @@ class ExternalTableTest : public ::testing::TestWithParam<std::string> {
     auto lance_uri = lance::ToStandardLanceUri(parsed.first);
 
     ArrowFileSystemConfig fs_config;
-    ARROW_RETURN_NOT_OK(ArrowFileSystemConfig::create_file_system_config(properties_, fs_config));
+    ARROW_RETURN_NOT_OK(ArrowFileSystemConfig::create_file_system_config(
+        std::make_shared<const api::Properties>(properties_), fs_config));
     ARROW_ASSIGN_OR_RAISE(auto storage_options, lance::ToWriterOptions(fs_config));
 
     // Build predicate like "id in (3, 10, 25)"
@@ -343,9 +361,9 @@ class ExternalSplitColumnGroupTest : public ::testing::TestWithParam<std::string
   void SetUp() override {
     api::Manifest::CleanCache();
     ASSERT_STATUS_OK(InitTestProperties(properties_));
-    ASSERT_AND_ASSIGN(fs_config_, GetFileSystemConfig(properties_));
+    ASSERT_AND_ASSIGN(fs_config_, GetFileSystemConfig(std::make_shared<const api::Properties>(properties_)));
     ConfigureExternalFilesystemProperties();
-    ASSERT_AND_ASSIGN(fs_, GetFileSystem(properties_));
+    ASSERT_AND_ASSIGN(fs_, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
 
     ASSERT_AND_ASSIGN(schema_, CreateTestSchema({true, true, true, false}));
 
@@ -456,6 +474,9 @@ class ExternalSplitColumnGroupTest : public ::testing::TestWithParam<std::string
     if (format == LOON_FORMAT_LANCE_TABLE) {
       return WriteLanceSplitFiles();
     }
+    if (format == LOON_FORMAT_DELTALAKE_TABLE) {
+      return WriteDeltaFiles();
+    }
 
     ARROW_ASSIGN_OR_RAISE(auto file, WriteFormatFile(format));
     auto first_file = file;
@@ -479,7 +500,8 @@ class ExternalSplitColumnGroupTest : public ::testing::TestWithParam<std::string
     const auto file_path = get_data_filepath(test_base_, "one_2m_rows." + suffix);
     const auto table_base_path = test_base_ + "/" + suffix;
     ARROW_ASSIGN_OR_RAISE(auto writer,
-                          format_impl->create_writer(fs_, schema_, file_path, table_base_path, properties_));
+                          format_impl->create_writer(fs_, schema_, file_path, table_base_path,
+                                                     std::make_shared<const api::Properties>(properties_)));
 
     for (int64_t start = 0; start < kSplitExternalTotalRows; start += kSplitExternalWriteBatchRows) {
       const auto rows = std::min(kSplitExternalWriteBatchRows, kSplitExternalTotalRows - start);
@@ -499,7 +521,8 @@ class ExternalSplitColumnGroupTest : public ::testing::TestWithParam<std::string
     const auto table_base_path = test_base_ + "/lance";
     for (int64_t start = 0; start < kSplitExternalTotalRows; start += kSplitExternalRowsPerFile) {
       ARROW_ASSIGN_OR_RAISE(auto writer,
-                            format_impl->create_writer(fs_, schema_, "" /* file_path */, table_base_path, properties_));
+                            format_impl->create_writer(fs_, schema_, "" /* file_path */, table_base_path,
+                                                       std::make_shared<const api::Properties>(properties_)));
       ARROW_ASSIGN_OR_RAISE(auto batch, CreateTestData(schema_, start, false, kSplitExternalRowsPerFile, 4, 50,
                                                        {true, true, true, false}));
       ARROW_RETURN_NOT_OK(writer->Write(batch));
@@ -514,6 +537,15 @@ class ExternalSplitColumnGroupTest : public ::testing::TestWithParam<std::string
     }
 
     return files;
+  }
+
+  arrow::Result<std::vector<api::ColumnGroupFile>> WriteDeltaFiles() {
+    // Delta descriptors span whole data files.
+    const auto path = test_base_ + "/delta";
+    ARROW_RETURN_NOT_OK(deltalake::test::WriteTable(fs_, path, kSplitExternalRowsPerFile, 2).status());
+    ARROW_ASSIGN_OR_RAISE(auto uri, deltalake::test::ExploreUri(fs_config_, path));
+    ARROW_ASSIGN_OR_RAISE(auto* format, Format::get(LOON_FORMAT_DELTALAKE_TABLE));
+    return format->explore(uri, std::make_shared<const api::Properties>(properties_));
   }
 
   arrow::Result<api::ColumnGroupFile> WriteIcebergFile() {
@@ -600,7 +632,8 @@ TEST_P(ExternalSplitColumnGroupTest, TwoMillionRowsSplitIntoMillionRowFilesReada
 
   auto column_group = CreateSplitColumnGroup(format, std::move(split_files));
   auto columns = SplitExternalColumns();
-  ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema_, column_group, columns, properties_,
+  ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema_, column_group, columns,
+                                                                std::make_shared<const api::Properties>(properties_),
                                                                 nullptr /* key_retriever */));
 
   ASSERT_EQ(reader->total_rows(), kSplitExternalTotalRows);
@@ -626,10 +659,13 @@ TEST_P(ExternalSplitColumnGroupTest, TwoMillionRowsSplitIntoMillionRowFilesReada
   VerifyChunks(batched_chunks);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ExternalSplitFormats,
-    ExternalSplitColumnGroupTest,
-    ::testing::Values(LOON_FORMAT_LANCE_TABLE, LOON_FORMAT_ICEBERG_TABLE, LOON_FORMAT_PARQUET, LOON_FORMAT_VORTEX));
+INSTANTIATE_TEST_SUITE_P(ExternalSplitFormats,
+                         ExternalSplitColumnGroupTest,
+                         ::testing::Values(LOON_FORMAT_LANCE_TABLE,
+                                           LOON_FORMAT_ICEBERG_TABLE,
+                                           LOON_FORMAT_PARQUET,
+                                           LOON_FORMAT_VORTEX,
+                                           LOON_FORMAT_DELTALAKE_TABLE));
 
 TEST_P(ExternalTableTest, TransactionReadsManifestFromAbsoluteS3Uri) {
   if (GetParam() != LOON_FORMAT_LANCE_TABLE) {
@@ -663,7 +699,8 @@ TEST_P(ExternalTableTest, TransactionReadsManifestFromAbsoluteS3Uri) {
   table_uri.key = table_base_path;
   ASSERT_AND_ASSIGN(auto absolute_table_uri, StorageUri::Make(table_uri));
 
-  ASSERT_AND_ASSIGN(auto uri_fs, FilesystemCache::getInstance().get(properties_, absolute_table_uri));
+  ASSERT_AND_ASSIGN(auto uri_fs, FilesystemCache::getInstance().get(
+                                     std::make_shared<const api::Properties>(properties_), absolute_table_uri));
   ASSERT_AND_ASSIGN(auto reader_txn,
                     api::transaction::Transaction::Open(uri_fs, absolute_table_uri, api::transaction::LATEST));
   ASSERT_EQ(reader_txn->GetReadVersion(), 1);
@@ -686,12 +723,13 @@ TEST_P(ExternalTableTest, TransactionReadsManifestFromAbsoluteS3Uri) {
   ASSERT_EQ(direct_manifest->columnGroups().size(), 1);
 
   LoonPropertiesGuard loon_props;
-  auto rc = CreateLoonPropertiesFromApiProperties(properties_, &loon_props.properties);
+  auto rc = CreateLoonPropertiesFromApiProperties(std::make_shared<const api::Properties>(properties_),
+                                                  &loon_props.properties);
   ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
 
   LoonTransactionGuard relative_ffi_txn;
-  rc = loon_transaction_begin(table_base_path.c_str(), &loon_props.properties, -1, LOON_TRANSACTION_RESOLVE_FAIL, 1,
-                              &relative_ffi_txn.handle);
+  rc = loon_transaction_open(table_base_path.c_str(), &loon_props.properties, -1, -1, LOON_TRANSACTION_RESOLVE_FAIL, 1,
+                             &relative_ffi_txn.handle);
   ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
 
   int64_t relative_ffi_read_version = 0;
@@ -706,8 +744,8 @@ TEST_P(ExternalTableTest, TransactionReadsManifestFromAbsoluteS3Uri) {
   ASSERT_EQ(relative_ffi_manifest.manifest->column_groups.num_of_column_groups, 1u);
 
   LoonTransactionGuard absolute_ffi_txn;
-  rc = loon_transaction_begin(absolute_table_uri.c_str(), &loon_props.properties, -1, LOON_TRANSACTION_RESOLVE_FAIL, 1,
-                              &absolute_ffi_txn.handle);
+  rc = loon_transaction_open(absolute_table_uri.c_str(), &loon_props.properties, -1, -1, LOON_TRANSACTION_RESOLVE_FAIL,
+                             1, &absolute_ffi_txn.handle);
   ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
 
   int64_t absolute_ffi_read_version = 0;
@@ -733,10 +771,11 @@ TEST_P(ExternalTableTest, WriteAndRead) {
 
   std::vector<std::string> columns = {"id", "name", "value"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(result.schema, format, result.cgfile, properties_, columns, nullptr));
+                    FormatReader::create(result.schema, format, result.cgfile,
+                                         std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   // Read all row groups and count total rows
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, num_rows);
 
   int64_t total_rows = 0;
@@ -765,7 +804,9 @@ TEST_P(ExternalTableTest, WriteAndRead) {
 
 INSTANTIATE_TEST_SUITE_P(Formats,
                          ExternalTableTest,
-                         ::testing::Values(LOON_FORMAT_LANCE_TABLE, LOON_FORMAT_ICEBERG_TABLE));
+                         ::testing::Values(LOON_FORMAT_LANCE_TABLE,
+                                           LOON_FORMAT_ICEBERG_TABLE,
+                                           LOON_FORMAT_DELTALAKE_TABLE));
 
 // ---------------------------------------------------------------------------
 // Parameterized: write table with deletes, read back, verify deletions
@@ -779,11 +820,12 @@ TEST_P(ExternalTableTest, WriteAndReadWithDeletes) {
 
   std::vector<std::string> columns = {"id", "name", "value"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(result.schema, format, result.cgfile, properties_, columns, nullptr));
+                    FormatReader::create(result.schema, format, result.cgfile,
+                                         std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   const auto expected_rows = static_cast<int64_t>(num_rows - deleted_ids.size());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, static_cast<uint64_t>(expected_rows));
 
   int64_t total_rows = 0;
@@ -883,11 +925,12 @@ TEST_P(ExternalTableTest, LargeTableWithDeletesAcrossRowGroups) {
 
   std::vector<std::string> columns = {"id", "name", "value"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(result.schema, format, result.cgfile, properties_, columns, nullptr));
+                    FormatReader::create(result.schema, format, result.cgfile,
+                                         std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   const auto expected_rows = static_cast<int64_t>(num_rows - deleted_ids.size());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, static_cast<uint64_t>(expected_rows));
 
   // Read all chunks, collect all ids
@@ -974,11 +1017,12 @@ TEST_P(ExternalTableTest, DeleteEntireFirstRowGroup) {
 
   std::vector<std::string> columns = {"id", "name", "value"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(result.schema, format, result.cgfile, properties_, columns, nullptr));
+                    FormatReader::create(result.schema, format, result.cgfile,
+                                         std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   const auto expected_rows = static_cast<int64_t>(num_rows - deleted_ids.size());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, static_cast<uint64_t>(expected_rows));
 
   int64_t total_rows = 0;
@@ -1009,12 +1053,12 @@ TEST_P(ExternalTableTest, DeleteEntireFirstRowGroup) {
 
 // ---------------------------------------------------------------------------
 // Parameterized: delete ALL rows in the file — reader should return empty data
-// Lance removes the fragment from manifest on full delete, so skip Lance.
+// Lance and Delta Lake omit fully deleted files from discovery.
 // ---------------------------------------------------------------------------
 TEST_P(ExternalTableTest, DeleteAllRows) {
   const auto& format = GetParam();
-  if (format == LOON_FORMAT_LANCE_TABLE) {
-    GTEST_SKIP() << "Lance removes fully-deleted fragments from manifest; not reachable in production";
+  if (format == LOON_FORMAT_LANCE_TABLE || format == LOON_FORMAT_DELTALAKE_TABLE) {
+    GTEST_SKIP() << "Fully deleted files are omitted from discovery for " << format;
   }
   const uint64_t num_rows = 100;
 
@@ -1028,10 +1072,11 @@ TEST_P(ExternalTableTest, DeleteAllRows) {
 
   std::vector<std::string> columns = {"id", "name", "value"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(result.schema, format, result.cgfile, properties_, columns, nullptr));
+                    FormatReader::create(result.schema, format, result.cgfile,
+                                         std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   // Row group infos should sum to 0 logical rows
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   uint64_t total_logical = 0;
   for (const auto& rg : rg_infos) {
     total_logical += rg.end_offset - rg.start_offset;
@@ -1066,11 +1111,12 @@ TEST_P(ExternalTableTest, ReadWithRangeAcrossRowGroups) {
 
   std::vector<std::string> columns = {"id", "name", "value"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(result.schema, format, result.cgfile, properties_, columns, nullptr));
+                    FormatReader::create(result.schema, format, result.cgfile,
+                                         std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   const auto expected_total = static_cast<int64_t>(num_rows - deleted_ids.size());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, static_cast<uint64_t>(expected_total));
 
   // read_with_range [0, 20000): spans ~3 row groups (8192 each), crosses deletion boundaries
@@ -1112,11 +1158,12 @@ TEST_P(ExternalTableTest, TakeAcrossRowGroupBoundary) {
 
   std::vector<std::string> columns = {"id", "name", "value"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(result.schema, format, result.cgfile, properties_, columns, nullptr));
+                    FormatReader::create(result.schema, format, result.cgfile,
+                                         std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   const auto expected_total = static_cast<int64_t>(num_rows - deleted_ids.size());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, static_cast<uint64_t>(expected_total));
 
   // Physical ids near boundary: ..., 8188, 8189, [8190 del], [8191 del], 8192, [8193 del], 8194, ...
@@ -1207,10 +1254,11 @@ TEST_P(ExternalTableTest, IcebergAzureUriFlow) {
   // --- Create reader and exercise all operations ---
   std::vector<std::string> columns = {"id", "name", "value"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(result.schema, format, result.cgfile, properties_, columns, nullptr));
+                    FormatReader::create(result.schema, format, result.cgfile,
+                                         std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
-  // 1. get_row_group_infos: verify logical row counts
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  // 1. get_chunk_metadatas: verify logical row counts
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ValidateRowGroupInfos(rg_infos, static_cast<uint64_t>(expected_rows));
 
   // 2. get_chunk: read each row group, verify no deleted rows appear
@@ -1273,7 +1321,7 @@ TEST_P(ExternalTableTest, IcebergAzureUriFlow) {
   // 6. clone_reader: cloned reader inherits delete positions and URI info
   {
     ASSERT_AND_ASSIGN(auto cloned, reader->clone_reader());
-    ASSERT_AND_ASSIGN(auto cloned_rg_infos, cloned->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto cloned_rg_infos, cloned->get_chunk_metadatas());
     ASSERT_EQ(cloned_rg_infos.size(), rg_infos.size());
     for (size_t i = 0; i < rg_infos.size(); ++i) {
       ASSERT_EQ(cloned_rg_infos[i].start_offset, rg_infos[i].start_offset);
@@ -1331,7 +1379,7 @@ class GcpS3CompatWriteTest : public ::testing::Test {
     api::SetValue(props_, "extfs.s3gcp.access_key_value", sk_.c_str());
     api::SetValue(props_, "extfs.s3gcp.use_ssl", "true");
 
-    ASSERT_AND_ASSIGN(fs_, GetFileSystem(props_));
+    ASSERT_AND_ASSIGN(fs_, GetFileSystem(std::make_shared<const api::Properties>(props_)));
     FilesystemCache::getInstance().clean();
 
     auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -1361,15 +1409,16 @@ TEST_F(GcpS3CompatWriteTest, LanceWriteAndRead) {
   ASSERT_AND_ASSIGN(auto schema, CreateTestSchema({true, true, true, false}));
   ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema, 0, false, num_rows, 4, 50, {true, true, true, false}));
   auto path = test_base_ + "/lance";
-  lance::LanceTableWriter writer(path, schema, props_);
+  lance::LanceTableWriter writer(path, schema, std::make_shared<const api::Properties>(props_));
   ASSERT_STATUS_OK(writer.Write(batch));
   ASSERT_AND_ASSIGN(auto cgfile, writer.Close());
   std::cout << "[GCP S3-compat] lance-table write OK: " << cgfile.ToString() << std::endl;
 
   std::vector<std::string> columns = {"id", "name", "value"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(schema, LOON_FORMAT_LANCE_TABLE, cgfile, props_, columns, nullptr));
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+                    FormatReader::create(schema, LOON_FORMAT_LANCE_TABLE, cgfile,
+                                         std::make_shared<const api::Properties>(props_), columns, nullptr));
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
 
   int64_t total = 0;
   for (size_t i = 0; i < rg_infos.size(); ++i) {
@@ -1390,7 +1439,8 @@ TEST_F(GcpS3CompatWriteTest, IcebergWriteAndPlanFiles) {
   auto table_uri = "s3://" + bucket_ + "/" + path;
 
   ArrowFileSystemConfig config;
-  ASSERT_STATUS_OK(ArrowFileSystemConfig::create_file_system_config(props_, config));
+  ASSERT_STATUS_OK(
+      ArrowFileSystemConfig::create_file_system_config(std::make_shared<const api::Properties>(props_), config));
   ASSERT_AND_ASSIGN(auto storage_options, iceberg::ToWriterOptions(config));
 
   ASSERT_AND_ASSIGN(auto table_info, iceberg::CreateTestTable(table_uri, num_rows, false, {}, storage_options));

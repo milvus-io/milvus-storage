@@ -62,7 +62,7 @@ class VortexV2Test : public ::testing::Test {
       record_batches_.emplace_back(std::move(rb));
     }
 
-    ASSERT_AND_ASSIGN(file_system_, GetFileSystem(properties_));
+    ASSERT_AND_ASSIGN(file_system_, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
   }
 
   void TearDown() override {
@@ -110,10 +110,12 @@ class VortexV2Test : public ::testing::Test {
 
 TEST_F(VortexV2Test, TestV2StatsEnabledUsesRowGroupZoneMapLayout) {
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS, "true");
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, std::to_string(128 * 1024).c_str());
 
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   for (const auto& rb : record_batches_) {
     ASSERT_TRUE(vx_writer->Write(rb).ok());
   }
@@ -137,9 +139,38 @@ TEST_F(VortexV2Test, TestV2StatsEnabledUsesRowGroupZoneMapLayout) {
   ASSERT_AND_ASSIGN(auto zone_map_segment_ids, vxfile.ZoneMapSegmentIds());
   ASSERT_FALSE(zone_map_segment_ids.empty());
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_, properties_, data_columns(),
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, std::to_string(recordBatchsRows()).c_str()),
+            std::nullopt);
+  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_), data_columns(),
                                               vx_file_size, vx_footer_size);
   ASSERT_STATUS_OK(vx_reader.open());
+  ASSERT_AND_ASSIGN(auto chunks, vx_reader.get_chunk_metadatas());
+  ASSERT_EQ(chunks.size(), splits.size());
+  const auto& last_chunk = chunks.back();
+  ASSERT_NE(last_chunk.column_statistics, nullptr);
+  const auto& last_id = last_chunk.column_statistics->at("id");
+  ASSERT_NE(last_id.min, nullptr);
+  ASSERT_NE(last_id.max, nullptr);
+  EXPECT_TRUE(last_id.min->Equals(arrow::Int64Scalar(static_cast<int64_t>(last_chunk.start_offset))));
+  EXPECT_TRUE(last_id.max->Equals(arrow::Int64Scalar(static_cast<int64_t>(last_chunk.end_offset - 1))));
+  EXPECT_EQ(last_id.null_count, 0u);
+
+  ASSERT_GT(splits.front(), 1u);
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, std::to_string(splits.front() - 1).c_str()),
+            std::nullopt);
+  auto split_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
+                                                 std::make_shared<const api::Properties>(properties_), data_columns(),
+                                                 vx_file_size, vx_footer_size);
+  ASSERT_STATUS_OK(split_reader.open());
+  ASSERT_AND_ASSIGN(auto split_chunks, split_reader.get_chunk_metadatas());
+  ASSERT_GT(split_chunks.size(), chunks.size());
+  ASSERT_NE(split_chunks.front().column_statistics, nullptr);
+  const auto& split_id = split_chunks.front().column_statistics->at("id");
+  ASSERT_NE(split_id.max, nullptr);
+  EXPECT_TRUE(split_id.max->Equals(arrow::Int64Scalar(static_cast<int64_t>(splits.front() - 1))));
+  EXPECT_EQ(split_id.null_count, std::nullopt);
+
   ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, recordBatchsRows(), kSmallCoalescingWindow));
   ASSERT_AND_ASSIGN(auto rb, ChunkedArrayToRecordBatch(chunked_array));
   ASSERT_EQ(recordBatchsRows(), rb->num_rows());
@@ -154,7 +185,8 @@ TEST_F(VortexV2Test, TestV2StatsDisabledUsesPlainRowGroupLayout) {
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, std::to_string(128 * 1024).c_str());
 
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   for (const auto& rb : record_batches_) {
     ASSERT_TRUE(vx_writer->Write(rb).ok());
   }
@@ -178,12 +210,21 @@ TEST_F(VortexV2Test, TestV2StatsDisabledUsesPlainRowGroupLayout) {
   ASSERT_AND_ASSIGN(auto splits, vxfile.Splits());
   ASSERT_GT(splits.size(), 1u);
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_, properties_, data_columns(),
+  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_), data_columns(),
                                               vx_file_size, vx_footer_size);
   ASSERT_STATUS_OK(vx_reader.open());
   ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, recordBatchsRows(), kSmallCoalescingWindow));
   ASSERT_AND_ASSIGN(auto rb, ChunkedArrayToRecordBatch(chunked_array));
   ASSERT_EQ(recordBatchsRows(), rb->num_rows());
+
+  // A file without ZoneMaps uses the chunked data layout as its root.
+  const auto boundary = static_cast<int64_t>(splits.front());
+  for (const auto row : {boundary - 1, boundary, recordBatchsRows() - 1}) {
+    ASSERT_AND_ASSIGN(auto table, vx_reader.take_async({row}).get());
+    ASSERT_AND_ASSIGN(auto point, table->CombineChunksToBatch());
+    EXPECT_TRUE(point->Equals(*rb->Slice(row, 1)));
+  }
 }
 
 TEST_F(VortexV2Test, TestV1StatsEnabledExposesZoneMapSegments) {
@@ -191,7 +232,8 @@ TEST_F(VortexV2Test, TestV1StatsEnabledExposesZoneMapSegments) {
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS, "true");
 
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   for (const auto& rb : record_batches_) {
     ASSERT_TRUE(vx_writer->Write(rb).ok());
   }
@@ -215,7 +257,8 @@ TEST_F(VortexV2Test, TestV2RowGroupZoneMapFilterScan) {
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, std::to_string(128 * 1024).c_str());
 
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   for (const auto& rb : record_batches_) {
     ASSERT_TRUE(vx_writer->Write(rb).ok());
   }
@@ -251,18 +294,23 @@ TEST_F(VortexV2Test, TestV2RowGroupWrite) {
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, std::to_string(128 * 1024).c_str());
 
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   for (const auto& rb : record_batches_) {
     ASSERT_TRUE(vx_writer->Write(rb).ok());
   }
+  // Write enough data to overflow the 16-entry point reader cache.
+  const auto total_rows = 3 * recordBatchsRows();
+  ASSERT_AND_ASSIGN(auto tail, CreateTestData(schema_, recordBatchsRows(), false, total_rows - recordBatchsRows(), 4,
+                                              50, {true, true, true, false}));
+  ASSERT_STATUS_OK(vx_writer->Write(tail));
   ASSERT_TRUE(vx_writer->Flush().ok());
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
-  ASSERT_EQ(recordBatchsRows(), cgfile.end_index);
-
-  auto total_rows = recordBatchsRows();
+  ASSERT_EQ(total_rows, cgfile.end_index);
 
   // --- blocking_read: full scan ---
-  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_, properties_, data_columns());
+  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_), data_columns());
   ASSERT_STATUS_OK(vx_reader.open());
   ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, total_rows, kSmallCoalescingWindow));
   ASSERT_AND_ASSIGN(auto rb, ChunkedArrayToRecordBatch(chunked_array));
@@ -278,8 +326,8 @@ TEST_F(VortexV2Test, TestV2RowGroupWrite) {
   }
 
   // --- get_chunk: per row-group read ---
-  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
-  ASSERT_GT(rg_infos.size(), 1u);
+  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
+  ASSERT_GT(rg_infos.size(), 16u);
   uint64_t offset = 0;
   for (size_t i = 0; i < rg_infos.size(); ++i) {
     ASSERT_AND_ASSIGN(auto chunk_rb, vx_reader.get_chunk(static_cast<int>(i)));
@@ -293,8 +341,9 @@ TEST_F(VortexV2Test, TestV2RowGroupWrite) {
 
   // --- take: random access ---
   auto proj_schema = arrow::schema({schema_->field(0)});
-  auto take_reader = vortex::VortexFormatReader(file_system_, proj_schema, test_file_name_, properties_,
-                                                std::vector<std::string>{"id"});
+  auto take_reader =
+      vortex::VortexFormatReader(file_system_, proj_schema, test_file_name_,
+                                 std::make_shared<const api::Properties>(properties_), std::vector<std::string>{"id"});
   ASSERT_STATUS_OK(take_reader.open());
 
   std::vector<int64_t> take_indices = {0, 42, total_rows / 2, total_rows - 1};
@@ -305,6 +354,21 @@ TEST_F(VortexV2Test, TestV2RowGroupWrite) {
   for (size_t i = 0; i < take_indices.size(); ++i) {
     ASSERT_EQ(take_id->Value(i), take_indices[i]);
   }
+
+  // Warm the first group before filling the cache with other groups in parallel.
+  ASSERT_AND_ASSIGN(auto first, take_reader.take_async({0}).get());
+  std::vector<folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>>> points;
+  for (size_t i = 1; i < rg_infos.size(); ++i) {
+    points.push_back(take_reader.take_async({static_cast<int64_t>(rg_infos[i].start_offset)}));
+  }
+  for (size_t i = 0; i < points.size(); ++i) {
+    ASSERT_AND_ASSIGN(auto point, std::move(points[i]).get());
+    ASSERT_EQ(point->num_rows(), 1);
+    EXPECT_TRUE(point->column(0)->Equals(arrow::ChunkedArray(id_array->Slice(rg_infos[i + 1].start_offset, 1))));
+  }
+  ASSERT_AND_ASSIGN(auto reloaded, take_reader.take_async({0}).get());
+  EXPECT_TRUE(first->column(0)->Equals(arrow::ChunkedArray(id_array->Slice(0, 1))));
+  EXPECT_TRUE(reloaded->Equals(*first));
 
   // --- read_with_range: partial range read ---
   uint64_t range_start = rg_infos[0].end_offset;
@@ -334,10 +398,10 @@ TEST_F(VortexV2Test, TestInlineArrayNodeSubSegmentRead) {
   }
 
   // Get cloud filesystem with metrics
-  ASSERT_AND_ASSIGN(auto cloud_fs, GetFileSystem(properties_));
+  ASSERT_AND_ASSIGN(auto cloud_fs, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
   auto observable = std::dynamic_pointer_cast<Observable>(cloud_fs);
   ASSERT_NE(observable, nullptr);
-  auto metrics = observable->GetMetrics();
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
   ASSERT_NE(metrics, nullptr);
 
   // Build schema with a single FSB(512) column
@@ -350,7 +414,9 @@ TEST_F(VortexV2Test, TestInlineArrayNodeSubSegmentRead) {
   std::string test_path = GetTestBasePath("vortex-inline-test") + "/test-fsb.vx";
 
   {
-    ASSERT_AND_ASSIGN(auto vx_writer, vortex::VortexFileWriter::Open(cloud_fs, fsb_schema, test_path, properties_));
+    ASSERT_AND_ASSIGN(auto vx_writer,
+                      vortex::VortexFileWriter::Open(cloud_fs, fsb_schema, test_path,
+                                                     std::make_shared<const api::Properties>(properties_)));
 
     arrow::FixedSizeBinaryBuilder fsb_builder(arrow::fixed_size_binary(fsb_width));
     std::string row_data(fsb_width, '\0');
@@ -375,7 +441,8 @@ TEST_F(VortexV2Test, TestInlineArrayNodeSubSegmentRead) {
 
   // Open reader and take 1 row
   auto vx_reader =
-      vortex::VortexFormatReader(cloud_fs, fsb_schema, test_path, properties_, std::vector<std::string>{"embedding"});
+      vortex::VortexFormatReader(cloud_fs, fsb_schema, test_path, std::make_shared<const api::Properties>(properties_),
+                                 std::vector<std::string>{"embedding"});
   ASSERT_STATUS_OK(vx_reader.open());
 
   // Reset metrics before take
@@ -394,7 +461,8 @@ TEST_F(VortexV2Test, TestInlineArrayNodeSubSegmentRead) {
 
 TEST_F(VortexV2Test, TestTakeRejectsMixedNegativeRowIndex) {
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   for (const auto& rb : record_batches_) {
     ASSERT_STATUS_OK(vx_writer->Write(rb));
   }
@@ -402,7 +470,8 @@ TEST_F(VortexV2Test, TestTakeRejectsMixedNegativeRowIndex) {
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
   ASSERT_EQ(recordBatchsRows(), cgfile.end_index);
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_, properties_, data_columns());
+  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_), data_columns());
   ASSERT_STATUS_OK(vx_reader.open());
 
   std::vector<int64_t> row_indices = {0, -1};
@@ -467,14 +536,17 @@ TEST_F(VortexV2Test, TestV2StringCodecDistributionsRoundTrip) {
     ASSERT_AND_ASSIGN(auto array, builder.Finish());
     auto rb = arrow::RecordBatch::Make(str_schema, static_cast<int64_t>(test_case.values.size()), {array});
 
-    ASSERT_AND_ASSIGN(auto vx_writer, vortex::VortexFileWriter::Open(file_system_, str_schema, test_path, properties_));
+    ASSERT_AND_ASSIGN(auto vx_writer,
+                      vortex::VortexFileWriter::Open(file_system_, str_schema, test_path,
+                                                     std::make_shared<const api::Properties>(properties_)));
     ASSERT_STATUS_OK(vx_writer->Write(rb));
     ASSERT_STATUS_OK(vx_writer->Flush());
     ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
     ASSERT_EQ(static_cast<int64_t>(test_case.values.size()), cgfile.end_index) << test_case.name;
 
-    auto vx_reader =
-        vortex::VortexFormatReader(file_system_, str_schema, test_path, properties_, std::vector<std::string>{"str"});
+    auto vx_reader = vortex::VortexFormatReader(file_system_, str_schema, test_path,
+                                                std::make_shared<const api::Properties>(properties_),
+                                                std::vector<std::string>{"str"});
     ASSERT_STATUS_OK(vx_reader.open());
     ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, test_case.values.size(), kSmallCoalescingWindow));
     ASSERT_AND_ASSIGN(auto read_rb, ChunkedArrayToRecordBatch(chunked_array));
@@ -525,7 +597,9 @@ TEST_F(VortexV2Test, TestV2RowGroupSplitsBySize) {
 
   // Write: batch1 = 8192 rows * 128B, batch2 = 8192 rows * 512B
   {
-    ASSERT_AND_ASSIGN(auto vx_writer, vortex::VortexFileWriter::Open(file_system_, str_schema, test_path, properties_));
+    ASSERT_AND_ASSIGN(auto vx_writer,
+                      vortex::VortexFileWriter::Open(file_system_, str_schema, test_path,
+                                                     std::make_shared<const api::Properties>(properties_)));
     ASSERT_TRUE(vx_writer->Write(make_string_batch(small_str_len, rows_per_batch)).ok());
     ASSERT_TRUE(vx_writer->Write(make_string_batch(large_str_len, rows_per_batch)).ok());
     ASSERT_TRUE(vx_writer->Flush().ok());
@@ -535,10 +609,11 @@ TEST_F(VortexV2Test, TestV2RowGroupSplitsBySize) {
 
   // Read back and check row group infos
   auto vx_reader =
-      vortex::VortexFormatReader(file_system_, str_schema, test_path, properties_, std::vector<std::string>{"str"});
+      vortex::VortexFormatReader(file_system_, str_schema, test_path,
+                                 std::make_shared<const api::Properties>(properties_), std::vector<std::string>{"str"});
   ASSERT_STATUS_OK(vx_reader.open());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
 
   // batch1: 8192 rows * 128B utf8 (132 B/row with offsets) ≈ 1.03 MB
   // batch2: 8192 rows * 512B utf8 (516 B/row with offsets) ≈ 4.03 MB
@@ -642,7 +717,8 @@ TEST_F(VortexV2Test, TestV2RowGroupMultiColumnSplitsBySize) {
   // Total: 4 * 8192 = 32768 rows ≈ 56.4 MB
   {
     ASSERT_AND_ASSIGN(auto vx_writer,
-                      vortex::VortexFileWriter::Open(file_system_, multi_schema, test_path, properties_));
+                      vortex::VortexFileWriter::Open(file_system_, multi_schema, test_path,
+                                                     std::make_shared<const api::Properties>(properties_)));
     for (int i = 0; i < 4; ++i) {
       ASSERT_TRUE(vx_writer->Write(make_batch(rows_per_batch)).ok());
     }
@@ -652,11 +728,12 @@ TEST_F(VortexV2Test, TestV2RowGroupMultiColumnSplitsBySize) {
   }
 
   // Read back and check row group infos
-  auto vx_reader = vortex::VortexFormatReader(file_system_, multi_schema, test_path, properties_,
+  auto vx_reader = vortex::VortexFormatReader(file_system_, multi_schema, test_path,
+                                              std::make_shared<const api::Properties>(properties_),
                                               std::vector<std::string>{"col_a", "col_b", "col_c"});
   ASSERT_STATUS_OK(vx_reader.open());
 
-  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
 
   // Each batch ≈ 14.1 MB, limit 10MB → each batch should be split into ~2 row groups
   // 4 batches → expect ~6-8 row groups (with cross-batch merging and EOF tail)

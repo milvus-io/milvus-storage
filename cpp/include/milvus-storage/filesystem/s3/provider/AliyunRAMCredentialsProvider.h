@@ -21,6 +21,8 @@
 
 #include "AliyunRAMSTSClient.h"
 
+#include "STSClientUtils.h"
+
 namespace milvus_storage {
 
 // Credentials provider that bridges:
@@ -37,7 +39,8 @@ class AWS_CORE_API AliyunRAMCredentialsProvider : public ::Aws::Auth::AWSCredent
   public:
   AliyunRAMCredentialsProvider(const ::Aws::String& role_arn,
                                const ::Aws::String& role_session_name,
-                               const ::Aws::String& external_id = "");
+                               const ::Aws::String& external_id = "",
+                               const STSRequestOptions& sts_options = {});
 
   ::Aws::Auth::AWSCredentials GetAWSCredentials() override;
 
@@ -53,6 +56,7 @@ class AWS_CORE_API AliyunRAMCredentialsProvider : public ::Aws::Auth::AWSCredent
   ::Aws::String m_roleArn;
   ::Aws::String m_roleSessionName;
   ::Aws::String m_externalId;
+  const long m_imdsRequestTimeoutMs;
 };
 
 }  // namespace milvus_storage

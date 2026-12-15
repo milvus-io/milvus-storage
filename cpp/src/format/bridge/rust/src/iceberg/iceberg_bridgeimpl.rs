@@ -14,15 +14,14 @@
 
 use crate::TOKIO_RT;
 
-use arrow_array::Array;
 use futures::TryStreamExt;
 use std::collections::HashMap;
 
+use crate::iceberg_ffi::IcebergFileInfo;
+use crate::iceberg_opendal::build_filesystem_file_io;
 use iceberg::TableIdent;
 use iceberg::scan::FileScanTask;
 use iceberg::table::StaticTable;
-use crate::iceberg_ffi::IcebergFileInfo;
-use crate::iceberg_opendal::build_filesystem_file_io;
 
 /// Internal representation for a delete file reference, serialized to JSON.
 #[derive(serde::Serialize)]
@@ -84,6 +83,7 @@ async fn count_positional_deletes(
     delete_refs: &[DeleteFileRef],
 ) -> Result<u64, anyhow::Error> {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet_arrow_array::{Array as _, LargeStringArray, StringArray, StringViewArray};
 
     let mut total = 0u64;
     for del_ref in delete_refs {
@@ -100,15 +100,23 @@ async fn count_positional_deletes(
             let batch = batch?;
             let schema = batch.schema();
             let file_path_idx = schema.index_of("file_path").unwrap_or(0);
+            let col = batch.column(file_path_idx);
 
-            let file_path_col = batch
-                .column(file_path_idx)
-                .as_any()
-                .downcast_ref::<arrow_array::StringArray>();
-
-            if let Some(file_path_array) = file_path_col {
-                for i in 0..file_path_array.len() {
-                    if !file_path_array.is_null(i) && file_path_array.value(i) == data_file_path {
+            if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+                for i in 0..arr.len() {
+                    if !arr.is_null(i) && arr.value(i) == data_file_path {
+                        total += 1;
+                    }
+                }
+            } else if let Some(arr) = col.as_any().downcast_ref::<StringViewArray>() {
+                for i in 0..arr.len() {
+                    if !arr.is_null(i) && arr.value(i) == data_file_path {
+                        total += 1;
+                    }
+                }
+            } else if let Some(arr) = col.as_any().downcast_ref::<LargeStringArray>() {
+                for i in 0..arr.len() {
+                    if !arr.is_null(i) && arr.value(i) == data_file_path {
                         total += 1;
                     }
                 }
@@ -159,8 +167,9 @@ pub fn iceberg_plan_files(
 
         // Load table metadata directly from location (no catalog needed)
         let table_ident = TableIdent::from_strs(["default", "table"])?;
-        let table = StaticTable::from_metadata_file(metadata_location, table_ident, file_io.clone())
-            .await?;
+        let table =
+            StaticTable::from_metadata_file(metadata_location, table_ident, file_io.clone())
+                .await?;
         let table = table.into_table();
 
         // A negative snapshot ID selects the current snapshot.

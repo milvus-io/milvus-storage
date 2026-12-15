@@ -48,6 +48,8 @@ const char* loon_properties_fs_ssl_ca_cert = PROPERTY_FS_SSL_CA_CERT;
 const char* loon_properties_fs_use_iam = PROPERTY_FS_USE_IAM;
 const char* loon_properties_fs_use_virtual_host = PROPERTY_FS_USE_VIRTUAL_HOST;
 const char* loon_properties_fs_request_timeout_ms = PROPERTY_FS_REQUEST_TIMEOUT_MS;
+const char* loon_properties_fs_cred_request_timeout_ms = PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS;
+const char* loon_properties_fs_cred_request_retry_count = PROPERTY_FS_CRED_REQUEST_RETRY_COUNT;
 const char* loon_properties_fs_gcp_native_without_auth = PROPERTY_FS_GCP_NATIVE_WITHOUT_AUTH;
 const char* loon_properties_fs_gcp_credential_json = PROPERTY_FS_GCP_CREDENTIAL_JSON;
 const char* loon_properties_fs_use_custom_part_upload = PROPERTY_FS_USE_CUSTOM_PART_UPLOAD;
@@ -60,7 +62,8 @@ const char* loon_properties_fs_load_frequency = PROPERTY_FS_LOAD_FREQUENCY;
 const char* loon_properties_fs_tls_min_version = PROPERTY_FS_TLS_MIN_VERSION;
 const char* loon_properties_fs_background_writes = PROPERTY_FS_BACKGROUND_WRITES;
 const char* loon_properties_fs_use_crc32c_checksum = PROPERTY_FS_USE_CRC32C_CHECKSUM;
-const char* loon_properties_fs_s3_crt_async_read = PROPERTY_FS_S3_CRT_ASYNC_READ;
+const char* loon_properties_fs_s3_use_crt = PROPERTY_FS_S3_USE_CRT;
+const char* loon_properties_fs_azure_force_flat_namespace = PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE;
 const char* loon_properties_fs_lance_io_parallelism = PROPERTY_FS_LANCE_IO_PARALLELISM;
 const char* loon_properties_fs_iops_initial_rate = PROPERTY_FS_IOPS_INITIAL_RATE;
 const char* loon_properties_fs_iops_max_rate = PROPERTY_FS_IOPS_MAX_RATE;
@@ -92,6 +95,7 @@ const char* loon_properties_reader_parquet_prebuffer_hole_size_limit =
     PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT;
 const char* loon_properties_reader_parquet_prebuffer_range_size_limit =
     PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT;
+const char* loon_properties_reader_parquet_prebuffer_lazy = PROPERTY_READER_PARQUET_PREBUFFER_LAZY;
 const char* loon_properties_reader_vortex_split_row_indices = PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES;
 const char* loon_properties_reader_async_task_split_strategy = PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY;
 const char* loon_properties_reader_exttable_snapshot_id = PROPERTY_READER_EXTTABLE_SNAPSHOT_ID;

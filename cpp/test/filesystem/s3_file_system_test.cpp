@@ -13,22 +13,50 @@
 // limitations under the License.
 
 #include <arrow/testing/gtest_util.h>
+#include <arrow/util/thread_pool.h>
 #include <arrow/buffer.h>
 #include <arrow/io/memory.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
+#include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
+#include <unistd.h>
+#include <utility>
+#include <vector>
 
 #include <boost/filesystem/path.hpp>
 #include <boost/filesystem/operations.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
 
+#include <arrow/util/io_util.h>
+
+#include <aws/core/Globals.h>
+#include <aws/crt/io/Bootstrap.h>
+#include <aws/io/channel_bootstrap.h>
+#include <aws/io/event_loop.h>
 #include <aws/core/http/standard/StandardHttpRequest.h>
 #include <aws/core/http/standard/StandardHttpResponse.h>
+#include <aws/core/utils/stream/ResponseStream.h>
 #include <aws/s3/model/PutObjectResult.h>
+#include <aws/s3/model/CompleteMultipartUploadRequest.h>
 
+#include "milvus-storage/thread_pool.h"
+#include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/filesystem/upload_conditional.h"
 #include "milvus-storage/filesystem/upload_sizable.h"
 #include "milvus-storage/filesystem/s3/s3_filesystem.h"
@@ -36,18 +64,156 @@
 #include "milvus-storage/filesystem/s3/s3_options.h"
 #include "milvus-storage/filesystem/s3/s3_client.h"
 #include "milvus-storage/filesystem/s3/s3_client_builder.h"
+#include "milvus-storage/filesystem/s3/s3_crt_client.h"
 #include "milvus-storage/filesystem/s3/s3_auth_signer.h"
 #include "milvus-storage/filesystem/s3/s3_global.h"
 #include "milvus-storage/filesystem/s3/s3_filesystem_producer.h"
+#include "milvus-storage/filesystem/gcp/gcp_filesystem_producer.h"
 #include "milvus-storage/filesystem/util_internal.h"
 #include "milvus-storage/filesystem/fs.h"
 
 #include "test_env.h"
 
 namespace milvus_storage {
+// Internal factory shared by ordinary S3 and CRT reads, defined in s3_filesystem.cpp.
+Aws::IOStreamFactory AwsWriteableStreamFactory(void* data, int64_t nbytes);
+
 // ============================================================================
 // Non-cloud unit tests — S3 SDK initialized but no real cloud connection needed
 // ============================================================================
+
+// SDK initialization is process-wide and cannot be reset by a normal fixture.
+TEST(S3SdkInitializationDeathTest, ConfiguresSharedBootstrap) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        auto check = [] {
+          ASSERT_STATUS_OK(ConfigureStorageRuntime(3, 2));
+          ASSERT_STATUS_OK(InitializeS3(S3GlobalOptions::Defaults()));
+          auto* bootstrap = Aws::GetDefaultClientBootstrap();
+          ASSERT_NE(bootstrap, nullptr);
+          ASSERT_TRUE(*bootstrap);
+          const auto threads = aws_event_loop_group_get_loop_count(bootstrap->GetUnderlyingHandle()->event_loop_group);
+          EXPECT_GT(threads, 0);
+#if defined(__linux__)
+          std::ifstream smt("/sys/devices/system/cpu/smt/active");
+          std::string active;
+          if (smt >> active && active == "0") {
+            EXPECT_EQ(threads, 3);
+          }
+#endif
+          EXPECT_TRUE(InitializeS3(S3GlobalOptions::Defaults()).IsInvalid());
+          S3FileSystemProducer producer(ArrowFileSystemConfig{});
+          EXPECT_TRUE(producer.InitS3().IsInvalid());
+          EXPECT_EQ(Aws::GetDefaultClientBootstrap(), bootstrap);
+          ASSERT_STATUS_OK(FinalizeS3());
+          EXPECT_TRUE(InitializeS3(S3GlobalOptions::Defaults()).IsInvalid());
+          EXPECT_EQ(Aws::GetDefaultClientBootstrap(), nullptr);
+          ASSERT_STATUS_OK(FinalizeS3());
+        };
+        check();
+        std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0), "");
+}
+
+// Exit code, initialize S3 before using the cache, explicitly finalize S3.
+class S3ShutdownDeathTest : public ::testing::TestWithParam<std::tuple<int, bool, bool>> {};
+
+TEST_P(S3ShutdownDeathTest, ReleasesCachedCredentialsBeforeSdkShutdown) {
+  const auto provider = GetEnvVar(ENV_VAR_CLOUD_PROVIDER).ValueOr(kCloudProviderAWS);
+  if (provider != kCloudProviderAWS) {
+    GTEST_SKIP() << "S3 shutdown tests require the AWS credential provider";
+  }
+  const int exit_code = std::get<0>(GetParam());
+  const bool s3_first = std::get<1>(GetParam());
+  const bool explicit_finalize = std::get<2>(GetParam());
+  const auto original_style = GTEST_FLAG_GET(death_test_style);
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        // Bound both SDK initialization and exit handlers; a regression must fail
+        // the test instead of hanging the test runner indefinitely.
+        ::alarm(20);
+        auto run = [&] {
+          api::Properties properties;
+          ASSERT_STATUS_OK(InitTestProperties(properties));
+          if (!IsCloudEnv()) {
+            // Exercise the S3 lifetime even in the local test configuration.
+            properties[PROPERTY_FS_STORAGE_TYPE] = std::string("remote");
+            properties[PROPERTY_FS_CLOUD_PROVIDER] = std::string(kCloudProviderAWS);
+            properties[PROPERTY_FS_ADDRESS] = std::string("127.0.0.1:1");
+            properties[PROPERTY_FS_BUCKET_NAME] = std::string("test-bucket");
+          }
+          auto region = GetEnvVar(ENV_VAR_REGION).ValueOr("");
+          if (region.empty()) {
+            region = "us-west-2";
+          }
+          properties[PROPERTY_FS_REGION] = region;
+          properties[PROPERTY_FS_USE_IAM] = true;
+          const auto config = std::make_shared<const api::Properties>(std::move(properties));
+
+          // Isolate credentials in this child, while preserving the configured
+          // endpoint, bucket, TLS and S3 backend from test_env.h. The IAM chain
+          // creates a real WebIdentity provider and CRT HTTP pool; dummy
+          // environment credentials satisfy lookups without STS or S3 requests.
+          ASSERT_EQ(::setenv("AWS_EC2_METADATA_DISABLED", "true", 1), 0);
+          ASSERT_EQ(::setenv("AWS_CONFIG_FILE", "/dev/null", 1), 0);
+          ASSERT_EQ(::setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null", 1), 0);
+          ASSERT_EQ(::setenv("AWS_REGION", region.c_str(), 1), 0);
+          ASSERT_EQ(::setenv("AWS_DEFAULT_REGION", region.c_str(), 1), 0);
+          ASSERT_EQ(::setenv("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/test-irsa", 1), 0);
+          ASSERT_EQ(::setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/dev/null", 1), 0);
+          ASSERT_EQ(::setenv("AWS_ACCESS_KEY_ID", "test-access-key", 1), 0);
+          ASSERT_EQ(::setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key", 1), 0);
+          ASSERT_EQ(::setenv("AWS_SESSION_TOKEN", "", 1), 0);
+
+          if (s3_first) {
+            ASSERT_AND_ASSIGN(auto fs_config, GetFileSystemConfig(config));
+            S3FileSystemProducer producer(fs_config);
+            ASSERT_STATUS_OK(producer.InitS3());
+          }
+          auto& cache = FilesystemCache::getInstance();
+          std::weak_ptr<arrow::fs::FileSystem> filesystem;
+          try {
+            auto result = GetFileSystem(config);
+            ASSERT_TRUE(result.ok()) << result.status().ToString();
+            auto fs = std::move(result).ValueOrDie();
+            filesystem = fs;
+            if (exit_code != 0) {
+              throw std::runtime_error("simulated application failure");
+            }
+          } catch (const std::runtime_error&) {
+            ASSERT_NE(exit_code, 0);
+          }
+          // Both normal completion and exception unwinding release the caller's
+          // handle, leaving the cache as the only owner.
+          ASSERT_EQ(filesystem.use_count(), 1);
+          ASSERT_EQ(cache.size(), 1);
+          if (explicit_finalize) {
+            auto status = FinalizeS3();
+            ASSERT_TRUE(status.ok()) << status.ToString();
+            ASSERT_TRUE(filesystem.expired());
+            ASSERT_EQ(cache.size(), 0);
+            status = FinalizeS3();
+            ASSERT_TRUE(status.ok()) << status.ToString();
+          }
+        };
+        run();
+        if (::testing::Test::HasFailure()) {
+          std::_Exit(100);
+        }
+        // Unlike _Exit, exit executes the native atexit handlers and static
+        // destructors. Preserve the application's success or failure exit code.
+        std::exit(exit_code);
+      },
+      ::testing::ExitedWithCode(exit_code), "");
+  GTEST_FLAG_SET(death_test_style, original_style);
+}
+
+INSTANTIATE_TEST_SUITE_P(ExitPaths,
+                         S3ShutdownDeathTest,
+                         ::testing::Combine(::testing::Values(0, 42), ::testing::Bool(), ::testing::Bool()));
 
 class S3UnitTest : public ::testing::Test {
   protected:
@@ -62,9 +228,566 @@ class S3UnitTest : public ::testing::Test {
     if (provider.ok() && provider.ValueOrDie() != kCloudProviderAWS) {
       return;
     }
-    ASSERT_TRUE(EnsureS3Initialized().ok());
+    ASSERT_STATUS_OK(S3FileSystemProducer(ArrowFileSystemConfig{}).InitS3());
   }
 };
+
+class S3ClientConfigTest : public S3UnitTest {
+  protected:
+  static arrow::Result<S3Options> CreateOptions(const ArrowFileSystemConfig& config) {
+    if (config.cloud_provider == kCloudProviderGCP) {
+      return GcpFileSystemProducer(config).CreateS3Options();
+    }
+    return S3FileSystemProducer(config).CreateS3Options();
+  }
+};
+
+TEST_F(S3ClientConfigTest, PreservesMillisecondsInClientConfiguration) {
+  ArrowFileSystemConfig config;
+  config.address = "127.0.0.1:1";
+  config.region = "us-east-1";
+  config.access_key_id = "test-key";
+  config.access_key_value = "test-secret";
+  const std::vector<int64_t> timeout_cases = {-1, 0, 500, 1500, 2000, config.request_timeout_ms};
+  for (const auto& provider : {kCloudProviderAWS, kCloudProviderGCP}) {
+    config.cloud_provider = provider;
+    for (const int64_t timeout_ms : timeout_cases) {
+      SCOPED_TRACE(::testing::Message() << "provider=" << provider << ", timeout_ms=" << timeout_ms);
+      config.request_timeout_ms = timeout_ms;
+      ASSERT_AND_ASSIGN(auto options, CreateOptions(config));
+      const auto expected_ms = timeout_ms > 0 ? timeout_ms : DEFAULT_ARROW_FILESYSTEM_S3_REQUEST_TIMEOUT_SEC * 1000;
+
+      ClientBuilder<S3Client> sdk_builder(options);
+      ASSERT_STATUS_OK(sdk_builder.PrepareClientConfig(std::nullopt));
+      EXPECT_EQ(sdk_builder.config().requestTimeoutMs, expected_ms);
+
+      ClientBuilder<Aws::S3Crt::S3CrtClient> crt_builder(options);
+      ASSERT_STATUS_OK(crt_builder.PrepareClientConfig(std::nullopt));
+      EXPECT_EQ(crt_builder.config().requestTimeoutMs, expected_ms);
+    }
+  }
+}
+
+TEST_F(S3ClientConfigTest, PreservesGcpTlsMinimumForHttps) {
+  ArrowFileSystemConfig config;
+  config.cloud_provider = kCloudProviderGCP;
+  config.address = "127.0.0.1:1";
+  config.access_key_id = "test-key";
+  config.access_key_value = "test-secret";
+  config.tls_min_version = "1.3";
+  config.use_ssl = true;
+  ASSERT_AND_ASSIGN(auto https_options, CreateOptions(config));
+  EXPECT_EQ(https_options.tls_min_version, "1.3");
+
+  config.use_ssl = false;
+  ASSERT_AND_ASSIGN(auto http_options, CreateOptions(config));
+  EXPECT_TRUE(http_options.tls_min_version.empty());
+}
+
+TEST_F(S3ClientConfigTest, KeepsHttpsVerificationWithCustomCa) {
+  ASSERT_AND_ASSIGN(auto dir, arrow::internal::TemporaryDir::Make("s3-ca-"));
+  const auto aws_ca = dir->path().ToString() + "aws-ca.pem";
+  const auto gcp_ca = dir->path().ToString() + "gcp-ca.pem";
+  ASSERT_TRUE(std::ofstream(aws_ca).is_open());
+  ASSERT_TRUE(std::ofstream(gcp_ca).is_open());
+
+  ArrowFileSystemConfig config;
+  config.address = "127.0.0.1:1";
+  config.region = "us-east-1";
+  config.access_key_id = "test-key";
+  config.access_key_value = "test-secret";
+  config.use_ssl = true;
+
+  // Interleave option creation before building clients, as on a shared worker.
+  config.cloud_provider = kCloudProviderAWS;
+  config.ssl_ca_cert = aws_ca;
+  ASSERT_AND_ASSIGN(auto aws, CreateOptions(config));
+  config.cloud_provider = kCloudProviderGCP;
+  config.ssl_ca_cert = gcp_ca;
+  ASSERT_AND_ASSIGN(auto gcp, CreateOptions(config));
+  config.cloud_provider = kCloudProviderAWS;
+  config.ssl_ca_cert.clear();
+  ASSERT_AND_ASSIGN(auto defaults, CreateOptions(config));
+  EXPECT_FALSE(aws.Equals(defaults));
+
+  const auto check_ca = [](const S3Options& options, const char* file) {
+    ClientBuilder<S3Client> sdk_builder(options);
+    ASSERT_STATUS_OK(sdk_builder.PrepareClientConfig(std::nullopt));
+    EXPECT_EQ(sdk_builder.config().caFile, file);
+    EXPECT_TRUE(sdk_builder.config().verifySSL);
+
+    ClientBuilder<Aws::S3Crt::S3CrtClient> crt_builder(options);
+    ASSERT_STATUS_OK(crt_builder.PrepareClientConfig(std::nullopt));
+    EXPECT_EQ(crt_builder.config().caFile, file);
+    EXPECT_TRUE(crt_builder.config().verifySSL);
+  };
+  check_ca(aws, aws_ca.c_str());
+  check_ca(gcp, gcp_ca.c_str());
+  check_ca(defaults, "");
+
+  // Mounted CA bundles can be symlinks to regular files.
+  config.ssl_ca_cert = dir->path().ToString() + "linked.pem";
+  std::filesystem::create_symlink(aws_ca, config.ssl_ca_cert);
+  ASSERT_AND_ASSIGN(auto linked, CreateOptions(config));
+  check_ca(linked, config.ssl_ca_cert.c_str());
+
+  config.ssl_ca_cert = dir->path().ToString();
+  EXPECT_TRUE(CreateOptions(config).status().IsInvalid());
+
+  config.ssl_ca_cert = aws_ca + "/invalid.pem";
+  EXPECT_EQ(arrow::internal::ErrnoFromStatus(CreateOptions(config).status()), ENOTDIR);
+
+  config.ssl_ca_cert = dir->path().ToString() + "loop";
+  std::filesystem::create_symlink("loop", config.ssl_ca_cert);
+  EXPECT_EQ(arrow::internal::ErrnoFromStatus(CreateOptions(config).status()), ELOOP);
+
+  for (const auto* provider : {kCloudProviderAWS, kCloudProviderGCP}) {
+    SCOPED_TRACE(provider);
+    config.cloud_provider = provider;
+    config.ssl_ca_cert = "/path/to/public.crt";
+    ASSERT_AND_ASSIGN(auto legacy, CreateOptions(config));
+    check_ca(legacy, "");
+
+    config.ssl_ca_cert = dir->path().ToString() + "path/to/public.crt";
+    EXPECT_TRUE(CreateOptions(config).status().IsInvalid());
+  }
+}
+
+// Exercise the real SDK HTTP/error parser with controlled read and upload responses.
+// Async server operations let teardown stop a failed test.
+class S3ResponseServer {
+  using Tcp = boost::asio::ip::tcp;
+  using Response = boost::beast::http::response<boost::beast::http::string_body>;
+
+  public:
+  explicit S3ResponseServer(std::vector<Response> responses)
+      : acceptor_(context_, {boost::asio::ip::address_v4::loopback(), 0}), responses_(std::move(responses)) {
+    Accept();
+    thread_ = std::thread([this] { context_.run(); });
+  }
+
+  ~S3ResponseServer() {
+    context_.stop();
+    thread_.join();
+  }
+
+  std::string endpoint() const { return "127.0.0.1:" + std::to_string(acceptor_.local_endpoint().port()); }
+  size_t requests() const { return requests_.load(); }
+  bool only_gets() const { return only_gets_.load(); }
+
+  private:
+  void Accept() {
+    socket_ = std::make_unique<Tcp::socket>(context_);
+    acceptor_.async_accept(*socket_, [this](const boost::system::error_code& error) {
+      if (error) {
+        return;
+      }
+      parser_ = std::make_unique<boost::beast::http::request_parser<boost::beast::http::string_body>>();
+      parser_->body_limit(20 * 1024 * 1024);
+      buffer_.consume(buffer_.size());
+      boost::beast::http::async_read_header(
+          *socket_, buffer_, *parser_, [this](const boost::system::error_code& read_error, size_t) {
+            if (read_error) {
+              return;
+            }
+            if (parser_->get()[boost::beast::http::field::expect] == "100-continue") {
+              boost::beast::http::async_write(*socket_, continue_response_,
+                                              [this](const boost::system::error_code& error, size_t) {
+                                                if (!error) {
+                                                  ReadBody();
+                                                }
+                                              });
+            } else {
+              ReadBody();
+            }
+          });
+    });
+  }
+
+  void ReadBody() {
+    boost::beast::http::async_read(*socket_, buffer_, *parser_, [this](const boost::system::error_code& error, size_t) {
+      if (error) {
+        return;
+      }
+      if (parser_->get().method() != boost::beast::http::verb::get) {
+        only_gets_ = false;
+      }
+      const auto index = requests_.fetch_add(1);
+      auto& response = responses_[std::min(index, responses_.size() - 1)];
+      response.keep_alive(false);
+      // An explicit length allows tests to send a deliberately truncated response.
+      if (!response.has_content_length()) {
+        response.prepare_payload();
+      }
+      boost::beast::http::async_write(*socket_, response, [this](const boost::system::error_code&, size_t) {
+        boost::system::error_code ignored;
+        socket_->close(ignored);
+        Accept();
+      });
+    });
+  }
+
+  boost::asio::io_context context_;
+  Tcp::acceptor acceptor_;
+  std::unique_ptr<Tcp::socket> socket_;
+  boost::beast::flat_buffer buffer_;
+  std::unique_ptr<boost::beast::http::request_parser<boost::beast::http::string_body>> parser_;
+  boost::beast::http::response<boost::beast::http::empty_body> continue_response_{boost::beast::http::status::continue_,
+                                                                                  11};
+  std::vector<Response> responses_;
+  std::atomic<size_t> requests_{0};
+  std::atomic<bool> only_gets_{true};
+  std::thread thread_;
+};
+
+class S3ReadResponseTest : public S3UnitTest, public ::testing::WithParamInterface<bool> {
+  protected:
+  static void SetUpTestSuite() {
+    S3UnitTest::SetUpTestSuite();
+    std::atexit([] { (void)EnsureS3Finalized(); });
+  }
+};
+
+TEST_F(S3UnitTest, ResponseStreamWritesDirectlyIntoCallerBuffer) {
+  std::array<char, 10> guarded;
+  guarded.fill('?');
+  Aws::Utils::Stream::ResponseStream response(AwsWriteableStreamFactory(guarded.data() + 1, 8));
+  auto& stream = response.GetUnderlyingStream();
+  stream.write("ab", 2);
+  ASSERT_TRUE(stream.good());
+  EXPECT_EQ(std::string(guarded.data() + 1, 2), "ab");
+  EXPECT_EQ(stream.tellp(), std::streampos(2));
+  stream.write("cdefgh", 6);
+  EXPECT_EQ(std::string(guarded.data() + 1, 8), "abcdefgh");
+  EXPECT_EQ(stream.tellp(), std::streampos(8));
+  stream.seekg(0);
+  EXPECT_EQ(stream.get(), 'a');
+  stream.unget();
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(stream), {}), "abcdefgh");
+  EXPECT_EQ(guarded.front(), '?');
+  EXPECT_EQ(guarded.back(), '?');
+}
+
+TEST_F(S3UnitTest, ResponseStreamGrowsWithoutOverrunningCallerBuffer) {
+  std::array<char, 6> guarded;
+  guarded.fill('?');
+  Aws::Utils::Stream::ResponseStream response(AwsWriteableStreamFactory(guarded.data() + 1, 4));
+  auto& stream = response.GetUnderlyingStream();
+  stream.write("ab", 2);
+  EXPECT_EQ(stream.get(), 'a');
+  EXPECT_EQ(stream.rdbuf()->in_avail(), 1);
+  stream.write("cdef", 4);
+  ASSERT_TRUE(stream.good());
+  EXPECT_EQ(stream.tellp(), std::streampos(6));
+  EXPECT_EQ(stream.tellg(), std::streampos(1));
+  EXPECT_EQ(stream.rdbuf()->in_avail(), 5);
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(stream), {}), "bcdef");
+  stream.seekg(0);
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(stream), {}), "abcdef");
+  stream.seekg(0);
+  stream.seekp(0);
+  stream.write("err", 3);
+  EXPECT_EQ(stream.tellp(), std::streampos(3));
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(stream), {}), "err");
+  EXPECT_EQ(guarded.front(), '?');
+  EXPECT_EQ(guarded.back(), '?');
+}
+
+TEST_F(S3UnitTest, ResponseStreamRewindHidesPreviousResponseTail) {
+  std::array<char, 64> data;
+  data.fill('?');
+  Aws::Utils::Stream::ResponseStream response(AwsWriteableStreamFactory(data.data(), data.size()));
+  auto& stream = response.GetUnderlyingStream();
+  stream.write("previous successful object bytes", 32);
+  stream.seekg(0);
+  stream.seekp(0);
+  stream.write("<Error/>", 8);
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(stream), {}), "<Error/>");
+  stream.seekg(9);
+  EXPECT_TRUE(stream.fail());
+  stream.clear();
+  stream.seekp(-1);
+  EXPECT_TRUE(stream.fail());
+  stream.clear();
+  stream.seekg(8);
+  stream.seekp(0);
+  stream.unget();
+  EXPECT_TRUE(stream.fail());
+}
+
+TEST_P(S3ReadResponseTest, HeadNotFoundPreservesRequestIdAndErrno) {
+  namespace http = boost::beast::http;
+  http::response<http::string_body> response{http::status::not_found, 11};
+  response.set("x-oss-request-id", "head-not-found-request-id");
+  S3ResponseServer server({std::move(response)});
+  auto options = S3Options::FromAccessKey("ak", "sk");
+  options.region = "us-east-1";
+  options.scheme = "http";
+  options.endpoint_override = server.endpoint();
+  options.use_crt = GetParam();
+  options.connect_timeout = 2;
+  options.request_timeout = 5;
+  if (!GetParam()) {
+    options.retry_strategy = S3RetryStrategy::GetAwsDefaultRetryStrategy(0);
+  }
+  ASSERT_AND_ASSIGN(auto fs, S3FileSystem::Make(options));
+  ASSERT_AND_ASSIGN(auto input, fs->OpenInputFile("bucket/object"));
+  const auto check = [](const arrow::Status& status) {
+    EXPECT_TRUE(status.IsIOError());
+    EXPECT_EQ(arrow::internal::ErrnoFromStatus(status), ENOENT);
+    EXPECT_NE(status.message().find("request_id:head-not-found-request-id"), std::string::npos) << status;
+  };
+  check(input->GetSize().status());
+  auto* async_input = dynamic_cast<NonBlockingRandomAccessFile*>(input.get());
+  ASSERT_EQ(async_input != nullptr, GetParam());
+  if (async_input) {
+    check(async_input->GetSizeAsync().result().status());
+  }
+  ASSERT_STATUS_OK(input->Close());
+  check(fs->DeleteFile("bucket/object"));
+}
+
+TEST_P(S3ReadResponseTest, PreservesErrorsLargerThanReadBuffer) {
+  namespace http = boost::beast::http;
+  for (const auto& [http_status, code] :
+       std::vector<std::pair<http::status, std::string>>{{http::status::not_found, "NoSuchKey"},
+                                                         {http::status::forbidden, "AccessDenied"},
+                                                         {http::status::service_unavailable, "SlowDown"}}) {
+    SCOPED_TRACE(code);
+    http::response<http::string_body> response{http_status, 11};
+    response.set(http::field::content_type, "application/xml");
+    response.body() = "<?xml version=\"1.0\"?><Error><Code>" + code +
+                      "</Code><Message>original service diagnostic must survive a small read</Message></Error>";
+    S3ResponseServer server({std::move(response)});
+    auto options = S3Options::FromAccessKey("ak", "sk");
+    options.region = "us-east-1";
+    options.scheme = "http";
+    options.endpoint_override = server.endpoint();
+    options.use_crt = GetParam();
+    options.connect_timeout = 2;
+    options.request_timeout = 5;
+    if (!GetParam()) {
+      options.retry_strategy = S3RetryStrategy::GetAwsDefaultRetryStrategy(0);
+    }
+    ASSERT_AND_ASSIGN(auto fs, S3FileSystem::Make(options));
+    ASSERT_AND_ASSIGN(auto input, fs->OpenInputFile("bucket/object"));
+    std::array<uint8_t, 16> data;
+    data.fill(0xa5);
+    const auto result = input->ReadAt(0, data.size(), data.data());
+    ASSERT_FALSE(result.ok());
+    // Native CRT reports 503 using its own throttling diagnostic instead of
+    // exposing the server XML. Preserve that diagnostic as well.
+    const auto* diagnostic = GetParam() && http_status == http::status::service_unavailable
+                                 ? "Response code indicates throttling"
+                                 : "original service diagnostic";
+    EXPECT_NE(result.status().message().find(diagnostic), std::string::npos);
+    if (http_status == http::status::not_found) {
+      const auto detail = ExtendStatusDetail::UnwrapStatus(result.status());
+      ASSERT_NE(detail, nullptr);
+      EXPECT_EQ(detail->code(), ExtendStatusCode::AwsErrorNotFound);
+    } else {
+      const auto detail = ExtendStatusDetail::UnwrapStatus(result.status());
+      ASSERT_NE(detail, nullptr);
+      EXPECT_EQ(detail->code(), http_status == http::status::forbidden ? ExtendStatusCode::AwsErrorAccessDenied
+                                                                       : ExtendStatusCode::StorageTransientThrottling);
+    }
+    EXPECT_TRUE(std::all_of(data.begin(), data.end(), [](uint8_t value) { return value == 0xa5; }));
+    if (GetParam() && http_status == http::status::service_unavailable) {
+      // The CRT read client retries throttling responses before returning the
+      // final error. Do not couple this test to its default retry count.
+      EXPECT_GT(server.requests(), 1);
+    } else {
+      EXPECT_EQ(server.requests(), 1);
+    }
+    EXPECT_TRUE(server.only_gets());
+    ASSERT_STATUS_OK(input->Close());
+  }
+}
+
+TEST_P(S3ReadResponseTest, RetriesErrorThenReadsIntoCallerBuffer) {
+  namespace http = boost::beast::http;
+  http::response<http::string_body> error{http::status::service_unavailable, 11};
+  error.set(http::field::content_type, "application/xml");
+  error.body() = "<?xml version=\"1.0\"?><Error><Code>SlowDown</Code><Message>Please retry this read</Message></Error>";
+  http::response<http::string_body> success{http::status::partial_content, 11};
+  success.set(http::field::etag, "\"4032af8d61035123906e58e067140cc5\"");
+  success.set(http::field::content_range, "bytes 0-15/16");
+  success.body() = "0123456789abcdef";
+  S3ResponseServer server({std::move(error), std::move(success)});
+  auto options = S3Options::FromAccessKey("ak", "sk");
+  options.region = "us-east-1";
+  options.scheme = "http";
+  options.endpoint_override = server.endpoint();
+  options.use_crt = GetParam();
+  options.connect_timeout = 2;
+  options.request_timeout = 5;
+  if (!GetParam()) {
+    options.retry_strategy = S3RetryStrategy::GetAwsDefaultRetryStrategy(1);
+  }
+  ASSERT_AND_ASSIGN(auto fs, S3FileSystem::Make(options));
+  ASSERT_AND_ASSIGN(auto input, fs->OpenInputFile("bucket/object"));
+  std::array<char, 16> data{};
+  data.fill('?');
+  // Both clients retry internally: a single read must consume the 503 and then
+  // return the successful response in the caller's buffer.
+  ASSERT_AND_ASSIGN(const auto bytes_read, input->ReadAt(0, data.size(), data.data()));
+  EXPECT_EQ(bytes_read, data.size());
+  EXPECT_EQ(std::string(data.data(), data.size()), "0123456789abcdef");
+  EXPECT_EQ(server.requests(), 2);
+  EXPECT_TRUE(server.only_gets());
+  ASSERT_STATUS_OK(input->Close());
+}
+
+TEST_P(S3ReadResponseTest, ReadsMultiplePartsAndPreservesLaterErrors) {
+  if (!GetParam()) {
+    GTEST_SKIP() << "Only native CRT splits a range into multiple requests";
+  }
+  namespace http = boost::beast::http;
+  constexpr size_t part_size = 8 * 1024 * 1024;
+  constexpr size_t total_size = part_size + 16;
+  for (const bool fail_last_part : {false, true}) {
+    SCOPED_TRACE(fail_last_part);
+    http::response<http::string_body> first{http::status::partial_content, 11};
+    first.set(http::field::etag, "\"4032af8d61035123906e58e067140cc5\"");
+    first.set(http::field::content_range,
+              "bytes 0-" + std::to_string(part_size - 1) + "/" + std::to_string(total_size));
+    first.body() = std::string(part_size, 'a');
+    http::response<http::string_body> last{fail_last_part ? http::status::not_found : http::status::partial_content,
+                                           11};
+    if (fail_last_part) {
+      last.set(http::field::content_type, "application/xml");
+      last.body() =
+          "<?xml version=\"1.0\"?><Error><Code>NoSuchKey</Code><Message>object removed between parts</Message></Error>";
+    } else {
+      last.set(http::field::etag, "\"4032af8d61035123906e58e067140cc5\"");
+      last.set(http::field::content_range, "bytes " + std::to_string(part_size) + "-" + std::to_string(total_size - 1) +
+                                               "/" + std::to_string(total_size));
+      last.body() = std::string(16, 'b');
+    }
+    S3ResponseServer server({std::move(first), std::move(last)});
+    auto options = S3Options::FromAccessKey("ak", "sk");
+    options.region = "us-east-1";
+    options.scheme = "http";
+    options.endpoint_override = server.endpoint();
+    options.use_crt = true;
+    options.connect_timeout = 2;
+    options.request_timeout = 5;
+    ASSERT_AND_ASSIGN(auto fs, S3FileSystem::Make(options));
+    ASSERT_AND_ASSIGN(auto input, fs->OpenInputFile("bucket/object"));
+    std::vector<uint8_t> guarded(total_size + 2, 0xa5);
+    auto* const data = guarded.data() + 1;
+    const auto result = input->ReadAt(0, total_size, data);
+    if (fail_last_part) {
+      ASSERT_FALSE(result.ok());
+      const auto detail = ExtendStatusDetail::UnwrapStatus(result.status());
+      ASSERT_NE(detail, nullptr);
+      EXPECT_EQ(detail->code(), ExtendStatusCode::AwsErrorNotFound);
+      EXPECT_NE(result.status().message().find("object removed between parts"), std::string::npos);
+    } else {
+      ASSERT_OK(result.status());
+      EXPECT_EQ(*result, total_size);
+    }
+    // Failed reads do not promise valid output, but must never overrun it.
+    if (!fail_last_part) {
+      EXPECT_TRUE(std::all_of(data, data + part_size, [](uint8_t value) { return value == 'a'; }));
+      EXPECT_TRUE(std::all_of(data + part_size, data + total_size, [](uint8_t value) { return value == 'b'; }));
+    }
+    EXPECT_EQ(guarded.front(), 0xa5);
+    EXPECT_EQ(guarded.back(), 0xa5);
+    EXPECT_EQ(server.requests(), 2);
+    EXPECT_TRUE(server.only_gets());
+    ASSERT_STATUS_OK(input->Close());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(SdkAndCrt, S3ReadResponseTest, ::testing::Bool());
+
+// Both SDK and CRT uploads preserve service errors and permit cleanup afterward.
+TEST_F(S3UnitTest, UploadErrorsPreserveServiceDetails) {
+  namespace http = boost::beast::http;
+  for (const auto& [http_status, code, expected] :
+       {std::tuple{http::status::forbidden, "AccessDenied", ExtendStatusCode::AwsErrorAccessDenied},
+        std::tuple{http::status::precondition_failed, "PreconditionFailed",
+                   ExtendStatusCode::AwsErrorPreConditionFailed}}) {
+    SCOPED_TRACE(code);
+    http::response<http::string_body> response{http_status, 11};
+    response.set(http::field::content_type, "application/xml");
+    response.body() = std::string("<Error><Code>") + code + "</Code><Message>upload rejected</Message></Error>";
+    S3ResponseServer server({std::move(response)});
+    auto options = S3Options::FromAccessKey("ak", "sk");
+    options.region = "us-east-1";
+    options.scheme = "http";
+    options.endpoint_override = server.endpoint();
+    options.retry_strategy = S3RetryStrategy::GetAwsDefaultRetryStrategy(0);
+    options.connect_timeout = 2;
+    options.request_timeout = 5;
+    ASSERT_AND_ASSIGN(auto fs, S3FileSystem::Make(options));
+    ASSERT_AND_ASSIGN(auto stream, fs->OpenOutputStream("bucket/object", nullptr));
+    ASSERT_STATUS_OK(stream->Write(arrow::Buffer::FromString("data")));
+    const auto status = stream->CloseAsync().status();
+    ASSERT_FALSE(status.ok());
+    const auto detail = ExtendStatusDetail::UnwrapStatus(status);
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->code(), expected);
+    EXPECT_NE(status.message().find("upload rejected"), std::string::npos);
+    ASSERT_AND_ASSIGN(auto metrics, fs->GetMetrics(kOriginMetricsSource));
+    EXPECT_EQ(metrics->GetFailedCount(), 1);
+    EXPECT_EQ(server.requests(), 1);
+    ASSERT_STATUS_OK(stream->Abort());
+  }
+}
+
+TEST_F(S3UnitTest, TruncatedUploadResponseIsNotSuccess) {
+  namespace http = boost::beast::http;
+  http::response<http::string_body> response{http::status::ok, 11};
+  response.content_length(100);
+  response.body() = "incomplete";
+  S3ResponseServer server({std::move(response)});
+  auto options = S3Options::FromAccessKey("ak", "sk");
+  options.region = "us-east-1";
+  options.scheme = "http";
+  options.endpoint_override = server.endpoint();
+  options.retry_strategy = S3RetryStrategy::GetAwsDefaultRetryStrategy(0);
+  options.connect_timeout = 2;
+  options.request_timeout = 5;
+  ASSERT_AND_ASSIGN(auto fs, S3FileSystem::Make(options));
+  ASSERT_AND_ASSIGN(auto stream, fs->OpenOutputStream("bucket/object", nullptr));
+  ASSERT_STATUS_OK(stream->Write(arrow::Buffer::FromString("data")));
+  const auto status = stream->CloseAsync().status();
+  ASSERT_FALSE(status.ok());
+  const auto detail = ExtendStatusDetail::UnwrapStatus(status);
+  ASSERT_NE(detail, nullptr) << status;
+  EXPECT_EQ(detail->code(), ExtendStatusCode::StorageTransientNetwork);
+  ASSERT_STATUS_OK(stream->Abort());
+}
+
+TEST_F(S3UnitTest, MultipartCompletionErrorCountsFailure) {
+  namespace http = boost::beast::http;
+  http::response<http::string_body> response{http::status::ok, 11};
+  response.set(http::field::content_type, "application/xml");
+  response.body() = "<Error><Code>AccessDenied</Code><Message>completion rejected</Message></Error>";
+  S3ResponseServer server({std::move(response)});
+  auto options = S3Options::FromAccessKey("ak", "sk");
+  options.region = "us-east-1";
+  options.scheme = "http";
+  options.endpoint_override = server.endpoint();
+  options.retry_strategy = S3RetryStrategy::GetAwsDefaultRetryStrategy(0);
+  options.connect_timeout = 2;
+  options.request_timeout = 5;
+  ASSERT_AND_ASSIGN(auto holder, ClientBuilder<S3Client>(options).BuildClient());
+  ASSERT_AND_ASSIGN(auto client, holder->Lock());
+  Aws::S3::Model::CompleteMultipartUploadRequest request;
+  request.SetBucket("bucket");
+  request.SetKey("object");
+  request.SetUploadId("upload-id");
+  const auto outcome = client->CompleteMultipartUploadWithErrorFixup(std::move(request));
+  ASSERT_FALSE(outcome.IsSuccess());
+  EXPECT_EQ(outcome.GetError().GetErrorType(), Aws::S3::S3Errors::ACCESS_DENIED);
+  EXPECT_NE(outcome.GetError().GetMessage().find("completion rejected"), Aws::String::npos);
+  EXPECT_EQ(client->GetMetrics()->GetFailedCount(), 1);
+  EXPECT_EQ(client->GetMetrics()->GetMultiPartUploadFinished(), 1);
+  EXPECT_EQ(server.requests(), 1);
+}
 
 TEST_F(S3UnitTest, TestExtendErrorInFs) {
   Aws::Client::AWSError<Aws::S3::S3Errors> test_err(Aws::S3::S3Errors::NO_SUCH_UPLOAD,
@@ -77,6 +800,92 @@ TEST_F(S3UnitTest, TestExtendErrorInFs) {
   ASSERT_NE(extend_status, nullptr);
   ASSERT_EQ(extend_status->code(), ExtendStatusCode::AwsErrorNoSuchUpload);
   ASSERT_TRUE(status.ToString().find(extend_status->ToString()) != std::string::npos);
+}
+
+TEST(S3ErrorRequestIdTest, SDKRequestId) {
+  Aws::Client::AWSError<Aws::S3::S3Errors> error(Aws::S3::S3Errors::ACCESS_DENIED, false);
+  error.SetResponseCode(Aws::Http::HttpResponseCode::FORBIDDEN);
+  error.SetMessage("No response body.");
+  error.SetRequestId("sdk-request-id");
+  error.SetResponseHeaders({{"x-cos-request-id", "header-request-id"}, {"a-request-id", "generic-request-id"}});
+  const auto status = fs::internal::ErrorToStatus("HeadObject", error);
+  EXPECT_TRUE(status.IsIOError());
+  EXPECT_NE(status.ToString().find("request_id:sdk-request-id"), std::string::npos);
+  EXPECT_EQ(status.ToString().find("header-request-id"), std::string::npos);
+  EXPECT_EQ(status.ToString().find("generic-request-id"), std::string::npos);
+}
+
+TEST(S3ErrorRequestIdTest, RequestIdFromResponseHeaders) {
+  for (const auto& header :
+       {"x-amz-request-id", "x-cos-request-id", "x-oss-request-id", "x-obs-request-id", "x-tos-request-id",
+        "x-guploader-uploadid", "X-Cos-Request-Id", "X-Tos-Request-Id", "X-GUploader-UploadID"}) {
+    SCOPED_TRACE(header);
+    Aws::Client::AWSError<Aws::S3::S3Errors> error(Aws::S3::S3Errors::ACCESS_DENIED, false);
+    error.SetResponseCode(Aws::Http::HttpResponseCode::FORBIDDEN);
+    error.SetMessage("No response body.");
+    error.SetResponseHeaders({{header, "server-request-id"}, {"authorization", "must-not-be-logged"}});
+    const auto status = fs::internal::ErrorToStatus("HeadObject", error);
+    EXPECT_NE(status.ToString().find("request_id:server-request-id"), std::string::npos);
+    EXPECT_EQ(status.ToString().find("must-not-be-logged"), std::string::npos);
+  }
+}
+
+TEST(S3ErrorRequestIdTest, KnownHeaderTakesPriorityOverGeneric) {
+  for (const auto& header : {"x-amz-request-id", "x-cos-request-id", "x-oss-request-id", "x-obs-request-id",
+                             "x-tos-request-id", "x-ms-request-id", "X-GUploader-UploadID"}) {
+    SCOPED_TRACE(header);
+    Aws::Client::AWSError<Aws::S3::S3Errors> error(Aws::S3::S3Errors::ACCESS_DENIED, false);
+    error.SetResponseHeaders(
+        {{"a-request-id", "generic-first"}, {header, "provider-request-id"}, {"z-request-id", "generic-last"}});
+    const auto status = fs::internal::ErrorToStatus("HeadObject", error);
+    EXPECT_NE(status.ToString().find("request_id:provider-request-id"), std::string::npos);
+    EXPECT_EQ(status.ToString().find("generic-first"), std::string::npos);
+    EXPECT_EQ(status.ToString().find("generic-last"), std::string::npos);
+  }
+}
+
+TEST(S3ErrorRequestIdTest, GenericRequestIdHeader) {
+  for (const auto& header : {"x-request-id", "x-provider-request-id", "X-Provider-Request-ID"}) {
+    SCOPED_TRACE(header);
+    Aws::Client::AWSError<Aws::S3::S3Errors> error(Aws::S3::S3Errors::UNKNOWN, false);
+    error.SetResponseCode(Aws::Http::HttpResponseCode::NOT_FOUND);
+    error.SetMessage("No response body.");
+    error.SetResponseHeaders({{"a-request-id", ""},
+                              {"x-cos-request-id", ""},
+                              {header, "fallback-request-id"},
+                              {"authorization", "must-not-be-logged"},
+                              {"client-request-id", "bare-client-echo"},
+                              {"a-client-request-id", "prefixed-client-echo"},
+                              {"x-request-id-extra", "not-a-request-id"}});
+    const auto status = fs::internal::ErrorToStatus("HeadObject", error);
+    EXPECT_TRUE(status.IsIOError());
+    EXPECT_NE(status.ToString().find("request_id:fallback-request-id"), std::string::npos);
+    EXPECT_EQ(status.ToString().find("must-not-be-logged"), std::string::npos);
+    EXPECT_EQ(status.ToString().find("not-a-request-id"), std::string::npos);
+    EXPECT_EQ(status.ToString().find("client-echo"), std::string::npos);
+  }
+}
+
+TEST(S3ErrorRequestIdTest, MissingRequestId) {
+  Aws::Client::AWSError<Aws::S3::S3Errors> error(Aws::S3::S3Errors::ACCESS_DENIED, false);
+  error.SetResponseCode(Aws::Http::HttpResponseCode::FORBIDDEN);
+  error.SetMessage("No response body.");
+  error.SetResponseHeaders({{"x-cos-request-id", ""},
+                            {"x-provider-request-id", ""},
+                            {"x-request-id-extra", "not-a-request-id"},
+                            {"X-Ms-Client-Request-Id", "azure-client-echo"},
+                            {"content-type", "application/xml"}});
+  const auto status = fs::internal::ErrorToStatus("HeadObject", error);
+  EXPECT_NE(status.ToString().find("No response body."), std::string::npos);
+  EXPECT_EQ(status.ToString().find("request_id:"), std::string::npos);
+}
+
+TEST(S3ErrorRequestIdTest, ClientErrorWithoutResponse) {
+  Aws::Client::AWSError<Aws::S3::S3Errors> error(Aws::S3::S3Errors::NETWORK_CONNECTION, true);
+  error.SetMessage("Connection timed out");
+  const auto status = fs::internal::ErrorToStatus("GetObject", error);
+  EXPECT_NE(status.ToString().find("Connection timed out"), std::string::npos);
+  EXPECT_EQ(status.ToString().find("request_id:"), std::string::npos);
 }
 
 TEST_F(S3UnitTest, TestErrorToStatusPermanentVsTransient) {
@@ -1049,6 +1858,53 @@ TEST_F(S3UnitTest, TestClientBuilder) {
 
     ClientBuilder<S3Client> builder(options);
     EXPECT_TRUE(builder.BuildClient().ok());
+  }
+
+  // Validate both explicit regions and SDK-resolved environment/profile defaults.
+  const std::vector<std::pair<std::string, bool>> region_cases = {{"", true},
+                                                                  {"us-west-2", true},
+                                                                  {"auto", true},
+                                                                  {"cn-beijing", true},
+                                                                  {"fips-us-east-1", true},
+                                                                  {"bad\"region", false},
+                                                                  {"bad\\region", false},
+                                                                  {"bad\nregion", false},
+                                                                  {std::string("bad\0region", 10), false},
+                                                                  {" us-west-2", false},
+                                                                  {"us-west-2-", false},
+                                                                  {std::string(64, 'a'), false}};
+  for (const auto& region_case : region_cases) {
+    const auto& region = region_case.first;
+    const bool valid = region_case.second;
+    for (const bool explicit_region : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "region=" << ::testing::PrintToString(region)
+                                        << ", explicit_region=" << explicit_region);
+      auto options = S3Options::FromAccessKey("ak", "sk");
+      options.endpoint_override = "localhost:9000";
+      options.scheme = "http";
+      options.region = explicit_region ? region : "";
+      const auto check_region = [&](auto& builder) {
+        builder.mutable_config()->region = fs::internal::ToAwsString(explicit_region ? "us-east-1" : region);
+        const auto result = builder.BuildClient();
+        if (valid) {
+          ASSERT_TRUE(result.ok()) << result.status().ToString();
+          EXPECT_EQ(fs::internal::FromAwsString(builder.config().region),
+                    explicit_region && region.empty() ? "us-east-1" : region);
+        } else {
+          ASSERT_TRUE(result.status().IsInvalid()) << result.status().ToString();
+          EXPECT_NE(result.status().message().find("Invalid S3 region"), std::string::npos);
+        }
+      };
+      ClientBuilder<S3Client> builder(options);
+      check_region(builder);
+      ClientBuilder<Aws::S3Crt::S3CrtClient> crt_builder(options);
+      check_region(crt_builder);
+      if (explicit_region && !valid) {
+        const auto result = S3FileSystem::Make(options);
+        ASSERT_TRUE(result.status().IsInvalid()) << result.status().ToString();
+        EXPECT_NE(result.status().message().find("Invalid S3 region"), std::string::npos);
+      }
+    }
   }
 
   // Build with invalid scheme

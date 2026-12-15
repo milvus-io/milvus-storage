@@ -19,10 +19,12 @@
 #include <memory>
 #include <string>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
 
 namespace milvus_storage::iceberg {
 
@@ -33,10 +35,13 @@ class IcebergFormatReader final : public FormatReader {
   public:
   struct MetaTrait {
     struct Payload {
-      parquet::ParquetFormatReader::MetaTrait::MetadataPtr data_metadata;
+      std::variant<std::monostate,
+                   parquet::ParquetFormatReader::MetaTrait::MetadataPtr,
+                   parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>
+          data_metadata;
       std::string data_file_uri;
       std::vector<uint8_t> delete_metadata;
-      api::Properties properties;
+      std::shared_ptr<const api::Properties> properties;
       std::shared_ptr<const std::unordered_set<int64_t>> deleted_positions;
       std::shared_ptr<const std::vector<int64_t>> sorted_deletions;
     };
@@ -44,9 +49,10 @@ class IcebergFormatReader final : public FormatReader {
     using Metadata = FormatReaderMetadata<Payload>;
     using MetadataPtr = std::shared_ptr<const Metadata>;
 
-    static std::string cache_key(const api::ColumnGroupFile& file);
+    static std::string cache_key(const api::ColumnGroupFile& file,
+                                 const std::shared_ptr<const api::Properties>& properties = nullptr);
     static arrow::Result<MetadataPtr> load_metadata(const api::ColumnGroupFile& file,
-                                                    const api::Properties& properties,
+                                                    const std::shared_ptr<const api::Properties>& properties,
                                                     const milvus_storage::KeyRetriever& key_retriever);
     static arrow::Result<std::shared_ptr<IcebergFormatReader>> create_from_metadata(
         MetadataPtr metadata,
@@ -60,12 +66,12 @@ class IcebergFormatReader final : public FormatReader {
                       const std::string& resolved_path,
                       const std::string& data_file_uri,
                       const std::vector<uint8_t>& delete_metadata,
-                      const api::Properties& properties,
+                      const std::shared_ptr<const api::Properties>& properties,
                       const std::vector<std::string>& needed_columns,
                       const std::function<std::string(const std::string&)>& key_retriever);
 
   [[nodiscard]] arrow::Status open() override;
-  [[nodiscard]] arrow::Result<std::vector<RowGroupInfo>> get_row_group_infos() override;
+  [[nodiscard]] arrow::Result<std::vector<ChunkMetadata>> get_chunk_metadatas() override;
   [[nodiscard]] arrow::Result<std::vector<uint64_t>> get_rg_column_memsz(int64_t row_group_index) const override;
   [[nodiscard]] arrow::Result<std::shared_ptr<arrow::RecordBatch>> get_chunk(const int& row_group_index) override;
   [[nodiscard]] arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> get_chunks(
@@ -93,27 +99,30 @@ class IcebergFormatReader final : public FormatReader {
   [[nodiscard]] std::shared_ptr<arrow::Schema> output_schema() const;
 
   /// Constructor for clone_reader().
-  IcebergFormatReader(std::shared_ptr<parquet::ParquetFormatReader> inner,
+  IcebergFormatReader(std::shared_ptr<FormatReader> inner,
                       const std::string& data_file_uri,
-                      const api::Properties& properties,
+                      const std::shared_ptr<const api::Properties>& properties,
                       std::vector<uint8_t> delete_metadata,
                       std::shared_ptr<const std::unordered_set<int64_t>> deleted_positions,
                       std::shared_ptr<const std::vector<int64_t>> sorted_deletions,
-                      std::vector<RowGroupInfo> logical_row_group_infos,
+                      std::vector<ChunkMetadata> logical_row_group_infos,
                       std::vector<std::string> needed_columns,
                       std::shared_ptr<arrow::Schema> projected_schema);
 
   /// Build logical row group infos from physical row groups + deletion set.
-  [[nodiscard]] static arrow::Result<std::vector<RowGroupInfo>> build_logical_row_group_infos(
-      const std::vector<RowGroupInfo>& physical_row_group_infos, const std::vector<int64_t>& sorted_deletions);
+  [[nodiscard]] static arrow::Result<std::vector<ChunkMetadata>> build_logical_row_group_infos(
+      const std::vector<ChunkMetadata>& physical_row_group_infos, const std::vector<int64_t>& sorted_deletions);
 
   /// Map a logical row offset to a physical row offset, accounting for deletions.
   int64_t logical_to_physical(int64_t logical_offset) const;
 
-  std::shared_ptr<parquet::ParquetFormatReader> inner_reader_;
+  std::shared_ptr<arrow::fs::FileSystem> fs_;
+  std::string resolved_path_;
+  std::function<std::string(const std::string&)> key_retriever_;
+  std::shared_ptr<FormatReader> inner_reader_;
   std::string data_file_uri_;
   std::vector<uint8_t> delete_metadata_;
-  api::Properties properties_;
+  std::shared_ptr<const api::Properties> properties_;
   std::vector<std::string> needed_columns_;
   std::shared_ptr<arrow::Schema> projected_schema_;
 
@@ -123,8 +132,8 @@ class IcebergFormatReader final : public FormatReader {
   // Sorted deletion positions for efficient logical→physical mapping.
   std::shared_ptr<const std::vector<int64_t>> sorted_deletions_;
 
-  // Logical row group infos (post-deletion offsets) returned by get_row_group_infos().
-  std::vector<RowGroupInfo> logical_row_group_infos_;
+  // Logical row group infos (post-deletion offsets) returned by get_chunk_metadatas().
+  std::vector<ChunkMetadata> logical_row_group_infos_;
 };
 
 }  // namespace milvus_storage::iceberg

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "tracing/runtime.h"
+
 #include "milvus-storage/format/column_group_reader.h"
 
 #include <algorithm>
@@ -43,15 +45,17 @@
 #include "milvus-storage/common/macro.h"  // for UNLIKELY
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/format/format_statistics.h"
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
+#include "milvus-storage/format/deltalake/deltalake_format_reader.h"
 #include "milvus-storage/format/lance/lance_table_reader.h"
 #include "milvus-storage/format/paimon/paimon_format_reader.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 
 namespace milvus_storage::api {
 
-using milvus_storage::RowGroupInfo;
 using ChunkRBMapResult = arrow::Result<std::unordered_map<int64_t, std::shared_ptr<arrow::RecordBatch>>>;
 
 template <typename ReaderT>
@@ -59,7 +63,7 @@ class ColumnGroupReaderImpl : public ColumnGroupReader {
   public:
   ColumnGroupReaderImpl(const std::shared_ptr<arrow::Schema>& schema,
                         const std::shared_ptr<milvus_storage::api::ColumnGroup>& column_group,
-                        const milvus_storage::api::Properties& properties,
+                        const std::shared_ptr<const milvus_storage::api::Properties>& properties,
                         const std::vector<std::string>& needed_columns,
                         const std::function<std::string(const std::string&)>& key_retriever,
                         const milvus_storage::MetadataCache& cache,
@@ -68,7 +72,7 @@ class ColumnGroupReaderImpl : public ColumnGroupReader {
   ~ColumnGroupReaderImpl() override = default;
 
   [[nodiscard]] arrow::Status open() override;
-  [[nodiscard]] folly::SemiFuture<arrow::Status> open_async();
+  [[nodiscard]] folly::SemiFuture<arrow::Status> open_async(folly::CancellationToken cancellation);
   [[nodiscard]] size_t total_number_of_chunks() const override;
   [[nodiscard]] size_t total_rows() const override;
   [[nodiscard]] arrow::Result<std::vector<int64_t>> get_chunk_indices(const std::vector<int64_t>& row_indices) override;
@@ -89,27 +93,35 @@ class ColumnGroupReaderImpl : public ColumnGroupReader {
   [[nodiscard]] std::shared_ptr<arrow::Schema> get_schema() const override;
 
   private:
+  arrow::Result<std::shared_ptr<arrow::RecordBatch>> get_chunk_impl(int64_t chunk_index);
+  ChunkRBMapResult read_chunks_from_files_impl(const std::vector<int64_t>& task_indices);
+  arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> get_chunks_impl(
+      const std::vector<int64_t>& chunk_indices, size_t parallelism);
+  folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>> get_chunks_async_impl(
+      const ChunkTask& task, const tracing::OperationTrace& trace);
+
   struct OpenedFile {
     size_t file_index;
     ColumnGroupFile file;
     std::shared_ptr<ReaderT> reader;
-    std::vector<RowGroupInfo> row_group_infos;
+    std::vector<ChunkMetadata> row_group_infos;
     std::shared_ptr<arrow::Schema> file_schema;
   };
 
   [[nodiscard]] arrow::Status append_file_metadata(size_t file_idx,
                                                    const ColumnGroupFile& cg_file,
-                                                   const std::vector<RowGroupInfo>& row_group_in_file,
+                                                   const std::vector<ChunkMetadata>& row_group_in_file,
                                                    size_t& rows_in_all_files);
 
   ChunkRBMapResult read_chunks_from_files(const std::vector<int64_t>& task_indices);
   arrow::Result<std::shared_ptr<ReaderT>> open_reader_for_file(size_t file_index);
-  folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> open_reader_for_file_async(size_t file_index);
+  folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> open_reader_for_file_async(
+      size_t file_index, folly::CancellationToken cancellation);
 
   protected:
   std::shared_ptr<arrow::Schema> schema_;
   std::shared_ptr<milvus_storage::api::ColumnGroup> column_group_;
-  milvus_storage::api::Properties properties_;
+  std::shared_ptr<const milvus_storage::api::Properties> properties_;
   std::vector<std::string> needed_columns_;
   std::function<std::string(const std::string&)> key_retriever_;
   milvus_storage::MetadataCache cache_;
@@ -117,7 +129,6 @@ class ColumnGroupReaderImpl : public ColumnGroupReader {
 
   // will be initialized after call open()
   std::vector<ChunkInfo> chunk_infos_;
-  std::vector<std::vector<RowGroupInfo>> row_group_infos_;
   std::shared_ptr<arrow::Schema> file_schema_;
   size_t total_rows_ = 0;
 
@@ -139,7 +150,7 @@ template <typename ReaderT>
 ColumnGroupReaderImpl<ReaderT>::ColumnGroupReaderImpl(
     const std::shared_ptr<arrow::Schema>& schema,
     const std::shared_ptr<api::ColumnGroup>& column_group,
-    const api::Properties& properties,
+    const std::shared_ptr<const api::Properties>& properties,
     const std::vector<std::string>& needed_columns,
     const std::function<std::string(const std::string&)>& key_retriever,
     const milvus_storage::MetadataCache& cache,
@@ -155,9 +166,8 @@ ColumnGroupReaderImpl<ReaderT>::ColumnGroupReaderImpl(
 template <typename ReaderT>
 arrow::Status ColumnGroupReaderImpl<ReaderT>::append_file_metadata(size_t file_idx,
                                                                    const ColumnGroupFile& cg_file,
-                                                                   const std::vector<RowGroupInfo>& row_group_in_file,
+                                                                   const std::vector<ChunkMetadata>& row_group_in_file,
                                                                    size_t& rows_in_all_files) {
-  row_group_infos_[file_idx] = row_group_in_file;
   if (row_group_in_file.empty()) {
     return arrow::Status::OK();
   }
@@ -186,6 +196,16 @@ arrow::Status ColumnGroupReaderImpl<ReaderT>::append_file_metadata(size_t file_i
           chunk_memory_size = static_cast<uint64_t>(static_cast<unsigned __int128>(row_group_in_file[j].memory_size) *
                                                     overlap_rows / row_group_rows);
         }
+        auto column_statistics = row_group_in_file[j].column_statistics;
+        if (column_statistics && overlap_rows != row_group_rows) {
+          // Bounds and Bloom filters still cover the slice. The null count
+          // must describe only the rows in that slice.
+          auto statistics = std::make_shared<ChunkMetadata::ColumnStatistics>(*column_statistics);
+          for (auto& [name, column] : *statistics) {
+            column.null_count = SubsetNullCount(column.null_count, row_group_rows, overlap_rows);
+          }
+          column_statistics = std::move(statistics);
+        }
 
         rows_in_file += overlap_rows;
         // global_row_end is exclusive across the whole column group and powers
@@ -199,6 +219,8 @@ arrow::Status ColumnGroupReaderImpl<ReaderT>::append_file_metadata(size_t file_i
             .global_row_end = rows_in_all_files + rows_in_file,
             .avg_memory_size = chunk_memory_size,
             .memory_size_available = row_group_in_file[j].memory_size_available,
+            .read_size = row_group_in_file[j].read_size,
+            .column_statistics = std::move(column_statistics),
         });
       }
     }
@@ -218,6 +240,8 @@ arrow::Status ColumnGroupReaderImpl<ReaderT>::append_file_metadata(size_t file_i
           .global_row_end = rows_in_all_files + rows_in_file,
           .avg_memory_size = row_group_in_file[j].memory_size,
           .memory_size_available = row_group_in_file[j].memory_size_available,
+          .read_size = row_group_in_file[j].read_size,
+          .column_statistics = row_group_in_file[j].column_statistics,
       });
     }
   }
@@ -247,7 +271,7 @@ arrow::Result<std::shared_ptr<ReaderT>> ColumnGroupReaderImpl<ReaderT>::open_rea
     }
     return typed_reader;
   } else {
-    auto key = ReaderT::MetaTrait::cache_key(file);
+    auto key = ReaderT::MetaTrait::cache_key(file, properties_);
     ARROW_ASSIGN_OR_RAISE(auto metadata, cache_.get<ReaderT>()->get_or_open(key, [this, file]() {
       return FormatReader::load_metadata<ReaderT>(file, properties_, key_retriever_);
     }));
@@ -259,7 +283,8 @@ arrow::Result<std::shared_ptr<ReaderT>> ColumnGroupReaderImpl<ReaderT>::open_rea
 
 template <typename ReaderT>
 folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> ColumnGroupReaderImpl<ReaderT>::open_reader_for_file_async(
-    size_t file_index) {
+    size_t file_index, folly::CancellationToken cancellation) {
+  FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
   if (file_index >= column_group_->files.size()) {
     return folly::makeSemiFuture(arrow::Result<std::shared_ptr<ReaderT>>(arrow::Status::Invalid(
         "Column group file index out of range: ", file_index, " >= ", column_group_->files.size())));
@@ -290,16 +315,17 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> ColumnGroupReaderImpl
     // Share only immutable metadata across tasks, then apply projection and
     // predicate to a new stateful reader for this file operation.
     auto typed_cache = cache_.get<ReaderT>();
-    auto key = ReaderT::MetaTrait::cache_key(file);
+    auto key = ReaderT::MetaTrait::cache_key(file, properties_);
     return typed_cache
         ->get_or_open_async(key,
                             [file, properties = properties_, key_retriever = key_retriever_]() {
                               return ReaderT::MetaTrait::load_metadata_async(file, properties, key_retriever);
                             })
-        .deferValue([file, read_schema = schema_, needed_columns = needed_columns_,
-                     predicate = predicate_](arrow::Result<typename ReaderT::MetaTrait::MetadataPtr>&& metadata_result)
+        .deferValue([file, read_schema = schema_, needed_columns = needed_columns_, predicate = predicate_,
+                     cancellation](arrow::Result<typename ReaderT::MetaTrait::MetadataPtr>&& metadata_result)
                         -> folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> {
           FOLLY_ARROW_ASSIGN_OR_RAISE(auto metadata, std::move(metadata_result));
+          FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
           return ReaderT::MetaTrait::create_from_metadata_async(std::move(metadata), file, read_schema, needed_columns,
                                                                 predicate);
         });
@@ -315,8 +341,6 @@ arrow::Status ColumnGroupReaderImpl<ReaderT>::open() {
   const auto& cg_files = column_group_->files;
 
   size_t rows_in_all_files = 0;
-  row_group_infos_.clear();
-  row_group_infos_.resize(cg_files.size());
   file_schema_.reset();
   format_readers_.clear();
   format_readers_.resize(cg_files.size());
@@ -331,7 +355,7 @@ arrow::Status ColumnGroupReaderImpl<ReaderT>::open() {
     }
 
     ARROW_ASSIGN_OR_RAISE(format_readers_[file_idx], open_reader_for_file(file_idx));
-    ARROW_ASSIGN_OR_RAISE(auto row_group_in_file, format_readers_[file_idx]->get_row_group_infos());
+    ARROW_ASSIGN_OR_RAISE(auto row_group_in_file, format_readers_[file_idx]->get_chunk_metadatas());
     if (!file_schema_) {
       file_schema_ = format_readers_[file_idx]->get_schema();
     }
@@ -344,7 +368,7 @@ arrow::Status ColumnGroupReaderImpl<ReaderT>::open() {
 }
 
 template <typename ReaderT>
-folly::SemiFuture<arrow::Status> ColumnGroupReaderImpl<ReaderT>::open_async() {
+folly::SemiFuture<arrow::Status> ColumnGroupReaderImpl<ReaderT>::open_async(folly::CancellationToken cancellation) {
   const auto& cg_files = column_group_->files;
   for (size_t file_idx = 0; file_idx < cg_files.size(); ++file_idx) {
     const auto& cg_file = cg_files[file_idx];
@@ -360,33 +384,49 @@ folly::SemiFuture<arrow::Status> ColumnGroupReaderImpl<ReaderT>::open_async() {
   // on each format's async factory; ready-future fallbacks may still run inline.
   for (size_t file_idx = 0; file_idx < cg_files.size(); ++file_idx) {
     auto cg_file = cg_files[file_idx];
-    auto future = open_reader_for_file_async(file_idx).deferValue(
-        [file_idx, cg_file](arrow::Result<std::shared_ptr<ReaderT>>&& reader_result) -> arrow::Result<OpenedFile> {
-          ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
-          ARROW_ASSIGN_OR_RAISE(auto row_group_infos, reader->get_row_group_infos());
-          auto file_schema = reader->get_schema();
-          return OpenedFile{file_idx, cg_file, std::move(reader), std::move(row_group_infos), std::move(file_schema)};
-        });
+    auto future =
+        open_reader_for_file_async(file_idx, cancellation)
+            .deferValue([file_idx, cg_file](
+                            arrow::Result<std::shared_ptr<ReaderT>>&& reader_result) -> arrow::Result<OpenedFile> {
+              ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
+              ARROW_ASSIGN_OR_RAISE(auto row_group_infos, reader->get_chunk_metadatas());
+              auto file_schema = reader->get_schema();
+              return OpenedFile{file_idx, cg_file, std::move(reader), std::move(row_group_infos),
+                                std::move(file_schema)};
+            });
     futures.push_back(std::move(future));
   }
 
   // File results stay tagged with their manifest index so shared reader state is
   // assembled deterministically after the fan-in.
   return folly::collectAll(std::move(futures))
-      .deferValue([this, file_count = cg_files.size()](auto&& open_results) -> arrow::Status {
+      .deferValue([this, file_count = cg_files.size(),
+                   cancellation = std::move(cancellation)](auto&& open_results) -> arrow::Status {
+        auto cancelled = arrow::Status::OK();
+        // A queued file may cancel while another file is already opening.
+        // Drain every open and preserve any real error before cancellation.
+        for (const auto& result : open_results) {
+          if (result.hasException()) {
+            return arrow::Status::IOError(result.exception().what().toStdString());
+          }
+          const auto& status = result.value().status();
+          if (!status.ok()) {
+            if (!status.IsCancelled()) {
+              return status;
+            }
+            cancelled = status;
+          }
+        }
+        ARROW_RETURN_NOT_OK(cancelled);
+        ARROW_RETURN_IF_CANCELLED(cancellation);
         chunk_infos_.clear();
-        row_group_infos_.clear();
-        row_group_infos_.resize(file_count);
         file_schema_.reset();
         format_readers_.clear();
         format_readers_.resize(file_count);
 
         size_t rows_in_all_files = 0;
         for (auto& try_result : open_results) {
-          if (try_result.hasException()) {
-            return arrow::Status::IOError(try_result.exception().what().toStdString());
-          }
-          ARROW_ASSIGN_OR_RAISE(auto opened_file, std::move(try_result.value()));
+          auto opened_file = std::move(try_result.value()).ValueOrDie();
           if (!file_schema_ && opened_file.file_schema) {
             file_schema_ = std::move(opened_file.file_schema);
           }
@@ -440,6 +480,11 @@ arrow::Result<std::vector<int64_t>> ColumnGroupReaderImpl<ReaderT>::get_chunk_in
 
 template <typename ReaderT>
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> ColumnGroupReaderImpl<ReaderT>::get_chunk(int64_t chunk_index) {
+  return tracing::Run("storage.read", [&]() { return get_chunk_impl(chunk_index); }, false, {.operation = "get_chunk"});
+}
+
+template <typename ReaderT>
+arrow::Result<std::shared_ptr<arrow::RecordBatch>> ColumnGroupReaderImpl<ReaderT>::get_chunk_impl(int64_t chunk_index) {
   assert(opened_);
   FIU_RETURN_ON(FIUKEY_COLUMN_GROUP_READ_FAIL,
                 arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_COLUMN_GROUP_READ_FAIL)));
@@ -519,6 +564,12 @@ static std::vector<std::vector<int64_t>> split_chunks(const std::vector<int64_t>
 
 template <typename ReaderT>
 ChunkRBMapResult ColumnGroupReaderImpl<ReaderT>::read_chunks_from_files(const std::vector<int64_t>& task_indices) {
+  return tracing::Run("storage.read_task", [&]() { return read_chunks_from_files_impl(task_indices); }, false,
+                      {.operation = "read_chunks_from_files", .format = column_group_->format.c_str()});
+}
+
+template <typename ReaderT>
+ChunkRBMapResult ColumnGroupReaderImpl<ReaderT>::read_chunks_from_files_impl(const std::vector<int64_t>& task_indices) {
   std::unordered_map<int64_t, std::shared_ptr<arrow::RecordBatch>> chunk_rb_map;
   std::vector<std::vector<int64_t>> chunk_idxs_in_files(column_group_->files.size());
 
@@ -575,9 +626,16 @@ ChunkRBMapResult ColumnGroupReaderImpl<ReaderT>::read_chunks_from_files(const st
     size_t rbs_offset = 0;
     for (long long chunk_idx : chunk_idxs) {
       const auto& chunk_info = chunk_infos_[chunk_idx];
+      // The chunk row counts come from file metadata; never trust them to match the
+      // record batches actually read, or a malformed file could index past the end.
+      if (UNLIKELY(rbs_idx >= rbs_in_file.size())) {
+        return arrow::Status::Invalid(
+            fmt::format("Invalid slice of record batches: ran out of record batches ({} read), [chunk info={}]",
+                        rbs_in_file.size(), chunk_info.ToString()));
+      }
       if (UNLIKELY(((rbs_in_file[rbs_idx]->num_rows() - rbs_offset) < chunk_info.number_of_rows))) {
         return arrow::Status::Invalid(
-            fmt::format("Invalid slice of record batchs: {} out of {}, [chunk info={}]", chunk_info.number_of_rows,
+            fmt::format("Invalid slice of record batches: {} out of {}, [chunk info={}]", chunk_info.number_of_rows,
                         rbs_in_file[rbs_idx]->num_rows() - rbs_offset, chunk_info.ToString()));
       }
 
@@ -597,6 +655,13 @@ ChunkRBMapResult ColumnGroupReaderImpl<ReaderT>::read_chunks_from_files(const st
 
 template <typename ReaderT>
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ColumnGroupReaderImpl<ReaderT>::get_chunks(
+    const std::vector<int64_t>& chunk_indices, size_t parallelism) {
+  return tracing::Run("storage.read", [&]() { return get_chunks_impl(chunk_indices, parallelism); }, false,
+                      {.operation = "get_chunks"});
+}
+
+template <typename ReaderT>
+arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ColumnGroupReaderImpl<ReaderT>::get_chunks_impl(
     const std::vector<int64_t>& chunk_indices, size_t parallelism) {
   assert(opened_);
 
@@ -622,7 +687,7 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ColumnGroupReade
 
     for (const auto& task_indices : splitted_chunks) {
       std::packaged_task<ChunkRBMapResult()> task(
-          [this, task_indices]() { return read_chunks_from_files(task_indices); });
+          tracing::Bind([this, task_indices]() { return read_chunks_from_files(task_indices); }));
       futures.emplace_back(task.get_future());
       folly_thread_pool->add(std::move(task));
     }
@@ -724,6 +789,15 @@ const ChunkInfo& ColumnGroupReaderImpl<ReaderT>::get_chunk_info(int64_t chunk_in
 template <typename ReaderT>
 folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>>
 ColumnGroupReaderImpl<ReaderT>::get_chunks_async(const ChunkTask& task) {
+  return tracing::RunAsync(
+      "storage.read_task", [&](const tracing::OperationTrace& trace) { return get_chunks_async_impl(task, trace); },
+      "get_chunks_async", column_group_->format.c_str());
+}
+
+template <typename ReaderT>
+folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>>
+ColumnGroupReaderImpl<ReaderT>::get_chunks_async_impl(const ChunkTask& task, const tracing::OperationTrace& trace) {
+  FOLLY_ARROW_RETURN_IF_CANCELLED(task.cancellation);
   FIU_RETURN_ON(FIUKEY_COLUMN_GROUP_READ_FAIL,
                 folly::makeSemiFuture(arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>(
                     arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_COLUMN_GROUP_READ_FAIL)))));
@@ -749,43 +823,50 @@ ColumnGroupReaderImpl<ReaderT>::get_chunks_async(const ChunkTask& task) {
 
   // Each task opens independent mutable format-reader state; immutable cached
   // metadata may still be shared across those readers.
-  return open_reader_for_file_async(task.file_index)
-      .deferValue([range_start = task.range_start, range_end = task.range_end, chunk_infos = std::move(chunk_infos)](
-                      arrow::Result<std::shared_ptr<ReaderT>>&& reader_result) mutable
-                  -> folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>> {
-        FOLLY_ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
-        return reader->read_with_range_async(range_start, range_end)
-            .deferValue([reader = std::move(reader), chunk_infos = std::move(chunk_infos)](auto&& rb_reader_result)
-                            -> arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> {
-              // Lifetime-only capture: drain the Arrow reader before releasing
-              // the independent FormatReader that produced it.
-              (void)reader;
-              ARROW_ASSIGN_OR_RAISE(auto rb_reader, std::move(rb_reader_result));
-              ARROW_ASSIGN_OR_RAISE(auto rbs, rb_reader->ToRecordBatches());
+  return open_reader_for_file_async(task.file_index, task.cancellation)
+      .defer(tracing::CompleteAsync(
+          trace,
+          [trace, range_start = task.range_start, range_end = task.range_end, chunk_infos = std::move(chunk_infos),
+           cancellation = task.cancellation](arrow::Result<std::shared_ptr<ReaderT>>&& reader_result) mutable
+          -> folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>> {
+            FOLLY_ARROW_ASSIGN_OR_RAISE(auto reader, std::move(reader_result));
+            FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
+            return reader->read_with_range_async(range_start, range_end)
+                .defer(tracing::CompleteAsync(
+                    trace,
+                    [reader = std::move(reader), chunk_infos = std::move(chunk_infos),
+                     cancellation](arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>&& rb_reader_result)
+                        -> arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> {
+                      // Lifetime-only capture: drain the Arrow reader before releasing
+                      // the independent FormatReader that produced it.
+                      (void)reader;
+                      ARROW_ASSIGN_OR_RAISE(auto rb_reader, std::move(rb_reader_result));
+                      ARROW_ASSIGN_OR_RAISE(auto rbs, rb_reader->ToRecordBatches());
 
-              // A format may coalesce the range into different batch boundaries;
-              // slice it back into one result per logical chunk.
-              std::vector<std::shared_ptr<arrow::RecordBatch>> result;
-              result.reserve(chunk_infos.size());
-              size_t rbs_idx = 0;
-              size_t rbs_offset = 0;
-              for (const auto& chunk_info : chunk_infos) {
-                if (UNLIKELY(rbs_idx >= rbs.size() ||
-                             (rbs[rbs_idx]->num_rows() - rbs_offset) < chunk_info.number_of_rows)) {
-                  return arrow::Status::Invalid(fmt::format(
-                      "Invalid slice of record batches in async read: [chunk_info={}]", chunk_info.ToString()));
-                }
-                auto rb = rbs[rbs_idx]->Slice(rbs_offset, chunk_info.number_of_rows);
-                result.push_back(std::move(rb));
-                rbs_offset += chunk_info.number_of_rows;
-                if (rbs_offset == rbs[rbs_idx]->num_rows()) {
-                  rbs_idx++;
-                  rbs_offset = 0;
-                }
-              }
-              return result;
-            });
-      });
+                      // A format may coalesce the range into different batch boundaries;
+                      // slice it back into one result per logical chunk.
+                      std::vector<std::shared_ptr<arrow::RecordBatch>> result;
+                      result.reserve(chunk_infos.size());
+                      size_t rbs_idx = 0;
+                      size_t rbs_offset = 0;
+                      for (const auto& chunk_info : chunk_infos) {
+                        if (UNLIKELY(rbs_idx >= rbs.size() ||
+                                     (rbs[rbs_idx]->num_rows() - rbs_offset) < chunk_info.number_of_rows)) {
+                          return arrow::Status::Invalid(fmt::format(
+                              "Invalid slice of record batches in async read: [chunk_info={}]", chunk_info.ToString()));
+                        }
+                        auto rb = rbs[rbs_idx]->Slice(rbs_offset, chunk_info.number_of_rows);
+                        result.push_back(std::move(rb));
+                        rbs_offset += chunk_info.number_of_rows;
+                        if (rbs_offset == rbs[rbs_idx]->num_rows()) {
+                          rbs_idx++;
+                          rbs_offset = 0;
+                        }
+                      }
+                      ARROW_RETURN_IF_CANCELLED(cancellation);
+                      return result;
+                    }));
+          }));
 }
 
 template <typename ReaderT>
@@ -797,7 +878,7 @@ arrow::Result<std::unique_ptr<ColumnGroupReader>> ColumnGroupReader::create(
     const std::shared_ptr<arrow::Schema>& schema,
     const std::shared_ptr<milvus_storage::api::ColumnGroup>& column_group,
     const std::vector<std::string>& needed_columns,
-    const milvus_storage::api::Properties& properties,
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties,
     const std::function<std::string(const std::string&)>& key_retriever,
     const std::string& predicate,
     const milvus_storage::MetadataCache& cache) {
@@ -832,7 +913,8 @@ arrow::Result<std::unique_ptr<ColumnGroupReader>> ColumnGroupReader::create(
 
   auto create_reader = [&](const milvus_storage::MetadataCache& metadata_cache) {
     return metadata_cache.dispatch(
-        column_group->format, [&](auto typed_cache) -> arrow::Result<std::unique_ptr<ColumnGroupReader>> {
+        column_group->format,
+        [&](auto typed_cache) -> arrow::Result<std::unique_ptr<ColumnGroupReader>> {
           if (!typed_cache) {
             return arrow::Status::Invalid("Format reader metadata cache is null");
           }
@@ -843,7 +925,8 @@ arrow::Result<std::unique_ptr<ColumnGroupReader>> ColumnGroupReader::create(
               out_schema, column_group, properties, filtered_columns, key_retriever, metadata_cache, predicate);
           ARROW_RETURN_NOT_OK(reader->open());
           return reader;
-        });
+        },
+        properties);
   };
 
   if (!cache_enabled) {
@@ -857,10 +940,11 @@ folly::SemiFuture<arrow::Result<std::unique_ptr<ColumnGroupReader>>> ColumnGroup
     const std::shared_ptr<arrow::Schema>& schema,
     const std::shared_ptr<milvus_storage::api::ColumnGroup>& column_group,
     const std::vector<std::string>& needed_columns,
-    const milvus_storage::api::Properties& properties,
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties,
     const std::function<std::string(const std::string&)>& key_retriever,
     const std::string& predicate,
-    const milvus_storage::MetadataCache& cache) {
+    const milvus_storage::MetadataCache& cache,
+    folly::CancellationToken cancellation) {
   using ResultType = arrow::Result<std::unique_ptr<ColumnGroupReader>>;
   if (!column_group) {
     return folly::makeSemiFuture(ResultType(arrow::Status::Invalid("Column group cannot be null")));
@@ -905,12 +989,14 @@ folly::SemiFuture<arrow::Result<std::unique_ptr<ColumnGroupReader>>> ColumnGroup
               out_schema, column_group, properties, filtered_columns, key_retriever, metadata_cache, predicate);
           auto* reader_ptr = reader.get();
           // The continuation owns the unique_ptr while open_async() uses reader_ptr.
-          return reader_ptr->open_async().deferValue([reader = std::move(reader)](arrow::Status status) mutable
-                                                     -> arrow::Result<std::unique_ptr<ColumnGroupReader>> {
-            ARROW_RETURN_NOT_OK(status);
-            return std::move(reader);
-          });
-        });
+          return reader_ptr->open_async(cancellation)
+              .deferValue([reader = std::move(reader)](
+                              arrow::Status status) mutable -> arrow::Result<std::unique_ptr<ColumnGroupReader>> {
+                ARROW_RETURN_NOT_OK(status);
+                return std::move(reader);
+              });
+        },
+        properties);
   };
 
   if (!cache_enabled) {

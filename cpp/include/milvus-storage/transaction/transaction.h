@@ -15,15 +15,20 @@
 #pragma once
 
 #include <cstdint>
+#include <atomic>
 #include <string>
 #include <memory>
 #include <vector>
+#include <utility>
 #include <map>
 
 #include <arrow/status.h>
+#include <folly/futures/Future.h>
 
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/manifest.h"
+
+#include "milvus-storage/async.h"
 
 namespace milvus_storage::api::transaction {
 
@@ -172,12 +177,29 @@ extern const Resolver& OverwriteResolver;
  */
 extern const Resolver& FailResolver;
 
+class Transaction;
+
+struct OpenResult {
+  AsyncStatus status;
+  std::unique_ptr<Transaction> transaction;
+};
+
+enum class CommitOutcome { NotCommitted, Committed, Unknown };
+struct CommitResult {
+  AsyncStatus status;
+  CommitOutcome outcome = CommitOutcome::NotCommitted;
+  int64_t version = -1;
+  int64_t manifest_size = -1;  ///< Written manifest size in bytes; -1 unless committed
+};
+
 class Transaction {
   public:
   // Static factory method to open a transaction
   // @param fs Filesystem to use
   // @param base_path Base path for the storage
   // @param version Version to read from (default: LATEST = fetch greatest version)
+  // @param manifest_size Exact size of the manifest at version, or <= 0 if unknown.
+  //        Ignored for LATEST, whose version is not known until listing completes.
   // @param resolver Resolver for conflict resolution (default: FailResolver). The
   //        Transaction stores a non-owning pointer to this object; the caller MUST keep
   //        the resolver alive for the lifetime of the returned Transaction. Do not pass
@@ -186,14 +208,40 @@ class Transaction {
   static arrow::Result<std::unique_ptr<Transaction>> Open(const milvus_storage::ArrowFileSystemPtr& fs,
                                                           const std::string& base_path,
                                                           int64_t version = LATEST,
+                                                          int64_t manifest_size = -1,
                                                           const Resolver& resolver = FailResolver,
                                                           uint32_t retry_limit = 1);
+
+  // Lazy scheduling of the existing synchronous transaction API. Consume on a
+  // caller-owned blocking-work executor. No filesystem or transport is replaced.
+  // Cancellation/deadline checks happen before Open starts; in-flight synchronous
+  // I/O cannot be interrupted. The executor must accept tasks through completion.
+  // Keep the resolver alive for the lifetime of the returned transaction. Dropping
+  // an unconsumed future starts no work; releasing its handle does not cancel it.
+  static folly::SemiFuture<OpenResult> OpenAsync(const std::string& path,
+                                                 std::shared_ptr<const Properties> properties,
+                                                 int64_t version,
+                                                 int64_t manifest_size,
+                                                 const Resolver& resolver,
+                                                 uint32_t retries,
+                                                 uint64_t timeout_ms,
+                                                 std::shared_ptr<AsyncOperation>& operation,
+                                                 ArrowFileSystemPtr filesystem = nullptr);
 
   ~Transaction() = default;
 
   // Commit using Updates (uses the resolver set via Open)
-  // Returns the committed version number on success
-  arrow::Result<int64_t> Commit();
+  // Returns the committed version number on success; optionally outputs the written
+  // manifest size in bytes. The output is unchanged on failure.
+  arrow::Result<int64_t> Commit(int64_t* out_manifest_size = nullptr);
+
+  // Schedules Transaction::Commit on the consuming executor. A discarded lazy
+  // future releases its reservation; execution consumes the transaction even on
+  // cancellation/failure. Keep it alive and unmodified until completion. Errors
+  // from the synchronous commit conservatively carry Unknown; only pre-execution
+  // rejection/cancellation/deadline can guarantee NotCommitted. In-flight calls
+  // run to completion and success wins over cancellation or deadline expiry.
+  folly::SemiFuture<CommitResult> CommitAsync(uint64_t timeout_ms, std::shared_ptr<AsyncOperation>& operation);
 
   // Get manifest on read version
   // Returns empty manifest if read_version_ is 0 (no manifest exists)
@@ -209,7 +257,8 @@ class Transaction {
    *
    * Removes the column from its column group. If the column group becomes
    * empty after removal, the entire column group is removed.
-   * Automatically drops all indexes on this column.
+   * For Milvus internal numeric columns, drops all indexes whose field_id
+   * formats to this data column name. Index.column_name is not used for matching.
    * Noop if the column doesn't exist (consistent with DropIndex).
    *
    * @param column_name Name of the column to drop
@@ -226,6 +275,9 @@ class Transaction {
 
   /**
    * @brief Append files to existing column groups
+   * Groups with new files invalidate indexes whose decimal field_id matches
+   * a data column name (Milvus internal layout), regardless of Index.column_name.
+   * Groups without new files leave their indexes unchanged.
    * @param cgs Column groups containing files to append
    * @return Reference to this transaction for method chaining
    */
@@ -250,7 +302,8 @@ class Transaction {
    * @brief Record or replace metadata for an already-written index file.
    *
    * This method only records Index metadata. It does not perform index-file
-   * I/O or return a file handle.
+   * I/O or return a file handle. Relative paths are resolved under _index/;
+   * commit rejects newly added/replaced paths that normalize to a leading parent component.
    */
   Transaction& AddIndexInfo(const Index& index);
 
@@ -268,6 +321,8 @@ class Transaction {
   Transaction& AddLobFile(const LobFileInfo& lob_file);
 
   private:
+  friend struct AsyncManifestOperation;
+  std::atomic<bool> async_consumed_{false};
   // Private constructor - use Open() factory method instead
   Transaction(const milvus_storage::ArrowFileSystemPtr& fs,
               const std::string& base_path,
@@ -279,9 +334,12 @@ class Transaction {
   arrow::Result<int64_t> get_latest_version();
 
   // Read manifest from filesystem at given version
-  arrow::Result<std::shared_ptr<Manifest>> read_manifest(int64_t version);
+  arrow::Result<std::shared_ptr<Manifest>> read_manifest(int64_t version, int64_t manifest_size = -1);
 
-  arrow::Status write_manifest(const std::shared_ptr<Manifest>& manifest, int64_t old_version, int64_t new_version);
+  arrow::Status write_manifest(const std::shared_ptr<Manifest>& manifest,
+                               int64_t old_version,
+                               int64_t new_version,
+                               int64_t* out_manifest_size);
 
   int64_t read_version_;
   std::shared_ptr<Manifest> read_manifest_;

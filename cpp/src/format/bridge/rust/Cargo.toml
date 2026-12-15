@@ -3,18 +3,17 @@
 name = "rust-bridge"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
 
 [lib]
 crate-type = ["staticlib"]
 
 [features]
 io-trace = []
-s3-crt-async = []
-talon = ["dep:talon", "dep:talon-cache-client", "s3-crt-async"]
+talon = ["dep:talon"]
 
 [dependencies]
-talon = { package = "talon-rust-client", git = "https://github.com/milvus-io/talon.git", rev = "c85bbc294874d146fab9f1e41f9ac7a9f4035cc3", optional = true }
-talon-cache-client = { git = "https://github.com/milvus-io/talon.git", rev = "c85bbc294874d146fab9f1e41f9ac7a9f4035cc3", optional = true }
+talon = { package = "talon-rust-client", git = "https://github.com/milvus-io/talon.git", rev = "e9ceaf494f44478f3a40d94953acae1d179d5de1", optional = true }
 
 # common dependencies
 anyhow = "1.0.99"
@@ -33,9 +32,25 @@ arrow = "58.0.0"
 arrow-array = { version = "58.0.0", features = ["ffi"] }
 arrow-schema = "58.0.0"
 
+# Parquet V3 bridge and Iceberg Parquet helpers use Arrow/Parquet 59 (shared
+# with delta_kernel) so AES-128 and AES-256 encryption are both supported.
+# TODO: Remove the `parquet-arrow-*` aliases and unify on top-level Arrow crates
+# once Lance, Vortex, and Paimon upgrade to Arrow 59+.
+parquet = { version = "59.0.0", features = ["arrow", "async", "encryption"] }
+parquet-arrow-array = { package = "arrow-array", version = "59.0.0", features = ["ffi"] }
+parquet-arrow-schema = { package = "arrow-schema", version = "59.0.0" }
+
+# Delta uses Arrow 59 internally and shares the existing object_store 0.13
+# filesystem adapter. Keep both git dependencies pinned to the same revision.
+delta_kernel = { git = "https://github.com/delta-io/delta-kernel-rs", rev = "913389cbf94528225c70b2a396a9408f41dd9954", default-features = false, features = ["arrow-59", "internal-api"] }
+delta_kernel_default_engine = { git = "https://github.com/delta-io/delta-kernel-rs", rev = "913389cbf94528225c70b2a396a9408f41dd9954", default-features = false, features = ["arrow-59"] }
+# Encode generated inline DV fixtures with the codec already used by Kernel.
+z85 = "3"
+
 # Vortex Ecosystem
-vortex = { git = "https://github.com/zilliztech/vortex", branch = "v0.75.0-patched", features = ["tokio"] }
-vortex-btrblocks = { git = "https://github.com/zilliztech/vortex", branch = "v0.75.0-patched" }
+vortex = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a", features = ["tokio"] }
+vortex-btrblocks = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a" }
+vortex-compressor = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a" }
 
 # Lance Ecosystem
 # Cloud features remain enabled for native Lance writers. Lance reads use the
@@ -51,6 +66,8 @@ lance-table = "=7.0.0"
 # OpenDAL 0.56 interfaces used by the generic filesystem-backed bridge. No cloud
 # service is selected here: production reads delegate every operation to the C++ filesystem.
 opendal = "0.56"
+# Paimon uses OpenDAL 0.58; adapt it to the shared filesystem-backed bridge.
+opendal-paimon = { package = "opendal-core", version = "=0.58.0" }
 
 # Iceberg Ecosystem
 # `iceberg-storage-opendal` is used only by the native `CreateTestTable` writer.
@@ -62,7 +79,6 @@ iceberg = "0.9"
 iceberg-storage-opendal = { version = "0.9", features = ["opendal-s3", "opendal-gcs", "opendal-azdls", "opendal-oss"] }
 # Required for #[typetag::serde] on the filesystem-backed Iceberg adapter.
 typetag = "0.2"
-parquet = { version = "58.0.0", features = ["arrow"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
@@ -84,7 +100,7 @@ roaring = "0.11"
 
 # Apache Paimon planner and test writer. Keep the exact release and Cargo.lock
 # together. Paimon uses the Arrow 58 already present for Lance.
-paimon = { version = "=0.3.0", default-features = false, features = ["storage-fs", "storage-s3", "storage-oss", "storage-azdls", "storage-gcs", "vortex"] }
+paimon = { version = "=0.4.0", default-features = false, features = ["storage-fs", "storage-s3", "storage-oss", "storage-azdls", "storage-gcs", "vortex"] }
 
 # SQL predicate parsing
 sqlparser = "0.55"
@@ -93,22 +109,22 @@ sqlparser = "0.55"
 cxx = "1.0.184"
 
 [dev-dependencies]
-talon-transport = { git = "https://github.com/milvus-io/talon.git", rev = "c85bbc294874d146fab9f1e41f9ac7a9f4035cc3" }
 tempfile = "3"
-# Match Paimon's OpenDAL type in snapshot error-classification tests.
-opendal-paimon = { package = "opendal-core", version = "=0.58.0" }
 
 [build-dependencies]
 cxx-build = "1.0.184"
 
 [patch.crates-io]
-# Backport lance-format/lance#7638 so cancelled reads release scheduler reservations,
-# and zilliztech/lance#2 so zero-capacity caches bypass Moka's single-flight waiters.
-# Patch lance-io's workspace dependencies from the same revision to keep one crate identity.
-lance-arrow = { git = "https://github.com/zilliztech/lance", rev = "d512a02e636057fc9e3bdd2304548e19bbd1a369" }
-lance-core = { git = "https://github.com/zilliztech/lance", rev = "d512a02e636057fc9e3bdd2304548e19bbd1a369" }
-lance-io = { git = "https://github.com/zilliztech/lance", rev = "d512a02e636057fc9e3bdd2304548e19bbd1a369" }
-lance-namespace = { git = "https://github.com/zilliztech/lance", rev = "d512a02e636057fc9e3bdd2304548e19bbd1a369" }
+# Keep Paimon on the same Vortex fork as the bridge.
+vortex = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a" }
+
+lance = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
+lance-core = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
+lance-encoding = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
+lance-file = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
+lance-index = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
+lance-io = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
+lance-table = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
 
 [lints.rust]
 deprecated = "deny"

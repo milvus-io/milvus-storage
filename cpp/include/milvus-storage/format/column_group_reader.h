@@ -14,7 +14,9 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
+#include <unordered_map>
 
 #include <arrow/filesystem/filesystem.h>
 
@@ -29,14 +31,18 @@ namespace milvus_storage::api {
 
 struct ChunkInfo {
   size_t file_index;               // current chunk belong which file
-  size_t row_offset_in_row_group;  // the starting row offset of this row group in its file
+  size_t row_offset_in_row_group;  // the starting row offset of this chunk in its file
   size_t row_offset_in_file;       // the starting row offset of file
-  size_t number_of_rows;           // number of rows in this row group
-  size_t row_group_index_in_file;  // the index of this row group in its file
-  size_t global_row_end;           // the ending row offset of this row group in the whole chunk reader
-  uint64_t avg_memory_size;        // average memory usage of this row group
+  size_t number_of_rows;           // number of rows in this chunk
+  size_t row_group_index_in_file;  // the index of this chunk in its file
+  size_t global_row_end;           // the ending row offset of this chunk in the whole chunk reader
+  uint64_t avg_memory_size;        // average memory usage of this chunk
   // False means avg_memory_size is only a placeholder and column estimates are unavailable.
   bool memory_size_available;
+  // A partial row-group slice still reads the full projected chunk.
+  std::optional<uint64_t> read_size;
+  // Null when column statistics are disabled or unavailable.
+  std::shared_ptr<const std::unordered_map<std::string, ChunkColumnStatistics>> column_statistics;
 
   // Format all logical/file offset fields for diagnostics.
   [[nodiscard]] std::string ToString() const;
@@ -61,7 +67,8 @@ class ColumnGroupReader {
   virtual arrow::Result<std::vector<uint64_t>> get_chunk_column_estimated_sizes(int64_t chunk_index) = 0;
   virtual arrow::Result<uint64_t> get_chunk_rows(int64_t chunk_index) = 0;
 
-  // Get chunk info by index (for async task planning and splitting).
+  // Return the cached info for a valid logical chunk index after open.
+  // Column statistics are optional. This call performs no I/O.
   // The returned reference remains valid while the opened reader is unchanged.
   virtual const ChunkInfo& get_chunk_info(int64_t chunk_index) const = 0;
 
@@ -88,7 +95,7 @@ class ColumnGroupReader {
       const std::shared_ptr<arrow::Schema>& schema,
       const std::shared_ptr<milvus_storage::api::ColumnGroup>& column_group,
       const std::vector<std::string>& needed_columns,
-      const milvus_storage::api::Properties& properties,
+      const std::shared_ptr<const milvus_storage::api::Properties>& properties,
       const std::function<std::string(const std::string&)>& key_retriever,
       const std::string& predicate = "",
       const milvus_storage::MetadataCache& cache = milvus_storage::MetadataCache());
@@ -99,10 +106,11 @@ class ColumnGroupReader {
       const std::shared_ptr<arrow::Schema>& schema,
       const std::shared_ptr<milvus_storage::api::ColumnGroup>& column_group,
       const std::vector<std::string>& needed_columns,
-      const milvus_storage::api::Properties& properties,
+      const std::shared_ptr<const milvus_storage::api::Properties>& properties,
       const std::function<std::string(const std::string&)>& key_retriever,
       const std::string& predicate = "",
-      const milvus_storage::MetadataCache& cache = milvus_storage::MetadataCache());
+      const milvus_storage::MetadataCache& cache = milvus_storage::MetadataCache(),
+      folly::CancellationToken cancellation = {});
 };
 
 }  // namespace milvus_storage::api

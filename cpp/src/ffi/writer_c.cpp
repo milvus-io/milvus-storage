@@ -15,6 +15,7 @@
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/writer.h"
+#include "milvus-storage/ffi_internal/arrow_import.h"
 #include "milvus-storage/ffi_internal/result.h"
 #include "milvus-storage/ffi_internal/bridge.h"
 
@@ -33,7 +34,7 @@ LoonFFIResult loon_writer_new(const char* base_path,
                  "Invalid arguments: base_path, schema_raw, properties, and out_handle must not be null");
   }
   try {
-    milvus_storage::api::Properties properties_map;
+    std::shared_ptr<const milvus_storage::api::Properties> properties_map;
     auto opt = ConvertFFIProperties(properties_map, properties);
     if (opt != std::nullopt) {
       RETURN_ERROR(LOON_INVALID_PROPERTIES, "Failed to parse properties [", opt->c_str(), "]");
@@ -68,9 +69,8 @@ LoonFFIResult loon_writer_write(LoonWriterHandle handle, struct ArrowArray* arra
   try {
     auto* cpp_writer = reinterpret_cast<Writer*>(handle);
 
-    auto rb_result = arrow::ImportRecordBatch(array, cpp_writer->schema());
+    auto rb_result = ImportWriterBatch(array, cpp_writer->schema());
     if (!rb_result.ok()) {
-      array->release(array);
       RETURN_ARROW_ERROR(rb_result.status(), LOON_ARROW_ERROR, rb_result.status().ToString());
     }
     auto record_batch = rb_result.ValueOrDie();

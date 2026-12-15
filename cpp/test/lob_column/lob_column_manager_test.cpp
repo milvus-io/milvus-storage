@@ -47,7 +47,9 @@ class LobColumnManagerTest : public ::testing::Test {
     config_.max_lob_file_bytes = 1024 * 1024;   // 1MB for testing
     config_.flush_threshold_bytes = 64 * 1024;  // 64KB for testing
 
-    ASSERT_STATUS_OK(InitTestProperties(config_.properties));
+    api::Properties config_properties;
+    ASSERT_STATUS_OK(InitTestProperties(config_properties));
+    config_.properties = std::make_shared<const api::Properties>(std::move(config_properties));
   }
 
   void TearDown() override {
@@ -323,8 +325,12 @@ TEST_F(LobColumnManagerTest, FileRolling) {
   ASSERT_TRUE(close_result.ok());
   auto files = std::move(close_result).ValueOrDie();
 
-  // should have created multiple files
-  ASSERT_GE(files.size(), 2);
+  // Each of the first two files contains two six-row Arrow batches. The final
+  // row is flushed on close. Each batch has a terminal offset.
+  ASSERT_EQ(files.size(), 3);
+  EXPECT_EQ(files[0].total_bytes, 1200 + 2 * 7 * sizeof(int32_t));
+  EXPECT_EQ(files[1].total_bytes, files[0].total_bytes);
+  EXPECT_EQ(files[2].total_bytes, 100 + 2 * sizeof(int32_t));
 
   // verify we can still read all texts
   auto reader_result = manager->CreateReader();

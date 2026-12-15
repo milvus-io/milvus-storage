@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "milvus-storage/ffi_c.h"
+#include "milvus-storage/ffi_internal/arrow_import.h"
 #include "milvus-storage/ffi_internal/bridge.h"
 #include "milvus-storage/ffi_internal/result.h"
 #include "milvus-storage/filesystem/fs.h"
@@ -23,15 +24,13 @@
 #include <arrow/type.h>
 #include <arrow/util/key_value_metadata.h>
 
-#include <cstring>
-
 using namespace milvus_storage;
 using namespace milvus_storage::api;
 using namespace milvus_storage::segment;
 
 // helper to convert FFI config to C++ config
-static arrow::Result<SegmentWriterConfig> ConvertWriterConfig(const LoonSegmentWriterConfig* config,
-                                                              const api::Properties& properties) {
+static arrow::Result<SegmentWriterConfig> ConvertWriterConfig(
+    const LoonSegmentWriterConfig* config, const std::shared_ptr<const api::Properties>& properties) {
   SegmentWriterConfig cpp_config;
 
   if (!config->segment_path) {
@@ -71,7 +70,7 @@ LoonFFIResult loon_segment_writer_new(ArrowSchema* schema_raw,
 
   try {
     // convert properties
-    api::Properties props_map;
+    std::shared_ptr<const api::Properties> props_map;
     auto opt = ConvertFFIProperties(props_map, properties);
     if (opt != std::nullopt) {
       RETURN_ERROR(LOON_INVALID_PROPERTIES, "Failed to parse properties: ", opt->c_str());
@@ -115,9 +114,8 @@ LoonFFIResult loon_segment_writer_write(LoonSegmentWriterHandle handle, ArrowArr
   try {
     auto* writer = reinterpret_cast<SegmentWriter*>(handle);
 
-    auto rb_result = arrow::ImportRecordBatch(array, writer->GetOriginalSchema());
+    auto rb_result = ImportWriterBatch(array, writer->GetOriginalSchema());
     if (!rb_result.ok()) {
-      array->release(array);
       RETURN_ARROW_ERROR(rb_result.status(), LOON_ARROW_ERROR, rb_result.status().ToString());
     }
     auto batch = rb_result.ValueOrDie();
@@ -152,36 +150,31 @@ LoonFFIResult loon_segment_writer_flush(LoonSegmentWriterHandle handle) {
 }
 
 LoonFFIResult loon_segment_writer_close(LoonSegmentWriterHandle handle, LoonSegmentWriteOutput* out_output) {
-  if (!handle || !out_output) {
+  auto* writer = reinterpret_cast<SegmentWriter*>(handle);
+  if (!writer || !out_output) {
     RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments: handle and out_output must not be null");
   }
 
   try {
-    auto* writer = reinterpret_cast<SegmentWriter*>(handle);
     auto result = writer->Close();
     RETURN_ARROW_ERROR_IF(result.status(), LOON_ARROW_ERROR, result.status().ToString());
 
     auto output = std::move(result).ValueOrDie();
-
-    auto cgs = output.column_groups;
-    auto export_st = milvus_storage::column_groups_export(*cgs, &out_output->column_groups);
+    LoonSegmentWriteOutput c_output{};
+    auto export_st = milvus_storage::column_groups_export(*output.column_groups, &c_output.column_groups);
     RETURN_ARROW_ERROR_IF(export_st, LOON_LOGICAL_ERROR, export_st.ToString());
-    out_output->rows_written = output.rows_written;
+    c_output.rows_written = output.rows_written;
 
-    out_output->num_lob_files = output.lob_files.size();
-    if (!output.lob_files.empty()) {
-      out_output->lob_files = static_cast<LoonLobFileInfo*>(malloc(sizeof(LoonLobFileInfo) * output.lob_files.size()));
-      for (size_t i = 0; i < output.lob_files.size(); i++) {
-        out_output->lob_files[i].path = strdup(output.lob_files[i].path.c_str());
-        out_output->lob_files[i].field_id = output.lob_files[i].field_id;
-        out_output->lob_files[i].total_rows = output.lob_files[i].total_rows;
-        out_output->lob_files[i].valid_rows = output.lob_files[i].valid_rows;
-        out_output->lob_files[i].file_size_bytes = output.lob_files[i].file_size_bytes;
-      }
-    } else {
-      out_output->lob_files = nullptr;
+    const auto lob_status = lob_files_export(output.lob_files, &c_output.lob_files);
+    if (!lob_status.ok()) {
+      loon_column_groups_destroy(c_output.column_groups);
     }
+    RETURN_ARROW_ERROR_IF(lob_status, LOON_LOGICAL_ERROR, lob_status.ToString());
+    c_output.num_lob_files = output.lob_files.size();
 
+    c_output.text_summaries = output.text_summaries.data();
+    c_output.num_text_summaries = output.text_summaries.size();
+    *out_output = c_output;
     RETURN_SUCCESS();
   } catch (std::exception& e) {
     RETURN_ERROR(LOON_GOT_EXCEPTION, e.what());
@@ -192,13 +185,9 @@ LoonFFIResult loon_segment_writer_close(LoonSegmentWriterHandle handle, LoonSegm
 
 void loon_segment_write_output_free(LoonSegmentWriteOutput* output) {
   if (output) {
-    if (output->lob_files) {
-      for (size_t i = 0; i < output->num_lob_files; i++) {
-        free(const_cast<char*>(output->lob_files[i].path));
-      }
-      free(output->lob_files);
-      output->lob_files = nullptr;
-    }
+    lob_files_destroy(output->lob_files, output->num_lob_files);
+    output->lob_files = nullptr;
+    output->num_lob_files = 0;
   }
 }
 

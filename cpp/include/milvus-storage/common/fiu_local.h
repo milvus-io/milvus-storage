@@ -50,6 +50,9 @@
 #define FIUKEY_READER_OPEN_FAIL "reader.open.fail"
 #define FIUKEY_MEMORY_SIZE_ESTIMATION_FAIL "memory_size_estimation.fail"
 
+// Optional tracing must never replace the business operation's result.
+#define FIUKEY_TRACING_CONTEXT_LOOKUP_FAIL "tracing.context.lookup.fail"
+
 // Transaction/Manifest fault points
 #define FIUKEY_MANIFEST_COMMIT_FAIL "manifest.commit.fail"
 #define FIUKEY_MANIFEST_READ_FAIL "manifest.read.fail"
@@ -59,6 +62,9 @@
 // Filesystem fault points
 #define FIUKEY_FS_OPEN_OUTPUT_FAIL "fs.open_output.fail"
 #define FIUKEY_FS_OPEN_INPUT_FAIL "fs.open_input.fail"
+#define FIUKEY_LOCAL_FILE_SYNC_FAIL "local.file.sync.fail"
+#define FIUKEY_LOCAL_DIRECTORY_SYNC_FAIL "local.directory.sync.fail"
+#define FIUKEY_LOCAL_OUTPUT_CLOSE_FAIL "local.output.close.fail"
 
 // S3 Filesystem fault points
 #define FIUKEY_S3FS_CREATE_UPLOAD_FAIL "s3fs.create_upload.fail"

@@ -17,12 +17,17 @@
 
 #pragma once
 
+#include <chrono>
 #include <optional>
 #include <string_view>
 
 #include "arrow/result.h"
 
 #include "milvus-storage/common/extend_status.h"
+
+namespace Azure::Core {
+class RequestFailedException;
+}  // namespace Azure::Core
 
 namespace Azure::Storage::Files::DataLake {
 class DataLakeFileSystemClient;
@@ -36,6 +41,14 @@ using arrow::Result;
 struct AzureOptions;
 
 namespace internal {
+
+// Clamp large millisecond values before converting to the system clock's duration.
+inline std::chrono::system_clock::time_point AzureRequestDeadline(std::chrono::milliseconds timeout) {
+  const auto now = std::chrono::system_clock::now();
+  const auto remaining =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::time_point::max() - now);
+  return now + (timeout < remaining ? timeout : remaining);
+}
 
 /// \brief Map an Azure failure onto the shared ExtendStatusCode taxonomy.
 ///
@@ -62,6 +75,12 @@ namespace internal {
 std::optional<milvus_storage::ExtendStatusCode> ClassifyAzureError(int http_status,
                                                                    std::string_view error_code,
                                                                    bool transport_failure);
+
+/// Append an Azure server ID while preserving the status code and details.
+arrow::Status WithAzureRequestId(arrow::Status status, const Azure::Core::RequestFailedException& exception);
+
+/// Convert an Azure SDK exception without discarding its server request ID.
+arrow::Status AzureExceptionToStatus(const Azure::Core::RequestFailedException& exception, std::string_view prefix);
 
 enum class HierarchicalNamespaceSupport {
   kUnknown = 0,

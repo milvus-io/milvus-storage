@@ -83,10 +83,11 @@ class Transaction:
 
         # Begin transaction
         handle = self._ffi.new("LoonTransactionHandle*")
-        result = self._lib.loon_transaction_begin(
+        result = self._lib.loon_transaction_open(
             base_path.encode("utf-8"),
             self._props._get_c_properties(),
             read_version,
+            -1,
             resolve_id,
             retry_limit,
             handle,
@@ -312,7 +313,7 @@ class Transaction:
             raise ResourceError("Transaction is already committed")
 
         version = self._ffi.new("int64_t*")
-        result = self._lib.loon_transaction_commit(self._handle, version)
+        result = self._lib.loon_transaction_commit(self._handle, version, self._ffi.NULL)
         check_result(result)
 
         self._committed = True

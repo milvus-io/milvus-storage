@@ -20,6 +20,7 @@
 #include <vector>
 #include <map>
 #include <optional>
+#include <unordered_map>
 
 #include <arrow/status.h>
 #include <istream>
@@ -38,7 +39,8 @@ namespace milvus_storage::api {
 // - Version 4: Changed ColumnGroupFile fields (metadata) to properties map
 // - Version 5: Added lob_files field for LOB (Large Object) file metadata
 // - Version 6: Bumped to supplement Index metadata for transaction publication
-constexpr int32_t MANIFEST_VERSION = 6;
+// - Version 7: Added total_bytes and properties to Avro LOB file metadata
+constexpr int32_t MANIFEST_VERSION = 7;
 
 /**
  * @brief Metadata for a single LOB (Large Object) file
@@ -48,19 +50,28 @@ constexpr int32_t MANIFEST_VERSION = 6;
  * and query optimization.
  */
 struct LobFileInfo {
-  std::string path;         ///< Relative path to the LOB file
-  int64_t field_id;         ///< Field ID this LOB file belongs to
-  int64_t total_rows;       ///< Total number of rows in the LOB file
-  int64_t valid_rows;       ///< Number of valid (non-deleted) rows
-  int64_t file_size_bytes;  ///< Size of the LOB file in bytes
+  std::string path{};           ///< Relative path to the LOB file
+  int64_t field_id = 0;         ///< Field ID this LOB file belongs to
+  int64_t total_rows = 0;       ///< Total number of rows in the LOB file
+  int64_t valid_rows = 0;       ///< Number of valid (non-deleted) rows
+  int64_t file_size_bytes = 0;  ///< Size of the LOB file in bytes
+  int64_t total_bytes = 0;      ///< Cumulative Arrow buffer bytes before encoding, or 0 if unavailable
 
-  LobFileInfo() : field_id(0), total_rows(0), valid_rows(0), file_size_bytes(0) {}
-  LobFileInfo(std::string p, int64_t fid, int64_t total, int64_t valid, int64_t size)
-      : path(std::move(p)), field_id(fid), total_rows(total), valid_rows(valid), file_size_bytes(size) {}
+  std::unordered_map<std::string, std::string> properties{};  ///< Optional file metadata for future extensions
+
+  LobFileInfo() = default;
+  LobFileInfo(std::string p, int64_t fid, int64_t total, int64_t valid, int64_t size, int64_t arrow_bytes)
+      : path(std::move(p)),
+        field_id(fid),
+        total_rows(total),
+        valid_rows(valid),
+        file_size_bytes(size),
+        total_bytes(arrow_bytes) {}
 
   bool operator==(const LobFileInfo& other) const {
     return path == other.path && field_id == other.field_id && total_rows == other.total_rows &&
-           valid_rows == other.valid_rows && file_size_bytes == other.file_size_bytes;
+           valid_rows == other.valid_rows && file_size_bytes == other.file_size_bytes &&
+           total_bytes == other.total_bytes && properties == other.properties;
   }
 };
 
@@ -90,11 +101,11 @@ struct DeltaLog {
  * as metric_type, M, and efConstruction.
  */
 struct Index {
-  std::string column_name;  ///< Column this index is built on; field_id is authoritative for loading
+  std::string column_name;  ///< User-visible schema field name; not the physical data column name
   std::string index_name;   ///< User-visible index name carried in the QueryNode load request
   std::string index_type;   ///< Index type: "hnsw", "ivf-sq", "ivf-pq", "inverted", "bitmap", "ordered"
   std::string path;         ///< Artifact directory/prefix; combine with index_file_keys for full file paths
-  int64_t field_id = 0;
+  int64_t field_id = 0;     ///< Field identity; decimal string matches Milvus internal data columns
   int64_t index_id = 0;
   int64_t build_id = 0;
   int64_t index_version = 0;
@@ -205,6 +216,8 @@ class Manifest final {
 
   /**
    * @brief Get the manifest format version
+   * After deserialization, this is the reader schema version for Avro OCF
+   * or the stored format version for raw MILV.
    */
   [[nodiscard]] int32_t version() const { return version_; }
 
@@ -212,31 +225,38 @@ class Manifest final {
    * @brief Read a manifest from filesystem, using cache for immutable manifests.
    * @param fs Arrow filesystem (must be FileSystemProxy wrapping SubTreeFileSystem)
    * @param path Path to the manifest file (relative to fs root)
+   * @param manifest_size Exact file size in bytes, or a non-positive value if unknown.
+   *        A known size avoids the filesystem metadata request (HEAD on S3).
    * @return Shared pointer to the deserialized manifest
    */
   static arrow::Result<std::shared_ptr<Manifest>> ReadFrom(const milvus_storage::ArrowFileSystemPtr& fs,
-                                                           const std::string& path);
+                                                           const std::string& path,
+                                                           int64_t manifest_size = -1);
 
   /**
    * @brief Write a manifest to filesystem. Always uses conditional write (fails if file exists).
    * @param fs Arrow filesystem (must be FileSystemProxy wrapping SubTreeFileSystem)
    * @param path Path to write the manifest file
    * @param manifest Manifest to write
+   * @param out_manifest_size Optional output size in bytes, written only on success
    * @return Status (AlreadyExists if file already exists)
    */
   static arrow::Status WriteTo(const milvus_storage::ArrowFileSystemPtr& fs,
                                const std::string& path,
-                               const Manifest& manifest);
+                               const Manifest& manifest,
+                               int64_t* out_manifest_size = nullptr);
 
   /**
    * @brief Clean the manifest cache
    */
   static void CleanCache();
 
-  private:
+  // Raw stream codecs used by the backup/restore FFI. They do not normalize paths
+  // or provide transaction-safe reads and commits.
   [[nodiscard]] arrow::Status serialize(std::ostream& output_stream) const;
   arrow::Status deserialize(std::istream& input_stream);
 
+  private:
   void deserializeLegacy(std::istream& input_stream);
 
   [[nodiscard]] Manifest toRelativePaths(const std::string& base_path) const;

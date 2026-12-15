@@ -52,7 +52,7 @@ LoonFFIResult loon_exttable_explore(const char** columns,
   }
 
   try {
-    milvus_storage::api::Properties properties_map;
+    std::shared_ptr<const milvus_storage::api::Properties> properties_map;
     std::string format_str(format);
 
     auto opt = milvus_storage::api::ConvertFFIProperties(properties_map, properties);
@@ -113,7 +113,7 @@ LoonFFIResult loon_exttable_get_file_info(const char* format,
   }
 
   try {
-    milvus_storage::api::Properties properties_map;
+    std::shared_ptr<const milvus_storage::api::Properties> properties_map;
     std::string format_str(format);
 
     auto opt = milvus_storage::api::ConvertFFIProperties(properties_map, properties);
@@ -150,7 +150,7 @@ LoonFFIResult loon_exttable_get_file_info(const char* format,
     auto reader_res = fmt_res.ValueOrDie()->create_reader(nullptr, cg_file, properties_map, {}, nullptr);
     RETURN_ARROW_ERROR_IF(reader_res.status(), LOON_ARROW_ERROR, reader_res.status().ToString());
 
-    auto rg_infos_res = reader_res.ValueOrDie()->get_row_group_infos();
+    auto rg_infos_res = reader_res.ValueOrDie()->get_chunk_metadatas();
     RETURN_ARROW_ERROR_IF(rg_infos_res.status(), LOON_ARROW_ERROR, rg_infos_res.status().ToString());
     auto& rg_infos = rg_infos_res.ValueOrDie();
     *out_num_of_rows = rg_infos.empty() ? 0 : rg_infos.back().end_offset;
@@ -165,7 +165,7 @@ LoonFFIResult loon_exttable_get_file_info(const char* format,
 
 static arrow::Result<std::shared_ptr<milvus_storage::api::Manifest>> read_manifest(const char* path,
                                                                                    const ::LoonProperties* properties) {
-  milvus_storage::api::Properties properties_map;
+  std::shared_ptr<const milvus_storage::api::Properties> properties_map;
 
   auto opt = milvus_storage::api::ConvertFFIProperties(properties_map, properties);
   if (opt != std::nullopt) {

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #pragma once
+#include <cstdint>
 #include <string>
 
 namespace milvus_storage {
@@ -26,5 +27,10 @@ inline const std::string STORAGE_VERSION_KEY = "storage_version";
 inline constexpr char ROW_GROUP_META_KEY[] = "row_group_metadata";
 
 inline const int64_t DEFAULT_ARROW_FILESYSTEM_S3_REQUEST_TIMEOUT_SEC = 10;
+inline constexpr int64_t DEFAULT_CREDENTIAL_REQUEST_TIMEOUT_MS = 3000;
+inline constexpr int64_t MIN_CREDENTIAL_REQUEST_TIMEOUT_MS = 500;
+inline constexpr int64_t MAX_CREDENTIAL_REQUEST_TIMEOUT_MS = INT32_MAX;
+inline constexpr int32_t DEFAULT_CREDENTIAL_REQUEST_RETRY_COUNT = 3;
+inline constexpr int32_t MAX_CREDENTIAL_REQUEST_RETRY_COUNT = 10;
 
 }  // namespace milvus_storage

@@ -54,6 +54,8 @@
     loon_properties_fs_use_iam;
     loon_properties_fs_use_virtual_host;
     loon_properties_fs_request_timeout_ms;
+    loon_properties_fs_cred_request_timeout_ms;
+    loon_properties_fs_cred_request_retry_count;
     loon_properties_fs_gcp_native_without_auth;
     loon_properties_fs_gcp_credential_json;
     loon_properties_fs_use_custom_part_upload;
@@ -63,7 +65,8 @@
     loon_properties_fs_session_name;
     loon_properties_fs_external_id;
     loon_properties_fs_load_frequency;
-    loon_properties_fs_s3_crt_async_read;
+    loon_properties_fs_s3_use_crt;
+    loon_properties_fs_azure_force_flat_namespace;
     loon_properties_fs_lance_io_parallelism;
     loon_properties_fs_iops_initial_rate;
     loon_properties_fs_iops_max_rate;
@@ -103,16 +106,29 @@
     loon_writer_destroy;
     loon_free_cstr;
 
+    # Talon raw interface
+    loon_talon_client_create;
+    loon_talon_client_destroy;
+    loon_talon_read;
+    loon_talon_read_async;
+    loon_talon_stat;
+    loon_talon_stat_async;
+    loon_talon_load;
+    loon_talon_load_async;
+    loon_talon_batch_load;
+    loon_talon_batch_load_async;
+    loon_talon_result_free;
+
     # FilesystemCache interface
     loon_filesystem_get;
+    loon_filesystem_evict;
     loon_filesystem_destroy;
     loon_close_filesystems;
 
     # FilesystemMetrics interface
-    loon_filesystem_get_metrics;
-    loon_filesystem_list_metrics;
-    loon_filesystem_free_metrics_list;
-    loon_filesystem_reset_metrics;
+    loon_filesystem_get_metrics_sources;
+    loon_filesystem_list_metrics_sources;
+    loon_filesystem_free_metrics_sources;
 
     # Reader interface
     loon_reader_new;
@@ -139,6 +155,9 @@
     loon_column_groups_debug_string;
 
     # Manifest interface
+    loon_manifest_serialize;
+    loon_manifest_deserialize;
+    loon_manifest_free_buffer;
     loon_manifest_destroy;
     loon_manifest_debug_string;
 
@@ -147,7 +166,7 @@
     loon_thread_pool_singleton_release;
 
     # Transaction interface
-    loon_transaction_begin;
+    loon_transaction_open;
     loon_transaction_get_manifest;
     loon_transaction_get_read_version;
     loon_transaction_commit;
@@ -227,6 +246,18 @@
     loon_fiukey_s3fs_readat_fail;
     # ColumnGroup
     loon_fiukey_column_group_write_fail;
+
+    loon_transaction_commit_async;
+    loon_transaction_open_async;
+    loon_async_cancel;
+    loon_async_release;
+    loon_async_context_create;
+    loon_async_context_shutdown;
+    loon_async_context_destroy;
+    loon_errcode_async_cancelled;
+    loon_errcode_async_deadline;
+    loon_errcode_async_overloaded;
+    loon_errcode_async_busy;
 
   local:
     # Hide all other symbols

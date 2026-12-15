@@ -226,19 +226,21 @@ TEST(FFIInternalResultTest, AsyncReadCallbackPreservesExtendStatusCode) {
   auto wrapper = std::make_unique<RandomAccessFileWrapper>(std::move(file));
   auto handle = reinterpret_cast<FileSystemReaderHandle>(wrapper.get());
   uint8_t buffer[4] = {};
-  AsyncReadCallbackCapture capture;
+  for (bool should_exact_read : {false, true}) {
+    SCOPED_TRACE(should_exact_read);
+    AsyncReadCallbackCapture capture;
+    auto submit_result = loon_filesystem_reader_readat_async(handle, 0, sizeof(buffer), buffer, should_exact_read,
+                                                             CaptureAsyncReadResult, &capture);
 
-  auto submit_result =
-      loon_filesystem_reader_readat_async(handle, 0, sizeof(buffer), buffer, CaptureAsyncReadResult, &capture);
-
-  EXPECT_EQ(submit_result.err_code, LOON_SUCCESS);
-  EXPECT_EQ(submit_result.message, nullptr);
-  EXPECT_EQ(capture.callback_count, 1);
-  EXPECT_EQ(capture.result.err_code, LOON_TRANSIENT_NETWORK);
-  EXPECT_EQ(capture.bytes_read, 0);
-  ASSERT_NE(capture.result.message, nullptr);
-  EXPECT_NE(std::string(capture.result.message).find("network"), std::string::npos);
-  loon_ffi_free_result(&capture.result);
+    EXPECT_EQ(submit_result.err_code, LOON_SUCCESS);
+    EXPECT_EQ(submit_result.message, nullptr);
+    EXPECT_EQ(capture.callback_count, 1);
+    EXPECT_EQ(capture.result.err_code, LOON_TRANSIENT_NETWORK);
+    EXPECT_EQ(capture.bytes_read, 0);
+    ASSERT_NE(capture.result.message, nullptr);
+    EXPECT_NE(std::string(capture.result.message).find("network"), std::string::npos);
+    loon_ffi_free_result(&capture.result);
+  }
 }
 
 }  // namespace milvus_storage::test

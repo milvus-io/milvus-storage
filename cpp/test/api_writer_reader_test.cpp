@@ -17,7 +17,10 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <exception>
+#include <new>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -27,13 +30,20 @@
 
 #include <arrow/api.h>
 #include <arrow/util/base64.h>
+#include <arrow/util/thread_pool.h>
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/api.h>
 #include <arrow/testing/gtest_util.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/executors/ManualExecutor.h>
+#include <folly/OperationCancelled.h>
+#include <folly/executors/ManualExecutor.h>
+#include <folly/synchronization/Baton.h>
+#include <nlohmann/json.hpp>
 
 #include "include/test_env.h"
 #include "milvus-storage/common/arrow_util.h"
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/common/lrucache.h"
@@ -172,8 +182,9 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> MakePrebufferFixedBinaryBatch
   return arrow::RecordBatch::Make(schema, kPrebufferTestRows, {array});
 }
 
-api::Properties MakePrebufferReadProperties(const api::Properties& base_properties, int64_t hole_size_limit) {
-  auto properties = base_properties;
+api::Properties MakePrebufferReadProperties(const std::shared_ptr<const api::Properties>& base_properties,
+                                            int64_t hole_size_limit) {
+  auto properties = *base_properties;
   SetValue(properties, PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT, std::to_string(hole_size_limit).c_str());
   SetValue(properties, PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT,
            std::to_string(kPrebufferRangeSizeLimit).c_str());
@@ -192,6 +203,17 @@ TEST(ChunkReaderDefaultAsyncTest, DefaultAsyncDelegatesToSyncGetChunks) {
   EXPECT_EQ(chunks.size(), chunk_indices.size());
   EXPECT_EQ(reader.last_chunk_indices, chunk_indices);
   EXPECT_EQ(reader.last_parallelism, 7);
+
+  ASSERT_AND_ASSIGN(auto default_chunks, std::move(reader.get_chunks_async(chunk_indices)).get());
+  EXPECT_EQ(default_chunks.size(), chunk_indices.size());
+  EXPECT_EQ(reader.last_parallelism, 1);
+
+  folly::CancellationSource cancellation;
+  cancellation.requestCancellation();
+  const auto cancelled = reader.get_chunks_async({0}, 9, cancellation.getToken()).get();
+  EXPECT_TRUE(cancelled.status().IsCancelled()) << cancelled.status();
+  EXPECT_EQ(reader.last_chunk_indices, chunk_indices);
+  EXPECT_EQ(reader.last_parallelism, 1);
 }
 
 TEST(ReaderDefaultAsyncTest, DefaultAsyncDelegatesToSyncMethods) {
@@ -209,6 +231,17 @@ TEST(ReaderDefaultAsyncTest, DefaultAsyncDelegatesToSyncMethods) {
   EXPECT_EQ(reader.last_row_indices, row_indices);
   EXPECT_EQ(reader.last_take_parallelism, 9);
   EXPECT_EQ(reader.last_take_needed_columns, needed_columns);
+
+  folly::CancellationSource cancellation;
+  cancellation.requestCancellation();
+  const auto cancelled_open = reader.get_chunk_reader_async(6, nullptr, cancellation.getToken()).get();
+  const auto cancelled_take = reader.take_async({0}, 2, nullptr, cancellation.getToken()).get();
+  EXPECT_TRUE(cancelled_open.status().IsCancelled()) << cancelled_open.status();
+  EXPECT_TRUE(cancelled_take.status().IsCancelled()) << cancelled_take.status();
+  EXPECT_EQ(reader.last_column_group_index, 5);
+  EXPECT_EQ(reader.last_chunk_needed_columns, needed_columns);
+  EXPECT_EQ(reader.last_row_indices, row_indices);
+  EXPECT_EQ(reader.last_take_parallelism, 9);
 }
 
 // Verifies arr->Value(access_row) matches the CreateTestData pattern for col_name
@@ -265,7 +298,7 @@ class APIWriterReaderTest : public ::testing::TestWithParam<std::tuple<std::stri
     milvus_storage::api::Manifest::CleanCache();
     // Create temporary directory for test files
     ASSERT_STATUS_OK(InitTestProperties(properties_));
-    ASSERT_AND_ASSIGN(fs_, GetFileSystem(properties_));
+    ASSERT_AND_ASSIGN(fs_, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
 
     base_path_ = GetTestBasePath("api-writer-reader-test");
     ASSERT_STATUS_OK(DeleteTestDir(fs_, base_path_));
@@ -310,8 +343,12 @@ class VortexWriterBufferTest : public APIWriterReaderTest {};
 
 TEST_P(APIWriterReaderTest, SingleColumnGroupWriteRead) {
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer_properties = std::make_shared<const Properties>(properties_);
+  std::weak_ptr<const Properties> weak_writer_properties = writer_properties;
+  auto writer = Writer::create(base_path_, schema_, std::move(policy), writer_properties);
   ASSERT_NE(writer, nullptr);
+  writer_properties.reset();
+  EXPECT_FALSE(weak_writer_properties.expired());
 
   // Write test data
   ASSERT_OK(writer->write(test_batch_));
@@ -320,20 +357,29 @@ TEST_P(APIWriterReaderTest, SingleColumnGroupWriteRead) {
   auto cgs_result = writer->close();
   ASSERT_TRUE(cgs_result.ok()) << cgs_result.status().ToString();
   auto cgs = std::move(cgs_result).ValueOrDie();
+  writer.reset();
+  EXPECT_TRUE(weak_writer_properties.expired());
 
   EXPECT_EQ(cgs->size(), 1);
   auto column_groups = *cgs;
   EXPECT_EQ(column_groups[0]->format, format);
   EXPECT_EQ(column_groups[0]->columns.size(), 4);
 
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader_properties = std::make_shared<const Properties>(properties_);
+  std::weak_ptr<const Properties> weak_reader_properties = reader_properties;
+  auto reader = Reader::create(cgs, schema_, nullptr, reader_properties);
 
   ASSERT_NE(reader, nullptr);
+  reader_properties.reset();
+  EXPECT_FALSE(weak_reader_properties.expired());
 
   // Test get_record_batch_reader (uses PackedRecordBatchReader internally)
   auto batch_reader_result = reader->get_record_batch_reader();
   ASSERT_TRUE(batch_reader_result.ok()) << batch_reader_result.status().ToString();
   auto batch_reader = std::move(batch_reader_result).ValueOrDie();
+  // A child reader must retain the shared configuration independently of its parent.
+  reader.reset();
+  EXPECT_FALSE(weak_reader_properties.expired());
 
   std::shared_ptr<arrow::RecordBatch> batch;
   ASSERT_OK(batch_reader->ReadNext(&batch));
@@ -347,6 +393,8 @@ TEST_P(APIWriterReaderTest, SingleColumnGroupWriteRead) {
   // Read until end to verify complete data
   ASSERT_OK(batch_reader->ReadNext(&batch));
   EXPECT_EQ(batch, nullptr);  // Should be at end
+  batch_reader.reset();
+  EXPECT_TRUE(weak_reader_properties.expired());
 }
 
 TEST_P(APIWriterReaderTest, SchemaBasedColumnGroupWriteRead) {
@@ -354,7 +402,8 @@ TEST_P(APIWriterReaderTest, SchemaBasedColumnGroupWriteRead) {
   std::string patterns = "id|value,name,vector";
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(writer, nullptr);
 
   // Write test data
@@ -370,7 +419,7 @@ TEST_P(APIWriterReaderTest, SchemaBasedColumnGroupWriteRead) {
   EXPECT_EQ(column_groups.size(), 3);
 
   // Test reading without column projection first (column groups may not contain all columns)
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   // Test chunk reader
@@ -392,7 +441,8 @@ TEST_P(APIWriterReaderTest, SizeBasedColumnGroupPolicy) {
 
   ASSERT_AND_ASSIGN(auto policy, CreateSizeBasePolicy(max_avg_column_size, max_columns_in_group, format, schema_));
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(writer, nullptr);
 
   // Write test data (this should trigger sampling)
@@ -423,7 +473,8 @@ TEST_P(APIWriterReaderTest, WriterCloseAfterInitColumnGroupWritersFail) {
   FIU_ENABLE_FAULT_ONETIME(FIUKEY_WRITER_INIT_COLUMN_GROUP_WRITERS_FAIL);
 
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy("id,name,value,vector", format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
 
   auto status = writer->write(test_batch_);
   ASSERT_FALSE(status.ok());
@@ -437,8 +488,31 @@ TEST_P(APIWriterReaderTest, WriterCloseAfterInitColumnGroupWritersFail) {
 }
 #endif
 
+TEST_P(APIWriterReaderTest, ColumnSizeSerializationFailureOmitsProperty) {
+  if (format != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Exercise metadata serialization with the Parquet writer";
+  }
+
+  const auto schema = arrow::schema({schema_->field(0)->WithName("invalid-\xFF")});
+  const auto batch = arrow::RecordBatch::Make(schema, test_batch_->num_rows(), {test_batch_->column(0)});
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema));
+  auto writer = Writer::create(base_path_, schema, std::move(policy), std::make_shared<const Properties>(properties_));
+  ASSERT_OK(writer->write(batch));
+
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 1);
+  ASSERT_EQ(cgs->front()->files.size(), 1);
+  const auto& file = cgs->front()->files.front();
+  EXPECT_EQ(file.end_index - file.start_index, batch->num_rows());
+  EXPECT_FALSE(file.properties.contains(kPropertyColumnUncompressedSizes));
+
+  ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
+  transaction->AppendFiles(*cgs);
+  ASSERT_OK(transaction->Commit().status());
+}
+
 TEST_P(APIWriterReaderTest, TestWriteNotExistPath) {
-  auto verify_writer = [&](const std::string& base_path, api::Properties& properties) {
+  auto verify_writer = [&](const std::string& base_path, const std::shared_ptr<const api::Properties>& properties) {
     ASSERT_AND_ASSIGN(auto temp_fs, GetFileSystem(properties));
     ASSERT_STATUS_OK(DeleteTestDir(temp_fs, base_path));
 
@@ -466,27 +540,30 @@ TEST_P(APIWriterReaderTest, TestWriteNotExistPath) {
   api::Properties local_properties;
   api::SetValue(local_properties, PROPERTY_FS_STORAGE_TYPE, "local");
   api::SetValue(local_properties, PROPERTY_FS_ROOT_PATH, "/tmp/");
-  verify_writer("not-exist-path1", local_properties);
-  verify_writer("not-exist-path2", local_properties);
-  verify_writer("not-exist-path3", local_properties);
-  verify_writer("not-exist-path4/path1/path2/path3/path4", local_properties);
-  verify_writer("not-exist-path5///", local_properties);  // will do lexically_normal
+  verify_writer("not-exist-path1", std::make_shared<const api::Properties>(local_properties));
+  verify_writer("not-exist-path2", std::make_shared<const api::Properties>(local_properties));
+  verify_writer("not-exist-path3", std::make_shared<const api::Properties>(local_properties));
+  verify_writer("not-exist-path4/path1/path2/path3/path4", std::make_shared<const api::Properties>(local_properties));
+  verify_writer("not-exist-path5///",
+                std::make_shared<const api::Properties>(local_properties));  // will do lexically_normal
 
   if (!IsCloudEnv()) {
     GTEST_SKIP() << "No cloud env, skipped.";
   }
 
   // use the properties_ which is the cloud env
-  verify_writer("not-exist-path1", properties_);
-  verify_writer("not-exist-path2/path1/path2/path3/path4", properties_);
-  verify_writer("not-exist-path5///", properties_);  // will do lexically_normal
+  verify_writer("not-exist-path1", std::make_shared<const api::Properties>(properties_));
+  verify_writer("not-exist-path2/path1/path2/path3/path4", std::make_shared<const api::Properties>(properties_));
+  verify_writer("not-exist-path5///",
+                std::make_shared<const api::Properties>(properties_));  // will do lexically_normal
 }
 
 TEST_P(APIWriterReaderTest, WriteWithTransactionAppendFiles) {
   int loop_times = 5;
   auto write_file = [&]() -> arrow::Result<std::shared_ptr<ColumnGroups>> {
     ARROW_ASSIGN_OR_RAISE(auto policy, CreateSinglePolicy(format, schema_));
-    auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+    auto writer =
+        Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
     // Write test data
     ARROW_RETURN_NOT_OK(writer->write(test_batch_));
 
@@ -496,7 +573,7 @@ TEST_P(APIWriterReaderTest, WriteWithTransactionAppendFiles) {
   };
 
   auto append_files = [&](std::shared_ptr<ColumnGroups>& cgs) -> arrow::Result<bool> {
-    ARROW_ASSIGN_OR_RAISE(auto fs, GetFileSystem(properties_));
+    ARROW_ASSIGN_OR_RAISE(auto fs, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
     ARROW_ASSIGN_OR_RAISE(auto transaction, Transaction::Open(fs, base_path_));
     transaction->AppendFiles(*cgs);
     ARROW_ASSIGN_OR_RAISE(auto committed_version, transaction->Commit());
@@ -516,10 +593,16 @@ TEST_P(APIWriterReaderTest, WriteWithTransactionAppendFiles) {
   auto cgs = manifest->columnGroups();
   ASSERT_EQ(cgs.size(), 1);
   ASSERT_EQ(cgs[0]->files.size(), loop_times);
+  for (const auto& file : cgs[0]->files) {
+    ASSERT_TRUE(file.properties.contains(kPropertyColumnUncompressedSizes));
+    const auto sizes = nlohmann::json::parse(file.properties.at(kPropertyColumnUncompressedSizes));
+    EXPECT_EQ(sizes.size(), schema_->num_fields());
+    EXPECT_EQ(sizes.at("id"), test_batch_->num_rows() * sizeof(int64_t));
+  }
 
   // verify data
   auto cgs_ptr = std::make_shared<ColumnGroups>(cgs);
-  auto reader = Reader::create(cgs_ptr, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs_ptr, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
   ASSERT_AND_ASSIGN(auto batch_reader, reader->get_record_batch_reader());
   ASSERT_NE(batch_reader, nullptr);
@@ -535,7 +618,8 @@ TEST_P(APIWriterReaderTest, WriteWithTransactionAppendFiles) {
 TEST_P(APIWriterReaderTest, RandomAccessReading) {
   // Write data first
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(writer, nullptr);
 
   ASSERT_OK(writer->write(test_batch_));
@@ -544,7 +628,7 @@ TEST_P(APIWriterReaderTest, RandomAccessReading) {
   auto cgs = std::move(cgs_result).ValueOrDie();
 
   // Test random access reading
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   // Test take with specific row indices
@@ -600,7 +684,8 @@ TEST_P(APIWriterReaderTest, RandomAccessReading) {
 TEST_P(APIWriterReaderTest, FormatIntegration) {
   // Test that FileFormat uses packed reader/writer correctly
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
 
   // Write multiple batches
   for (int i = 0; i < 5; ++i) {
@@ -618,7 +703,7 @@ TEST_P(APIWriterReaderTest, FormatIntegration) {
   }
 
   // Test reading with packed reader integration
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   auto batch_reader_result = reader->get_record_batch_reader();
   ASSERT_TRUE(batch_reader_result.ok()) << batch_reader_result.status().ToString();
   auto batch_reader = std::move(batch_reader_result).ValueOrDie();
@@ -640,7 +725,8 @@ TEST_P(APIWriterReaderTest, FormatIntegration) {
 TEST_P(APIWriterReaderTest, ColumnProjection) {
   // Test column projection with packed reader - simplified to avoid memory issues
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
 
   ASSERT_OK(writer->write(test_batch_));
   auto cgs_result = writer->close();
@@ -660,7 +746,7 @@ TEST_P(APIWriterReaderTest, ColumnProjection) {
                                                                {"name", "id"}};
     for (const auto& col_names : valid_projections) {
       auto needed_columns = std::make_shared<std::vector<std::string>>(col_names);
-      auto reader = Reader::create(cgs, schema_, needed_columns, properties_);
+      auto reader = Reader::create(cgs, schema_, needed_columns, std::make_shared<const api::Properties>(properties_));
 
       // record batch reader
       {
@@ -700,7 +786,7 @@ TEST_P(APIWriterReaderTest, ColumnProjection) {
 
   // Test basic reading without column projection
   {
-    auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+    auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
 
     // record batch reader
     {
@@ -756,7 +842,8 @@ TEST_P(APIWriterReaderTest, ColumnProjection) {
 TEST_P(APIWriterReaderTest, ColumnOrderReorderedSchemaAndProjection) {
   // Write with default schema order: a=id, b=name, c=value, d=vector.
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
@@ -772,7 +859,7 @@ TEST_P(APIWriterReaderTest, ColumnOrderReorderedSchemaAndProjection) {
   auto needed_columns =
       std::make_shared<std::vector<std::string>>(std::vector<std::string>{"vector", "value", "name", "id"});
 
-  auto reader = Reader::create(cgs, schema_read, needed_columns, properties_);
+  auto reader = Reader::create(cgs, schema_read, needed_columns, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   const std::vector<std::string> kExpectedNames = {"vector", "value", "name", "id"};
@@ -852,7 +939,8 @@ TEST_P(APIWriterReaderTest, NumericFieldNameRoundTripReorder) {
 
   // Step 1: write to disk.
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, write_schema));
-  auto writer = Writer::create(base_path_, write_schema, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, write_schema, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(writer, nullptr);
   ASSERT_OK(writer->write(write_batch));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
@@ -897,7 +985,7 @@ TEST_P(APIWriterReaderTest, NumericFieldNameRoundTripReorder) {
   for (const auto& v : variants) {
     SCOPED_TRACE(v.label);
 
-    auto reader = Reader::create(cgs, read_schema, v.projection, properties_);
+    auto reader = Reader::create(cgs, read_schema, v.projection, std::make_shared<const api::Properties>(properties_));
     ASSERT_NE(reader, nullptr);
 
     // 2a: PackedRecordBatchReader.
@@ -932,13 +1020,14 @@ TEST_P(APIWriterReaderTest, NumericFieldNameRoundTripReorder) {
 
   auto step3_schema = reread_batch->schema();
   ASSERT_AND_ASSIGN(auto policy3, CreateSinglePolicy(format, step3_schema));
-  auto writer3 = Writer::create(step3_path, step3_schema, std::move(policy3), properties_);
+  auto writer3 = Writer::create(step3_path, step3_schema, std::move(policy3),
+                                std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(writer3, nullptr);
   ASSERT_OK(writer3->write(reread_batch));
   ASSERT_AND_ASSIGN(auto cgs3, writer3->close());
 
   // Step 4: read back from the new file and verify.
-  auto reader3 = Reader::create(cgs3, step3_schema, nullptr, properties_);
+  auto reader3 = Reader::create(cgs3, step3_schema, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader3, nullptr);
 
   // 4a: PackedRecordBatchReader.
@@ -970,7 +1059,8 @@ TEST_P(APIWriterReaderTest, ReorderedProjectionAcrossMultipleColumnGroups) {
   // Pattern syntax: ',' splits top-level patterns, '|' is regex alternation inside a pattern.
   std::string patterns = "id|value,name|vector";
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
   ASSERT_EQ(cgs->size(), 2);
@@ -979,7 +1069,7 @@ TEST_P(APIWriterReaderTest, ReorderedProjectionAcrossMultipleColumnGroups) {
   // Output should be: [vector(from CG1), id(from CG0), name(from CG1), value(from CG0)]
   auto projection =
       std::make_shared<std::vector<std::string>>(std::vector<std::string>{"vector", "id", "name", "value"});
-  auto reader = Reader::create(cgs, schema_, projection, properties_);
+  auto reader = Reader::create(cgs, schema_, projection, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   const std::vector<std::string> kExpectedNames = {"vector", "id", "name", "value"};
@@ -1031,7 +1121,8 @@ TEST_P(APIWriterReaderTest, ProjectionWithInterleavedNullFill) {
   // Write only id, name (value, vector are missing from CGs).
   ASSERT_AND_ASSIGN(auto schema_write, CreateTestSchema({true, true, false, false}));
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_write));
-  auto writer = Writer::create(base_path_, schema_write, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_write, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_AND_ASSIGN(auto batch_write,
                     CreateTestData(schema_write, 0, false, 100, 4, 50, std::array<bool, 4>{true, true, false, false}));
   ASSERT_OK(writer->write(batch_write));
@@ -1041,7 +1132,7 @@ TEST_P(APIWriterReaderTest, ProjectionWithInterleavedNullFill) {
   ASSERT_AND_ASSIGN(auto schema_read, CreateTestSchema({true, true, true, true}));
   auto projection =
       std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id", "value", "name", "vector"});
-  auto reader = Reader::create(cgs, schema_read, projection, properties_);
+  auto reader = Reader::create(cgs, schema_read, projection, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   ASSERT_AND_ASSIGN(auto batch_reader, reader->get_record_batch_reader());
@@ -1074,14 +1165,15 @@ TEST_P(APIWriterReaderTest, ChunkReaderIntersectionSemantics) {
   // CG0=[id, name], CG1=[value, vector]. ',' splits groups; '|' is regex OR inside a group.
   std::string patterns = "id|name,value|vector";
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
   ASSERT_EQ(cgs->size(), 2);
 
   // Projection spans both CGs.
   auto projection = std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id", "value"});
-  auto reader = Reader::create(cgs, schema_, projection, properties_);
+  auto reader = Reader::create(cgs, schema_, projection, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   // CG0 intersection with projection = [id].
@@ -1109,13 +1201,14 @@ TEST_P(APIWriterReaderTest, ChunkReaderIntersectionSemantics) {
 // These overrides are in the public API (reader.h) but previously unexercised.
 TEST_P(APIWriterReaderTest, PerCallProjectionOverride) {
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
   // Default projection asks for 2 columns; overrides on individual calls ask for 1.
   auto default_projection = std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id", "name"});
-  auto reader = Reader::create(cgs, schema_, default_projection, properties_);
+  auto reader = Reader::create(cgs, schema_, default_projection, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   // get_chunk_reader with override keeps only "name".
@@ -1154,12 +1247,13 @@ TEST_P(APIWriterReaderTest, PerCallProjectionOverride) {
 
 TEST_P(APIWriterReaderTest, ChunkColumnEstimatedSizeMetadataIgnoresProjection) {
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
   auto projection = std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id"});
-  auto reader = Reader::create(cgs, schema_, projection, properties_);
+  auto reader = Reader::create(cgs, schema_, projection, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   ASSERT_AND_ASSIGN(auto chunk_reader, reader->get_chunk_reader(0));
@@ -1182,13 +1276,14 @@ TEST_P(APIWriterReaderTest, ChunkColumnEstimatedSizeMetadataIgnoresProjection) {
 
 TEST_P(APIWriterReaderTest, EmptyTakeHonorsProjection) {
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
   const std::vector<std::string> default_columns = {"name", "id"};
   auto default_projection = std::make_shared<std::vector<std::string>>(default_columns);
-  auto reader = Reader::create(cgs, schema_, default_projection, properties_);
+  auto reader = Reader::create(cgs, schema_, default_projection, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   auto verify_empty_table = [](const std::shared_ptr<arrow::Table>& table,
@@ -1218,13 +1313,14 @@ TEST_P(APIWriterReaderTest, EmptyTakeHonorsProjection) {
 
 TEST_P(APIWriterReaderTest, MetadataCacheWarmupDoesNotFreezePerCallProjection) {
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
   ASSERT_EQ(cgs->size(), 1);
 
   auto default_projection = std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id", "name"});
-  auto reader = Reader::create(cgs, schema_, default_projection, properties_);
+  auto reader = Reader::create(cgs, schema_, default_projection, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   {
@@ -1265,13 +1361,14 @@ TEST_P(APIWriterReaderTest, MetadataCacheWarmupDoesNotFreezePerCallProjection) {
 // reader.h doc: "All column names in `needed_columns` must exist as field names in the schema."
 TEST_P(APIWriterReaderTest, ProjectionColumnNotInSchemaShouldFail) {
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
   // "bogus" is not in schema_.
   auto projection = std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id", "bogus"});
-  auto reader = Reader::create(cgs, schema_, projection, properties_);
+  auto reader = Reader::create(cgs, schema_, projection, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   // All three entry points funnel through resolve_needed_columns, so every one
@@ -1288,13 +1385,14 @@ TEST_P(APIWriterReaderTest, ProjectionColumnNotInSchemaShouldFail) {
 // Parquet ReadRowGroup when duplicate column indices are passed down.
 TEST_P(APIWriterReaderTest, ProjectionDuplicateColumnNamesShouldFail) {
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
   // Default projection with "id" repeated.
   auto dup_projection = std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id", "name", "id"});
-  auto reader = Reader::create(cgs, schema_, dup_projection, properties_);
+  auto reader = Reader::create(cgs, schema_, dup_projection, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   // Every entry point that consults resolve_needed_columns must reject.
@@ -1309,7 +1407,7 @@ TEST_P(APIWriterReaderTest, ProjectionDuplicateColumnNamesShouldFail) {
 
   // Sanity: a clean reader with no duplicates still works.
   auto clean = std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id", "name"});
-  auto ok_reader = Reader::create(cgs, schema_, clean, properties_);
+  auto ok_reader = Reader::create(cgs, schema_, clean, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(ok_reader, nullptr);
   EXPECT_TRUE(ok_reader->get_record_batch_reader().ok());
 }
@@ -1327,7 +1425,8 @@ TEST_P(APIWriterReaderTest, ColumnProjectionWithMissingField) {
   policies.push_back(std::move(schema_base_policy));
 
   for (auto& policy : policies) {
-    auto writer = Writer::create(base_path_, schema_write, std::move(policy), properties_);
+    auto writer = Writer::create(base_path_, schema_write, std::move(policy),
+                                 std::make_shared<const api::Properties>(properties_));
     ASSERT_AND_ASSIGN(auto batch_write,
                       CreateTestData(schema_write /*schema*/, 0 /*start_offset*/, false /*randdata*/, 100 /*num_rows*/,
                                      4 /*vector_dim*/, 50 /*str_length*/,
@@ -1341,7 +1440,7 @@ TEST_P(APIWriterReaderTest, ColumnProjectionWithMissingField) {
 
     {
       auto projection = std::make_shared<std::vector<std::string>>(std::vector<std::string>{"value", "vector"});
-      auto reader = Reader::create(cgs, schema_read, projection, properties_);
+      auto reader = Reader::create(cgs, schema_read, projection, std::make_shared<const api::Properties>(properties_));
 
       // no exist needed columns in column group 0, should be failed
       ASSERT_STATUS_NOT_OK(reader->get_chunk_reader(0));
@@ -1380,7 +1479,8 @@ TEST_P(APIWriterReaderTest, ColumnProjectionWithMissingField) {
 TEST_P(APIWriterReaderTest, MultipleWritesWithFlush) {
   // Test multiple writes with explicit flush operations
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
 
   // Write and flush multiple times
   ASSERT_OK(writer->write(test_batch_));
@@ -1394,7 +1494,7 @@ TEST_P(APIWriterReaderTest, MultipleWritesWithFlush) {
   auto cgs = std::move(cgs_result).ValueOrDie();
 
   // Verify data integrity after multiple flushes
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   auto batch_reader_result = reader->get_record_batch_reader();
   ASSERT_TRUE(batch_reader_result.ok()) << batch_reader_result.status().ToString();
   auto batch_reader = std::move(batch_reader_result).ValueOrDie();
@@ -1420,7 +1520,8 @@ TEST_P(APIWriterReaderTest, RowAlignmentMultiColumnGroups) {
   std::string patterns = "id, name|value, vector";
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
 
   // Write test data
   for (int i = 0; i < batch_size / 100; ++i) {
@@ -1436,7 +1537,7 @@ TEST_P(APIWriterReaderTest, RowAlignmentMultiColumnGroups) {
   EXPECT_EQ(column_groups.size(), 3);
 
   // Test row alignment with get_record_batch_reader
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   auto batch_reader_result = reader->get_record_batch_reader();
   ASSERT_TRUE(batch_reader_result.ok()) << batch_reader_result.status().ToString();
   auto batch_reader = std::move(batch_reader_result).ValueOrDie();
@@ -1471,7 +1572,8 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithTakeOperation) {
   std::string patterns = "id, name|value, vector";
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
 
   // Write test data
   for (int i = 0; i < batch_size / 100; ++i) {
@@ -1483,7 +1585,7 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithTakeOperation) {
   auto cgs = std::move(cgs_result).ValueOrDie();
 
   // Test take operation with specific row indices
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   std::vector<int64_t> row_indices = {0, 10, 25, 50, 75, 99, 150, 250, 350, 450};
 
   ASSERT_AND_ASSIGN(auto table, reader->take(row_indices, parallelism_));
@@ -1511,7 +1613,8 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithChunkReader) {
   std::string patterns = "id, name, value, vector";
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
 
   // Write test data
   for (int i = 0; i < batch_size / 100; ++i) {
@@ -1526,7 +1629,7 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithChunkReader) {
   auto column_groups = *cgs;
   EXPECT_EQ(column_groups.size(), 4);
 
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
 
   // Get chunk readers for each column group
   std::vector<std::shared_ptr<ChunkReader>> chunk_readers;
@@ -1583,7 +1686,8 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithMultipleRowGroups) {
   auto properties = milvus_storage::api::Properties{};
   ASSERT_STATUS_OK(milvus_storage::InitTestProperties(properties));
   SetValue(properties, PROPERTY_WRITER_BUFFER_SIZE, small_buffer);
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties));
 
   // Write test data
   for (int i = 0; i < batch_size / 100; ++i) {
@@ -1595,7 +1699,7 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithMultipleRowGroups) {
   auto cgs = std::move(cgs_result).ValueOrDie();
 
   // Read and verify row alignment across multiple row groups
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   auto batch_reader_result = reader->get_record_batch_reader();
   ASSERT_TRUE(batch_reader_result.ok()) << batch_reader_result.status().ToString();
   auto batch_reader = std::move(batch_reader_result).ValueOrDie();
@@ -1632,7 +1736,8 @@ TEST_P(VortexWriterBufferTest, V2BoundsRetainedInputBuffers) {
   ASSERT_EQ(SetValue(properties_, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, "131072"), std::nullopt);
 
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy("id|name,value|vector", format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(writer, nullptr);
 
   std::vector<std::weak_ptr<arrow::Buffer>> input_buffers;
@@ -1662,11 +1767,12 @@ TEST_P(APIWriterReaderTest, TakeMethodTest) {
   std::string patterns = "id, name, value|vector";
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
 
   auto do_take = [parallelism = parallelism_](
                      const auto& reader,
@@ -1719,7 +1825,8 @@ TEST_P(APIWriterReaderTest, TakeWithMultiFiles) {
 
     ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
     ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
-    auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+    auto writer =
+        Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
     ASSERT_STATUS_OK(writer->write(batch));
     ASSERT_AND_ASSIGN(auto cgs, writer->close());
     transaction->AppendFiles(*cgs);
@@ -1735,7 +1842,7 @@ TEST_P(APIWriterReaderTest, TakeWithMultiFiles) {
 
   auto projection = std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id", "name"});
   auto cgs_ptr = std::make_shared<ColumnGroups>(cgs);
-  auto reader = Reader::create(cgs_ptr, schema_, projection, properties_);
+  auto reader = Reader::create(cgs_ptr, schema_, projection, std::make_shared<const api::Properties>(properties_));
 
   auto do_take = [parallelism = parallelism_](
                      const auto& reader,
@@ -1797,7 +1904,8 @@ TEST_P(APIWriterReaderTest, TakeAsyncMultiCGReorder) {
 
     ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
     ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
-    auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+    auto writer =
+        Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
     ASSERT_STATUS_OK(writer->write(batch));
     ASSERT_AND_ASSIGN(auto cgs, writer->close());
     transaction->AppendFiles(*cgs);
@@ -1812,7 +1920,7 @@ TEST_P(APIWriterReaderTest, TakeAsyncMultiCGReorder) {
   auto cgs = manifest->columnGroups();
 
   auto cgs_ptr = std::make_shared<ColumnGroups>(cgs);
-  auto reader = Reader::create(cgs_ptr, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs_ptr, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
 
   auto do_take = [parallelism = parallelism_](
                      const auto& reader,
@@ -1863,11 +1971,12 @@ TEST_P(APIWriterReaderTest, TakeAsyncMultiCGReorder) {
 
 TEST_P(APIWriterReaderTest, PublicTakeAsync) {
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   std::vector<int64_t> row_indices = {0, 3, 7, 50};
 
   ASSERT_AND_ASSIGN(auto table, std::move(reader->take_async(row_indices, parallelism_)).get());
@@ -1880,19 +1989,75 @@ TEST_P(APIWriterReaderTest, PublicTakeAsync) {
   }
 }
 
+TEST_P(APIWriterReaderTest, PublicTakeAsyncReverseCompletion) {
+  if (format != LOON_FORMAT_PARQUET || !IsLocalFileSystem(fs_)) {
+    GTEST_SKIP() << "This test controls the executors used for local Parquet reads.";
+  }
+
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_METADATA_CACHE_ENABLE, "false"), std::nullopt);
+  auto properties = std::make_shared<const Properties>(properties_);
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
+  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties);
+  ASSERT_STATUS_OK(writer->write(test_batch_));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  auto reader = Reader::create(cgs, schema_, nullptr, properties);
+  auto* io_pool = dynamic_cast<arrow::internal::ThreadPool*>(arrow::io::default_io_context().executor());
+  ASSERT_NE(io_pool, nullptr);
+
+  class HoldFirstExecutor : public folly::ManualExecutor {
+ public:
+    void add(folly::Func func) override {
+      if (submissions.fetch_add(1) == 0) {
+        first.add(std::move(func));
+      } else {
+        folly::ManualExecutor::add(std::move(func));
+      }
+    }
+    std::atomic<size_t> submissions{0};
+    folly::ManualExecutor first;
+  } executor;
+
+  const std::vector<int64_t> rows = {0, 3, 7, 50};
+  // Three splits submit rows {0}, {7, 50}, {3}, so submission order also differs from request order.
+  auto future = reader->take_async(rows, 3).via(&executor);
+  EXPECT_EQ(executor.submissions.load(), 3);
+  // Keep the first split queued until both later splits finish their local I/O and continuations.
+  EXPECT_GT(executor.drain(), 0);
+  do {
+    io_pool->WaitForIdle();
+    arrow::internal::GetCpuThreadPool()->WaitForIdle();
+  } while (executor.drain() != 0);
+  EXPECT_FALSE(future.isReady());
+  EXPECT_EQ(executor.first.drain(), 1);
+  executor.waitFor(future);
+
+  ASSERT_AND_ASSIGN(auto table, std::move(future).get());
+  ASSERT_AND_ASSIGN(auto batch, table->CombineChunksToBatch());
+  ASSERT_EQ(batch->num_rows(), rows.size());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    ExpectStandardTestValue(batch->column(0), "id", i, rows[i]);
+  }
+}
+
 TEST_P(APIWriterReaderTest, PublicGetChunksAsync) {
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_AND_ASSIGN(auto chunk_reader, reader->get_chunk_reader(0));
 
   ASSERT_AND_ASSIGN(auto chunks, std::move(chunk_reader->get_chunks_async({0}, parallelism_)).get());
   ASSERT_EQ(chunks.size(), 1);
   ASSERT_EQ(chunks[0]->num_rows(), test_batch_->num_rows());
   ExpectStandardTestValue(chunks[0]->column(0), "id", 0);
+
+  ASSERT_AND_ASSIGN(auto default_chunks, std::move(chunk_reader->get_chunks_async({0, 0})).get());
+  ASSERT_EQ(default_chunks.size(), 2);
+  EXPECT_TRUE(default_chunks[0]->Equals(*chunks[0]));
+  EXPECT_TRUE(default_chunks[1]->Equals(*chunks[0]));
 
   ASSERT_AND_ASSIGN(auto empty_chunks, std::move(chunk_reader->get_chunks_async({}, parallelism_)).get());
   EXPECT_TRUE(empty_chunks.empty());
@@ -1902,13 +2067,54 @@ TEST_P(APIWriterReaderTest, PublicGetChunksAsync) {
                            .get());
 }
 
+TEST_P(APIWriterReaderTest, PublicGetChunksAsyncMultipleRowGroups) {
+  if (format != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "This test exercises independent ranges within one Parquet file.";
+  }
+
+  ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema_, 0, false, 10000, 512));
+  ASSERT_EQ(SetValue(properties_, PROPERTY_WRITER_FILE_ROLLING_SIZE, std::to_string(UINT64_MAX).c_str()), std::nullopt);
+  ASSERT_EQ(SetValue(properties_, PROPERTY_WRITER_COMPRESSION, "uncompressed"), std::nullopt);
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT, "1048576"), std::nullopt);
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
+  ASSERT_STATUS_OK(writer->write(batch));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 1);
+  ASSERT_EQ(cgs->front()->files.size(), 1);
+
+  auto columns = std::make_shared<std::vector<std::string>>(std::initializer_list<std::string>{"vector"});
+  auto reader = Reader::create(cgs, schema_, columns, std::make_shared<const api::Properties>(properties_));
+  ASSERT_AND_ASSIGN(auto chunk_reader, reader->get_chunk_reader(0));
+  ASSERT_GT(chunk_reader->total_number_of_chunks(), 1);
+  std::vector<int64_t> indices(chunk_reader->total_number_of_chunks());
+  std::iota(indices.begin(), indices.end(), 0);
+  ASSERT_AND_ASSIGN(auto expected, chunk_reader->get_chunks(indices, parallelism_));
+  std::reverse(indices.begin(), indices.end());
+  indices.push_back(indices.front());
+
+  auto pool = ThreadPoolHolder::GetThreadPool(parallelism_);
+  for (const auto* strategy : {"parallelism", "none", "all"}) {
+    ASSERT_EQ(SetValue(properties_, PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY, strategy), std::nullopt);
+    auto async_reader = Reader::create(cgs, schema_, columns, std::make_shared<const api::Properties>(properties_));
+    ASSERT_AND_ASSIGN(auto async_chunks, async_reader->get_chunk_reader(0));
+    ASSERT_AND_ASSIGN(auto actual, std::move(async_chunks->get_chunks_async(indices)).via(pool.get()).get());
+    ASSERT_EQ(actual.size(), indices.size());
+    for (size_t i = 0; i < indices.size(); ++i) {
+      EXPECT_TRUE(actual[i]->Equals(*expected[indices[i]]));
+    }
+  }
+}
+
 TEST_P(APIWriterReaderTest, PublicGetChunkReaderAsync) {
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
 
   ASSERT_AND_ASSIGN(auto chunk_reader, std::move(reader->get_chunk_reader_async(0)).get());
   ASSERT_AND_ASSIGN(auto chunks, std::move(chunk_reader->get_chunks_async({0}, parallelism_)).get());
@@ -1917,17 +2123,137 @@ TEST_P(APIWriterReaderTest, PublicGetChunkReaderAsync) {
   ExpectStandardTestValue(chunks[0]->column(0), "id", 0);
 }
 
+TEST_P(APIWriterReaderTest, PublicQueuedCancellationPreservesOpenErrors) {
+  if (IsCloudEnv() && GetEnvVar(ENV_VAR_CLOUD_PROVIDER).ValueOr("") == kCloudProviderAzure) {
+    // Missing-blob reads parse XML errors on background workers. Azure SDK's
+    // static XML cleanup can precede worker exit and leak libxml2 TLS state.
+    // Keep this error/cancellation coverage on the other storage backends.
+    // https://github.com/apache/arrow/issues/41004
+    // https://github.com/apache/arrow/pull/41163#issuecomment-2053787467
+    GTEST_SKIP() << "Known Arrow GH-41004: Azure/libxml2 cleanup order leaks thread-local state at process exit.";
+  }
+
+  for (const bool cache_enabled : {false, true}) {
+    SCOPED_TRACE(cache_enabled);
+    ASSERT_EQ(SetValue(properties_, PROPERTY_READER_METADATA_CACHE_ENABLE, cache_enabled ? "true" : "false"),
+              std::nullopt);
+    ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
+    auto writer =
+        Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
+    ASSERT_STATUS_OK(writer->write(test_batch_));
+    ASSERT_AND_ASSIGN(auto cgs, writer->close());
+    auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
+    ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_reader(0));
+    // Keep the chunk reader's warm cache, but use a cold cache for open/take.
+    reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
+
+    ASSERT_STATUS_OK(DeleteTestDir(fs_, base_path_));
+    folly::CancellationSource pre_cancelled;
+    pre_cancelled.requestCancellation();
+    EXPECT_TRUE(chunks->get_chunks_async({0}, parallelism_, pre_cancelled.getToken()).get().status().IsCancelled());
+    EXPECT_TRUE(reader->take_async({0}, parallelism_, nullptr, pre_cancelled.getToken()).get().status().IsCancelled());
+    EXPECT_TRUE(reader->get_chunk_reader_async(0, nullptr, pre_cancelled.getToken()).get().status().IsCancelled());
+
+    folly::CancellationSource cancellation;
+    folly::ManualExecutor executor;
+    auto range = chunks->get_chunks_async({0}, parallelism_, cancellation.getToken())
+                     .deferValue([](auto result) { return result.status(); })
+                     .via(&executor);
+    auto take = reader->take_async({0, 3, 7}, parallelism_, nullptr, cancellation.getToken())
+                    .deferValue([](auto result) { return result.status(); })
+                    .via(&executor);
+    auto open = reader->get_chunk_reader_async(0, nullptr, cancellation.getToken())
+                    .deferValue([](auto result) { return result.status(); })
+                    .via(&executor);
+    cancellation.requestCancellation();
+    // Factory/cache work already handed off may still open its files. Preserve
+    // those real open errors rather than replacing them with cancellation.
+    const auto range_status = std::move(range).getVia(&executor);
+    const auto take_status = std::move(take).getVia(&executor);
+    const auto open_status = std::move(open).getVia(&executor);
+    if (cache_enabled) {
+      // Warm metadata reaches the request's next cancellation checkpoint.
+      EXPECT_TRUE(range_status.IsCancelled()) << range_status;
+    } else {
+      EXPECT_FALSE(range_status.ok()) << range_status;
+      EXPECT_FALSE(range_status.IsCancelled()) << range_status;
+    }
+    EXPECT_FALSE(take_status.ok()) << take_status;
+    EXPECT_FALSE(take_status.IsCancelled()) << take_status;
+    EXPECT_FALSE(open_status.ok()) << open_status;
+    EXPECT_FALSE(open_status.IsCancelled()) << open_status;
+    ASSERT_STATUS_OK(CreateTestDir(fs_, base_path_));
+  }
+}
+
+TEST_P(APIWriterReaderTest, ColumnGroupPreCancelledTasksSkipFileOpen) {
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_METADATA_CACHE_ENABLE, "false"), std::nullopt);
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
+  ASSERT_STATUS_OK(writer->write(test_batch_));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  const auto& group = (*cgs)[0];
+  ASSERT_AND_ASSIGN(auto chunks,
+                    ColumnGroupReader::create(schema_, group, group->columns,
+                                              std::make_shared<const api::Properties>(properties_), nullptr));
+  ASSERT_AND_ASSIGN(auto lazy,
+                    ColumnGroupLazyReader::create(schema_, group, std::make_shared<const api::Properties>(properties_),
+                                                  group->columns, nullptr));
+  auto tasks =
+      ChunkTask::Build({0}, [&chunks](int64_t index) -> const ChunkInfo& { return chunks->get_chunk_info(index); });
+  ASSERT_EQ(tasks.size(), 1);
+  TakeTask take_task{0, 0, {0, 3, 7}, 0};
+  folly::CancellationSource cancellation;
+  tasks[0].cancellation = cancellation.getToken();
+  take_task.cancellation = cancellation.getToken();
+  cancellation.requestCancellation();
+  ASSERT_STATUS_OK(DeleteTestDir(fs_, base_path_));
+  auto range = chunks->get_chunks_async(tasks[0]);
+  auto take = lazy->take_async(std::move(take_task));
+  folly::ManualExecutor executor;
+  auto range_result = std::move(range).via(&executor).getVia(&executor);
+  auto take_result = std::move(take).via(&executor).getVia(&executor);
+  EXPECT_TRUE(range_result.status().IsCancelled()) << range_result.status();
+  EXPECT_TRUE(take_result.status().IsCancelled()) << take_result.status();
+  ASSERT_STATUS_OK(CreateTestDir(fs_, base_path_));
+}
+
+TEST_P(APIWriterReaderTest, PublicCancellationDoesNotAffectOtherOperations) {
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_METADATA_CACHE_ENABLE, "false"), std::nullopt);
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
+  ASSERT_STATUS_OK(writer->write(test_batch_));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
+  ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_reader(0));
+  folly::CancellationSource range_cancellation;
+  folly::CancellationSource take_cancellation;
+  folly::ManualExecutor range_executor;
+  folly::ManualExecutor take_executor;
+  auto range = chunks->get_chunks_async({0}, parallelism_, range_cancellation.getToken()).via(&range_executor);
+  auto take = reader->take_async({0, 3, 7}, parallelism_, nullptr, take_cancellation.getToken()).via(&take_executor);
+  range_cancellation.requestCancellation();
+  const auto range_result = std::move(range).getVia(&range_executor);
+  const auto take_result = std::move(take).getVia(&take_executor);
+  EXPECT_TRUE(range_result.status().IsCancelled()) << range_result.status();
+  ASSERT_TRUE(take_result.ok()) << take_result.status();
+  EXPECT_EQ(take_result.ValueOrDie()->num_rows(), 3);
+}
+
 TEST_P(APIWriterReaderTest, PublicParquetAsyncAPIsPropagateCallerExecutor) {
   if (format != LOON_FORMAT_PARQUET) {
     GTEST_SKIP() << "Parquet async open and read inherit the caller executor.";
   }
 
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
 
   CountingExecutor open_executor;
   auto open_future = reader->get_chunk_reader_async(0);
@@ -1961,13 +2287,14 @@ TEST_P(APIWriterReaderTest, PublicGetChunksAsyncDefersParquetReaderReopen) {
   }
 
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
   cgs->front()->files.front().properties.erase(api::kPropertyFileSize);
   cgs->front()->files.front().properties.erase(api::kPropertyFooterSize);
 
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_AND_ASSIGN(auto chunk_reader, std::move(reader->get_chunk_reader_async(0)).get());
 
   auto future = [&]() {
@@ -1983,13 +2310,14 @@ TEST_P(APIWriterReaderTest, PublicGetChunksAsyncDefersParquetReaderReopen) {
 
 TEST_P(APIWriterReaderTest, PublicTakeAsyncDefersColdCacheOpen) {
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
   cgs->front()->files.front().properties.erase(api::kPropertyFileSize);
   cgs->front()->files.front().properties.erase(api::kPropertyFooterSize);
 
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   auto future = [&]() {
     ScopedFiuFault fault(FIUKEY_FS_OPEN_INPUT_FAIL, false);
     EXPECT_EQ(fault.enable_result(), 0);
@@ -2002,11 +2330,12 @@ TEST_P(APIWriterReaderTest, PublicTakeAsyncDefersColdCacheOpen) {
 
 TEST_P(APIWriterReaderTest, TakeOutOfRangeWithParallelism) {
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
 
   {
     std::vector<int64_t> row_indices = {0, 10, 99999};
@@ -2030,11 +2359,12 @@ TEST_P(APIWriterReaderTest, TakeRowsFailWithParallelism) {
   std::call_once(api_writer_reader_fiu_init_flag, []() { FIU_INIT(); });
 
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
 
   std::vector<int64_t> row_indices = {0, 10, 50};
 
@@ -2059,7 +2389,8 @@ TEST_P(APIWriterReaderTest, GetChucksTest) {
 
   ASSERT_AND_ASSIGN(auto policy, CreateSizeBasePolicy(max_avg_column_size, max_columns_in_group, format, schema_));
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(writer, nullptr);
 
   // Write test data (this should trigger sampling)
@@ -2070,7 +2401,7 @@ TEST_P(APIWriterReaderTest, GetChucksTest) {
   ASSERT_TRUE(cgs_result.ok()) << cgs_result.status().ToString();
   auto cgs = std::move(cgs_result).ValueOrDie();
 
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   // Test chunk reader
@@ -2097,6 +2428,150 @@ TEST_P(APIWriterReaderTest, GetChucksTest) {
   }
 }
 
+TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
+  if (format != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Encrypted Parquet reopens exercise exceptions inside backend futures.";
+  }
+
+  const std::string key(32, 'k');
+  const auto encoded_key = arrow::util::base64_encode(key);
+  ASSERT_EQ(SetValue(properties_, PROPERTY_WRITER_ENC_ENABLE, "true"), std::nullopt);
+  ASSERT_EQ(SetValue(properties_, PROPERTY_WRITER_ENC_KEY, encoded_key.c_str()), std::nullopt);
+  ASSERT_EQ(SetValue(properties_, PROPERTY_WRITER_ENC_META, "async-exception-test"), std::nullopt);
+  ASSERT_EQ(SetValue(properties_, PROPERTY_WRITER_ENC_ALGORITHM, ENCRYPTION_ALGORITHM_AES_GCM_V1), std::nullopt);
+  const auto properties = std::make_shared<const api::Properties>(properties_);
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
+  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties);
+  ASSERT_STATUS_OK(writer->write(test_batch_));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+
+  // A second file gives each public API two independently completing tasks.
+  auto second_properties = properties_;
+  ASSERT_EQ(SetValue(second_properties, PROPERTY_WRITER_ENC_META, "async-exception-second"), std::nullopt);
+  ASSERT_AND_ASSIGN(auto second_policy, CreateSinglePolicy(format, schema_));
+  auto second_writer = Writer::create(base_path_, schema_, std::move(second_policy),
+                                      std::make_shared<const api::Properties>(second_properties));
+  ASSERT_STATUS_OK(second_writer->write(test_batch_));
+  ASSERT_AND_ASSIGN(auto second_cgs, second_writer->close());
+  ASSERT_EQ(cgs->front()->files.size(), 1);
+  ASSERT_EQ(second_cgs->front()->files.size(), 1);
+  cgs->front()->files.push_back(second_cgs->front()->files.front());
+
+  std::exception_ptr failure;
+  bool hold_reopen = false;
+  bool multiple_children = false;
+  folly::Baton<> reopen_started;
+  folly::Baton<> allow_reopen;
+  folly::Baton<> second_reopen_started;
+  folly::Baton<> allow_second_reopen;
+  auto reader = Reader::create(cgs, schema_, nullptr, properties);
+  reader->set_keyretriever([&](const std::string& metadata) {
+    if (multiple_children && metadata == "async-exception-second") {
+      second_reopen_started.post();
+      allow_second_reopen.wait();
+      // A bad key produces a real Arrow decryption error after the other
+      // child has been cancelled; aggregation must retain that read error.
+      return std::string(32, 'x');
+    }
+    if (hold_reopen) {
+      reopen_started.post();
+      allow_reopen.wait();
+    }
+    if (failure) {
+      std::rethrow_exception(failure);
+    }
+    return key;
+  });
+  ASSERT_AND_ASSIGN(auto chunk_reader, reader->get_chunk_reader(0));
+  // Populate metadata before injecting failures in each task's independent reopen.
+  ASSERT_EQ(chunk_reader->total_number_of_chunks(), 2);
+  ASSERT_AND_ASSIGN(auto warm_table, std::move(reader->take_async({0, test_batch_->num_rows()}, parallelism_)).get());
+  ASSERT_EQ(warm_table->num_rows(), 2);
+
+  hold_reopen = true;
+  folly::CPUThreadPoolExecutor executor(2);
+  const auto storage_error = ToSegcoreError(arrow::Status::Invalid("corrupt backend data"));
+  for (const auto& injected :
+       {std::exception_ptr{}, std::make_exception_ptr(std::bad_alloc()),
+        std::make_exception_ptr(folly::OperationCancelled()), std::make_exception_ptr(folly::FutureCancellation()),
+        std::make_exception_ptr(storage_error)}) {
+    failure = injected;
+    auto verify_completion = [&](auto make_future) {
+      for (const std::string cancel_mode : {"none", "late", "in_flight"}) {
+        const bool cancel_in_flight = cancel_mode == "in_flight";
+        SCOPED_TRACE(::testing::Message()
+                     << "failure=" << static_cast<bool>(failure) << " cancel_mode=" << cancel_mode);
+        folly::CancellationSource cancellation;
+        reopen_started.reset();
+        allow_reopen.reset();
+        auto token = cancel_mode == "none" ? folly::CancellationToken{} : cancellation.getToken();
+        auto future = make_future(std::move(token)).via(&executor);
+        EXPECT_TRUE(reopen_started.try_wait_for(std::chrono::seconds(5)));
+        if (cancel_in_flight) {
+          cancellation.requestCancellation();
+        }
+        // The public future must retain the started operation until it finishes,
+        // even when its caller has already requested cancellation.
+        EXPECT_FALSE(future.isReady());
+        allow_reopen.post();
+        future.wait();
+        if (cancel_mode == "late") {
+          // Cancellation after completion must not replace the completed result.
+          cancellation.requestCancellation();
+        }
+        if (failure) {
+          try {
+            (void)std::move(future).get();
+            ADD_FAILURE() << "Backend exception was replaced by an Arrow result";
+          } catch (...) {
+            EXPECT_EQ(std::current_exception(), failure);
+          }
+        } else {
+          const auto result = std::move(future).get();
+          if (cancel_in_flight) {
+            EXPECT_TRUE(result.status().IsCancelled()) << result.status();
+          } else {
+            EXPECT_TRUE(result.ok()) << result.status();
+          }
+        }
+      }
+    };
+    verify_completion([&](folly::CancellationToken cancellation) {
+      return chunk_reader->get_chunks_async({0}, parallelism_, std::move(cancellation));
+    });
+    verify_completion([&](folly::CancellationToken cancellation) {
+      return reader->take_async({0}, parallelism_, nullptr, std::move(cancellation));
+    });
+  }
+  multiple_children = true;
+  failure = std::make_exception_ptr(folly::FutureCancellation());
+  auto verify_multiple_children = [&](auto make_future) {
+    folly::CancellationSource cancellation;
+    reopen_started.reset();
+    allow_reopen.reset();
+    second_reopen_started.reset();
+    allow_second_reopen.reset();
+    auto future = make_future(cancellation.getToken()).via(&executor);
+    EXPECT_TRUE(reopen_started.try_wait_for(std::chrono::seconds(5)));
+    EXPECT_TRUE(second_reopen_started.try_wait_for(std::chrono::seconds(5)));
+    cancellation.requestCancellation();
+    allow_reopen.post();
+    // The second file is still opening: neither cancellation nor the first
+    // child's cancellation result can complete the aggregate early.
+    future.wait(std::chrono::milliseconds(100));
+    EXPECT_FALSE(future.isReady());
+    allow_second_reopen.post();
+    const auto result = std::move(future).get();
+    EXPECT_TRUE(result.status().IsIOError()) << result.status();
+  };
+  verify_multiple_children([&](folly::CancellationToken cancellation) {
+    return chunk_reader->get_chunks_async({0, 1}, parallelism_, std::move(cancellation));
+  });
+  verify_multiple_children([&](folly::CancellationToken cancellation) {
+    return reader->take_async({0, test_batch_->num_rows()}, parallelism_, nullptr, std::move(cancellation));
+  });
+}
+
 TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
   if (format != LOON_FORMAT_PARQUET) {
     GTEST_SKIP() << "CMEK test is only applicable for Parquet format currently.";
@@ -2116,7 +2591,8 @@ TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
   SetValue(properties, PROPERTY_WRITER_ENC_META, "encryption_meta_data");
   SetValue(properties, PROPERTY_WRITER_ENC_ALGORITHM, ENCRYPTION_ALGORITHM_AES_GCM_V1);
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties));
   ASSERT_NE(writer, nullptr);
 
   // Write test data
@@ -2128,7 +2604,7 @@ TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
   auto cgs = std::move(cgs_result).ValueOrDie();
 
   // Test reading with encryption
-  auto reader = Reader::create(cgs, schema_, nullptr, properties);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties));
   ASSERT_NE(reader, nullptr);
   int called_keyretriever = 0;
   std::string key_id_used;
@@ -2157,7 +2633,8 @@ TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
   ASSERT_NE(chunk_result.ValueOrDie(), nullptr);
   ASSERT_TRUE(chunk_result.ValueOrDie()->Equals(*test_batch_));
   ASSERT_GE(called_keyretriever, 1);
-  EXPECT_EQ(GetValueNoError<std::string>(properties, PROPERTY_WRITER_ENC_KEY), encoded_key);
+  EXPECT_EQ(GetValueNoError<std::string>(std::make_shared<const api::Properties>(properties), PROPERTY_WRITER_ENC_KEY),
+            encoded_key);
 }
 
 TEST_P(APIWriterReaderTest, DisabledMetadataCacheReopensEncryptedParquetMetadata) {
@@ -2175,7 +2652,8 @@ TEST_P(APIWriterReaderTest, DisabledMetadataCacheReopensEncryptedParquetMetadata
   ASSERT_EQ(SetValue(properties, PROPERTY_WRITER_ENC_ALGORITHM, ENCRYPTION_ALGORITHM_AES_GCM_V1), std::nullopt);
   ASSERT_EQ(SetValue(properties, PROPERTY_READER_METADATA_CACHE_ENABLE, "false"), std::nullopt);
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties));
   ASSERT_NE(writer, nullptr);
   ASSERT_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
@@ -2194,20 +2672,23 @@ TEST_P(APIWriterReaderTest, DisabledMetadataCacheReopensEncryptedParquetMetadata
   }
 
   ASSERT_AND_ASSIGN(auto direct_chunk_reader,
-                    ColumnGroupReader::create(schema_, (*cgs)[0], all_columns, properties, key_retriever));
+                    ColumnGroupReader::create(schema_, (*cgs)[0], all_columns,
+                                              std::make_shared<const api::Properties>(properties), key_retriever));
   ASSERT_NE(direct_chunk_reader, nullptr);
   ASSERT_GT(called_keyretriever, 0);
   const auto calls_after_direct_chunk_reader = called_keyretriever;
 
-  ASSERT_AND_ASSIGN(auto direct_lazy_reader,
-                    ColumnGroupLazyReader::create(schema_, (*cgs)[0], properties, all_columns, key_retriever));
+  ASSERT_AND_ASSIGN(
+      auto direct_lazy_reader,
+      ColumnGroupLazyReader::create(schema_, (*cgs)[0], std::make_shared<const api::Properties>(properties),
+                                    all_columns, key_retriever));
   ASSERT_NE(direct_lazy_reader, nullptr);
   ASSERT_AND_ASSIGN(auto direct_table, direct_lazy_reader->take({0}, 1));
   ASSERT_NE(direct_table, nullptr);
   ASSERT_GT(called_keyretriever, calls_after_direct_chunk_reader);
   const auto calls_after_direct_lazy_reader = called_keyretriever;
 
-  auto reader = Reader::create(cgs, schema_, nullptr, properties);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties));
   ASSERT_NE(reader, nullptr);
   reader->set_keyretriever(key_retriever);
 
@@ -2264,7 +2745,8 @@ TEST_P(APIWriterReaderTest, TestNullableFields) {
   // writer
   std::string patterns = "int32|int64,str";
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, nullable_schema));
-  auto writer = Writer::create(base_path_, nullable_schema, std::move(policy), properties_);
+  auto writer = Writer::create(base_path_, nullable_schema, std::move(policy),
+                               std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(writer, nullptr);
 
   for (int i = 0; i < batch_size; ++i) {
@@ -2276,7 +2758,7 @@ TEST_P(APIWriterReaderTest, TestNullableFields) {
   auto cgs = std::move(cgs_result).ValueOrDie();
 
   // reader
-  auto reader = Reader::create(cgs, nullable_schema, nullptr, properties_);
+  auto reader = Reader::create(cgs, nullable_schema, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   auto batch_reader_result = reader->get_record_batch_reader();
@@ -2330,7 +2812,8 @@ TEST_P(APIWriterReaderTest, TestMixedNullableAndNonNullable) {
   // writer
   std::string patterns = "str,int32|int64";
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, mixed_schema));
-  auto writer = Writer::create(base_path_, mixed_schema, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, mixed_schema, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(writer, nullptr);
 
   for (int i = 0; i < batch_size; ++i) {
@@ -2342,7 +2825,7 @@ TEST_P(APIWriterReaderTest, TestMixedNullableAndNonNullable) {
   auto cgs = std::move(cgs_result).ValueOrDie();
 
   // Test reading full schema
-  auto reader1 = Reader::create(cgs, mixed_schema, nullptr, properties_);
+  auto reader1 = Reader::create(cgs, mixed_schema, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader1, nullptr);
 
   auto batch_reader_result1 = reader1->get_record_batch_reader();
@@ -2367,7 +2850,7 @@ TEST_P(APIWriterReaderTest, TestMixedNullableAndNonNullable) {
                    arrow::key_value_metadata({"PARQUET:field_id"}, {"300"}))  // changed to nullable
   });
 
-  auto reader2 = Reader::create(cgs, evolved_schema, nullptr, properties_);
+  auto reader2 = Reader::create(cgs, evolved_schema, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader2, nullptr);
 
   auto batch_reader_result2 = reader2->get_record_batch_reader();
@@ -2417,7 +2900,8 @@ TEST_P(APIWriterReaderTest, TestAllNullFields) {
   // writer
   std::string patterns = "int32|int64,str";
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, all_nullable_schema));
-  auto writer = Writer::create(base_path_, all_nullable_schema, std::move(policy), properties_);
+  auto writer = Writer::create(base_path_, all_nullable_schema, std::move(policy),
+                               std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(writer, nullptr);
 
   for (int i = 0; i < batch_size; ++i) {
@@ -2429,7 +2913,7 @@ TEST_P(APIWriterReaderTest, TestAllNullFields) {
   auto cgs = std::move(cgs_result).ValueOrDie();
 
   // reader
-  auto reader = Reader::create(cgs, all_nullable_schema, nullptr, properties_);
+  auto reader = Reader::create(cgs, all_nullable_schema, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
   auto batch_reader_result = reader->get_record_batch_reader();
   ASSERT_TRUE(batch_reader_result.ok()) << batch_reader_result.status().ToString();
@@ -2467,7 +2951,8 @@ TEST_P(APIWriterReaderTest, TestLargeBatch) {
   // writer
   std::string patterns = "id|value, name, vector";
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(writer, nullptr);
 
   EXPECT_TRUE(writer->write(large_batch).ok());
@@ -2477,7 +2962,7 @@ TEST_P(APIWriterReaderTest, TestLargeBatch) {
   auto cgs = std::move(cgs_result).ValueOrDie();
 
   // reader
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
   auto batch_reader_result = reader->get_record_batch_reader();
   ASSERT_TRUE(batch_reader_result.ok()) << batch_reader_result.status().ToString();
@@ -2499,7 +2984,8 @@ TEST_P(APIWriterReaderTest, TestEmptyFiles) {
   // writer
   std::string patterns = "id|value, name, vector";
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
   for (const auto& cg : *cgs) {
@@ -2507,7 +2993,7 @@ TEST_P(APIWriterReaderTest, TestEmptyFiles) {
   }
 
   // reader
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_AND_ASSIGN(auto batch_reader, reader->get_record_batch_reader());
   // Read and validate empty batch
   ASSERT_AND_ASSIGN(auto table, batch_reader->ToTable());
@@ -2537,13 +3023,15 @@ TEST_P(APIWriterReaderTest, TestEmptyFiles) {
 
 TEST_P(APIWriterReaderTest, TestFileRolling) {
   size_t write_times = 10;
-  uint64_t single_batch_rows = test_batch_->num_rows();
-  uint64_t single_batch_size = GetRecordBatchMemorySize(test_batch_);
+  const auto sliced_batch = test_batch_->Slice(3, 17);
+  const auto single_batch_rows = sliced_batch->num_rows();
+  const auto single_batch_size = GetRecordBatchMemorySize(sliced_batch);
   // {rolling size, expected files}
   std::unordered_map<uint64_t, size_t> test_rolling = {
       {0, write_times},                  // always rolling
       {single_batch_size, write_times},  // 1B, always rolling
       {single_batch_size * write_times / 5, 5},
+      {single_batch_size * 4, 3},
       {single_batch_size * write_times / 2, 2},
       {single_batch_size * write_times, 1},
       {single_batch_size * write_times * 2, 1},
@@ -2557,15 +3045,31 @@ TEST_P(APIWriterReaderTest, TestFileRolling) {
     SetValue(properties, PROPERTY_WRITER_FILE_ROLLING_SIZE, std::to_string(rolling_size).c_str());
 
     ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-    auto writer = Writer::create(base_path_, schema_, std::move(policy), properties);
+    auto writer =
+        Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties));
     for (size_t i = 0; i < write_times; ++i) {
-      ASSERT_OK(writer->write(test_batch_));
+      ASSERT_OK(writer->write(sliced_batch));
       ASSERT_OK(writer->flush());
     }
     ASSERT_AND_ASSIGN(auto cgs, writer->close());
-    EXPECT_EQ(cgs->size(), 1);
-    EXPECT_NE((*cgs)[0], nullptr);
-    EXPECT_EQ((*cgs)[0]->files.size(), expected_files);
+    ASSERT_EQ(cgs->size(), 1);
+    ASSERT_NE((*cgs)[0], nullptr);
+    const auto& files = (*cgs)[0]->files;
+    ASSERT_EQ(files.size(), expected_files);
+    for (const auto& file : files) {
+      ASSERT_TRUE(file.properties.contains(kPropertyColumnUncompressedSizes));
+      const auto sizes = nlohmann::json::parse(file.properties.at(kPropertyColumnUncompressedSizes));
+      ASSERT_EQ(sizes.size(), sliced_batch->num_columns());
+      const auto rows = file.end_index - file.start_index;
+      ASSERT_GT(rows, 0);
+      ASSERT_EQ(rows % single_batch_rows, 0);
+      const auto batch_count = rows / single_batch_rows;
+      for (int i = 0; i < sliced_batch->num_columns(); ++i) {
+        const auto& name = schema_->field(i)->name();
+        const auto size = GetArrowArrayMemorySize(sliced_batch->column(i)) * batch_count;
+        EXPECT_EQ(sizes.at(name), size) << file.path << " column " << name;
+      }
+    }
   }
 
   ASSERT_AND_ASSIGN(
@@ -2589,7 +3093,8 @@ TEST_P(APIWriterReaderTest, TestFileRolling) {
     SetValue(properties, PROPERTY_WRITER_FILE_ROLLING_SIZE, std::to_string(rolling_size).c_str());
 
     ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy("id, value, name, vector", format, schema_));
-    auto writer = Writer::create(base_path_, schema_, std::move(policy), properties);
+    auto writer =
+        Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties));
     for (size_t i = 0; i < write_times; ++i) {
       ASSERT_OK(writer->write(test_batch_512_dim));
       ASSERT_OK(writer->flush());
@@ -2611,8 +3116,8 @@ TEST_P(APIWriterReaderTest, ReadWithoutSchema) {
 
   auto verify_read = [&](const std::shared_ptr<ColumnGroups>& cgs,
                          const std::shared_ptr<std::vector<std::string>>& needed_columns, size_t expected_columns,
-                         const api::Properties& props = {}) {
-    auto read_props = props.empty() ? properties_ : props;
+                         const std::shared_ptr<const api::Properties>& props = nullptr) {
+    auto read_props = props ? props : std::make_shared<const api::Properties>(properties_);
     auto reader = Reader::create(cgs, nullptr, needed_columns, read_props);
     ASSERT_NE(reader, nullptr);
 
@@ -2651,7 +3156,8 @@ TEST_P(APIWriterReaderTest, ReadWithoutSchema) {
   // Single CG
   {
     ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
-    auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+    auto writer =
+        Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
     ASSERT_OK(writer->write(test_batch_));
     ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
@@ -2670,7 +3176,8 @@ TEST_P(APIWriterReaderTest, ReadWithoutSchema) {
   {
     std::string patterns = "id, name|value, vector";
     ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
-    auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+    auto writer =
+        Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
     ASSERT_OK(writer->write(test_batch_));
     ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
@@ -2684,7 +3191,7 @@ TEST_P(APIWriterReaderTest, ReadWithoutSchema) {
     // tiny memory budget (1 byte): verify schema derivation still works
     auto small_budget_props = properties_;
     SetValue(small_budget_props, PROPERTY_READER_RECORD_BATCH_MAX_SIZE, "1");
-    verify_read(cgs, nullptr, 4, small_budget_props);
+    verify_read(cgs, nullptr, 4, std::make_shared<const api::Properties>(small_budget_props));
   }
 }
 
@@ -2700,7 +3207,7 @@ TEST_P(APIWriterReaderTest, ParquetPrebufferHoleSizeLimitReducesReadIOCount) {
   if (!observable) {
     GTEST_SKIP() << "Filesystem does not expose metrics.";
   }
-  auto metrics = observable->GetMetrics();
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
   if (!metrics) {
     GTEST_SKIP() << "Filesystem metrics are unavailable.";
   }
@@ -2709,7 +3216,8 @@ TEST_P(APIWriterReaderTest, ParquetPrebufferHoleSizeLimitReducesReadIOCount) {
   ASSERT_AND_ASSIGN(auto fixed_binary_batch, MakePrebufferFixedBinaryBatch(fixed_binary_schema));
 
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, fixed_binary_schema));
-  auto writer = Writer::create(base_path_, fixed_binary_schema, std::move(policy), properties_);
+  auto writer = Writer::create(base_path_, fixed_binary_schema, std::move(policy),
+                               std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(writer, nullptr);
   ASSERT_STATUS_OK(writer->write(fixed_binary_batch));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
@@ -2718,8 +3226,10 @@ TEST_P(APIWriterReaderTest, ParquetPrebufferHoleSizeLimitReducesReadIOCount) {
   ASSERT_EQ((*cgs)[0]->columns, std::vector<std::string>{"embedding"});
 
   auto read_count_with_hole_limit = [&](int64_t hole_size_limit) -> arrow::Result<int64_t> {
-    auto read_properties = MakePrebufferReadProperties(properties_, hole_size_limit);
-    auto reader = Reader::create(cgs, fixed_binary_schema, nullptr, read_properties);
+    auto read_properties =
+        MakePrebufferReadProperties(std::make_shared<const api::Properties>(properties_), hole_size_limit);
+    auto reader =
+        Reader::create(cgs, fixed_binary_schema, nullptr, std::make_shared<const api::Properties>(read_properties));
     if (!reader) {
       return arrow::Status::Invalid("failed to create reader");
     }
@@ -2742,6 +3252,63 @@ TEST_P(APIWriterReaderTest, ParquetPrebufferHoleSizeLimitReducesReadIOCount) {
   ASSERT_GT(small_hole_read_count, 0);
   ASSERT_GT(large_hole_read_count, 0);
   EXPECT_LT(large_hole_read_count, small_hole_read_count);
+}
+
+TEST_P(APIWriterReaderTest, ParquetEagerPrebufferReadsTheSameRangesAsLazy) {
+  if (format != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Parquet prebuffer properties only apply to parquet format.";
+  }
+  if (!IsLocalFileSystem(fs_)) {
+    GTEST_SKIP() << "This metrics assertion is local-fs only.";
+  }
+
+  auto observable = std::dynamic_pointer_cast<Observable>(fs_);
+  if (!observable) {
+    GTEST_SKIP() << "Filesystem does not expose metrics.";
+  }
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
+  if (!metrics) {
+    GTEST_SKIP() << "Filesystem metrics are unavailable.";
+  }
+
+  auto fixed_binary_schema = MakePrebufferFixedBinarySchema();
+  ASSERT_AND_ASSIGN(auto fixed_binary_batch, MakePrebufferFixedBinaryBatch(fixed_binary_schema));
+
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, fixed_binary_schema));
+  auto writer = Writer::create(base_path_, fixed_binary_schema, std::move(policy),
+                               std::make_shared<const api::Properties>(properties_));
+  ASSERT_NE(writer, nullptr);
+  ASSERT_STATUS_OK(writer->write(fixed_binary_batch));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 1);
+
+  // One read call covers the whole file; 2 MiB ranges cut it into several requests.
+  auto read_with_lazy = [&](const char* lazy) -> arrow::Result<std::pair<std::shared_ptr<arrow::Table>, int64_t>> {
+    auto read_properties =
+        MakePrebufferReadProperties(std::make_shared<const api::Properties>(properties_), kPrebufferLargeHoleLimit);
+    SetValue(read_properties, PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT,
+             std::to_string(2LL * 1024 * 1024).c_str());
+    SetValue(read_properties, PROPERTY_READER_PARQUET_PREBUFFER_LAZY, lazy);
+    auto reader =
+        Reader::create(cgs, fixed_binary_schema, nullptr, std::make_shared<const api::Properties>(read_properties));
+    if (!reader) {
+      return arrow::Status::Invalid("failed to create reader");
+    }
+    ARROW_ASSIGN_OR_RAISE(auto rb_reader, reader->get_record_batch_reader());
+
+    metrics->Reset();
+    ARROW_ASSIGN_OR_RAISE(auto table, rb_reader->ToTable());
+    ARROW_RETURN_NOT_OK(rb_reader->Close());
+    return std::make_pair(table, metrics->GetReadCount());
+  };
+
+  ASSERT_AND_ASSIGN(auto lazy, read_with_lazy("true"));
+  ASSERT_AND_ASSIGN(auto eager, read_with_lazy("false"));
+
+  EXPECT_GT(lazy.second, 1);
+  EXPECT_EQ(eager.second, lazy.second);
+  ASSERT_EQ(eager.first->num_rows(), kPrebufferTestRows);
+  EXPECT_TRUE(eager.first->Equals(*lazy.first));
 }
 
 INSTANTIATE_TEST_SUITE_P(APIWriterReaderTestP,

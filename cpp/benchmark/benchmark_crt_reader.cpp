@@ -350,15 +350,15 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
   void TearDown(::benchmark::State& st) override { FormatBenchFixtureBase<false, false>::TearDown(st); }
 
   protected:
-  api::Properties PropertiesForMode(const std::string& format, CrtIoMode mode) const {
-    auto properties = properties_;
+  std::shared_ptr<const api::Properties> PropertiesForMode(const std::string& format, CrtIoMode mode) const {
+    auto properties = *properties_;
     api::SetValue(properties, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "32768");
     api::SetValue(properties, PROPERTY_READER_METADATA_CACHE_ENABLE, "true");
-    api::SetValue(properties, PROPERTY_FS_S3_CRT_ASYNC_READ, mode == CrtIoMode::AsyncCrt ? "true" : "false");
+    api::SetValue(properties, PROPERTY_FS_S3_USE_CRT, mode == CrtIoMode::AsyncCrt ? "true" : "false");
     if (format == LOON_FORMAT_VORTEX) {
       api::SetValue(properties, PROPERTY_WRITER_VORTEX_FORMAT_VERSION, "2");
     }
-    return properties;
+    return std::make_shared<const api::Properties>(std::move(properties));
   }
 
   bool CheckCommonRequirements(::benchmark::State& st, const std::string& format, CrtIoMode mode) {
@@ -369,17 +369,11 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
     if (!CheckFormatAvailable(st, format)) {
       return false;
     }
-#ifndef WITH_CRT
-    if (mode == CrtIoMode::AsyncCrt) {
-      st.SkipWithError("Async CRT mode requires WITH_CRT=True build");
-      return false;
-    }
-#endif
     return true;
   }
 
   arrow::Status PrepareData(const std::string& format,
-                            const api::Properties& properties,
+                            const std::shared_ptr<const api::Properties>& properties,
                             const CrtDataConfig& config,
                             const std::shared_ptr<std::vector<std::string>>& projection,
                             PreparedData* out) {
@@ -388,7 +382,17 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
 
     auto base_path = GetUniquePath(config.path_suffix);
     ARROW_ASSIGN_OR_RAISE(auto policy, CreateSinglePolicy(format, loader.schema()));
-    auto writer = Writer::create(base_path, loader.schema(), std::move(policy), properties);
+    // Control the writer backend independently from the reader backend under test
+    // when TEST_ENV_PARQUET_WRITE_BACKEND is set so both backends read identical files.
+    auto write_props = properties;
+    if (const char* wb = std::getenv("TEST_ENV_PARQUET_WRITE_BACKEND"); wb && *wb != '\0') {
+      auto copy = std::make_shared<api::Properties>(*properties);
+      if (auto err = api::SetValue(*copy, PROPERTY_PARQUET_BACKEND, wb); err.has_value()) {
+        return arrow::Status::Invalid("Invalid TEST_ENV_PARQUET_WRITE_BACKEND: ", *err);
+      }
+      write_props = std::move(copy);
+    }
+    auto writer = Writer::create(base_path, loader.schema(), std::move(policy), write_props);
     if (!writer) {
       return arrow::Status::Invalid("Failed to create CRT reader benchmark writer");
     }
@@ -426,11 +430,12 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
     return arrow::Status::OK();
   }
 
-  arrow::Result<ConcurrentReadMetrics> RunConcurrentChunkReaders(const PreparedData& prepared,
-                                                                 const api::Properties& properties,
-                                                                 size_t reader_count,
-                                                                 size_t chunks_per_reader,
-                                                                 size_t warmup_reads) {
+  arrow::Result<ConcurrentReadMetrics> RunConcurrentChunkReaders(
+      const PreparedData& prepared,
+      const std::shared_ptr<const api::Properties>& properties,
+      size_t reader_count,
+      size_t chunks_per_reader,
+      size_t warmup_reads) {
     ConcurrentReadMetrics metrics;
     ThreadTracker thread_tracker;
 
@@ -589,11 +594,12 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
     return metrics;
   }
 
-  arrow::Result<ConcurrentReadMetrics> RunConcurrentTakeReaders(const PreparedData& prepared,
-                                                                const api::Properties& properties,
-                                                                size_t reader_count,
-                                                                size_t rows_per_take,
-                                                                size_t warmup_reads) {
+  arrow::Result<ConcurrentReadMetrics> RunConcurrentTakeReaders(
+      const PreparedData& prepared,
+      const std::shared_ptr<const api::Properties>& properties,
+      size_t reader_count,
+      size_t rows_per_take,
+      size_t warmup_reads) {
     ConcurrentReadMetrics metrics;
     ThreadTracker thread_tracker;
 
@@ -749,11 +755,12 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
     return metrics;
   }
 
-  arrow::Result<ConcurrentReadMetrics> RunConcurrentGetAllChunksReaders(const PreparedData& prepared,
-                                                                        const api::Properties& properties,
-                                                                        const std::vector<int64_t>& chunk_indices,
-                                                                        size_t reader_count,
-                                                                        size_t warmup_reads) {
+  arrow::Result<ConcurrentReadMetrics> RunConcurrentGetAllChunksReaders(
+      const PreparedData& prepared,
+      const std::shared_ptr<const api::Properties>& properties,
+      const std::vector<int64_t>& chunk_indices,
+      size_t reader_count,
+      size_t warmup_reads) {
     ConcurrentReadMetrics metrics;
     ThreadTracker thread_tracker;
 
@@ -953,7 +960,7 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
       return;
     }
 
-    auto properties = PropertiesForMode(format, mode);
+    const auto properties = PropertiesForMode(format, mode);
 
     PreparedData prepared;
     BENCH_ASSERT_STATUS_OK(PrepareData(format, properties, config, VectorProjection(), &prepared), st);
@@ -1007,7 +1014,7 @@ BENCHMARK_DEFINE_F(CrtReaderBenchmark, ConcurrentOpenRead)(::benchmark::State& s
     return;
   }
 
-  auto properties = PropertiesForMode(format, mode);
+  const auto properties = PropertiesForMode(format, mode);
   PreparedData prepared;
   auto config = FullSyntheticConfig();
   BENCH_ASSERT_STATUS_OK(PrepareData(format, properties, config, nullptr, &prepared), st);
@@ -1062,7 +1069,7 @@ BENCHMARK_DEFINE_F(CrtReaderBenchmark, ConcurrentOpenTake)(::benchmark::State& s
     return;
   }
 
-  auto properties = PropertiesForMode(format, mode);
+  const auto properties = PropertiesForMode(format, mode);
 
   PreparedData prepared;
   auto config = VectorConfig(
@@ -1171,6 +1178,24 @@ BENCHMARK_REGISTER_F(CrtReaderBenchmark, ConcurrentOpenGetAllChunksCompressed)
         {static_cast<int64_t>(CrtIoMode::Block), static_cast<int64_t>(CrtIoMode::AsyncCrt)},
         {kGetAllChunksCompressedThreads},
     })
+    ->Unit(::benchmark::kMillisecond)
+    ->UseManualTime();
+
+//=============================================================================
+// Parquet Backend Comparison Benchmarks
+// Run with: --benchmark_filter="ParquetBackendBench/"
+// Exclude with: --benchmark_filter="-ParquetBackendBench/"
+//=============================================================================
+
+BENCHMARK_REGISTER_F(CrtReaderBenchmark, ConcurrentOpenTake)
+    ->Name("ParquetBackendBench/CrtConcurrentOpenTake_512R")
+    ->Args({0, static_cast<int64_t>(CrtIoMode::AsyncCrt), 512, kTakeRowsPerReader})
+    ->Unit(::benchmark::kMillisecond)
+    ->UseManualTime();
+
+BENCHMARK_REGISTER_F(CrtReaderBenchmark, ConcurrentOpenRead)
+    ->Name("ParquetBackendBench/CrtConcurrentOpenRead_512R")
+    ->Args({0, static_cast<int64_t>(CrtIoMode::AsyncCrt), kReadThreads})
     ->Unit(::benchmark::kMillisecond)
     ->UseManualTime();
 

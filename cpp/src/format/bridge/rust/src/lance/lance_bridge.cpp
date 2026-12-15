@@ -18,6 +18,7 @@
 #include <string_view>
 #include <utility>
 
+#include <arrow/c/bridge.h>
 #include <arrow/record_batch.h>
 
 #include "runtime/bridge_util.h"
@@ -63,6 +64,13 @@ void ReplaceLanceRuntime(uint32_t num_threads) {}
 
 using milvus_storage::ConvertStorageOptions;
 
+#ifdef BUILD_GTEST
+arrow::Status ExternalizeRowIdsForTesting(const std::string& uri) {
+  return CatchRustStatus("Failed to externalize Lance row IDs for testing",
+                         [&]() { ffi::externalize_row_ids_for_testing(rust::Str(uri.data(), uri.length())); });
+}
+#endif  // BUILD_GTEST
+
 arrow::Result<std::shared_ptr<BlockingDataset>> BlockingDataset::Open(
     const std::string& uri,
     const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
@@ -81,6 +89,25 @@ arrow::Result<std::shared_ptr<BlockingDataset>> BlockingDataset::Open(
   });
 }
 
+arrow::Status BlockingDataset::OpenAsync(const std::string& uri,
+                                         const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
+                                         const StorageOptions& read_options,
+                                         uint64_t version,
+                                         LanceAsyncCallback callback,
+                                         void* context) {
+  if (!filesystem) {
+    return arrow::Status::Invalid("BlockingDataset::OpenAsync requires a non-null filesystem");
+  }
+  return CatchRustStatus("Failed to open Lance dataset", [&]() {
+    rust::Vec<rust::String> keys, values;
+    ConvertStorageOptions(read_options, keys, values);
+    auto filesystem_lease = std::make_shared<FileSystemWrapper>(filesystem);
+    ffi::open_dataset_async(std::move(filesystem_lease), rust::Str(uri.data(), uri.length()), std::move(keys),
+                            std::move(values), version, reinterpret_cast<size_t>(callback),
+                            reinterpret_cast<size_t>(context));
+  });
+}
+
 arrow::Result<uint64_t> BlockingDataset::ResolveLatestVersion(const std::string& uri,
                                                               const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
                                                               const StorageOptions& read_options) {
@@ -96,19 +123,38 @@ arrow::Result<uint64_t> BlockingDataset::ResolveLatestVersion(const std::string&
   });
 }
 
+arrow::Status BlockingDataset::ResolveLatestVersionAsync(const std::string& uri,
+                                                         const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
+                                                         const StorageOptions& read_options,
+                                                         LanceAsyncCallback callback,
+                                                         void* context) {
+  if (!filesystem) {
+    return arrow::Status::Invalid("BlockingDataset::ResolveLatestVersionAsync requires a non-null filesystem");
+  }
+  return CatchRustStatus("Failed to resolve latest Lance dataset version", [&]() {
+    rust::Vec<rust::String> keys, values;
+    ConvertStorageOptions(read_options, keys, values);
+    auto filesystem_lease = std::make_shared<FileSystemWrapper>(filesystem);
+    ffi::resolve_latest_dataset_version_async(std::move(filesystem_lease), rust::Str(uri.data(), uri.length()),
+                                              std::move(keys), std::move(values), reinterpret_cast<size_t>(callback),
+                                              reinterpret_cast<size_t>(context));
+  });
+}
+
 uint64_t BlockingDataset::Version() const { return impl_->version(); }
 
 arrow::Result<std::vector<uint64_t>> BlockingDataset::WriteDataset(const std::string& uri,
                                                                    struct ArrowArrayStream* stream,
                                                                    const StorageOptions& storage_options,
-                                                                   LanceDataStorageFormat format) {
+                                                                   LanceDataStorageFormat format,
+                                                                   bool enable_stable_row_ids) {
   return CatchRustResult<std::vector<uint64_t>>("Failed to write Lance dataset", [&]() {
     ArrowCDataReleaseGuard stream_guard(stream);
     rust::Vec<rust::String> keys, values;
     ConvertStorageOptions(storage_options, keys, values);
     auto ffi_format = static_cast<ffi::LanceDataStorageFormat>(format);
     auto fragment_ids = ffi::write_dataset(rust::Str(uri.data(), uri.length()), reinterpret_cast<uint8_t*>(stream),
-                                           std::move(keys), std::move(values), ffi_format);
+                                           std::move(keys), std::move(values), ffi_format, enable_stable_row_ids);
     stream_guard.Disarm();
     return std::vector<uint64_t>(fragment_ids.begin(), fragment_ids.end());
   });
@@ -122,6 +168,19 @@ arrow::Status BlockingDataset::DeleteRows(const std::string& uri,
     ConvertStorageOptions(native_options, keys, values);
     ffi::delete_rows(rust::Str(uri.data(), uri.length()), rust::Str(predicate.data(), predicate.length()),
                      std::move(keys), std::move(values));
+  });
+}
+
+arrow::Status BlockingDataset::CreateScalarIndex(const std::string& uri,
+                                                 const std::string& column,
+                                                 const std::string& index_type,
+                                                 const std::string& index_params_json,
+                                                 const StorageOptions& native_options) {
+  return CatchRustStatus("Failed to create Lance scalar index", [&]() {
+    rust::Vec<rust::String> keys, values;
+    ConvertStorageOptions(native_options, keys, values);
+    ffi::create_scalar_index(rust::Str(uri), rust::Str(column), rust::Str(index_type), rust::Str(index_params_json),
+                             std::move(keys), std::move(values));
   });
 }
 
@@ -149,9 +208,71 @@ arrow::Result<uint64_t> BlockingDataset::GetFragmentRowCount(uint64_t fragment_i
                                    [&]() { return ffi::get_fragment_row_count(*impl_, fragment_id); });
 }
 
-arrow::Result<std::vector<uint64_t>> BlockingDataset::EstimateFragmentColumnMemory(uint64_t fragment_id) const {
+arrow::Status BlockingDataset::GetFragmentRowCountAsync(uint64_t fragment_id,
+                                                        LanceAsyncCallback callback,
+                                                        void* context) const {
+  return CatchRustStatus("Failed to get Lance fragment row count", [&]() {
+    ffi::get_fragment_row_count_async(*impl_, fragment_id, reinterpret_cast<size_t>(callback),
+                                      reinterpret_cast<size_t>(context));
+  });
+}
+
+arrow::Status BlockingDataset::GetFragmentSchema(uint64_t fragment_id, ArrowSchema& out_schema) const {
+  out_schema = {};
+  return CatchRustStatus("Failed to get Lance fragment schema", [&]() {
+    ArrowCDataReleaseGuard schema_guard(&out_schema);
+    ffi::get_fragment_schema(*impl_, fragment_id, reinterpret_cast<uint8_t*>(&out_schema));
+    schema_guard.Disarm();
+  });
+}
+
+arrow::Result<std::unique_ptr<BlockingFragmentReader>> BlockingFragmentReader::Open(
+    const BlockingDataset& dataset, uint64_t fragment_id, ArrowSchema& schema, const FragmentFilesMetadata* metadata) {
+  return CatchRustResult<std::unique_ptr<BlockingFragmentReader>>("Failed to open Lance fragment reader", [&]() {
+    ArrowCDataReleaseGuard schema_guard(&schema);
+    auto impl = ffi::open_fragment_reader(dataset.Impl(), fragment_id, reinterpret_cast<uint8_t*>(&schema),
+                                          metadata ? &metadata->Impl() : nullptr);
+    schema_guard.Disarm();
+    return std::make_unique<BlockingFragmentReader>(std::move(impl));
+  });
+}
+
+arrow::Status BlockingFragmentReader::OpenAsync(const BlockingDataset& dataset,
+                                                uint64_t fragment_id,
+                                                ArrowSchema& schema,
+                                                LanceAsyncCallback callback,
+                                                void* context,
+                                                const FragmentFilesMetadata* metadata) {
+  ArrowCDataReleaseGuard schema_guard(&schema);
+  return CatchRustStatus("Failed to open Lance fragment reader", [&]() {
+    ffi::open_fragment_reader_async(dataset.Impl(), fragment_id, reinterpret_cast<uint8_t*>(&schema),
+                                    metadata ? &metadata->Impl() : nullptr, reinterpret_cast<size_t>(callback),
+                                    reinterpret_cast<size_t>(context));
+  });
+}
+
+arrow::Result<uint64_t> BlockingFragmentReader::RowCount() const {
+  return CatchRustResult<uint64_t>("Failed to get Lance fragment row count", [&]() { return impl_->number_of_rows(); });
+}
+
+std::shared_ptr<const FragmentFilesMetadata> BlockingFragmentReader::GetFilesMetadata() const {
+  return std::make_shared<FragmentFilesMetadata>(impl_->get_files_metadata());
+}
+
+arrow::Status BlockingFragmentReader::ReadFragmentZoneMapsAsync(const BlockingDataset& dataset,
+                                                                const std::vector<uint64_t>& chunk_ends,
+                                                                LanceAsyncCallback callback,
+                                                                void* context) const {
+  return CatchRustStatus("Failed to read Lance ZoneMap", [&]() {
+    impl_->read_fragment_zone_maps_async(dataset.Impl(),
+                                         rust::Slice<const uint64_t>(chunk_ends.data(), chunk_ends.size()),
+                                         reinterpret_cast<size_t>(callback), reinterpret_cast<size_t>(context));
+  });
+}
+
+arrow::Result<std::vector<uint64_t>> BlockingFragmentReader::EstimateFragmentColumnMemory() const {
   auto result = CatchRustResult<std::vector<uint64_t>>([&]() {
-    auto estimates = ffi::estimate_fragment_column_memory(*impl_, fragment_id);
+    auto estimates = impl_->estimate_fragment_column_memory();
     std::vector<uint64_t> memory_sizes;
     memory_sizes.reserve(estimates.size());
     for (const auto& estimate : estimates) {
@@ -166,33 +287,21 @@ arrow::Result<std::vector<uint64_t>> BlockingDataset::EstimateFragmentColumnMemo
   return result;
 }
 
-arrow::Result<uint64_t> BlockingDataset::EstimateFragmentMemory(uint64_t fragment_id) const {
+arrow::Status BlockingFragmentReader::EstimateFragmentColumnMemoryAsync(LanceAsyncCallback callback,
+                                                                        void* context) const {
+  return CatchRustStatus("Failed to estimate Lance column memory", [&]() {
+    impl_->estimate_fragment_column_memory_async(reinterpret_cast<size_t>(callback), reinterpret_cast<size_t>(context));
+  });
+}
+
+std::vector<uint64_t> BlockingFragmentReader::TakeColumnMemorySizes(uint64_t handle) {
+  const auto sizes = ffi::take_column_memory_sizes(handle);
+  return std::vector<uint64_t>(sizes.begin(), sizes.end());
+}
+
+arrow::Result<uint64_t> BlockingFragmentReader::EstimateFragmentMemory() const {
   return CatchRustResult<uint64_t>("Failed to estimate Lance fragment memory",
-                                   [&]() { return ffi::estimate_fragment_memory(*impl_, fragment_id); });
-}
-
-arrow::Status BlockingDataset::GetFragmentSchema(uint64_t fragment_id, ArrowSchema& out_schema) const {
-  out_schema = {};
-  return CatchRustStatus("Failed to get Lance fragment schema", [&]() {
-    ArrowCDataReleaseGuard schema_guard(&out_schema);
-    ffi::get_fragment_schema(*impl_, fragment_id, reinterpret_cast<uint8_t*>(&out_schema));
-    schema_guard.Disarm();
-  });
-}
-
-arrow::Result<std::unique_ptr<BlockingFragmentReader>> BlockingFragmentReader::Open(const BlockingDataset& dataset,
-                                                                                    uint64_t fragment_id,
-                                                                                    ArrowSchema& schema) {
-  return CatchRustResult<std::unique_ptr<BlockingFragmentReader>>("Failed to open Lance fragment reader", [&]() {
-    ArrowCDataReleaseGuard schema_guard(&schema);
-    auto impl = ffi::open_fragment_reader(dataset.Impl(), fragment_id, reinterpret_cast<uint8_t*>(&schema));
-    schema_guard.Disarm();
-    return std::make_unique<BlockingFragmentReader>(std::move(impl));
-  });
-}
-
-arrow::Result<uint64_t> BlockingFragmentReader::RowCount() const {
-  return CatchRustResult<uint64_t>("Failed to get Lance fragment row count", [&]() { return impl_->number_of_rows(); });
+                                   [&]() { return impl_->estimate_fragment_memory(); });
 }
 
 arrow::Status BlockingFragmentReader::TakeAsSingleBatch(const std::vector<int64_t>& indices, ArrowArray& out_array) {
@@ -219,6 +328,17 @@ arrow::Result<ArrowArrayStream> BlockingFragmentReader::TakeAsStream(const std::
   });
 }
 
+arrow::Status BlockingFragmentReader::TakeAsync(const std::vector<uint32_t>& indices,
+                                                ArrowArrayStream* out_stream,
+                                                LanceAsyncCallback callback,
+                                                void* context) {
+  return CatchRustStatus("Failed to submit Lance take", [&]() {
+    impl_->take_async(rust::Slice<const uint32_t>(indices.data(), indices.size()),
+                      reinterpret_cast<uint8_t*>(out_stream), reinterpret_cast<size_t>(callback),
+                      reinterpret_cast<size_t>(context));
+  });
+}
+
 arrow::Result<ArrowArrayStream> BlockingFragmentReader::ReadAllAsStream(uint32_t batch_size) {
   return CatchRustResult<ArrowArrayStream>("Failed to read Lance fragment", [&]() {
     ArrowArrayStream stream{};
@@ -238,6 +358,14 @@ arrow::Result<ArrowArrayStream> BlockingFragmentReader::ReadRangesAsStream(uint3
     impl_->read_ranges_as_stream(row_range_start, row_range_end, batch_size, reinterpret_cast<uint8_t*>(&stream));
     stream_guard.Disarm();
     return stream;
+  });
+}
+
+arrow::Status BlockingFragmentReader::ReadRangesAsync(
+    uint32_t row_range_start, uint32_t row_range_end, uint32_t batch_size, LanceAsyncCallback callback, void* context) {
+  return CatchRustStatus("Failed to read Lance fragment range", [&]() {
+    impl_->read_ranges_async(row_range_start, row_range_end, batch_size, reinterpret_cast<size_t>(callback),
+                             reinterpret_cast<size_t>(context));
   });
 }
 

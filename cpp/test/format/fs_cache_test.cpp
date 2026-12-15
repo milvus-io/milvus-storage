@@ -110,16 +110,19 @@ TEST_F(FileSystemCacheTest, Basic) {
   EXPECT_EQ(cache.size(), 0);
 
   // Get filesystem for props1 with matching path
-  ASSERT_AND_ASSIGN(auto fs1, cache.get(props1, "s3://localhost_A/bucket_A/file.parquet"));
+  ASSERT_AND_ASSIGN(
+      auto fs1, cache.get(std::make_shared<const api::Properties>(props1), "s3://localhost_A/bucket_A/file.parquet"));
   EXPECT_EQ(cache.size(), 1);
 
   // Get filesystem for props1 again, should return the same instance
-  ASSERT_AND_ASSIGN(auto fs1_again, cache.get(props1, "s3://localhost_A/bucket_A/file2.parquet"));
+  ASSERT_AND_ASSIGN(auto fs1_again, cache.get(std::make_shared<const api::Properties>(props1),
+                                              "s3://localhost_A/bucket_A/file2.parquet"));
   EXPECT_EQ(fs1, fs1_again);
   EXPECT_EQ(cache.size(), 1);
 
   // Get filesystem for props2 with matching path
-  ASSERT_AND_ASSIGN(auto fs2, cache.get(props2, "s3://localhost_B/bucket_B/file.parquet"));
+  ASSERT_AND_ASSIGN(
+      auto fs2, cache.get(std::make_shared<const api::Properties>(props2), "s3://localhost_B/bucket_B/file.parquet"));
   EXPECT_EQ(cache.size(), 2);
 
   // Cache entries persist across different property instances with same values
@@ -134,11 +137,15 @@ TEST_F(FileSystemCacheTest, List) {
   auto props2 = MakeProperties("LIST_B");
   auto& cache = FilesystemCache::getInstance();
 
-  ASSERT_AND_ASSIGN(auto config1, cache.resolve_config(props1, "s3://localhost_LIST_A/bucket_LIST_A/file.parquet"));
-  ASSERT_AND_ASSIGN(auto config2, cache.resolve_config(props2, "s3://localhost_LIST_B/bucket_LIST_B/file.parquet"));
+  ASSERT_AND_ASSIGN(auto config1, cache.resolve_config(std::make_shared<const api::Properties>(props1),
+                                                       "s3://localhost_LIST_A/bucket_LIST_A/file.parquet"));
+  ASSERT_AND_ASSIGN(auto config2, cache.resolve_config(std::make_shared<const api::Properties>(props2),
+                                                       "s3://localhost_LIST_B/bucket_LIST_B/file.parquet"));
 
-  ASSERT_AND_ASSIGN(auto fs1, cache.get(props1, "s3://localhost_LIST_A/bucket_LIST_A/file.parquet"));
-  ASSERT_AND_ASSIGN(auto fs2, cache.get(props2, "s3://localhost_LIST_B/bucket_LIST_B/file.parquet"));
+  ASSERT_AND_ASSIGN(auto fs1, cache.get(std::make_shared<const api::Properties>(props1),
+                                        "s3://localhost_LIST_A/bucket_LIST_A/file.parquet"));
+  ASSERT_AND_ASSIGN(auto fs2, cache.get(std::make_shared<const api::Properties>(props2),
+                                        "s3://localhost_LIST_B/bucket_LIST_B/file.parquet"));
 
   auto entries = cache.list();
   ASSERT_EQ(entries.size(), 2u);
@@ -173,8 +180,8 @@ TEST_F(FileSystemCacheTest, ListReturnsRemoteDisplayKey) {
   props[PROPERTY_FS_ACCESS_KEY_VALUE] = std::string("sk");
 
   auto& cache = FilesystemCache::getInstance();
-  ASSERT_AND_ASSIGN(auto config, cache.resolve_config(props));
-  ASSERT_AND_ASSIGN(auto fs, cache.get(props));
+  ASSERT_AND_ASSIGN(auto config, cache.resolve_config(std::make_shared<const api::Properties>(props)));
+  ASSERT_AND_ASSIGN(auto fs, cache.get(std::make_shared<const api::Properties>(props)));
 
   auto entries = cache.list();
   ASSERT_EQ(entries.size(), 1u);
@@ -182,7 +189,6 @@ TEST_F(FileSystemCacheTest, ListReturnsRemoteDisplayKey) {
   EXPECT_EQ(entries[0].second, fs);
 }
 
-#ifdef WITH_TALON
 TEST_F(FileSystemCacheTest, ListReturnsTalonDisplayKey) {
   api::Properties props;
   props[PROPERTY_FS_STORAGE_TYPE] = std::string("remote");
@@ -191,20 +197,19 @@ TEST_F(FileSystemCacheTest, ListReturnsTalonDisplayKey) {
   props[PROPERTY_FS_BUCKET_NAME] = std::string("display-bucket");
   props[PROPERTY_FS_ACCESS_KEY_ID] = std::string("ak");
   props[PROPERTY_FS_ACCESS_KEY_VALUE] = std::string("sk");
-  props[PROPERTY_FS_TALON_ENABLED] = true;
+  props[PROPERTY_FS_TALON_MODE] = static_cast<uint32_t>(TalonMode::Full);
   props[PROPERTY_FS_TALON_COORDINATOR] = std::string("127.0.0.1:7000");
   props[PROPERTY_FS_TALON_BLOCK_SIZE] = uint32_t{8U * 1024U * 1024U};
 
   auto& cache = FilesystemCache::getInstance();
-  ASSERT_AND_ASSIGN(auto config, cache.resolve_config(props));
-  ASSERT_AND_ASSIGN(auto fs, cache.get(props));
+  ASSERT_AND_ASSIGN(auto config, cache.resolve_config(std::make_shared<const api::Properties>(props)));
+  ASSERT_AND_ASSIGN(auto fs, cache.get(std::make_shared<const api::Properties>(props)));
 
   auto entries = cache.list();
   ASSERT_EQ(entries.size(), 1u);
   EXPECT_EQ(entries[0].first, "minio.example.com:9000/display-bucket?talon=127.0.0.1:7000#" + config.GetCacheKey());
   EXPECT_EQ(entries[0].second, fs);
 }
-#endif
 
 TEST_F(FileSystemCacheTest, ListUsesNullForEmptyRemoteAddress) {
   api::Properties props;
@@ -216,9 +221,9 @@ TEST_F(FileSystemCacheTest, ListUsesNullForEmptyRemoteAddress) {
   props[PROPERTY_FS_ACCESS_KEY_VALUE] = std::string("sk");
 
   auto& cache = FilesystemCache::getInstance();
-  ASSERT_AND_ASSIGN(auto config, cache.resolve_config(props));
+  ASSERT_AND_ASSIGN(auto config, cache.resolve_config(std::make_shared<const api::Properties>(props)));
   ASSERT_TRUE(config.address.empty());
-  ASSERT_AND_ASSIGN(auto fs, cache.get(props));
+  ASSERT_AND_ASSIGN(auto fs, cache.get(std::make_shared<const api::Properties>(props)));
 
   auto entries = cache.list();
   ASSERT_EQ(entries.size(), 1u);
@@ -239,6 +244,10 @@ TEST_F(FileSystemCacheTest, CacheKeyIncludesCredentialIdentity) {
   auto different_role = base;
   different_role.role_arn = "arn:aws:iam::222222222222:role/target";
   EXPECT_NE(base.GetCacheKey(), different_role.GetCacheKey());
+
+  auto different_session = base;
+  different_session.session_name = "target-session";
+  EXPECT_NE(base.GetCacheKey(), different_session.GetCacheKey());
 
   auto different_external_id = base;
   different_external_id.external_id = "target-external";
@@ -299,6 +308,53 @@ TEST_F(FileSystemCacheTest, CacheKeyIgnoresUnusedCredentialFields) {
   EXPECT_EQ(gcp_impersonation.GetCacheKey(), different_role_arn_for_gcp.GetCacheKey());
 }
 
+TEST_F(FileSystemCacheTest, S3CompatibleIamAndStaticCredentialsHaveSeparateCacheKeys) {
+  for (const auto* provider : {kCloudProviderAWS, kCloudProviderAliyun, kCloudProviderTencent, kCloudProviderHuawei,
+                               kCloudProviderVolcengine}) {
+    SCOPED_TRACE(provider);
+    ArrowFileSystemConfig iam;
+    iam.storage_type = "remote";
+    iam.cloud_provider = provider;
+    iam.bucket_name = "bucket";
+    iam.use_iam = true;
+    auto unused_keys = iam;
+    unused_keys.access_key_id = "unused-ak";
+    unused_keys.access_key_value = "unused-sk";
+    EXPECT_EQ(iam.GetCacheKey(), unused_keys.GetCacheKey());
+
+    auto static_keys = unused_keys;
+    static_keys.use_iam = false;
+    EXPECT_NE(iam.GetCacheKey(), static_keys.GetCacheKey());
+    auto different_ak = static_keys;
+    different_ak.access_key_id = "other-ak";
+    EXPECT_NE(static_keys.GetCacheKey(), different_ak.GetCacheKey());
+    auto different_sk = static_keys;
+    different_sk.access_key_value = "other-sk";
+    EXPECT_NE(static_keys.GetCacheKey(), different_sk.GetCacheKey());
+  }
+}
+
+TEST_F(FileSystemCacheTest, GcpHmacDefaultIamAndImpersonationHaveSeparateCacheKeys) {
+  ArrowFileSystemConfig hmac;
+  hmac.storage_type = "remote";
+  hmac.cloud_provider = kCloudProviderGCP;
+  hmac.bucket_name = "bucket";
+  hmac.access_key_id = "hmac-id";
+  hmac.access_key_value = "hmac-key";
+  auto different_key = hmac;
+  different_key.access_key_value = "other-key";
+  EXPECT_NE(hmac.GetCacheKey(), different_key.GetCacheKey());
+  auto different_id = hmac;
+  different_id.access_key_id = "other-id";
+  EXPECT_NE(hmac.GetCacheKey(), different_id.GetCacheKey());
+  auto iam = hmac;
+  iam.use_iam = true;
+  EXPECT_NE(hmac.GetCacheKey(), iam.GetCacheKey());
+  auto impersonation = iam;
+  impersonation.gcp_target_service_account = "reader@example.iam.gserviceaccount.com";
+  EXPECT_NE(iam.GetCacheKey(), impersonation.GetCacheKey());
+}
+
 TEST_F(FileSystemCacheTest, GcpCacheKeyUsesImpersonationIdentityOnly) {
   ArrowFileSystemConfig base;
   base.storage_type = "remote";
@@ -312,6 +368,52 @@ TEST_F(FileSystemCacheTest, GcpCacheKeyUsesImpersonationIdentityOnly) {
   auto different_target_sa = base;
   different_target_sa.gcp_target_service_account = "target@project.iam.gserviceaccount.com";
   EXPECT_NE(base.GetCacheKey(), different_target_sa.GetCacheKey());
+  // With a Broker endpoint, both native and Talon IAM ignore the target SA.
+  base.talon_mode = different_target_sa.talon_mode = TalonMode::Full;
+  base.credential_endpoint = different_target_sa.credential_endpoint = "https://broker/credentials";
+  EXPECT_EQ(base.GetCacheKey(), different_target_sa.GetCacheKey());
+}
+
+TEST_F(FileSystemCacheTest, AwsBrokerCacheKeyUsesBrokerIdentity) {
+  ArrowFileSystemConfig config;
+  config.storage_type = "remote";
+  config.cloud_provider = kCloudProviderAWS;
+  config.region = "us-west-2";
+  config.role_arn = "arn:aws:iam::123456789012:role/reader";
+  config.credential_endpoint = "http://broker/";
+  auto changed = config;
+  changed.credential_endpoint = "http://other-broker/";
+  EXPECT_NE(config.GetCacheKey(), changed.GetCacheKey());
+  changed = config;
+  changed.external_id = "another-tenant";
+  EXPECT_NE(config.GetCacheKey(), changed.GetCacheKey());
+  changed = config;
+  changed.role_arn = "arn:aws:iam::123456789012:role/other";
+  EXPECT_NE(config.GetCacheKey(), changed.GetCacheKey());
+  changed = config;
+  changed.session_name = "unused";
+  changed.access_key_id = "unused";
+  changed.access_key_value = "unused";
+  EXPECT_EQ(config.GetCacheKey(), changed.GetCacheKey());
+  changed = config;
+  changed.use_iam = true;
+  EXPECT_NE(config.GetCacheKey(), changed.GetCacheKey());
+  auto native_iam = changed;
+  native_iam.credential_endpoint.clear();
+  EXPECT_NE(changed.GetCacheKey(), native_iam.GetCacheKey());
+  for (const auto* cloud : {kCloudProviderAWS, kCloudProviderAliyun, kCloudProviderTencent}) {
+    changed.cloud_provider = cloud;
+    auto ignored_targets = changed;
+    ignored_targets.role_arn.clear();
+    ignored_targets.external_id = "unused-external-id";
+    ignored_targets.session_name = "unused-session";
+    ignored_targets.access_key_id = "unused-key";
+    ignored_targets.access_key_value = "unused-secret";
+    EXPECT_EQ(changed.GetCacheKey(), ignored_targets.GetCacheKey());
+  }
+  changed = config;
+  changed.credential_endpoint.clear();
+  EXPECT_NE(config.GetCacheKey(), changed.GetCacheKey());
 }
 
 TEST_F(FileSystemCacheTest, AzureBrokerCacheKeyUsesBrokerIdentity) {
@@ -324,7 +426,7 @@ TEST_F(FileSystemCacheTest, AzureBrokerCacheKeyUsesBrokerIdentity) {
   base.access_key_id = "account";
   base.azure_client_id = "client-a";
   base.azure_tenant_id = "tenant-a";
-  base.azure_credential_endpoint = "http://credential-broker/v1/credentials/assume-role";
+  base.credential_endpoint = "http://credential-broker/v1/credentials/assume-role";
   base.load_frequency = 3600;
 
   auto different_client = base;
@@ -336,13 +438,132 @@ TEST_F(FileSystemCacheTest, AzureBrokerCacheKeyUsesBrokerIdentity) {
   EXPECT_NE(base.GetCacheKey(), different_tenant.GetCacheKey());
 
   auto different_endpoint = base;
-  different_endpoint.azure_credential_endpoint = "https://other-broker/v1/credentials/assume-role";
+  different_endpoint.credential_endpoint = "https://other-broker/v1/credentials/assume-role";
   EXPECT_NE(base.GetCacheKey(), different_endpoint.GetCacheKey());
 
   auto different_static_secret = base;
   different_static_secret.access_key_value = "unused";
-  different_static_secret.use_iam = true;
   EXPECT_EQ(base.GetCacheKey(), different_static_secret.GetCacheKey());
+
+  auto iam = base;
+  iam.use_iam = true;
+  EXPECT_NE(base.GetCacheKey(), iam.GetCacheKey());
+  auto different_broker = iam;
+  different_broker.azure_client_id = "unused-client";
+  different_broker.azure_tenant_id = "unused-tenant";
+  different_broker.access_key_value = "unused-secret";
+  EXPECT_EQ(iam.GetCacheKey(), different_broker.GetCacheKey());
+  different_broker.credential_endpoint = "https://other-broker/credentials";
+  EXPECT_NE(iam.GetCacheKey(), different_broker.GetCacheKey());
+  auto no_broker = iam;
+  no_broker.credential_endpoint.clear();
+  no_broker.azure_client_id.clear();
+  no_broker.azure_tenant_id.clear();
+  EXPECT_NE(iam.GetCacheKey(), no_broker.GetCacheKey());
+  auto different_account = iam;
+  different_account.access_key_id = "otheraccount";
+  EXPECT_NE(iam.GetCacheKey(), different_account.GetCacheKey());
+  iam.talon_mode = different_broker.talon_mode = TalonMode::Full;
+  EXPECT_NE(iam.GetCacheKey(), different_broker.GetCacheKey());
+  auto ignored_targets = iam;
+  ignored_targets.azure_client_id = "unused-client";
+  ignored_targets.azure_tenant_id = "unused-tenant";
+  ignored_targets.role_arn = "unused-role";
+  ignored_targets.external_id = "unused-external-id";
+  ignored_targets.gcp_target_service_account = "unused@example.com";
+  EXPECT_EQ(iam.GetCacheKey(), ignored_targets.GetCacheKey());
+
+  auto account_key = no_broker;
+  account_key.use_iam = false;
+  account_key.access_key_value = "key-a";
+  EXPECT_NE(no_broker.GetCacheKey(), account_key.GetCacheKey());
+  auto other_key = account_key;
+  other_key.access_key_value = "key-b";
+  EXPECT_NE(account_key.GetCacheKey(), other_key.GetCacheKey());
+}
+
+// For GCP in either mode, credential_endpoint selects the native Broker
+// identity, so GetCacheKey hashes it whether or not Talon is enabled. Only
+// Talon-specific settings stay out of the origin filesystem's identity.
+TEST_F(FileSystemCacheTest, GcpBrokerEndpointIsPartOfOriginIdentityRegardlessOfTalon) {
+  ArrowFileSystemConfig base;
+  base.storage_type = "remote";
+  base.talon_mode = TalonMode::Full;
+  base.credential_endpoint = "https://broker/assume-role";
+  base.cloud_provider = kCloudProviderGCP;
+  base.use_iam = false;
+  base.gcp_target_service_account = "reader-a@example.com";
+  auto different = base;
+  different.use_iam = true;
+  EXPECT_NE(base.GetCacheKey(), different.GetCacheKey());
+  different = base;
+  different.gcp_target_service_account = "reader-b@example.com";
+  EXPECT_NE(base.GetCacheKey(), different.GetCacheKey());
+  different = base;
+  different.credential_endpoint = "https://other-broker/assume-role";
+  EXPECT_NE(base.GetCacheKey(), different.GetCacheKey());
+  // The endpoint is a credential selector, not part of the display string.
+  EXPECT_EQ(base.ToString().find("https://broker"), std::string::npos);
+
+  // Disabling Talon does not merge the two Broker identities: the endpoint
+  // still picks the native GcpBrokerCredentialProvider.
+  auto base_native = base;
+  auto different_native = different;
+  base_native.talon_mode = TalonMode::Disabled;
+  different_native.talon_mode = TalonMode::Disabled;
+  EXPECT_NE(base_native.GetCacheKey(), different_native.GetCacheKey());
+
+  // Talon-only settings never change the origin identity.
+  auto talon_only = base_native;
+  talon_only.talon_coordinator = "talon-coordinator.other:9000";
+  talon_only.talon_namespace = "other-namespace";
+  talon_only.talon_block_size = base_native.talon_block_size * 2;
+  EXPECT_EQ(base_native.GetCacheKey(), talon_only.GetCacheKey());
+
+  // Broker IAM is also scoped by endpoint when Talon is disabled.
+  auto iam_a = base_native;
+  iam_a.use_iam = true;
+  auto iam_b = different_native;
+  iam_b.use_iam = true;
+  EXPECT_NE(iam_a.GetCacheKey(), iam_b.GetCacheKey());
+  auto ignored_targets = iam_a;
+  ignored_targets.gcp_target_service_account = "unused@example.com";
+  ignored_targets.access_key_id = "unused-key";
+  ignored_targets.access_key_value = "unused-secret";
+  EXPECT_EQ(iam_a.GetCacheKey(), ignored_targets.GetCacheKey());
+  auto native_iam = iam_a;
+  native_iam.credential_endpoint.clear();
+  EXPECT_NE(iam_a.GetCacheKey(), native_iam.GetCacheKey());
+}
+
+TEST_F(FileSystemCacheTest, TalonBrokerIamSeparatesClientsWithTheSameOriginRole) {
+  ArrowFileSystemConfig base;
+  base.storage_type = "remote";
+  base.cloud_provider = kCloudProviderAWS;
+  base.talon_mode = TalonMode::Full;
+  base.credential_endpoint = "https://broker/credentials";
+  base.role_arn = "arn:aws:iam::123456789012:role/reader";
+  auto iam = base;
+  iam.use_iam = true;
+  EXPECT_NE(base.GetCacheKey(), iam.GetCacheKey());
+  // The native S3 provider also distinguishes Broker IAM from AssumeRole.
+  base.talon_mode = iam.talon_mode = TalonMode::Disabled;
+  EXPECT_NE(base.GetCacheKey(), iam.GetCacheKey());
+}
+
+TEST_F(FileSystemCacheTest, TalonNamespaceUsesConfiguredIdentityIndependentlyOfBroker) {
+  ArrowFileSystemConfig base;
+  base.storage_type = "remote";
+  base.talon_mode = TalonMode::Full;
+  auto other = base;
+  other.talon_namespace = "default";
+  EXPECT_NE(base.GetCacheKey(), other.GetCacheKey());
+  other.talon_namespace = "tenant-a";
+  EXPECT_NE(base.GetCacheKey(), other.GetCacheKey());
+  base.talon_namespace = "tenant-b";
+  EXPECT_NE(base.GetCacheKey(), other.GetCacheKey());
+  base.talon_mode = other.talon_mode = TalonMode::Disabled;
+  EXPECT_EQ(base.GetCacheKey(), other.GetCacheKey());
 }
 
 TEST_F(FileSystemCacheTest, CacheKeyIgnoresAlias) {
@@ -391,9 +612,9 @@ TEST_F(FileSystemCacheTest, FilesystemCacheSeparatesSameBucketWithDifferentCrede
   auto props_a = make_props("ak", "sk-a");
   auto props_b = make_props("ak", "sk-b");
 
-  ASSERT_AND_ASSIGN(auto fs_a, cache.get(props_a));
-  ASSERT_AND_ASSIGN(auto fs_a_again, cache.get(props_a));
-  ASSERT_AND_ASSIGN(auto fs_b, cache.get(props_b));
+  ASSERT_AND_ASSIGN(auto fs_a, cache.get(std::make_shared<const api::Properties>(props_a)));
+  ASSERT_AND_ASSIGN(auto fs_a_again, cache.get(std::make_shared<const api::Properties>(props_a)));
+  ASSERT_AND_ASSIGN(auto fs_b, cache.get(std::make_shared<const api::Properties>(props_b)));
 
   EXPECT_EQ(fs_a, fs_a_again);
   EXPECT_NE(fs_a, fs_b);
@@ -409,15 +630,19 @@ TEST_F(FileSystemCacheTest, FileSystemCacheLRUEviction) {
   auto props3 = MakeProperties("C");
 
   // Insert two entries
-  ASSERT_AND_ASSIGN(auto res1, cache.get(props1, "s3://localhost_A/bucket_A/file.parquet"));
-  ASSERT_AND_ASSIGN(auto res2, cache.get(props2, "s3://localhost_B/bucket_B/file.parquet"));
+  ASSERT_AND_ASSIGN(
+      auto res1, cache.get(std::make_shared<const api::Properties>(props1), "s3://localhost_A/bucket_A/file.parquet"));
+  ASSERT_AND_ASSIGN(
+      auto res2, cache.get(std::make_shared<const api::Properties>(props2), "s3://localhost_B/bucket_B/file.parquet"));
 
   // Insert third -> should evict least recently used (props1)
-  ASSERT_AND_ASSIGN(auto res3, cache.get(props3, "s3://localhost_C/bucket_C/file.parquet"));
+  ASSERT_AND_ASSIGN(
+      auto res3, cache.get(std::make_shared<const api::Properties>(props3), "s3://localhost_C/bucket_C/file.parquet"));
   EXPECT_EQ(cache.size(), 2u);
 
   // Accessing props1 should recreate it
-  ASSERT_AND_ASSIGN(auto res1b, cache.get(props1, "s3://localhost_A/bucket_A/file.parquet"));
+  ASSERT_AND_ASSIGN(
+      auto res1b, cache.get(std::make_shared<const api::Properties>(props1), "s3://localhost_A/bucket_A/file.parquet"));
   EXPECT_NE(res1, res1b);
 
   cache.clean();
@@ -433,21 +658,26 @@ TEST_F(FileSystemCacheTest, FileSystemCacheLRUUpdateOnAccess) {
   auto C = MakeProperties("Z");
 
   // Insert A and B
-  ASSERT_AND_ASSIGN(auto res1, cache.get(A, "s3://localhost_X/bucket_X/file.parquet"));
-  ASSERT_AND_ASSIGN(auto res2, cache.get(B, "s3://localhost_Y/bucket_Y/file.parquet"));
+  ASSERT_AND_ASSIGN(auto res1,
+                    cache.get(std::make_shared<const api::Properties>(A), "s3://localhost_X/bucket_X/file.parquet"));
+  ASSERT_AND_ASSIGN(auto res2,
+                    cache.get(std::make_shared<const api::Properties>(B), "s3://localhost_Y/bucket_Y/file.parquet"));
   EXPECT_EQ(cache.size(), 2u);
 
   // Access A again to make it most-recent
-  ASSERT_AND_ASSIGN(auto res3, cache.get(A, "s3://localhost_X/bucket_X/file.parquet"));
+  ASSERT_AND_ASSIGN(auto res3,
+                    cache.get(std::make_shared<const api::Properties>(A), "s3://localhost_X/bucket_X/file.parquet"));
   EXPECT_EQ(cache.size(), 2u);
   EXPECT_EQ(res1, res3);
 
   // Insert C -> should evict B
-  ASSERT_AND_ASSIGN(auto res4, cache.get(C, "s3://localhost_Z/bucket_Z/file.parquet"));
+  ASSERT_AND_ASSIGN(auto res4,
+                    cache.get(std::make_shared<const api::Properties>(C), "s3://localhost_Z/bucket_Z/file.parquet"));
   EXPECT_EQ(cache.size(), 2u);
 
   // B should be gone and recreated when requested
-  ASSERT_AND_ASSIGN(auto res5, cache.get(B, "s3://localhost_Y/bucket_Y/file.parquet"));
+  ASSERT_AND_ASSIGN(auto res5,
+                    cache.get(std::make_shared<const api::Properties>(B), "s3://localhost_Y/bucket_Y/file.parquet"));
   EXPECT_NE(res2, res5);  // B have been evicted earlier
 
   // clean up
@@ -527,7 +757,7 @@ TEST_F(FileSystemCacheTest, ConcurrentGetsSingleCreate) {
   for (int i = 0; i < thread_count; ++i) {
     threads.emplace_back([&cache, &props, &path, calls_per_thread, &failed]() {
       for (int j = 0; j < calls_per_thread; ++j) {
-        auto result = cache.get(props, path);
+        auto result = cache.get(std::make_shared<const api::Properties>(props), path);
         if (!result.ok()) {
           failed.store(true);
           return;
@@ -569,7 +799,7 @@ TEST_F(FileSystemCacheTest, ConcurrentSameKeyGetsReturnSingleCachedInstance) {
         std::this_thread::yield();
       }
 
-      auto result = cache.get(props, path);
+      auto result = cache.get(std::make_shared<const api::Properties>(props), path);
       if (!result.ok()) {
         errors[i] = result.status().ToString();
         return;
@@ -615,7 +845,7 @@ TEST_F(FileSystemCacheTest, ConcurrentGetsAndCreate) {
         auto id = "THREAD_" + std::to_string(j);
         auto props = MakeProperties(id);
         std::string path = "s3://localhost_" + id + "/bucket_" + id + "/file.parquet";
-        auto result = cache.get(props, path);
+        auto result = cache.get(std::make_shared<const api::Properties>(props), path);
         if (!result.ok()) {
           failed.store(true);
           return;

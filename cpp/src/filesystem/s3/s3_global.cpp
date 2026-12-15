@@ -32,11 +32,17 @@
 #include <aws/core/utils/logging/FormattedLogSystem.h>
 
 #include "milvus-storage/common/arrow_util.h"
+#include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/s3/s3_internal.h"
 #include "milvus-storage/filesystem/s3/s3_client.h"
-#ifdef WITH_CRT
+#include <algorithm>
+#include <cstdint>
+#include <fstream>
+#include <arrow/util/thread_pool.h>
+#include <aws/crt/io/Bootstrap.h>
+#include <aws/crt/io/EventLoopGroup.h>
+#include <aws/crt/io/HostResolver.h>
 #include "milvus-storage/filesystem/s3/s3_crt_client.h"
-#endif
 namespace milvus_storage {
 
 class GlogAwsLogger : public Aws::Utils::Logging::FormattedLogSystem {
@@ -117,27 +123,25 @@ struct AwsInstance {
       return;
     }
     auto client_finalizer = GetClientFinalizer();
-#ifdef WITH_CRT
     auto crt_client_finalizer = GetCrtClientFinalizer();
-#endif
     if (is_initialized_.exchange(false)) {
       // Was initialized
       if (from_destructor) {
         LOG_STORAGE_WARNING_ << " arrow::fs::FinalizeS3 was not called even though S3 was initialized.  "
                                 "This could lead to a segmentation fault at exit";
         auto* leaked_shared_ptr = new std::shared_ptr<S3ClientFinalizer>(client_finalizer);
-#ifdef WITH_CRT
         auto* leaked_crt_shared_ptr = new std::shared_ptr<S3CrtClientFinalizer>(crt_client_finalizer);
         ARROW_UNUSED(leaked_crt_shared_ptr);
-#endif
         ARROW_UNUSED(leaked_shared_ptr);
         return;
       }
-#ifdef WITH_CRT
-      // This waits until every holder-owned CRT client has finished its
-      // synchronous destructor. No CRT client may outlive ShutdownAPI().
+      // Cached filesystems also own credential providers (and their STS clients),
+      // which are not tracked by the S3 client finalizers. Release them before
+      // ShutdownAPI waits for the CRT bootstrap's remaining references.
+      FilesystemCache::getInstance().clean();
+      // Drain SDK client destructors and native transport shutdown callbacks
+      // through the same holder registry before destroying the AWS runtime.
       crt_client_finalizer->Finalize();
-#endif
       client_finalizer->Finalize();
 #ifdef ARROW_S3_HAS_S3CLIENT_CONFIGURATION
       EndpointProviderCache::Instance()->Reset();
@@ -148,6 +152,10 @@ struct AwsInstance {
 
   private:
   void DoInitialize(const S3GlobalOptions& options) {
+    // Exit handlers run in reverse registration order. Construct the cache before
+    // InitS3 registers its atexit finalizer, so that finalizer can safely clear it
+    // before the cache's static destructor runs (also when S3 is initialized first).
+    FilesystemCache::getInstance();
     Aws::Utils::Logging::LogLevel aws_log_level;
 
 #define LOG_LEVEL_CASE(level_name)                             \
@@ -176,6 +184,28 @@ struct AwsInstance {
     if (options.override_default_http_options) {
       aws_options_.httpOptions = options.http_options;
     }
+    // Reuse the caller's ConfigureStorageRuntime CPU budget only when Linux
+    // confirms SMT is inactive. The bootstrap is fixed at SDK initialization.
+    static const int cpu_count = [] {
+#ifdef __linux__
+      std::ifstream smt("/sys/devices/system/cpu/smt/active");
+      std::string active;
+      if (smt >> active && active == "0") {
+        // FIXME: Obtain the CPU count from Milvus instead of the Arrow CPU pool capacity.
+        return arrow::GetCpuThreadPoolCapacity();
+      }
+#endif
+      return 0;
+    }();
+    if (cpu_count > 0) {
+      aws_options_.ioOptions.clientBootstrap_create_fn = [] {
+        Aws::Crt::Io::EventLoopGroup event_loops(static_cast<uint16_t>(std::min(cpu_count, 65535)));
+        Aws::Crt::Io::DefaultHostResolver resolver(event_loops, 8, 30);
+        auto bootstrap = Aws::MakeShared<Aws::Crt::Io::ClientBootstrap>("milvus-storage", event_loops, resolver);
+        bootstrap->EnableBlockingShutdown();
+        return bootstrap;
+      };
+    }
     Aws::InitAPI(aws_options_);
   }
 
@@ -189,19 +219,13 @@ AwsInstance* GetAwsInstance() {
   // make sure ClientFinializer is initialized before the AwsInstance
   // so that the static object destructor is called later
   GetClientFinalizer();
-#ifdef WITH_CRT
   GetCrtClientFinalizer();
-#endif
   static auto instance = std::make_unique<AwsInstance>();
   return instance.get();
 }
 
-arrow::Result<bool> EnsureAwsInstanceInitialized(const S3GlobalOptions& options) {
-  return GetAwsInstance()->EnsureInitialized(options);
-}
-
 arrow::Status InitializeS3(const S3GlobalOptions& options) {
-  ARROW_ASSIGN_OR_RAISE(bool successfully_initialized, EnsureAwsInstanceInitialized(options));
+  ARROW_ASSIGN_OR_RAISE(const bool successfully_initialized, GetAwsInstance()->EnsureInitialized(options));
   if (!successfully_initialized) {
     return arrow::Status::Invalid(
         "S3 was already initialized.  It is safe to use but the options passed in this "
@@ -209,8 +233,6 @@ arrow::Status InitializeS3(const S3GlobalOptions& options) {
   }
   return arrow::Status::OK();
 }
-
-arrow::Status EnsureS3Initialized() { return EnsureAwsInstanceInitialized(S3GlobalOptions::Defaults()).status(); }
 
 arrow::Status FinalizeS3() {
   // GetAwsInstance()->Finalize();

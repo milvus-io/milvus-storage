@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <concepts>
 #include <condition_variable>
 #include <functional>
@@ -32,8 +33,13 @@
 #include <folly/futures/SharedPromise.h>
 
 #include "milvus-storage/format/format_reader.h"
+#include "milvus-storage/format/parquet/parquet_format.h"
 
 namespace milvus_storage {
+
+namespace deltalake {
+class DeltaLakeFormatReader;
+}
 
 namespace iceberg {
 class IcebergFormatReader;
@@ -45,6 +51,7 @@ class LanceTableReader;
 
 namespace parquet {
 class ParquetFormatReader;
+class ParquetRustFormatReader;
 }  // namespace parquet
 
 namespace paimon {
@@ -108,6 +115,7 @@ class FormatReaderMetadataCache final : public std::enable_shared_from_this<Form
     explicit InFlightLoad(LeaderType leader_type = kAsync) : leader_type(leader_type) {}
 
     bool done = false;
+    std::atomic<bool> continuation_attached{false};
     arrow::Status status = arrow::Status::OK();
     LeaderType leader_type;
     std::condition_variable cv;
@@ -172,10 +180,21 @@ class MetadataCache final {
   }
 
   template <typename Visitor>
-  auto dispatch(const std::string& format, Visitor&& visitor) const {
+  auto dispatch(const std::string& format,
+                Visitor&& visitor,
+                const std::shared_ptr<const api::Properties>& properties = nullptr) const {
     using ReturnT = decltype(std::forward<Visitor>(visitor)(get<parquet::ParquetFormatReader>()));
 
     if (format == LOON_FORMAT_PARQUET) {
+      if (properties) {
+        auto backend_res = parquet::GetBackend(properties);
+        if (!backend_res.ok()) {
+          return ReturnT(backend_res.status());
+        }
+        if (*backend_res == parquet::Backend::Rust) {
+          return std::forward<Visitor>(visitor)(get<parquet::ParquetRustFormatReader>());
+        }
+      }
       return std::forward<Visitor>(visitor)(get<parquet::ParquetFormatReader>());
     }
     if (format == LOON_FORMAT_VORTEX) {
@@ -189,6 +208,9 @@ class MetadataCache final {
     }
     if (format == LOON_FORMAT_PAIMON_TABLE) {
       return std::forward<Visitor>(visitor)(get<paimon::PaimonFormatReader>());
+    }
+    if (format == LOON_FORMAT_DELTALAKE_TABLE) {
+      return std::forward<Visitor>(visitor)(get<deltalake::DeltaLakeFormatReader>());
     }
 
     return ReturnT(arrow::Status::Invalid("Unknown column group format: ", format));

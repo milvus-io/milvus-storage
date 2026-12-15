@@ -51,7 +51,8 @@ class AWS_CORE_API AliyunOIDCAssumeRoleChainProvider : public ::Aws::Auth::AWSCr
   // optional from the target role's trust policy perspective).
   AliyunOIDCAssumeRoleChainProvider(const ::Aws::String& target_role_arn,
                                     const ::Aws::String& target_session_name,
-                                    const ::Aws::String& target_external_id = "");
+                                    const ::Aws::String& target_external_id = "",
+                                    const STSRequestOptions& sts_options = {});
 
   ::Aws::Auth::AWSCredentials GetAWSCredentials() override;
 

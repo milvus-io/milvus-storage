@@ -64,6 +64,8 @@ class TestPropertyKeys:
             PropertyKeys.FS_USE_IAM,
             PropertyKeys.FS_USE_VIRTUAL_HOST,
             PropertyKeys.FS_REQUEST_TIMEOUT_MS,
+            PropertyKeys.FS_CRED_REQUEST_TIMEOUT_MS,
+            PropertyKeys.FS_CRED_REQUEST_RETRY_COUNT,
             PropertyKeys.FS_GCP_NATIVE_WITHOUT_AUTH,
             PropertyKeys.FS_GCP_CREDENTIAL_JSON,
             PropertyKeys.FS_USE_CUSTOM_PART_UPLOAD,

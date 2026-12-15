@@ -12,12 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "deltalake/deltalake_bridgeimpl.rs"]
+mod deltalake_bridgeimpl;
+#[path = "deltalake/deltalake_engine.rs"]
+mod deltalake_engine;
+#[path = "deltalake/deltalake_object_store.rs"]
+mod deltalake_object_store;
+#[path = "deltalake/deltalake_projection.rs"]
+mod deltalake_projection;
+#[path = "deltalake/deltalake_reader.rs"]
+mod deltalake_reader;
+#[path = "deltalake/deltalake_testutil.rs"]
+mod deltalake_testutil;
 #[path = "filesystem/filesystem_opendal.rs"]
 mod filesystem_opendal;
-#[path = "iceberg/iceberg_opendal.rs"]
-mod iceberg_opendal;
 #[path = "iceberg/iceberg_bridgeimpl.rs"]
 mod iceberg_bridgeimpl;
+#[path = "iceberg/iceberg_opendal.rs"]
+mod iceberg_opendal;
 #[path = "iceberg/iceberg_testutil.rs"]
 mod iceberg_testutil;
 #[path = "lance/lance_bridgeimpl.rs"]
@@ -28,14 +40,32 @@ mod lance_memory_estimator;
 mod lance_object_store;
 #[path = "paimon/paimon_bridgeimpl.rs"]
 mod paimon_bridgeimpl;
+#[path = "paimon/paimon_opendal.rs"]
+mod paimon_opendal;
 #[path = "paimon/paimon_split_serde.rs"]
 mod paimon_split_serde;
 #[path = "paimon/paimon_testutil.rs"]
 mod paimon_testutil;
+#[path = "parquet/parquet_encryption.rs"]
+mod parquet_encryption;
+#[path = "parquet/parquet_io.rs"]
+mod parquet_io;
+#[path = "parquet/parquet_reader_impl.rs"]
+mod parquet_reader_impl;
+#[path = "parquet/parquet_writer_impl.rs"]
+mod parquet_writer_impl;
+use parquet_reader_impl::{
+    RustParquetMetadata, RustParquetReader, open_parquet_reader, open_parquet_reader_async,
+    open_parquet_reader_with_metadata, take_parquet_reader_handle,
+};
+use parquet_writer_impl::{RustParquetWriter, open_parquet_writer};
+
 #[path = "vortex/predicate_parser.rs"]
 mod predicate_parser;
 #[path = "runtime/rust_runtime.rs"]
 mod rust_runtime;
+#[path = "runtime/storage_tracing.rs"]
+mod storage_tracing;
 #[cfg(feature = "talon")]
 #[path = "talon/talon_bridge.rs"]
 mod talon_bridge;
@@ -48,6 +78,9 @@ mod vortex_layout_strategy_v2;
 mod filesystem_c;
 #[path = "filesystem/filesystem_object_store.rs"]
 mod filesystem_object_store;
+use deltalake_bridgeimpl::*;
+use deltalake_reader::*;
+use deltalake_testutil::*;
 use iceberg_bridgeimpl::*;
 use iceberg_testutil::*;
 use lance_bridgeimpl::*;
@@ -87,8 +120,153 @@ static VORTEX_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
 
 #[cxx::bridge(namespace = "milvus_storage::rust_bridge::ffi")]
 pub mod rust_runtime_ffi {
+    unsafe extern "C++" {
+        include!("tracing_bridge.h");
+        type TraceContext;
+        fn capture_trace_context() -> SharedPtr<TraceContext>;
+    }
     extern "Rust" {
         fn configure_rust_runtime(worker_threads: u32, max_blocking_threads: u32) -> Result<()>;
+    }
+}
+
+#[cxx::bridge(namespace = "milvus_storage::parquet::ffi")]
+pub mod parquet_ffi {
+    unsafe extern "C++" {
+        #[namespace = ""]
+        #[cxx_name = "FileSystemWrapper"]
+        type ParquetFileSystemWrapper = crate::lance_ffi::FileSystemWrapper;
+    }
+
+    struct ParquetWriterConfig {
+        compression: String,
+        compression_level: i32,
+        enable_dictionary: bool,
+        dictionary_page_size_limit: usize,
+        enc_enable: bool,
+        enc_algorithm: String,
+        enc_key: Vec<u8>,
+        enc_meta: Vec<u8>,
+    }
+
+    struct ParquetFileSizes {
+        file_size: u64,
+        footer_size: u64,
+    }
+
+    #[derive(Clone, Default)]
+    struct ParquetReaderConfig {
+        file_size: u64,
+        footer_size: u64,
+        hole_size_limit: u64,
+        range_size_limit: u64,
+        lazy_prebuffer: bool,
+        disable_talon_before_open: bool,
+        key_retriever_ctx: usize,
+        key_retrieve_fn: usize,
+        key_free_fn: usize,
+        key_drop_ctx_fn: usize,
+    }
+
+    struct ParquetRowGroupStat {
+        num_rows: i64,
+        total_byte_size: i64,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct ParquetBloomFilterLocation {
+        has_filter: bool,
+        offset: i64,
+        has_length: bool,
+        length: i64,
+    }
+
+    extern "Rust" {
+        type RustParquetWriter;
+        type RustParquetMetadata;
+        type RustParquetReader;
+
+        unsafe fn open_parquet_writer(
+            fs: SharedPtr<ParquetFileSystemWrapper>,
+            path: &str,
+            schema: *mut u8,
+            config: ParquetWriterConfig,
+        ) -> Result<Box<RustParquetWriter>>;
+        unsafe fn write_batch(
+            self: &mut RustParquetWriter,
+            array: *mut u8,
+            schema: *mut u8,
+        ) -> Result<()>;
+        fn flush_row_group(self: &mut RustParquetWriter) -> Result<()>;
+        fn append_kv_metadata(self: &mut RustParquetWriter, key: &[u8], value: &[u8])
+        -> Result<()>;
+        fn tell(self: &RustParquetWriter) -> u64;
+        fn close(self: &mut RustParquetWriter) -> Result<ParquetFileSizes>;
+
+        fn open_parquet_reader(
+            fs: SharedPtr<ParquetFileSystemWrapper>,
+            path: &str,
+            config: ParquetReaderConfig,
+        ) -> Result<Box<RustParquetReader>>;
+        fn open_parquet_reader_with_metadata(
+            fs: SharedPtr<ParquetFileSystemWrapper>,
+            path: &str,
+            config: ParquetReaderConfig,
+            metadata: &RustParquetMetadata,
+        ) -> Result<Box<RustParquetReader>>;
+        unsafe fn open_parquet_reader_async(
+            fs: SharedPtr<ParquetFileSystemWrapper>,
+            path: &str,
+            config: ParquetReaderConfig,
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
+        unsafe fn take_parquet_reader_handle(handle: u64) -> Box<RustParquetReader>;
+
+        fn metadata(self: &RustParquetReader) -> Box<RustParquetMetadata>;
+        unsafe fn read_row_groups(
+            self: &RustParquetReader,
+            rg_indices: &[i32],
+            root_col_indices: &[i32],
+            out_stream: *mut u8,
+        ) -> Result<()>;
+        unsafe fn read_row_groups_async(
+            self: &RustParquetReader,
+            rg_indices: &[i32],
+            root_col_indices: &[i32],
+            out_stream: *mut u8,
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
+
+        fn cache_size(self: &RustParquetMetadata) -> usize;
+        unsafe fn export_schema(self: &RustParquetMetadata, out_schema: *mut u8) -> Result<()>;
+        fn get_kv_metadata(self: &RustParquetMetadata, key: &str, out_value: &mut String) -> bool;
+        fn num_row_groups(self: &RustParquetMetadata) -> usize;
+        fn num_leaf_columns(self: &RustParquetMetadata) -> usize;
+        fn row_group_stats(self: &RustParquetMetadata) -> Vec<ParquetRowGroupStat>;
+        fn row_group_compressed_size(
+            self: &RustParquetMetadata,
+            rg_idx: usize,
+            leaf_col_indices: &[i32],
+        ) -> Result<u64>;
+        fn row_group_uncompressed_sizes(
+            self: &RustParquetMetadata,
+            rg_idx: usize,
+        ) -> Result<Vec<i64>>;
+        unsafe fn export_column_statistics(
+            self: &RustParquetMetadata,
+            field_indices: &[i32],
+            leaf_col_indices: &[i32],
+            out_array: *mut u8,
+            out_schema: *mut u8,
+        ) -> Result<()>;
+        fn bloom_filter_location(
+            self: &RustParquetMetadata,
+            rg_idx: usize,
+            leaf_col_idx: usize,
+        ) -> Result<ParquetBloomFilterLocation>;
+        fn clone_metadata(self: &RustParquetMetadata) -> Box<RustParquetMetadata>;
     }
 }
 
@@ -148,6 +326,16 @@ pub mod lance_ffi {
             storage_options_values: Vec<String>,
             version: u64,
         ) -> Result<Box<BlockingDataset>>;
+        pub unsafe fn open_dataset_async(
+            filesystem: SharedPtr<FileSystemWrapper>,
+            uri: &str,
+            storage_options_keys: Vec<String>,
+            storage_options_values: Vec<String>,
+            version: u64,
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
+        pub unsafe fn take_dataset_handle(handle: u64) -> Box<BlockingDataset>;
         /// Resolve only the latest manifest location and return its version.
         /// This does not load or decode the manifest, construct a Dataset, or
         /// initialize a ScanScheduler.
@@ -157,12 +345,21 @@ pub mod lance_ffi {
             storage_options_keys: Vec<String>,
             storage_options_values: Vec<String>,
         ) -> Result<u64>;
+        pub unsafe fn resolve_latest_dataset_version_async(
+            filesystem: SharedPtr<FileSystemWrapper>,
+            uri: &str,
+            storage_options_keys: Vec<String>,
+            storage_options_values: Vec<String>,
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
         pub unsafe fn write_dataset(
             uri: &str,
             stream_ptr: *mut u8,
             storage_options_keys: Vec<String>,
             storage_options_values: Vec<String>,
             data_storage_format: LanceDataStorageFormat,
+            enable_stable_row_ids: bool,
         ) -> Result<Vec<u64>>;
         pub fn delete_rows(
             uri: &str,
@@ -170,6 +367,16 @@ pub mod lance_ffi {
             storage_options_keys: Vec<String>,
             storage_options_values: Vec<String>,
         ) -> Result<()>;
+        pub fn create_scalar_index(
+            uri: &str,
+            column: &str,
+            index_type: &str,
+            index_params_json: &str,
+            storage_options_keys: Vec<String>,
+            storage_options_values: Vec<String>,
+        ) -> Result<()>;
+
+        pub fn externalize_row_ids_for_testing(uri: &str) -> Result<()>;
 
         pub fn version(self: &BlockingDataset) -> u64;
         pub fn get_all_fragment_ids(self: &BlockingDataset) -> Vec<u64>;
@@ -182,15 +389,14 @@ pub mod lance_ffi {
             fragment_id: u64,
         ) -> Result<u64>;
         pub fn get_fragment_row_count(dataset: &BlockingDataset, fragment_id: u64) -> Result<u64>;
-        // Top-level dataset columns in schema order.
-        pub fn estimate_fragment_column_memory(
+        pub unsafe fn get_fragment_row_count_async(
             dataset: &BlockingDataset,
             fragment_id: u64,
-        ) -> Result<Vec<LanceColumnMemoryEstimate>>;
-        pub fn estimate_fragment_memory(
-            dataset: &BlockingDataset,
-            fragment_id: u64,
-        ) -> Result<u64>;
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
+        type FragmentFilesMetadata;
+        pub unsafe fn take_column_memory_sizes(handle: u64) -> Vec<u64>;
         pub unsafe fn get_fragment_schema(
             dataset: &BlockingDataset,
             fragment_id: u64,
@@ -202,9 +408,37 @@ pub mod lance_ffi {
             dataset: &BlockingDataset,
             fragment_id: u64,
             schema_rawptr: *mut u8,
+            metadata: *const FragmentFilesMetadata,
         ) -> Result<Box<BlockingFragmentReader>>;
+        pub unsafe fn open_fragment_reader_async(
+            dataset: &BlockingDataset,
+            fragment_id: u64,
+            schema_rawptr: *mut u8,
+            metadata: *const FragmentFilesMetadata,
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
+        pub unsafe fn take_fragment_reader_handle(handle: u64) -> Box<BlockingFragmentReader>;
 
         // BlockingFragmentReader functions
+        pub fn get_files_metadata(self: &BlockingFragmentReader) -> Box<FragmentFilesMetadata>;
+        pub unsafe fn read_fragment_zone_maps_async(
+            self: &BlockingFragmentReader,
+            dataset: &BlockingDataset,
+            chunk_ends: &[u64],
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
+        // Top-level dataset columns in schema order, using retained footers.
+        pub fn estimate_fragment_column_memory(
+            self: &BlockingFragmentReader,
+        ) -> Result<Vec<LanceColumnMemoryEstimate>>;
+        pub unsafe fn estimate_fragment_column_memory_async(
+            self: &BlockingFragmentReader,
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
+        pub fn estimate_fragment_memory(self: &BlockingFragmentReader) -> Result<u64>;
         pub fn number_of_rows(self: &BlockingFragmentReader) -> Result<u64>;
         pub unsafe fn take_as_single_batch(
             self: &BlockingFragmentReader,
@@ -217,6 +451,14 @@ pub mod lance_ffi {
             indices: &[u32],
             batch_size: u32,
             out_stream: *mut u8,
+        ) -> Result<()>;
+
+        pub unsafe fn take_async(
+            self: &BlockingFragmentReader,
+            indices: &[u32],
+            out_stream: *mut u8,
+            callback: usize,
+            context: usize,
         ) -> Result<()>;
 
         pub unsafe fn read_all_as_stream(
@@ -232,6 +474,15 @@ pub mod lance_ffi {
             batch_size: u32,
             out_stream: *mut u8,
         ) -> Result<()>;
+        pub unsafe fn read_ranges_async(
+            self: &BlockingFragmentReader,
+            row_range_start: u32,
+            row_range_end: u32,
+            batch_size: u32,
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
+        pub unsafe fn take_record_batch_stream(handle: u64, out_stream: *mut u8);
 
         // BlockingScanner: dataset-level scan
         type BlockingScanner;
@@ -261,8 +512,142 @@ pub mod lance_ffi {
 unsafe impl Send for lance_ffi::FileSystemWrapper {}
 unsafe impl Sync for lance_ffi::FileSystemWrapper {}
 
+#[cxx::bridge(namespace = "milvus_storage::deltalake::ffi")]
+pub mod deltalake_ffi {
+    unsafe extern "C++" {
+        #[namespace = ""]
+        #[cxx_name = "FileSystemWrapper"]
+        type DeltaFileSystemWrapper = crate::lance_ffi::FileSystemWrapper;
+    }
+
+    #[repr(u8)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DeltaStorageKind {
+        Local,
+        Remote,
+    }
+
+    struct DeltaFilesystemBinding {
+        kind: DeltaStorageKind,
+        scheme: String,
+        authority: String,
+        local_root: String,
+    }
+
+    struct DeltaFileInfo {
+        path: String,
+        file_size: u64,
+        row_count: u64,
+    }
+
+    struct DeltaStatisticsColumn {
+        physical_name: String,
+        logical_name: String,
+    }
+
+    struct GeneratedDeltaDv {
+        bytes: Vec<u8>,
+        offset: i32,
+        size: i32,
+        cardinality: i64,
+    }
+
+    struct DeltaDvPositions {
+        rows: Vec<u64>,
+    }
+
+    struct GeneratedDeltaDvDescriptor {
+        offset: i32,
+        size: i32,
+        cardinality: i64,
+        inline_data: String,
+    }
+
+    struct GeneratedDeltaDvContainer {
+        bytes: Vec<u8>,
+        descriptors: Vec<GeneratedDeltaDvDescriptor>,
+    }
+
+    #[repr(u8)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DeltaTestTableKind {
+        Basic,
+        Appended,
+        Partitioned,
+        Checkpointed,
+    }
+
+    extern "Rust" {
+        type DeltaSnapshotContext;
+        fn delta_test_write_local_table(
+            path: &str,
+            num_rows: u64,
+            kind: DeltaTestTableKind,
+        ) -> Result<()>;
+        fn delta_test_deletion_vector(positions: &[u64]) -> Result<GeneratedDeltaDv>;
+        fn delta_test_deletion_vectors(
+            vectors: Vec<DeltaDvPositions>,
+        ) -> Result<GeneratedDeltaDvContainer>;
+        fn delta_open_snapshot(
+            filesystem: SharedPtr<DeltaFileSystemWrapper>,
+            table_url: &str,
+            requested_version: i64,
+            binding: DeltaFilesystemBinding,
+        ) -> Result<Box<DeltaSnapshotContext>>;
+        fn delta_snapshot_version(self: &DeltaSnapshotContext) -> u64;
+        fn delta_snapshot_files(self: &DeltaSnapshotContext) -> &[DeltaFileInfo];
+        fn delta_load_snapshot(
+            filesystem: SharedPtr<DeltaFileSystemWrapper>,
+            table_url: &str,
+            version: i64,
+            binding: DeltaFilesystemBinding,
+        ) -> Result<Box<DeltaSnapshotContext>>;
+        unsafe fn delta_snapshot_export_schema(
+            self: &DeltaSnapshotContext,
+            output: usize,
+        ) -> Result<()>;
+        fn delta_snapshot_memory_size(self: &DeltaSnapshotContext) -> u64;
+        fn delta_snapshot_has_partition_columns(self: &DeltaSnapshotContext) -> bool;
+        type DeltaFileContext;
+        unsafe fn delta_load_file(
+            self: &DeltaSnapshotContext,
+            location: &str,
+            file_schema: usize,
+            physical_rows: u64,
+            expected_live: u64,
+            expected_size: u64,
+        ) -> Result<Box<DeltaFileContext>>;
+        fn delta_file_deletions(self: &DeltaFileContext) -> &[u64];
+        fn delta_file_rows(self: &DeltaFileContext) -> u64;
+        fn delta_file_live_rows(self: &DeltaFileContext) -> u64;
+        fn delta_file_memory_size(self: &DeltaFileContext) -> u64;
+        fn delta_file_plan(
+            self: &DeltaFileContext,
+            snapshot: &DeltaSnapshotContext,
+            names: Vec<String>,
+        ) -> Result<Box<DeltaReadPlan>>;
+        type DeltaReadPlan;
+        fn delta_plan_columns(self: &DeltaReadPlan) -> &[String];
+        fn delta_plan_statistics_columns(self: &DeltaReadPlan) -> Vec<DeltaStatisticsColumn>;
+        unsafe fn delta_plan_export_schema(self: &DeltaReadPlan, output: usize) -> Result<()>;
+        unsafe fn delta_plan_apply(
+            self: &DeltaReadPlan,
+            input_array: usize,
+            input_schema: usize,
+            output_array: usize,
+            output_schema: usize,
+        ) -> Result<()>;
+    }
+}
+
 #[cxx::bridge(namespace = "milvus_storage::paimon::ffi")]
 pub mod paimon_ffi {
+    unsafe extern "C++" {
+        #[namespace = ""]
+        #[cxx_name = "FileSystemWrapper"]
+        type PaimonFileSystemWrapper = crate::lance_ffi::FileSystemWrapper;
+    }
+
     /// A single physical file or atomic DataSplit returned by Paimon planning.
     struct PaimonFileInfo {
         path: String,
@@ -274,6 +659,7 @@ pub mod paimon_ffi {
         type BlockingPaimonDataSplitReader;
 
         fn paimon_plan_files(
+            filesystem: SharedPtr<PaimonFileSystemWrapper>,
             table_location: &str,
             snapshot_id: i64,
             scan_mode: &str,
@@ -282,7 +668,9 @@ pub mod paimon_ffi {
         ) -> Result<Vec<PaimonFileInfo>>;
 
         fn paimon_read_deletion_vector(
+            filesystem: SharedPtr<PaimonFileSystemWrapper>,
             path: &str,
+            data_file_path: &str,
             offset: u64,
             length: u64,
             expected_cardinality: i64,
@@ -291,6 +679,7 @@ pub mod paimon_ffi {
         ) -> Result<Vec<u64>>;
 
         fn paimon_open_data_split_reader(
+            filesystem: SharedPtr<PaimonFileSystemWrapper>,
             metadata_json: &str,
             expected_table_location: &str,
             storage_options_keys: Vec<String>,
@@ -414,6 +803,7 @@ pub mod vortex_ffi {
             enable_stats: bool,
             format_version: u32,
             row_group_size: u64,
+            enable_zstd: bool,
         ) -> Result<Box<VortexWriter>>;
         unsafe fn write(
             self: &mut VortexWriter,
@@ -425,16 +815,15 @@ pub mod vortex_ffi {
 
         // reader
         type VortexFile;
-        fn row_count(self: &VortexFile) -> u64;
-        fn disable_direct_point_reuse(self: &VortexFile);
-        unsafe fn try_take_prepared_async(
+        type VortexPointScan;
+        unsafe fn point_scan(
             self: &VortexFile,
-            row: u64,
-            out_stream: usize,
-            out_array: usize,
-            callback: usize,
-            ctx: usize,
-        ) -> Result<bool>;
+            window: CoalescingWindow,
+            columns: Vec<String>,
+            in_schema: *mut u8,
+            out_schema: *mut u8,
+        ) -> Result<Box<VortexPointScan>>;
+        fn row_count(self: &VortexFile) -> u64;
         unsafe fn get_schema(self: &VortexFile, out_schema: *mut u8) -> Result<()>;
         fn scan_builder(
             self: &VortexFile,
@@ -448,6 +837,12 @@ pub mod vortex_ffi {
         fn uncompressed_sizes(self: &VortexFile) -> Vec<u64>;
         fn root_layout_encoding(self: &VortexFile) -> String;
         fn row_group_zone_map_count(self: &VortexFile) -> Result<u64>;
+        unsafe fn read_row_group_zone_maps_async(
+            self: &VortexFile,
+            out_stream: *mut u8,
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
         fn row_group_zone_map_data_before_zones(self: &VortexFile) -> Result<bool>;
         fn zone_map_segment_ids(self: &VortexFile) -> Result<Vec<u64>>;
         fn footer_byte_range(self: &VortexFile, file_size: u64) -> Result<Vec<u64>>;
@@ -465,6 +860,7 @@ pub mod vortex_ffi {
             path: &str,
             file_size: u64,
             footer_size: u64,
+            cache_initial_read: bool,
         ) -> Result<Box<VortexFile>>;
 
         type VortexScanBuilder;

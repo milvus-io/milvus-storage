@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "milvus-storage/filesystem/fs.h"
+#include "tracing/filesystem.h"
 
 #include <functional>
 #include <memory>
@@ -28,9 +29,7 @@
 #include "milvus-storage/common/lrucache.h"
 
 #include "milvus-storage/filesystem/azure/azure_fs_producer.h"
-#ifdef WITH_TALON
 #include "milvus-storage/filesystem/talon/talon_file_system_producer.h"
-#endif
 
 namespace milvus_storage {
 
@@ -48,6 +47,7 @@ enum class CloudProviderType : int8_t {
   AZURE,
   TENCENTCLOUD,
   HUAWEICLOUD,
+  VOLCENGINE,
 };
 
 static std::map<std::string, StorageType> StorageType_Map = {{"local", StorageType::Local},
@@ -59,11 +59,21 @@ static std::map<std::string, CloudProviderType> CloudProviderType_Map = {
     {kCloudProviderAliyun, CloudProviderType::ALIYUN},
     {kCloudProviderAzure, CloudProviderType::AZURE},
     {kCloudProviderTencent, CloudProviderType::TENCENTCLOUD},
-    {kCloudProviderHuawei, CloudProviderType::HUAWEICLOUD}};
+    {kCloudProviderHuawei, CloudProviderType::HUAWEICLOUD},
+    {kCloudProviderVolcengine, CloudProviderType::VOLCENGINE}};
 
-bool ArrowFileSystemConfig::IsAzureCredentialBrokerEnabled() const {
-  return cloud_provider == kCloudProviderAzure &&
-         (!azure_client_id.empty() || !azure_tenant_id.empty() || !azure_credential_endpoint.empty());
+bool ArrowFileSystemConfig::IsAzureCredentialBrokerEnabled(const bool include_iam) const {
+  return (include_iam || !use_iam) && cloud_provider == kCloudProviderAzure && !credential_endpoint.empty();
+}
+
+bool ArrowFileSystemConfig::IsAwsCredentialBrokerEnabled(const bool include_iam) const {
+  return (include_iam || !use_iam) && !credential_endpoint.empty() &&
+         (cloud_provider == kCloudProviderAWS || cloud_provider == kCloudProviderAliyun ||
+          cloud_provider == kCloudProviderTencent);
+}
+
+bool ArrowFileSystemConfig::IsGcpCredentialBrokerEnabled(const bool include_iam) const {
+  return (include_iam || !use_iam) && cloud_provider == kCloudProviderGCP && !credential_endpoint.empty();
 }
 
 std::string ArrowFileSystemConfig::GetCacheKey() const {
@@ -78,6 +88,7 @@ std::string ArrowFileSystemConfig::GetCacheKey() const {
   // bypass local
   if (storage_type == "local") {
     hash_combine(root_path);
+    hash_combine(local_durability_root);
     return "fs:" + std::to_string(seed);
   }
 
@@ -89,31 +100,73 @@ std::string ArrowFileSystemConfig::GetCacheKey() const {
   hash_combine(ssl_ca_cert);
   hash_combine(use_virtual_host);
   hash_combine(request_timeout_ms);
+  hash_combine(cred_request_timeout_ms);
+  hash_combine(cred_request_retry_count);
   hash_combine(max_connections);
+  hash_combine(crt_queue_sizes);
   hash_combine(multi_part_upload_size);
   hash_combine(tls_min_version);
   hash_combine(background_writes);
   hash_combine(use_crc32c_checksum);
-  hash_combine(s3_crt_async_read);
+  hash_combine(s3_use_crt);
+  hash_combine(azure_force_flat_namespace);
   hash_combine(load_frequency);
-  hash_combine(talon_enabled);
+  hash_combine(talon_mode);
   // Disabled Talon settings do not affect the origin filesystem's identity.
-  if (talon_enabled) {
+  if (talon_mode != TalonMode::Disabled) {
+    hash_combine(talon_open_only);
     hash_combine(talon_coordinator);
+    hash_combine(talon_namespace);
     hash_combine(talon_block_size);
     hash_combine(talon_max_idle_per_addr);
+    hash_combine(credential_endpoint);
+    if (!credential_endpoint.empty()) {
+      hash_combine(use_iam);
+      // Broker IAM ignores target identities. Origin credentials are hashed separately below.
+      if (!use_iam) {
+        hash_combine(role_arn);
+        hash_combine(external_id);
+        hash_combine(gcp_target_service_account);
+      }
+    }
+    if (talon_mode == TalonMode::SmallReads) {
+      hash_combine(talon_small_read_threshold);
+    }
   }
 
-  if (IsAzureCredentialBrokerEnabled()) {
-    hash_combine(access_key_id);
-    hash_combine(azure_client_id);
-    hash_combine(azure_tenant_id);
-    hash_combine(azure_credential_endpoint);
-  } else if (cloud_provider == kCloudProviderGCP) {
+  if (IsAwsCredentialBrokerEnabled()) {
+    hash_combine(credential_endpoint);
     hash_combine(use_iam);
-    if (use_iam) {
+    if (!use_iam) {
+      hash_combine(role_arn);
+      hash_combine(external_id);
+    }
+  } else if (cloud_provider == kCloudProviderAzure) {
+    hash_combine(use_iam);
+    hash_combine(access_key_id);
+    if (IsAzureCredentialBrokerEnabled()) {
+      hash_combine(credential_endpoint);
+      if (!use_iam) {
+        hash_combine(azure_client_id);
+        hash_combine(azure_tenant_id);
+      }
+    } else if (!use_iam) {
+      hash_combine(access_key_value);
+    }
+  } else if (cloud_provider == kCloudProviderGCP) {
+    // Broker IAM ignores target/static credentials. Without a Broker, the
+    // target still selects native impersonation with or without use_iam.
+    hash_combine(use_iam);
+    hash_combine(credential_endpoint);
+    if (!use_iam || credential_endpoint.empty()) {
       hash_combine(gcp_target_service_account);
-    } else {
+    }
+    const bool native_target_with_iam = use_iam && credential_endpoint.empty() && !gcp_target_service_account.empty();
+    const bool has_hmac = !access_key_id.empty() && !access_key_value.empty();
+    if (native_target_with_iam) {
+      hash_combine(has_hmac);
+    }
+    if (!use_iam || (native_target_with_iam && has_hmac && talon_mode != TalonMode::Disabled)) {
       hash_combine(access_key_id);
       hash_combine(access_key_value);
     }
@@ -123,8 +176,7 @@ std::string ArrowFileSystemConfig::GetCacheKey() const {
     hash_combine(external_id);
   } else {
     hash_combine(use_iam);
-    // Azure use the access_key_id as account name.
-    if (!use_iam || cloud_provider == kCloudProviderAzure) {
+    if (!use_iam) {
       hash_combine(access_key_id);
       hash_combine(access_key_value);
     }
@@ -135,18 +187,33 @@ std::string ArrowFileSystemConfig::GetCacheKey() const {
 }
 
 std::string ArrowFileSystemConfig::ToString() const {
+  const char* talon_mode_name = "unknown";
+  switch (talon_mode) {
+    case TalonMode::Disabled:
+      talon_mode_name = "disabled";
+      break;
+    case TalonMode::Full:
+      talon_mode_name = "full";
+      break;
+    case TalonMode::SmallReads:
+      talon_mode_name = "small_reads";
+      break;
+  }
   std::stringstream ss;
   ss << "[address=" << address << ", bucket_name=" << bucket_name << ", root_path=" << root_path
      << ", storage_type=" << storage_type << ", cloud_provider=" << cloud_provider << ", log_level=" << log_level
      << ", region=" << region << ", use_ssl=" << std::boolalpha << use_ssl
      << ", ssl_ca_cert_length=" << ssl_ca_cert.size()  // only print cert length
      << ", use_iam=" << std::boolalpha << use_iam << ", use_virtual_host=" << std::boolalpha << use_virtual_host
-     << ", request_timeout_ms=" << request_timeout_ms << ", max_connections=" << max_connections
+     << ", request_timeout_ms=" << request_timeout_ms << ", cred_request_timeout_ms=" << cred_request_timeout_ms
+     << ", cred_request_retry_count=" << cred_request_retry_count << ", max_connections=" << max_connections
+     << ", crt_queue_sizes=" << crt_queue_sizes
      << ", tls_min_version=" << (tls_min_version.empty() ? "(default)" : tls_min_version)
-     << ", use_crc32c_checksum=" << std::boolalpha << use_crc32c_checksum << ", s3_crt_async_read=" << std::boolalpha
-     << s3_crt_async_read << ", talon_enabled=" << std::boolalpha << talon_enabled
-     << ", talon_coordinator=" << talon_coordinator << ", talon_block_size=" << talon_block_size
-     << ", talon_max_idle_per_addr=" << talon_max_idle_per_addr;
+     << ", use_crc32c_checksum=" << std::boolalpha << use_crc32c_checksum << ", s3_use_crt=" << std::boolalpha
+     << s3_use_crt << ", azure_force_flat_namespace=" << std::boolalpha << azure_force_flat_namespace
+     << ", talon_mode=" << talon_mode_name << ", talon_open_only=" << talon_open_only
+     << ", talon_small_read_threshold=" << talon_small_read_threshold << ", talon_coordinator=" << talon_coordinator
+     << ", talon_block_size=" << talon_block_size << ", talon_max_idle_per_addr=" << talon_max_idle_per_addr;
   if (!alias.empty()) {
     ss << ", alias=" << alias;
   }
@@ -155,20 +222,19 @@ std::string ArrowFileSystemConfig::ToString() const {
   return ss.str();
 }
 
-arrow::Result<ArrowFileSystemPtr> CreateArrowFileSystem(const ArrowFileSystemConfig& config) {
-  if (config.talon_enabled) {
-    if (config.storage_type != "remote") {
-      return arrow::Status::Invalid("Talon requires remote storage");
-    }
-#ifndef WITH_TALON
-    return arrow::Status::Invalid("Talon support is not enabled in this build");
-#endif
+arrow::Result<FileSystemPtr> CreateArrowFileSystem(const ArrowFileSystemConfig& config) {
+  if (config.talon_mode != TalonMode::Disabled && config.storage_type != "remote") {
+    return arrow::Status::Invalid("Talon requires remote storage");
   }
 
   auto storage_type = StorageType_Map[config.storage_type];
   switch (storage_type) {
     case StorageType::Local: {
-      return LocalFileSystemProducer(config).Make();
+      ARROW_ASSIGN_OR_RAISE(auto filesystem, LocalFileSystemProducer(config).Make());
+      auto proxy = std::dynamic_pointer_cast<FileSystemProxy>(filesystem);
+      if (!proxy)
+        return arrow::Status::Invalid("Local producer must return FileSystemProxy");
+      return tracing::WrapFileSystem(std::move(proxy));
     }
     case StorageType::Remote: {
       // Create the raw provider filesystem first. Remote producers must not
@@ -187,7 +253,8 @@ arrow::Result<ArrowFileSystemPtr> CreateArrowFileSystem(const ArrowFileSystemCon
         case CloudProviderType::AWS:
         case CloudProviderType::ALIYUN:
         case CloudProviderType::TENCENTCLOUD:
-        case CloudProviderType::HUAWEICLOUD: {
+        case CloudProviderType::HUAWEICLOUD:
+        case CloudProviderType::VOLCENGINE: {
           ARROW_ASSIGN_OR_RAISE(raw_fs, S3FileSystemProducer(config).Make());
           break;
         }
@@ -196,15 +263,13 @@ arrow::Result<ArrowFileSystemPtr> CreateArrowFileSystem(const ArrowFileSystemCon
         }
       }
 
-#ifdef WITH_TALON
       // Talon decorates reads without depending on the concrete provider type
       // or taking ownership of bucket path rooting.
-      if (config.talon_enabled) {
+      if (config.talon_mode != TalonMode::Disabled) {
         ARROW_ASSIGN_OR_RAISE(raw_fs, TalonFileSystemProducer(config, std::move(raw_fs)).Make());
       }
-#endif
       // Apply the bucket subtree exactly once, after all optional decorators.
-      return std::make_shared<FileSystemProxy>(config.bucket_name, std::move(raw_fs));
+      return tracing::WrapFileSystem(std::make_shared<FileSystemProxy>(config.bucket_name, std::move(raw_fs)));
     }
     default: {
       return arrow::Status::Invalid("Unsupported storage type: " + config.storage_type);
@@ -228,9 +293,9 @@ FilesystemCache& FilesystemCache::getInstance() {
 
 size_t FilesystemCache::size() const { return cache_.size(); }
 
-std::vector<std::pair<std::string, ArrowFileSystemPtr>> FilesystemCache::list() const {
+std::vector<std::pair<std::string, FileSystemPtr>> FilesystemCache::list() const {
   auto cached_entries = cache_.list();
-  std::vector<std::pair<std::string, ArrowFileSystemPtr>> entries;
+  std::vector<std::pair<std::string, FileSystemPtr>> entries;
   entries.reserve(cached_entries.size());
   for (const auto& cached_entry : cached_entries) {
     entries.emplace_back(cached_entry.second->display_key, cached_entry.second->filesystem);
@@ -238,7 +303,24 @@ std::vector<std::pair<std::string, ArrowFileSystemPtr>> FilesystemCache::list() 
   return entries;
 }
 
-void FilesystemCache::remove(const std::string& key) { cache_.remove(key); }
+void FilesystemCache::remove(const std::string& key) {
+  // Serialize with get()'s miss/create/put, so an in-flight creation cannot
+  // publish the evicted entry after remove returns. Release provider clients
+  // outside the cache locks; their destructors may wait for outstanding I/O.
+  std::optional<std::shared_ptr<CacheEntry>> removed;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    removed = cache_.get(key);
+    cache_.remove(key);
+  }
+}
+
+arrow::Status FilesystemCache::evict(const std::shared_ptr<const api::Properties>& properties,
+                                     const std::string& path) {
+  ARROW_ASSIGN_OR_RAISE(const auto config, resolve_config(properties, path));
+  remove(config.GetCacheKey());
+  return arrow::Status::OK();
+}
 
 void FilesystemCache::clean() { cache_.clean(); }
 
@@ -249,20 +331,22 @@ std::string FilesystemCache::MakeDisplayKey(const ArrowFileSystemConfig& config,
     return "file://" + config.root_path + "#" + cache_key;
   }
   const std::string remote_path = (config.address.empty() ? "<null>" : config.address) + "/" + config.bucket_name;
-  if (config.talon_enabled) {
+  if (config.talon_mode != TalonMode::Disabled) {
     return remote_path + "?talon=" + config.talon_coordinator + "#" + cache_key;
   }
   return remote_path + "#" + cache_key;
 }
 
-arrow::Status ArrowFileSystemConfig::create_file_system_config(const milvus_storage::api::Properties& properties_map,
-                                                               ArrowFileSystemConfig& result) {
+arrow::Status ArrowFileSystemConfig::create_file_system_config(
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties_map, ArrowFileSystemConfig& result) {
   ARROW_ASSIGN_OR_RAISE(result.address, api::GetValue<std::string>(properties_map, PROPERTY_FS_ADDRESS));
   ARROW_ASSIGN_OR_RAISE(result.bucket_name, api::GetValue<std::string>(properties_map, PROPERTY_FS_BUCKET_NAME));
   ARROW_ASSIGN_OR_RAISE(result.access_key_id, api::GetValue<std::string>(properties_map, PROPERTY_FS_ACCESS_KEY_ID));
   ARROW_ASSIGN_OR_RAISE(result.access_key_value,
                         api::GetValue<std::string>(properties_map, PROPERTY_FS_ACCESS_KEY_VALUE));
   ARROW_ASSIGN_OR_RAISE(result.root_path, api::GetValue<std::string>(properties_map, PROPERTY_FS_ROOT_PATH));
+  ARROW_ASSIGN_OR_RAISE(result.local_durability_root,
+                        api::GetValue<std::string>(properties_map, PROPERTY_FS_LOCAL_DURABILITY_ROOT));
   ARROW_ASSIGN_OR_RAISE(result.storage_type, api::GetValue<std::string>(properties_map, PROPERTY_FS_STORAGE_TYPE));
   ARROW_ASSIGN_OR_RAISE(result.cloud_provider, api::GetValue<std::string>(properties_map, PROPERTY_FS_CLOUD_PROVIDER));
   ARROW_ASSIGN_OR_RAISE(result.iam_endpoint, api::GetValue<std::string>(properties_map, PROPERTY_FS_IAM_ENDPOINT));
@@ -274,6 +358,21 @@ arrow::Status ArrowFileSystemConfig::create_file_system_config(const milvus_stor
   ARROW_ASSIGN_OR_RAISE(result.use_virtual_host, api::GetValue<bool>(properties_map, PROPERTY_FS_USE_VIRTUAL_HOST));
   ARROW_ASSIGN_OR_RAISE(result.request_timeout_ms,
                         api::GetValue<int64_t>(properties_map, PROPERTY_FS_REQUEST_TIMEOUT_MS));
+  ARROW_ASSIGN_OR_RAISE(result.cred_request_timeout_ms,
+                        api::GetValue<int64_t>(properties_map, PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS));
+  ARROW_ASSIGN_OR_RAISE(result.cred_request_retry_count,
+                        api::GetValue<int32_t>(properties_map, PROPERTY_FS_CRED_REQUEST_RETRY_COUNT));
+  // Typed Properties can bypass the range checks in SetValue.
+  if (result.cred_request_timeout_ms < MIN_CREDENTIAL_REQUEST_TIMEOUT_MS ||
+      result.cred_request_timeout_ms > MAX_CREDENTIAL_REQUEST_TIMEOUT_MS) {
+    return arrow::Status::Invalid(PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS, " must be in [",
+                                  MIN_CREDENTIAL_REQUEST_TIMEOUT_MS, ", ", MAX_CREDENTIAL_REQUEST_TIMEOUT_MS, "]");
+  }
+  if (result.cred_request_retry_count < 0 || result.cred_request_retry_count > MAX_CREDENTIAL_REQUEST_RETRY_COUNT) {
+    return arrow::Status::Invalid(PROPERTY_FS_CRED_REQUEST_RETRY_COUNT, " must be in [0, ",
+                                  MAX_CREDENTIAL_REQUEST_RETRY_COUNT, "]");
+  }
+
   ARROW_ASSIGN_OR_RAISE(result.gcp_native_without_auth,
                         api::GetValue<bool>(properties_map, PROPERTY_FS_GCP_NATIVE_WITHOUT_AUTH));
   ARROW_ASSIGN_OR_RAISE(result.gcp_credential_json,
@@ -281,6 +380,8 @@ arrow::Status ArrowFileSystemConfig::create_file_system_config(const milvus_stor
   ARROW_ASSIGN_OR_RAISE(result.use_custom_part_upload,
                         api::GetValue<bool>(properties_map, PROPERTY_FS_USE_CUSTOM_PART_UPLOAD));
   ARROW_ASSIGN_OR_RAISE(result.max_connections, api::GetValue<uint32_t>(properties_map, PROPERTY_FS_MAX_CONNECTIONS));
+  ARROW_ASSIGN_OR_RAISE(result.crt_queue_sizes,
+                        api::GetValue<uint32_t>(properties_map, PROPERTY_FS_S3_CRT_QUEUE_SIZES));
   ARROW_ASSIGN_OR_RAISE(result.multi_part_upload_size,
                         api::GetValue<int64_t>(properties_map, PROPERTY_FS_MULTI_PART_UPLOAD_SIZE));
   ARROW_ASSIGN_OR_RAISE(result.role_arn, api::GetValue<std::string>(properties_map, PROPERTY_FS_ROLE_ARN));
@@ -292,10 +393,22 @@ arrow::Status ArrowFileSystemConfig::create_file_system_config(const milvus_stor
   ARROW_ASSIGN_OR_RAISE(result.background_writes, api::GetValue<bool>(properties_map, PROPERTY_FS_BACKGROUND_WRITES));
   ARROW_ASSIGN_OR_RAISE(result.use_crc32c_checksum,
                         api::GetValue<bool>(properties_map, PROPERTY_FS_USE_CRC32C_CHECKSUM));
-  ARROW_ASSIGN_OR_RAISE(result.s3_crt_async_read, api::GetValue<bool>(properties_map, PROPERTY_FS_S3_CRT_ASYNC_READ));
-  ARROW_ASSIGN_OR_RAISE(result.talon_enabled, api::GetValue<bool>(properties_map, PROPERTY_FS_TALON_ENABLED));
+  ARROW_ASSIGN_OR_RAISE(result.s3_use_crt, api::GetValue<bool>(properties_map, PROPERTY_FS_S3_USE_CRT));
+  ARROW_ASSIGN_OR_RAISE(result.azure_force_flat_namespace,
+                        api::GetValue<bool>(properties_map, PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE));
+  ARROW_ASSIGN_OR_RAISE(const auto talon_mode, api::GetValue<uint32_t>(properties_map, PROPERTY_FS_TALON_MODE));
+  // Typed Properties can bypass SetValue; validate before narrowing to the enum.
+  if (talon_mode > static_cast<uint32_t>(TalonMode::SmallReads)) {
+    return arrow::Status::Invalid("fs.talon.mode must be 0 (disabled), 1 (full), or 2 (small_reads)");
+  }
+  result.talon_mode = static_cast<TalonMode>(talon_mode);
+  ARROW_ASSIGN_OR_RAISE(result.talon_open_only, api::GetValue<bool>(properties_map, PROPERTY_FS_TALON_OPEN_ONLY));
+  ARROW_ASSIGN_OR_RAISE(result.talon_small_read_threshold,
+                        api::GetValue<uint32_t>(properties_map, PROPERTY_FS_TALON_SMALL_READ_THRESHOLD));
   ARROW_ASSIGN_OR_RAISE(result.talon_coordinator,
                         api::GetValue<std::string>(properties_map, PROPERTY_FS_TALON_COORDINATOR));
+  ARROW_ASSIGN_OR_RAISE(result.talon_namespace,
+                        api::GetValue<std::string>(properties_map, PROPERTY_FS_TALON_NAMESPACE));
   ARROW_ASSIGN_OR_RAISE(result.talon_block_size, api::GetValue<uint32_t>(properties_map, PROPERTY_FS_TALON_BLOCK_SIZE));
   ARROW_ASSIGN_OR_RAISE(result.talon_max_idle_per_addr,
                         api::GetValue<uint32_t>(properties_map, PROPERTY_FS_TALON_MAX_IDLE_PER_ADDR));
@@ -313,15 +426,78 @@ arrow::Status ArrowFileSystemConfig::create_file_system_config(const milvus_stor
                         api::GetValue<std::string>(properties_map, PROPERTY_FS_AZURE_CLIENT_ID));
   ARROW_ASSIGN_OR_RAISE(result.azure_tenant_id,
                         api::GetValue<std::string>(properties_map, PROPERTY_FS_AZURE_TENANT_ID));
-  ARROW_ASSIGN_OR_RAISE(result.azure_credential_endpoint,
-                        api::GetValue<std::string>(properties_map, PROPERTY_FS_AZURE_CREDENTIAL_ENDPOINT));
+  ARROW_ASSIGN_OR_RAISE(result.credential_endpoint,
+                        api::GetValue<std::string>(properties_map, PROPERTY_FS_CREDENTIAL_ENDPOINT));
 
-  if (result.talon_enabled) {
+  if (result.talon_mode == TalonMode::SmallReads &&
+      (result.talon_small_read_threshold == 0 || result.talon_small_read_threshold > 1024U * 1024U)) {
+    return arrow::Status::Invalid("fs.talon.small_read_threshold must be between 1 and 1048576 bytes");
+  }
+
+  if (result.IsAwsCredentialBrokerEnabled()) {
+    if (result.use_iam) {
+      // Broker IAM uses the broker Pod's identity and does not require a target role.
+      if (result.region.empty() || result.load_frequency < 900 || result.load_frequency > 3600) {
+        return arrow::Status::Invalid(
+            "AWS credential broker IAM requires fs.region and fs.load_frequency in [900, 3600]");
+      }
+    } else {
+      // AssumeRole requires the target role; external_id remains optional.
+      if (result.region.empty() || result.role_arn.empty() || result.load_frequency < 900 ||
+          result.load_frequency > 3600) {
+        return arrow::Status::Invalid(
+            "AWS credential broker AssumeRole requires fs.region, fs.role_arn, and fs.load_frequency in [900, 3600]");
+      }
+    }
+    arrow::util::Uri endpoint;
+    const auto status = endpoint.Parse(result.credential_endpoint);
+    if (!status.ok() || endpoint.host().empty() || (endpoint.scheme() != "http" && endpoint.scheme() != "https")) {
+      return arrow::Status::Invalid("fs.credential_endpoint must be a valid HTTP(S) URL");
+    }
+  }
+
+  if (result.IsAzureCredentialBrokerEnabled()) {
+    if (result.access_key_id.empty() || result.bucket_name.empty()) {
+      return arrow::Status::Invalid("Azure credential broker mode requires fs.access_key_id and fs.bucket_name");
+    }
+    if (result.use_iam) {
+      if (result.load_frequency < 900 || result.load_frequency > 3600) {
+        return arrow::Status::Invalid("Azure credential broker IAM requires fs.load_frequency in [900, 3600]");
+      }
+    } else if (result.azure_client_id.empty() || result.azure_tenant_id.empty() || result.region.empty()) {
+      return arrow::Status::Invalid(
+          "Azure credential broker AssumeRole requires fs.azure_client_id, fs.azure_tenant_id, and fs.region");
+    }
+
+    arrow::util::Uri endpoint;
+    auto endpoint_status = endpoint.Parse(result.credential_endpoint);
+    if (!endpoint_status.ok() || endpoint.host().empty() ||
+        (endpoint.scheme() != "http" && endpoint.scheme() != "https")) {
+      return arrow::Status::Invalid("fs.credential_endpoint must be a valid HTTP(S) URL");
+    }
+  }
+
+  if (result.IsGcpCredentialBrokerEnabled()) {
+    if (result.bucket_name.empty()) {
+      return arrow::Status::Invalid("GCP credential broker mode requires fs.bucket_name");
+    }
+    if (!result.use_iam && result.gcp_target_service_account.empty()) {
+      return arrow::Status::Invalid("GCP credential broker AssumeRole requires fs.gcp_target_service_account");
+    }
+    arrow::util::Uri endpoint;
+    auto endpoint_status = endpoint.Parse(result.credential_endpoint);
+    if (!endpoint_status.ok() || endpoint.host().empty() ||
+        (endpoint.scheme() != "http" && endpoint.scheme() != "https")) {
+      return arrow::Status::Invalid("fs.credential_endpoint must be a valid HTTP(S) URL");
+    }
+  }
+
+  if (result.talon_mode != TalonMode::Disabled) {
     if (result.storage_type != "remote") {
       return arrow::Status::Invalid("Talon requires fs.storage_type=remote");
     }
     if (result.talon_coordinator.empty()) {
-      return arrow::Status::Invalid("fs.talon.enabled=true requires fs.talon.coordinator");
+      return arrow::Status::Invalid("fs.talon.mode=", talon_mode, " requires fs.talon.coordinator");
     }
     if (result.talon_block_size == 0) {
       return arrow::Status::Invalid("fs.talon.block_size must be greater than zero");
@@ -331,23 +507,6 @@ arrow::Status ArrowFileSystemConfig::create_file_system_config(const milvus_stor
     }
   }
 
-  if (result.cloud_provider == kCloudProviderAzure && result.IsAzureCredentialBrokerEnabled()) {
-    if (result.azure_client_id.empty() || result.azure_tenant_id.empty() || result.azure_credential_endpoint.empty() ||
-        result.access_key_id.empty() || result.bucket_name.empty() || result.region.empty() ||
-        result.request_timeout_ms <= 0) {
-      return arrow::Status::Invalid(
-          "Azure credential broker mode requires fs.azure_client_id, fs.azure_tenant_id, "
-          "fs.azure_credential_endpoint, fs.access_key_id, fs.bucket_name, fs.region, and a positive "
-          "fs.request_timeout_ms");
-    }
-
-    arrow::util::Uri endpoint;
-    auto endpoint_status = endpoint.Parse(result.azure_credential_endpoint);
-    if (!endpoint_status.ok() || endpoint.host().empty() ||
-        (endpoint.scheme() != "http" && endpoint.scheme() != "https")) {
-      return arrow::Status::Invalid("fs.azure_credential_endpoint must be a valid HTTP(S) URL");
-    }
-  }
   return arrow::Status::OK();
 }
 
@@ -364,12 +523,12 @@ namespace {
  * @param properties Input properties map
  * @return Map of external_fs_name -> Properties with fs.* keys
  */
-arrow::Result<std::unordered_map<std::string, api::Properties>> ExtractExternalFsProperties(
-    const api::Properties& properties) {
-  std::unordered_map<std::string, api::Properties> external_fs_map;
+arrow::Result<std::unordered_map<std::string, std::shared_ptr<api::Properties>>> ExtractExternalFsProperties(
+    const std::shared_ptr<const api::Properties>& properties) {
+  std::unordered_map<std::string, std::shared_ptr<api::Properties>> external_fs_map;
 
   const std::string prefix = PROPERTY_EXTFS_PREFIX;
-  for (const auto& [key, value] : properties) {
+  for (const auto& [key, value] : *properties) {
     if (key.size() <= prefix.size() || key.substr(0, prefix.size()) != prefix) {
       continue;  // Not an external fs property
     }
@@ -395,8 +554,11 @@ arrow::Result<std::unordered_map<std::string, api::Properties>> ExtractExternalF
 
     // Map to standard fs.* property name, convert through SetValue for proper type resolution
     std::string standard_key = std::string(PROPERTY_FS_PREFIX) + fs_property;
-    if (auto err =
-            api::SetValue(external_fs_map[fs_name], standard_key.c_str(), std::get<std::string>(value).c_str(), false);
+    auto& fs_properties = external_fs_map[fs_name];
+    if (!fs_properties) {
+      fs_properties = std::make_shared<api::Properties>();
+    }
+    if (auto err = api::SetValue(*fs_properties, standard_key.c_str(), std::get<std::string>(value).c_str(), false);
         err) {
       return arrow::Status::Invalid("Failed to set external fs property '", standard_key, "': ", *err);
     }
@@ -409,7 +571,7 @@ arrow::Result<std::unordered_map<std::string, api::Properties>> ExtractExternalF
  * @brief Create an ArrowFileSystemConfig from extracted properties with alias
  */
 arrow::Status CreateExternalFsConfig(const std::string& alias,
-                                     const api::Properties& props,
+                                     const std::shared_ptr<const api::Properties>& props,
                                      ArrowFileSystemConfig& result) {
   auto status = ArrowFileSystemConfig::create_file_system_config(props, result);
   if (status.ok()) {
@@ -420,7 +582,8 @@ arrow::Status CreateExternalFsConfig(const std::string& alias,
 
 }  // namespace
 
-arrow::Result<ArrowFileSystemPtr> FilesystemCache::get(const api::Properties& properties, const std::string& path) {
+arrow::Result<FileSystemPtr> FilesystemCache::get(const std::shared_ptr<const api::Properties>& properties,
+                                                  const std::string& path) {
   ARROW_ASSIGN_OR_RAISE(auto config, resolve_config(properties, path));
 
   std::string cache_key = config.GetCacheKey();
@@ -440,15 +603,20 @@ arrow::Result<ArrowFileSystemPtr> FilesystemCache::get(const api::Properties& pr
   return fs;
 }
 
-arrow::Result<ArrowFileSystemConfig> FilesystemCache::resolve_config(const api::Properties& properties,
-                                                                     const std::string& path) {
+arrow::Result<ArrowFileSystemConfig> FilesystemCache::resolve_config(
+    const std::shared_ptr<const api::Properties>& properties, const std::string& path) {
+  if (!properties) {
+    return arrow::Status::Invalid("Properties must not be null");
+  }
   if (!path.empty()) {
     ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(path));
 
     if (uri.IsAbsoluteUri()) {
       ARROW_ASSIGN_OR_RAISE(auto external_fs_props_map, ExtractExternalFsProperties(properties));
 
-      for (const auto& [fs_alias, fs_props] : external_fs_props_map) {
+      for (auto& [fs_alias, mutable_props] : external_fs_props_map) {
+        // Parsing is complete: publish the same map as immutable, without copying it.
+        const std::shared_ptr<const api::Properties> fs_props = std::move(mutable_props);
         auto address_result = api::GetValue<std::string>(fs_props, PROPERTY_FS_ADDRESS);
         auto bucket_result = api::GetValue<std::string>(fs_props, PROPERTY_FS_BUCKET_NAME);
 

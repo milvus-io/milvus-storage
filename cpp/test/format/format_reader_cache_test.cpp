@@ -19,10 +19,12 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -32,21 +34,36 @@
 #include <vector>
 
 #include <arrow/api.h>
+#include <arrow/c/bridge.h>
+#include <arrow/compute/api.h>
+#include <arrow/io/file.h>
+#include <arrow/util/uri.h>
+#include <nlohmann/json.hpp>
+#include <parquet/arrow/writer.h>
 
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/format/column_group_lazy_reader.h"
+#include "milvus-storage/format/column_group_reader.h"
+#include "milvus-storage/format/format.h"
 #include "milvus-storage/format/format_reader_cache.h"
+#include "milvus-storage/format/deltalake/deltalake_format_reader.h"
 #include "milvus-storage/format/iceberg/iceberg_common.h"
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
+#include "milvus-storage/format/lance/lance_common.h"
 #include "milvus-storage/format/lance/lance_table_reader.h"
 #include "milvus-storage/format/paimon/paimon_format_reader.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/reader.h"
 #include "milvus-storage/thread_pool.h"
 #include "milvus-storage/writer.h"
 #include "iceberg/iceberg_bridge.h"
+#include "lance/lance_bridge.h"
+#include "paimon/paimon_bridge.h"
+#include "deltalake/deltalake_bridge.h"
 #include "test_env.h"
 
 namespace milvus_storage::test {
@@ -56,7 +73,8 @@ using TestMetadataCaches = FormatReaderMetadataCaches<parquet::ParquetFormatRead
                                                       vortex::VortexFormatReader,
                                                       lance::LanceTableReader,
                                                       iceberg::IcebergFormatReader,
-                                                      paimon::PaimonFormatReader>;
+                                                      paimon::PaimonFormatReader,
+                                                      deltalake::DeltaLakeFormatReader>;
 
 using ParquetMetadataCache = FormatReaderMetadataCache<parquet::ParquetFormatReader>;
 static_assert(!std::is_default_constructible_v<ParquetMetadataCache>);
@@ -99,12 +117,16 @@ arrow::Status VisitFormatReaderMetadataCachesForFormat(const std::string& format
   if (format == LOON_FORMAT_PAIMON_TABLE) {
     return std::forward<Visitor>(visitor)(caches.get<paimon::PaimonFormatReader>());
   }
+  if (format == LOON_FORMAT_DELTALAKE_TABLE) {
+    return std::forward<Visitor>(visitor)(caches.get<deltalake::DeltaLakeFormatReader>());
+  }
   return arrow::Status::Invalid("Unknown column group format: ", format);
 }
 
 arrow::Status ValidateChunkRead(const std::vector<std::shared_ptr<arrow::RecordBatch>>& chunks,
                                 const std::vector<std::string>& expected_columns,
-                                int64_t expected_rows) {
+                                int64_t expected_rows,
+                                const std::shared_ptr<arrow::RecordBatch>& expected_values = nullptr) {
   int64_t actual_rows = 0;
   for (const auto& chunk : chunks) {
     if (!chunk) {
@@ -113,12 +135,21 @@ arrow::Status ValidateChunkRead(const std::vector<std::shared_ptr<arrow::RecordB
     if (chunk->num_columns() != static_cast<int>(expected_columns.size())) {
       return arrow::Status::Invalid("unexpected column count: ", chunk->num_columns(), " != ", expected_columns.size());
     }
+    if (expected_values && chunk->num_rows() > expected_values->num_rows() - actual_rows) {
+      return arrow::Status::Invalid("chunk reader returned more rows than the expected values");
+    }
     for (int column_index = 0; column_index < chunk->num_columns(); ++column_index) {
       const auto& expected_name = expected_columns[column_index];
       const auto& actual_name = chunk->schema()->field(column_index)->name();
       if (actual_name != expected_name) {
         return arrow::Status::Invalid("unexpected column name at index ", column_index, ": ", actual_name,
                                       " != ", expected_name);
+      }
+      if (expected_values) {
+        const auto values = expected_values->GetColumnByName(expected_name);
+        if (!values || !chunk->column(column_index)->Equals(values->Slice(actual_rows, chunk->num_rows()))) {
+          return arrow::Status::Invalid("unexpected values for column ", expected_name, " at row ", actual_rows);
+        }
       }
     }
     actual_rows += chunk->num_rows();
@@ -133,7 +164,8 @@ arrow::Status ValidateChunkRead(const std::vector<std::shared_ptr<arrow::RecordB
 arrow::Status ReadProjectedChunks(api::Reader* reader,
                                   const std::vector<std::string>& projected_columns,
                                   int64_t expected_rows,
-                                  size_t parallelism) {
+                                  size_t parallelism,
+                                  const std::shared_ptr<arrow::RecordBatch>& expected_values = nullptr) {
   auto needed_columns = std::make_shared<std::vector<std::string>>(projected_columns);
   ARROW_ASSIGN_OR_RAISE(auto chunk_reader, reader->get_chunk_reader(0, needed_columns));
 
@@ -150,7 +182,132 @@ arrow::Status ReadProjectedChunks(api::Reader* reader,
     return arrow::Status::Invalid("unexpected chunk count: ", chunks.size(), " != ", chunk_indices.size());
   }
 
-  return ValidateChunkRead(chunks, projected_columns, expected_rows);
+  return ValidateChunkRead(chunks, projected_columns, expected_rows, expected_values);
+}
+
+struct DeltaCacheFixture {
+  std::shared_ptr<api::ColumnGroup> column_group;
+  std::shared_ptr<arrow::RecordBatch> expected_values;
+};
+
+// Generate a local Delta table rather than using Writer::create: Delta is read-only.
+// Each file has its own DV object so the I/O assertion does not depend on whether
+// raw bytes from a shared DV container are cached in a future implementation.
+arrow::Result<DeltaCacheFixture> WriteDeltaCacheFixture(const std::string& table_path,
+                                                        const std::shared_ptr<const api::Properties>& properties,
+                                                        int file_count,
+                                                        int64_t rows_per_file) {
+  using Json = nlohmann::json;
+  ARROW_ASSIGN_OR_RAISE(auto schema, CreateTestSchema({true, true, true, false}));
+  std::filesystem::create_directories(table_path + "/_delta_log");
+  Json fields = Json::array();
+  const std::vector<std::string> types{"long", "string", "double"};
+  for (int i = 0; i < schema->num_fields(); ++i) {
+    fields.push_back(Json{
+        {"name", schema->field(i)->name()}, {"type", types[i]}, {"nullable", false}, {"metadata", Json::object()}});
+  }
+  const auto features = Json::array({"deletionVectors"});
+  std::vector<Json> actions{Json{{"protocol",
+                                  {{"minReaderVersion", 3},
+                                   {"minWriterVersion", 7},
+                                   {"readerFeatures", features},
+                                   {"writerFeatures", features}}}},
+                            Json{{"metaData",
+                                  {{"id", "00000000-0000-0000-0000-000000000003"},
+                                   {"format", {{"provider", "parquet"}, {"options", Json::object()}}},
+                                   {"schemaString", Json{{"type", "struct"}, {"fields", fields}}.dump()},
+                                   {"partitionColumns", Json::array()},
+                                   {"configuration", Json::object()},
+                                   {"createdTime", 0}}}}};
+  std::unordered_map<std::string, std::shared_ptr<arrow::RecordBatch>> live_batches;
+  for (int file_index = 0; file_index < file_count; ++file_index) {
+    const auto name = "part-" + std::to_string(file_index) + ".parquet";
+    const auto path = table_path + "/" + name;
+    ARROW_ASSIGN_OR_RAISE(auto batch, CreateTestData(schema, file_index * rows_per_file, false, rows_per_file, 4, 50,
+                                                     {true, true, true, false}));
+    ARROW_ASSIGN_OR_RAISE(auto data, arrow::Table::FromRecordBatches({batch}));
+    ARROW_ASSIGN_OR_RAISE(auto sink, arrow::io::FileOutputStream::Open(path));
+    ARROW_RETURN_NOT_OK(::parquet::arrow::WriteTable(*data, arrow::default_memory_pool(), sink, 32));
+    ARROW_RETURN_NOT_OK(sink->Close());
+
+    std::vector<uint64_t> deleted;
+    arrow::Int64Builder live;
+    for (int64_t row = 0; row < rows_per_file; ++row) {
+      // Equal cardinalities but different masks expose cross-file DV cache mixups.
+      if (row % 16 == (file_index + 1) % 16) {
+        deleted.push_back(row);
+      } else {
+        ARROW_RETURN_NOT_OK(live.Append(row));
+      }
+    }
+    auto dv = deltalake::ffi::delta_test_deletion_vector({deleted.data(), deleted.size()});
+    const auto dv_path = table_path + "/dv-" + std::to_string(file_index) + ".bin";
+    ARROW_ASSIGN_OR_RAISE(auto dv_sink, arrow::io::FileOutputStream::Open(dv_path));
+    ARROW_RETURN_NOT_OK(dv_sink->Write(dv.bytes.data(), dv.bytes.size()));
+    ARROW_RETURN_NOT_OK(dv_sink->Close());
+    ARROW_ASSIGN_OR_RAISE(auto dv_uri, arrow::util::UriFromAbsolutePath(dv_path));
+    actions.push_back(Json{{"add",
+                            {{"path", name},
+                             {"partitionValues", Json::object()},
+                             {"size", std::filesystem::file_size(path)},
+                             {"modificationTime", 0},
+                             {"dataChange", true},
+                             {"stats", Json{{"numRecords", rows_per_file}}.dump()},
+                             {"deletionVector",
+                              {{"storageType", "p"},
+                               {"pathOrInlineDv", dv_uri},
+                               {"offset", dv.offset},
+                               {"sizeInBytes", dv.size},
+                               {"cardinality", dv.cardinality}}}}}});
+    ARROW_ASSIGN_OR_RAISE(auto indices, live.Finish());
+    ARROW_ASSIGN_OR_RAISE(auto expected, arrow::compute::Take(arrow::Datum(batch), arrow::Datum(indices)));
+    ARROW_ASSIGN_OR_RAISE(auto uri, arrow::util::UriFromAbsolutePath(path));
+    live_batches.emplace(std::move(uri), expected.record_batch());
+  }
+  std::ofstream output(table_path + "/_delta_log/00000000000000000000.json");
+  for (const auto& action : actions) output << action.dump() << '\n';
+  output.close();
+  if (!output.good())
+    return arrow::Status::IOError("Cannot write Delta cache fixture log");
+  ARROW_ASSIGN_OR_RAISE(auto* format, Format::get(LOON_FORMAT_DELTALAKE_TABLE));
+  ARROW_ASSIGN_OR_RAISE(auto files, format->explore(table_path, properties));
+  std::vector<std::shared_ptr<arrow::RecordBatch>> expected;
+  for (const auto& file : files) {
+    const auto found = live_batches.find(file.path);
+    if (found == live_batches.end())
+      return arrow::Status::Invalid("Unexpected Delta fixture file: ", file.path);
+    expected.push_back(found->second);
+    live_batches.erase(found);
+  }
+  if (!live_batches.empty())
+    return arrow::Status::Invalid("Delta exploration omitted fixture files");
+  // Exploration need not preserve write order; manifest order defines logical indices.
+  ARROW_ASSIGN_OR_RAISE(auto values, arrow::ConcatenateRecordBatches(expected, arrow::default_memory_pool()));
+  return DeltaCacheFixture{std::make_shared<api::ColumnGroup>(
+                               api::ColumnGroup{schema->field_names(), LOON_FORMAT_DELTALAKE_TABLE, std::move(files)}),
+                           std::move(values)};
+}
+
+TEST(DeltaCacheValueValidationTest, ChecksEachProjectedColumnInsteadOfOnlyCounts) {
+  ASSERT_AND_ASSIGN(auto schema, CreateTestSchema({true, true, true, false}));
+  ASSERT_AND_ASSIGN(auto expected, CreateTestData(schema, 0, false, 3, 4, 50, {true, true, true, false}));
+  ASSERT_AND_ASSIGN(auto wrong_mask, CreateTestData(schema, 1, false, 3, 4, 50, {true, true, true, false}));
+  for (int i = 0; i < schema->num_fields(); ++i) {
+    const std::vector<std::string> columns{schema->field(i)->name()};
+    ASSERT_AND_ASSIGN(auto correct, expected->SelectColumns({i}));
+    ASSERT_AND_ASSIGN(auto wrong, wrong_mask->SelectColumns({i}));
+    EXPECT_TRUE(ValidateChunkRead({correct}, columns, 3, expected).ok());
+    EXPECT_FALSE(ValidateChunkRead({wrong}, columns, 3, expected).ok());
+  }
+}
+
+TEST(DeltaCacheValueValidationTest, ChecksOrderAcrossChunkBoundaries) {
+  ASSERT_AND_ASSIGN(auto schema, CreateTestSchema({true, true, true, false}));
+  ASSERT_AND_ASSIGN(auto expected, CreateTestData(schema, 0, false, 3, 4, 50, {true, true, true, false}));
+  const auto names = schema->field_names();
+  EXPECT_TRUE(ValidateChunkRead({expected->Slice(0, 1), expected->Slice(1)}, names, 3, expected).ok());
+  EXPECT_FALSE(ValidateChunkRead({expected->Slice(1), expected->Slice(0, 1)}, names, 3, expected).ok());
+  EXPECT_FALSE(ValidateChunkRead({expected, expected}, names, 6, expected).ok());
 }
 
 std::vector<std::string> StressProjection(int thread_index, int64_t iteration) {
@@ -530,42 +687,52 @@ arrow::Status RunAsyncLeaderDoesNotBlockSyncFollower(const std::shared_ptr<Cache
 }
 
 template <typename CacheT>
-arrow::Status RunAsyncFailuresDoNotPoisonCacheAndAllowRetry(const std::shared_ptr<CacheT>& cache) {
-  using MetadataPtr = typename CacheT::MetadataPtr;
-  auto metadata = MakeMetadata<CacheT>("async-failure-retry");
+arrow::Status RunAsyncLeaderTimeoutNotifiesWaitersAndAllowsRetry(const std::shared_ptr<CacheT>& cache) {
+  using MetadataResult = typename CacheT::MetadataResult;
+  const std::string key = "async-leader-timeout";
+  auto metadata = MakeMetadata<CacheT>(key);
+  folly::Promise<MetadataResult> loader_promise;
+  std::optional<folly::Future<MetadataResult>> follower;
+  int loader_calls = 0;
 
-  auto failed =
-      std::move(cache->get_or_open_async("async-error", []() -> folly::SemiFuture<arrow::Result<MetadataPtr>> {
-        return folly::makeSemiFuture(arrow::Result<MetadataPtr>(arrow::Status::Invalid("async metadata load failed")));
-      })).get();
-  if (!failed.status().IsInvalid() || cache->get("async-error").has_value()) {
-    return arrow::Status::Invalid("async loader error poisoned metadata cache");
+  auto leader = cache->get_or_open_async(key, [&]() -> folly::SemiFuture<MetadataResult> {
+    ++loader_calls;
+    // Subscribe while the leader is loading, before its timed wait detaches.
+    follower.emplace(std::move(cache->get_or_open_async(key, [&]() -> folly::SemiFuture<MetadataResult> {
+                       ++loader_calls;
+                       return folly::makeSemiFuture(MetadataResult(arrow::Status::Invalid("follower ran loader")));
+                     })).toUnsafeFuture());
+    return loader_promise.getSemiFuture();
+  });
+  try {
+    (void)std::move(leader).get(std::chrono::milliseconds(5));
+    return arrow::Status::Invalid("pending metadata leader unexpectedly completed before timeout");
+  } catch (const folly::FutureTimeout&) {
   }
 
-  auto null_result =
-      std::move(cache->get_or_open_async("async-null", []() -> folly::SemiFuture<arrow::Result<MetadataPtr>> {
-        return folly::makeSemiFuture(arrow::Result<MetadataPtr>(MetadataPtr{}));
-      })).get();
-  if (!null_result.status().IsInvalid() || cache->get("async-null").has_value()) {
-    return arrow::Status::Invalid("async null metadata poisoned cache");
+  // Resolving the loader after timeout destroys the abandoned continuation.
+  // Its singleflight must be completed even though the leader no longer waits.
+  loader_promise.setValue(MetadataResult(metadata));
+  try {
+    auto follower_result = std::move(*follower).get(std::chrono::seconds(1));
+    if (!follower_result.status().IsCancelled()) {
+      return arrow::Status::Invalid("abandoned metadata leader did not cancel its follower: ",
+                                    follower_result.status().ToString());
+    }
+  } catch (const folly::FutureTimeout&) {
+    return arrow::Status::Invalid("abandoned metadata leader stranded its follower");
+  }
+  if (cache->get(key).has_value()) {
+    return arrow::Status::Invalid("abandoned metadata leader populated cache");
   }
 
-  auto exception_result =
-      std::move(cache->get_or_open_async("async-exception", []() -> folly::SemiFuture<arrow::Result<MetadataPtr>> {
-        return folly::makeSemiFuture<arrow::Result<MetadataPtr>>(
-            folly::make_exception_wrapper<std::runtime_error>("async metadata loader exploded"));
-      })).get();
-  if (exception_result.ok() || cache->get("async-exception").has_value()) {
-    return arrow::Status::Invalid("async loader exception poisoned metadata cache");
-  }
-
-  ARROW_ASSIGN_OR_RAISE(
-      auto retried,
-      std::move(cache->get_or_open_async("async-exception", [&]() -> folly::SemiFuture<arrow::Result<MetadataPtr>> {
-        return folly::makeSemiFuture(arrow::Result<MetadataPtr>(metadata));
-      })).get());
-  if (retried.get() != metadata.get()) {
-    return arrow::Status::Invalid("async metadata retry returned unexpected pointer");
+  ARROW_ASSIGN_OR_RAISE(auto retried,
+                        std::move(cache->get_or_open_async(key, [&]() -> folly::SemiFuture<MetadataResult> {
+                          ++loader_calls;
+                          return folly::makeSemiFuture(MetadataResult(metadata));
+                        })).get(std::chrono::seconds(1)));
+  if (loader_calls != 2 || retried.get() != metadata.get()) {
+    return arrow::Status::Invalid("metadata retry after timeout did not run a fresh loader");
   }
   return arrow::Status::OK();
 }
@@ -574,12 +741,56 @@ arrow::Status RunAsyncFailuresDoNotPoisonCacheAndAllowRetry(const std::shared_pt
 
 class FormatReaderMetadataCacheParamTest : public ::testing::TestWithParam<std::string> {};
 
+class FormatReaderMetadataCacheIOTest : public ::testing::TestWithParam<std::string> {
+  protected:
+  void SetUp() override {
+    if (IsCloudEnv()) {
+      GTEST_SKIP() << "Exact footer I/O assertions use local files";
+    }
+    ASSERT_STATUS_OK(InitTestProperties(properties_));
+    ASSERT_EQ(api::SetValue(properties_, PROPERTY_FS_ROOT_PATH, "/"), std::nullopt);
+    ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
+    ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "32"), std::nullopt);
+    ASSERT_AND_ASSIGN(fs_config_, GetFileSystemConfig(std::make_shared<const api::Properties>(properties_)));
+    ASSERT_AND_ASSIGN(fs_, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
+    ASSERT_AND_ASSIGN(schema_, CreateTestSchema({true, true, true, false}));
+    base_path_ = (std::filesystem::temp_directory_path() /
+                  ("milvus-storage-cache-io-" + GetParam() + "-" +
+                   std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())))
+                     .string();
+    ASSERT_STATUS_OK(CreateTestDir(fs_, base_path_));
+    ThreadPoolHolder::WithSingleton(4);
+  }
+
+  void TearDown() override {
+    if (fs_) {
+      ASSERT_STATUS_OK(DeleteTestDir(fs_, base_path_));
+      ThreadPoolHolder::Release();
+    }
+  }
+
+  std::shared_ptr<arrow::fs::FileSystem> fs_;
+  std::shared_ptr<arrow::Schema> schema_;
+  std::string base_path_;
+  api::Properties properties_;
+  ArrowFileSystemConfig fs_config_;
+};
+
 class FormatReaderMetadataCacheStressTest : public ::testing::TestWithParam<std::string> {
   protected:
   void SetUp() override {
     ASSERT_STATUS_OK(InitTestProperties(properties_));
-    ASSERT_AND_ASSIGN(fs_config_, GetFileSystemConfig(properties_));
-    ASSERT_AND_ASSIGN(fs_, GetFileSystem(properties_));
+    ASSERT_AND_ASSIGN(fs_config_, GetFileSystemConfig(std::make_shared<const api::Properties>(properties_)));
+    if (fs_config_.storage_type == "local") {
+      // The native Iceberg test writer canonicalizes every recorded file URI.
+      // Bind the reader to the same root, including /tmp symlinks on macOS.
+      std::error_code error;
+      const auto root = std::filesystem::weakly_canonical(fs_config_.root_path, error);
+      ASSERT_FALSE(error) << error.message();
+      fs_config_.root_path = root.string();
+      ASSERT_EQ(api::SetValue(properties_, PROPERTY_FS_ROOT_PATH, fs_config_.root_path.c_str()), std::nullopt);
+    }
+    ASSERT_AND_ASSIGN(fs_, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
     ASSERT_STATUS_OK(MirrorDefaultExternalFilesystemConfig());
 
     base_path_ = GetTestBasePath("format-reader-cache-stress-" + GetParam());
@@ -605,9 +816,19 @@ class FormatReaderMetadataCacheStressTest : public ::testing::TestWithParam<std:
     if (format == LOON_FORMAT_ICEBERG_TABLE) {
       return WriteIcebergStressData();
     }
+    if (format == LOON_FORMAT_DELTALAKE_TABLE) {
+      const auto path = (LocalRootPath() / base_path_ / "delta").string();
+      ARROW_ASSIGN_OR_RAISE(
+          auto fixture, WriteDeltaCacheFixture(path, std::make_shared<const api::Properties>(properties_), kBatchCount,
+                                               kRowsPerBatch));
+      delta_expected_ = std::move(fixture.expected_values);
+      schema_ = delta_expected_->schema();
+      return std::make_shared<api::ColumnGroups>(api::ColumnGroups{std::move(fixture.column_group)});
+    }
 
     ARROW_ASSIGN_OR_RAISE(auto policy, CreateSinglePolicy(format, schema_));
-    auto writer = api::Writer::create(base_path_, schema_, std::move(policy), properties_);
+    auto writer = api::Writer::create(base_path_, schema_, std::move(policy),
+                                      std::make_shared<const api::Properties>(properties_));
     if (!writer) {
       return arrow::Status::Invalid("Writer::create returned null");
     }
@@ -769,6 +990,7 @@ class FormatReaderMetadataCacheStressTest : public ::testing::TestWithParam<std:
     std::vector<int64_t> iterations(kThreadCount, 0);
     std::vector<std::thread> threads;
     threads.reserve(kThreadCount);
+    const auto expected_rows = delta_expected_ ? delta_expected_->num_rows() : kExpectedRows;
 
     for (int thread_index = 0; thread_index < kThreadCount; ++thread_index) {
       threads.emplace_back([&, thread_index]() {
@@ -781,8 +1003,8 @@ class FormatReaderMetadataCacheStressTest : public ::testing::TestWithParam<std:
 
         int64_t iteration = 0;
         do {
-          auto status =
-              ReadProjectedChunks(reader, StressProjection(thread_index, iteration), kExpectedRows, kReadParallelism);
+          auto status = ReadProjectedChunks(reader, StressProjection(thread_index, iteration), expected_rows,
+                                            kReadParallelism, delta_expected_);
           if (!status.ok()) {
             statuses[thread_index] = std::move(status);
             break;
@@ -827,61 +1049,52 @@ class FormatReaderMetadataCacheStressTest : public ::testing::TestWithParam<std:
 
   std::shared_ptr<arrow::fs::FileSystem> fs_;
   std::shared_ptr<arrow::Schema> schema_;
+  std::shared_ptr<arrow::RecordBatch> delta_expected_;
   std::string base_path_;
   api::Properties properties_;
   ArrowFileSystemConfig fs_config_;
 };
 
-TEST_P(FormatReaderMetadataCacheParamTest, FormatReaderMetadataCachesOwnsTypedCache) {
+TEST_P(FormatReaderMetadataCacheParamTest, TypedCachesAreStableAndSharedAcrossCopies) {
+  const MetadataCache default_cache;
+  EXPECT_TRUE(default_cache.enabled());
   TestMetadataCaches caches;
-
+  const auto caches_copy = caches;
   ASSERT_STATUS_OK(VisitFormatReaderMetadataCachesForFormat(GetParam(), caches, [&](const auto& typed_cache) {
     using CacheT = std::decay_t<decltype(*typed_cache)>;
     using ReaderT = typename CacheT::ReaderType;
-    auto typed_cache_again = caches.get<ReaderT>();
-
-    if (!typed_cache || !typed_cache_again) {
+    if (!typed_cache) {
       return arrow::Status::Invalid("format reader metadata caches returned null typed cache");
     }
-    EXPECT_EQ(typed_cache.get(), typed_cache_again.get());
-    return arrow::Status::OK();
-  }));
-}
+    EXPECT_EQ(typed_cache.get(), caches.get<ReaderT>().get());
+    EXPECT_EQ(typed_cache.get(), caches_copy.get<ReaderT>().get());
 
-TEST_P(FormatReaderMetadataCacheParamTest, MetadataCacheOwnsTypedCache) {
-  MetadataCache cache;
+    for (const bool enabled : {false, true}) {
+      SCOPED_TRACE(enabled ? "enabled" : "disabled");
+      MetadataCache original(enabled);
+      const auto copy = original;
+      EXPECT_EQ(original.enabled(), enabled);
+      EXPECT_EQ(copy.enabled(), enabled);
+      const auto original_cache = original.get<ReaderT>();
+      const auto copied_cache = copy.get<ReaderT>();
+      if (!original_cache || !copied_cache) {
+        return arrow::Status::Invalid("metadata cache or its copy returned null typed cache");
+      }
+      ARROW_ASSIGN_OR_RAISE(
+          auto dispatched,
+          original.dispatch(GetParam(), [](const auto& cache) -> arrow::Result<const void*> { return cache.get(); }));
+      EXPECT_EQ(dispatched, original_cache.get());
+      EXPECT_EQ(original_cache.get(), copied_cache.get());
 
-  ASSERT_STATUS_OK(cache.dispatch(GetParam(), [&](const auto& typed_cache) -> arrow::Status {
-    using CacheT = std::decay_t<decltype(*typed_cache)>;
-    using ReaderT = typename CacheT::ReaderType;
-    auto typed_cache_again = cache.get<ReaderT>();
-
-    if (!typed_cache || !typed_cache_again) {
-      return arrow::Status::Invalid("metadata cache returned null typed cache");
+      const std::string key = "shared-cache-copy";
+      const auto metadata = MakeMetadata<CacheT>(key);
+      ARROW_RETURN_NOT_OK(original_cache->add(key, metadata));
+      const auto cached = copied_cache->get(key);
+      EXPECT_TRUE(cached.has_value());
+      if (cached) {
+        EXPECT_EQ(cached->get(), metadata.get());
+      }
     }
-    EXPECT_EQ(typed_cache.get(), typed_cache_again.get());
-    return arrow::Status::OK();
-  }));
-}
-
-TEST_P(FormatReaderMetadataCacheParamTest, MetadataCacheTracksEnabledStateAcrossCopies) {
-  MetadataCache enabled_cache;
-  EXPECT_TRUE(enabled_cache.enabled());
-
-  MetadataCache disabled_cache(false);
-  EXPECT_FALSE(disabled_cache.enabled());
-
-  MetadataCache disabled_copy = disabled_cache;
-  EXPECT_FALSE(disabled_copy.enabled());
-  ASSERT_STATUS_OK(disabled_cache.dispatch(GetParam(), [&](const auto& original_cache) -> arrow::Status {
-    using CacheT = std::decay_t<decltype(*original_cache)>;
-    using ReaderT = typename CacheT::ReaderType;
-    auto copied_cache = disabled_copy.get<ReaderT>();
-
-    if (!copied_cache) {
-      return arrow::Status::Invalid("metadata cache copy returned null typed cache");
-    }
-    EXPECT_EQ(original_cache.get(), copied_cache.get());
     return arrow::Status::OK();
   }));
 }
@@ -925,63 +1138,73 @@ TEST_P(FormatReaderMetadataCacheParamTest, AddRejectsNullMetadataAndLeavesKeyAbs
   }));
 }
 
-TEST_P(FormatReaderMetadataCacheParamTest, GetOrOpenErrorDoesNotPoisonCache) {
+TEST_P(FormatReaderMetadataCacheParamTest, FailedLoadsDoNotPoisonCacheAndAllowRetry) {
+  enum class Failure { kStatus, kNullMetadata, kThrownException, kExceptionalFuture };
   ASSERT_STATUS_OK(VisitMetadataCacheForFormat(GetParam(), [](const auto& cache) -> arrow::Status {
     using CacheT = std::decay_t<decltype(*cache)>;
-    const std::string key = "error-retry";
-    auto metadata = MakeMetadata<CacheT>(key);
-    int loader_calls = 0;
-
-    auto failed = cache->get_or_open(key, [&]() -> arrow::Result<typename CacheT::MetadataPtr> {
-      ++loader_calls;
-      return arrow::Status::Invalid("load failed");
-    });
-    EXPECT_TRUE(failed.status().IsInvalid()) << failed.status().ToString();
-    EXPECT_FALSE(cache->get(key).has_value());
-
-    ARROW_ASSIGN_OR_RAISE(auto retried_metadata,
-                          cache->get_or_open(key, [&]() -> arrow::Result<typename CacheT::MetadataPtr> {
-                            ++loader_calls;
-                            return metadata;
-                          }));
-
-    EXPECT_EQ(loader_calls, 2);
-    EXPECT_EQ(retried_metadata.get(), metadata.get());
-    auto cached = cache->get(key);
-    EXPECT_TRUE(cached.has_value());
-    if (cached.has_value()) {
-      EXPECT_EQ(cached.value().get(), metadata.get());
-    }
-    return arrow::Status::OK();
-  }));
-}
-
-TEST_P(FormatReaderMetadataCacheParamTest, GetOrOpenNullMetadataDoesNotPoisonCache) {
-  ASSERT_STATUS_OK(VisitMetadataCacheForFormat(GetParam(), [](const auto& cache) -> arrow::Status {
-    using CacheT = std::decay_t<decltype(*cache)>;
-    const std::string key = "null-retry";
-    auto metadata = MakeMetadata<CacheT>(key);
-    int loader_calls = 0;
-
-    auto failed = cache->get_or_open(key, [&]() -> arrow::Result<typename CacheT::MetadataPtr> {
-      ++loader_calls;
-      return typename CacheT::MetadataPtr{};
-    });
-    EXPECT_TRUE(failed.status().IsInvalid()) << failed.status().ToString();
-    EXPECT_FALSE(cache->get(key).has_value());
-
-    ARROW_ASSIGN_OR_RAISE(auto retried_metadata,
-                          cache->get_or_open(key, [&]() -> arrow::Result<typename CacheT::MetadataPtr> {
-                            ++loader_calls;
-                            return metadata;
-                          }));
-
-    EXPECT_EQ(loader_calls, 2);
-    EXPECT_EQ(retried_metadata.get(), metadata.get());
-    auto cached = cache->get(key);
-    EXPECT_TRUE(cached.has_value());
-    if (cached.has_value()) {
-      EXPECT_EQ(cached.value().get(), metadata.get());
+    using MetadataResult = typename CacheT::MetadataResult;
+    for (const bool asynchronous : {false, true}) {
+      for (const auto failure :
+           {Failure::kStatus, Failure::kNullMetadata, Failure::kThrownException, Failure::kExceptionalFuture}) {
+        if (!asynchronous && failure == Failure::kExceptionalFuture) {
+          continue;
+        }
+        SCOPED_TRACE(::testing::Message() << "async=" << asynchronous << ", failure=" << static_cast<int>(failure));
+        const auto key = std::to_string(asynchronous) + "-failure-" + std::to_string(static_cast<int>(failure));
+        const auto metadata = MakeMetadata<CacheT>(key);
+        int loader_calls = 0;
+        auto fail = [&]() -> MetadataResult {
+          ++loader_calls;
+          if (failure == Failure::kStatus) {
+            return arrow::Status::Invalid("original metadata loader failure");
+          }
+          if (failure == Failure::kNullMetadata) {
+            return typename CacheT::MetadataPtr{};
+          }
+          throw std::runtime_error("original metadata loader failure");
+        };
+        const auto failed = [&]() -> MetadataResult {
+          if (!asynchronous) {
+            return cache->get_or_open(key, fail);
+          }
+          return std::move(cache->get_or_open_async(key,
+                                                    [&]() -> folly::SemiFuture<MetadataResult> {
+                                                      if (failure == Failure::kExceptionalFuture) {
+                                                        ++loader_calls;
+                                                        return folly::makeSemiFuture<MetadataResult>(
+                                                            folly::make_exception_wrapper<std::runtime_error>(
+                                                                "original metadata loader failure"));
+                                                      }
+                                                      return folly::makeSemiFuture(fail());
+                                                    }))
+              .get();
+        }();
+        if (failure == Failure::kStatus || failure == Failure::kNullMetadata) {
+          EXPECT_TRUE(failed.status().IsInvalid()) << failed.status().ToString();
+        } else {
+          EXPECT_TRUE(failed.status().IsUnknownError()) << failed.status().ToString();
+        }
+        if (failure != Failure::kNullMetadata) {
+          EXPECT_NE(failed.status().message().find("original metadata loader failure"), std::string::npos);
+        }
+        EXPECT_FALSE(cache->get(key).has_value());
+        auto retry = [&]() -> MetadataResult {
+          ++loader_calls;
+          return metadata;
+        };
+        ARROW_ASSIGN_OR_RAISE(
+            auto retried,
+            asynchronous
+                ? std::move(cache->get_or_open_async(key, [&]() { return folly::makeSemiFuture(retry()); })).get()
+                : cache->get_or_open(key, retry));
+        EXPECT_EQ(loader_calls, 2);
+        EXPECT_EQ(retried.get(), metadata.get());
+        const auto cached = cache->get(key);
+        EXPECT_TRUE(cached.has_value());
+        if (cached) {
+          EXPECT_EQ(cached->get(), metadata.get());
+        }
+      }
     }
     return arrow::Status::OK();
   }));
@@ -1029,51 +1252,58 @@ TEST_P(FormatReaderMetadataCacheParamTest, AsyncLeaderDoesNotBlockSyncFollower) 
   }));
 }
 
-TEST_P(FormatReaderMetadataCacheParamTest, GetOrOpenAsyncFailuresDoNotPoisonCacheAndAllowRetry) {
+TEST_P(FormatReaderMetadataCacheParamTest, InvalidAsyncFuturePreservesErrorForWaitersAndAllowsRetry) {
   ASSERT_STATUS_OK(VisitMetadataCacheForFormat(GetParam(), [](const auto& cache) -> arrow::Status {
     using CacheT = std::decay_t<decltype(*cache)>;
-    return RunAsyncFailuresDoNotPoisonCacheAndAllowRetry<CacheT>(cache);
-  }));
-}
+    using MetadataResult = typename CacheT::MetadataResult;
+    const std::string key = "invalid-async-future";
+    const auto metadata = MakeMetadata<CacheT>(key);
+    std::optional<folly::Future<MetadataResult>> follower;
+    auto leader = cache->get_or_open_async(key, [&]() -> folly::SemiFuture<MetadataResult> {
+      follower.emplace(std::move(cache->get_or_open_async(key, [&]() {
+                         return folly::makeSemiFuture(MetadataResult(metadata));
+                       })).toUnsafeFuture());
+      return folly::SemiFuture<MetadataResult>::makeEmpty();
+    });
 
-TEST_P(FormatReaderMetadataCacheParamTest, MetadataCacheCopySharesTypedCaches) {
-  MetadataCache original;
-  MetadataCache copy = original;
-
-  ASSERT_STATUS_OK(original.dispatch(GetParam(), [&](const auto& original_cache) -> arrow::Status {
-    using CacheT = std::decay_t<decltype(*original_cache)>;
-    using ReaderT = typename CacheT::ReaderType;
-    auto copied_cache = copy.get<ReaderT>();
-
-    if (!copied_cache) {
-      return arrow::Status::Invalid("metadata cache copy returned null typed cache");
+    const auto leader_result = std::move(leader).get(std::chrono::seconds(1));
+    EXPECT_TRUE(leader_result.status().IsUnknownError()) << leader_result.status().ToString();
+    EXPECT_NE(leader_result.status().message().find(folly::FutureInvalid().what()), std::string::npos);
+    if (!follower) {
+      return arrow::Status::Invalid("invalid future loader did not subscribe its follower");
     }
-    EXPECT_EQ(original_cache.get(), copied_cache.get());
+    const auto follower_result = std::move(*follower).get(std::chrono::seconds(1));
+    EXPECT_EQ(follower_result.status().ToString(), leader_result.status().ToString());
+    EXPECT_FALSE(cache->get(key).has_value());
+
+    ARROW_ASSIGN_OR_RAISE(auto retried, std::move(cache->get_or_open_async(key, [&]() {
+                                          return folly::makeSemiFuture(MetadataResult(metadata));
+                                        })).get(std::chrono::seconds(1)));
+    EXPECT_EQ(retried.get(), metadata.get());
     return arrow::Status::OK();
   }));
 }
 
-TEST_P(FormatReaderMetadataCacheParamTest, MetadataCacheDispatchSelectsCorrectTypedCache) {
-  MetadataCache cache;
-
-  ASSERT_STATUS_OK(cache.dispatch(GetParam(), [&](const auto& expected_cache) -> arrow::Status {
-    auto dispatch_result = cache.dispatch(
-        GetParam(), [](const auto& typed_cache) -> arrow::Result<const void*> { return typed_cache.get(); });
-    if (!dispatch_result.ok()) {
-      return dispatch_result.status();
-    }
-    EXPECT_EQ(dispatch_result.ValueOrDie(), expected_cache.get());
-    return arrow::Status::OK();
+TEST_P(FormatReaderMetadataCacheParamTest, AsyncLeaderTimeoutNotifiesWaitersAndAllowsRetry) {
+  ASSERT_STATUS_OK(VisitMetadataCacheForFormat(GetParam(), [](const auto& cache) {
+    using CacheT = typename std::decay_t<decltype(cache)>::element_type;
+    return RunAsyncLeaderTimeoutNotifiesWaitersAndAllowsRetry<CacheT>(cache);
   }));
 }
 
-TEST(FormatReaderMetadataCacheTest, MetadataCacheDispatchRejectsUnknownFormat) {
+class InvalidMetadataCacheFormatTest : public ::testing::TestWithParam<std::string> {};
+
+TEST_P(InvalidMetadataCacheFormatTest, DispatchRejectsUnknownFormat) {
   MetadataCache cache;
 
   auto unknown_result = cache.dispatch(
-      "unknown-format", [](const auto& typed_cache) -> arrow::Result<const void*> { return typed_cache.get(); });
+      GetParam(), [](const auto& typed_cache) -> arrow::Result<const void*> { return typed_cache.get(); });
   EXPECT_TRUE(unknown_result.status().IsInvalid()) << unknown_result.status().ToString();
 }
+
+INSTANTIATE_TEST_SUITE_P(InvalidFormats,
+                         InvalidMetadataCacheFormatTest,
+                         ::testing::Values("", "unknown-format", "Parquet"));
 
 INSTANTIATE_TEST_SUITE_P(Formats,
                          FormatReaderMetadataCacheParamTest,
@@ -1081,10 +1311,171 @@ INSTANTIATE_TEST_SUITE_P(Formats,
                                            LOON_FORMAT_VORTEX,
                                            LOON_FORMAT_LANCE_TABLE,
                                            LOON_FORMAT_ICEBERG_TABLE,
-                                           LOON_FORMAT_PAIMON_TABLE));
+                                           LOON_FORMAT_PAIMON_TABLE,
+                                           LOON_FORMAT_DELTALAKE_TABLE));
+
+TEST_P(FormatReaderMetadataCacheIOTest, ProjectedReadersLoadEachFileFooterOnce) {
+  constexpr int kFiles = 2;
+  constexpr int64_t kRowsPerFile = 16;
+  const auto format = GetParam();
+  int64_t expected_rows = kFiles * (kRowsPerFile - (format == LOON_FORMAT_LANCE_TABLE ? 1 : 0));
+  auto column_group = std::make_shared<api::ColumnGroup>();
+  column_group->columns = schema_->field_names();
+  column_group->format = format;
+  const auto lance_dataset_path = base_path_ + "/dataset";
+  std::shared_ptr<arrow::RecordBatch> delta_expected;
+  deltalake::DeltaLakeFormatReader::MetaTrait::MetadataPtr warm_delta;
+  if (format == LOON_FORMAT_DELTALAKE_TABLE) {
+    ASSERT_AND_ASSIGN(auto fixture, WriteDeltaCacheFixture(base_path_ + "/delta",
+                                                           std::make_shared<const api::Properties>(properties_), kFiles,
+                                                           kRowsPerFile));
+    column_group = std::move(fixture.column_group);
+    delta_expected = std::move(fixture.expected_values);
+    expected_rows = delta_expected->num_rows();
+    // Retain a separate owner's snapshot so log replay is outside the
+    // measurement. The measured Reader loads all of its own footers and DVs.
+    ASSERT_EQ(column_group->files.size(), kFiles);
+    ASSERT_AND_ASSIGN(warm_delta,
+                      deltalake::DeltaLakeFormatReader::MetaTrait::load_metadata(
+                          column_group->files[0], std::make_shared<const api::Properties>(properties_), nullptr));
+  }
+  for (int file_index = 0; format != LOON_FORMAT_DELTALAKE_TABLE && file_index < kFiles; ++file_index) {
+    const auto path =
+        format == LOON_FORMAT_LANCE_TABLE ? lance_dataset_path : base_path_ + "/file-" + std::to_string(file_index);
+    if (format == LOON_FORMAT_LANCE_TABLE) {
+      ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema_, file_index * kRowsPerFile, false, kRowsPerFile, 4, 50,
+                                                   {true, true, true, false}));
+      ASSERT_AND_ASSIGN(auto batch_reader, arrow::RecordBatchReader::Make({batch}, schema_));
+      ArrowArrayStream stream{};
+      ASSERT_STATUS_OK(arrow::ExportRecordBatchReader(batch_reader, &stream));
+      ASSERT_AND_ASSIGN(auto uri, lance::BuildLanceBaseUri(fs_config_, path));
+      ASSERT_AND_ASSIGN(auto write_options, lance::ToWriterOptions(fs_config_));
+      ASSERT_AND_ASSIGN(auto fragment_ids, lance::BlockingDataset::WriteDataset(uri, &stream, write_options,
+                                                                                lance::LanceDataStorageFormat::V2_1,
+                                                                                /*enable_stable_row_ids=*/true));
+      ASSERT_EQ(fragment_ids.size(), 1);
+    } else if (format == LOON_FORMAT_ICEBERG_TABLE) {
+      ASSERT_AND_ASSIGN(auto table, iceberg::CreateTestTable(path, kRowsPerFile, false, {}));
+      ASSERT_AND_ASSIGN(auto files, iceberg::PlanFiles(table.metadata_location, table.snapshot_id, fs_,
+                                                       iceberg::ToReaderOptions(fs_config_)));
+      ASSERT_EQ(files.size(), 1);
+      column_group->files.emplace_back(
+          api::ColumnGroupFile{files[0].data_file_path, 0, static_cast<int64_t>(files[0].record_count), {}});
+    } else if (format == LOON_FORMAT_PAIMON_TABLE) {
+      ASSERT_STATUS_OK(paimon::CreateTestTableInfo(path, kRowsPerFile, "append").status());
+      ASSERT_AND_ASSIGN(auto* format_impl, Format::get(format));
+      ASSERT_AND_ASSIGN(auto files, format_impl->explore(path, std::make_shared<const api::Properties>(properties_)));
+      ASSERT_EQ(files.size(), 1);
+      column_group->files.push_back(std::move(files[0]));
+    } else {
+      ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
+      auto writer =
+          api::Writer::create(path, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
+      ASSERT_NE(writer, nullptr);
+      ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema_, file_index * kRowsPerFile, false, kRowsPerFile));
+      ASSERT_STATUS_OK(writer->write(batch));
+      ASSERT_AND_ASSIGN(auto files, writer->close());
+      ASSERT_EQ(files->size(), 1);
+      ASSERT_EQ((*files)[0]->files.size(), 1);
+      column_group->files.push_back((*files)[0]->files[0]);
+    }
+  }
+  if (format == LOON_FORMAT_LANCE_TABLE) {
+    ASSERT_AND_ASSIGN(auto uri, lance::BuildLanceBaseUri(fs_config_, lance_dataset_path));
+    ASSERT_AND_ASSIGN(auto write_options, lance::ToWriterOptions(fs_config_));
+    ASSERT_STATUS_OK(
+        lance::BlockingDataset::DeleteRows(uri, "id % " + std::to_string(kRowsPerFile) + " = 0", write_options));
+    ASSERT_STATUS_OK(lance::ExternalizeRowIdsForTesting(uri));
+    // Discover after publishing deletions and external row IDs so both fragments
+    // are pinned to the same snapshot.
+    ASSERT_AND_ASSIGN(auto* format_impl, Format::get(format));
+    ASSERT_AND_ASSIGN(column_group->files,
+                      format_impl->explore(lance_dataset_path, std::make_shared<const api::Properties>(properties_)));
+  }
+  ASSERT_GE(column_group->columns.size(), 2);
+  ASSERT_EQ(column_group->files.size(), kFiles);
+  ASSERT_NE(column_group->files[0].path, column_group->files[1].path);
+  if (format == LOON_FORMAT_LANCE_TABLE) {
+    ASSERT_AND_ASSIGN(auto first_fragment, lance::ParseLanceUri(column_group->files[0].path));
+    ASSERT_AND_ASSIGN(auto second_fragment, lance::ParseLanceUri(column_group->files[1].path));
+    ASSERT_EQ(first_fragment.first, second_fragment.first);
+    ASSERT_NE(first_fragment.second, second_fragment.second);
+    const auto& first_properties = column_group->files[0].properties;
+    const auto& second_properties = column_group->files[1].properties;
+    const auto first_version = first_properties.find(lance::kDatasetVersionProperty);
+    const auto second_version = second_properties.find(lance::kDatasetVersionProperty);
+    ASSERT_NE(first_version, first_properties.end());
+    ASSERT_NE(second_version, second_properties.end());
+    EXPECT_EQ(first_version->second, second_version->second);
+    EXPECT_NE(first_version->second, "0");
+  }
+  auto column_groups = std::make_shared<api::ColumnGroups>();
+  column_groups->push_back(std::move(column_group));
+  auto reader =
+      api::Reader::create(column_groups, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
+  ASSERT_NE(reader, nullptr);
+  auto observable = std::dynamic_pointer_cast<Observable>(fs_);
+  ASSERT_NE(observable, nullptr);
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
+  ASSERT_NE(metrics, nullptr);
+
+  // get_chunk_reader completes open before returning. No data batches are requested here.
+  metrics->Reset();
+  auto first_columns = std::make_shared<std::vector<std::string>>(std::vector<std::string>{schema_->field(0)->name()});
+  ASSERT_AND_ASSIGN(auto first, reader->get_chunk_reader(0, first_columns));
+  // Lance reads one shared manifest, then one footer, deletion file, and external
+  // row-ID sequence per fragment. Delta shares only the warmed snapshot;
+  // each file in this metadata owner reads one footer and its own small DV.
+  const int expected_reads = format == LOON_FORMAT_LANCE_TABLE       ? 1 + 3 * kFiles
+                             : format == LOON_FORMAT_DELTALAKE_TABLE ? 2 * kFiles
+                                                                     : kFiles;
+  EXPECT_EQ(metrics->GetReadCount(), expected_reads);
+  EXPECT_GT(metrics->GetReadBytes(), 0);
+  warm_delta.reset();  // From here the public Reader/cache must retain the snapshot.
+  first.reset();
+
+  // Reopening the same column on this Reader must also reuse its footer cache.
+  metrics->Reset();
+  ASSERT_AND_ASSIGN(auto cached_first, reader->get_chunk_reader(0, first_columns));
+  EXPECT_EQ(metrics->GetReadCount(), 0);
+  EXPECT_EQ(metrics->GetReadBytes(), 0);
+  EXPECT_EQ(metrics->GetGetFileInfoCount(), 0);
+  cached_first.reset();
+
+  const auto columns = schema_->field_names();
+  auto remaining_columns = std::make_shared<std::vector<std::string>>(columns.begin() + 1, columns.end());
+  metrics->Reset();
+  ASSERT_AND_ASSIGN(auto remaining, reader->get_chunk_reader(0, remaining_columns));
+  EXPECT_EQ(metrics->GetReadCount(), 0);
+  EXPECT_EQ(metrics->GetReadBytes(), 0);
+  EXPECT_EQ(metrics->GetGetFileInfoCount(), 0);
+  ASSERT_AND_ASSIGN(auto chunk_rows, remaining->get_chunk_rows());
+  EXPECT_EQ(std::accumulate(chunk_rows.begin(), chunk_rows.end(), uint64_t{0}), expected_rows);
+  ASSERT_STATUS_OK(ReadProjectedChunks(reader.get(), *first_columns, expected_rows, 1, delta_expected));
+  ASSERT_STATUS_OK(ReadProjectedChunks(reader.get(), *remaining_columns, expected_rows, 1, delta_expected));
+  if (delta_expected) {
+    reader.reset();
+    std::vector<int64_t> indices(remaining->total_number_of_chunks());
+    std::iota(indices.begin(), indices.end(), 0);
+    ASSERT_AND_ASSIGN(auto chunks, remaining->get_chunks(indices, 1));
+    ASSERT_STATUS_OK(ValidateChunkRead(chunks, *remaining_columns, expected_rows, delta_expected));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Formats,
+                         FormatReaderMetadataCacheIOTest,
+                         ::testing::Values(LOON_FORMAT_PARQUET,
+                                           LOON_FORMAT_VORTEX,
+                                           LOON_FORMAT_LANCE_TABLE,
+                                           LOON_FORMAT_ICEBERG_TABLE,
+                                           LOON_FORMAT_PAIMON_TABLE,
+                                           LOON_FORMAT_DELTALAKE_TABLE));
 
 TEST_P(FormatReaderMetadataCacheStressTest, ConcurrentReaderCacheOpenAndRead) {
   const auto format = GetParam();
+  if (format == LOON_FORMAT_DELTALAKE_TABLE && fs_config_.storage_type != "local") {
+    GTEST_SKIP() << "Delta cache stress uses local fixtures; remote validation is a separate stage";
+  }
   const auto* use_azurite = std::getenv("USE_AZURITE");
   if (format == LOON_FORMAT_ICEBERG_TABLE && fs_config_.cloud_provider == kCloudProviderAzure && use_azurite &&
       std::string(use_azurite) == "true") {
@@ -1096,16 +1487,131 @@ TEST_P(FormatReaderMetadataCacheStressTest, ConcurrentReaderCacheOpenAndRead) {
   ASSERT_NE((*cgs)[0], nullptr);
   ASSERT_FALSE((*cgs)[0]->files.empty());
 
-  auto reader = api::Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = api::Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_NE(reader, nullptr);
 
   ASSERT_AND_ASSIGN(auto iterations, RunConcurrentReadStress(reader.get()));
   EXPECT_EQ(iterations.size(), static_cast<size_t>(kThreadCount));
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    Formats,
-    FormatReaderMetadataCacheStressTest,
-    ::testing::Values(LOON_FORMAT_PARQUET, LOON_FORMAT_VORTEX, LOON_FORMAT_LANCE_TABLE, LOON_FORMAT_ICEBERG_TABLE));
+INSTANTIATE_TEST_SUITE_P(Formats,
+                         FormatReaderMetadataCacheStressTest,
+                         ::testing::Values(LOON_FORMAT_PARQUET,
+                                           LOON_FORMAT_VORTEX,
+                                           LOON_FORMAT_LANCE_TABLE,
+                                           LOON_FORMAT_ICEBERG_TABLE,
+                                           LOON_FORMAT_DELTALAKE_TABLE));
+
+TEST_P(FormatReaderMetadataCacheIOTest, ParquetMetadataCacheIsolatesCppAndRustBackends) {
+  if (GetParam() != LOON_FORMAT_PARQUET || fs_config_.storage_type != "local") {
+    GTEST_SKIP() << "Parquet local cache isolation test runs once.";
+  }
+
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(LOON_FORMAT_PARQUET, schema_));
+  auto writer = api::Writer::create(base_path_ + "/parquet_backend_cache", schema_, std::move(policy),
+                                    std::make_shared<const api::Properties>(properties_));
+  ASSERT_NE(writer, nullptr);
+  ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema_, 0, false, 64));
+  ASSERT_STATUS_OK(writer->write(batch));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 1u);
+  const auto& file = (*cgs)[0]->files[0];
+
+  auto default_props = std::make_shared<api::Properties>(properties_);
+  default_props->erase(PROPERTY_PARQUET_BACKEND);
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto rust_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+
+  // C++ and Rust Parquet readers are distinct types with separate typed caches
+  // inside MetadataCache (`get<ParquetFormatReader>()` vs `get<ParquetRustFormatReader>()`).
+  using CppTrait = parquet::ParquetFormatReader::MetaTrait;
+  using RustTrait = parquet::ParquetRustFormatReader::MetaTrait;
+  EXPECT_EQ(CppTrait::cache_key(file), CppTrait::cache_key(file, default_props));
+  EXPECT_EQ(CppTrait::cache_key(file, default_props), CppTrait::cache_key(file, cpp_props));
+  EXPECT_NE(CppTrait::cache_key(file, cpp_props), RustTrait::cache_key(file, rust_props));
+
+  MetadataCache shared_cache(true);
+
+  // 1. Default C++ loads once; explicit "cpp" hits the exact same entry in the C++ cache.
+  ASSERT_AND_ASSIGN(auto cg_def, api::ColumnGroupReader::create(schema_, (*cgs)[0], {"id"}, default_props, nullptr, "",
+                                                                shared_cache));
+  ASSERT_AND_ASSIGN(auto cg_cpp,
+                    api::ColumnGroupReader::create(schema_, (*cgs)[0], {"name"}, cpp_props, nullptr, "", shared_cache));
+  auto cpp_entry = shared_cache.get<parquet::ParquetFormatReader>()->get(CppTrait::cache_key(file, cpp_props));
+  ASSERT_TRUE(cpp_entry.has_value());
+  EXPECT_NE((*cpp_entry)->payload.parquet_metadata, nullptr);
+  EXPECT_FALSE(
+      shared_cache.get<parquet::ParquetRustFormatReader>()->get(RustTrait::cache_key(file, rust_props)).has_value());
+
+  // 2. Rust loads its own entry into the distinct Rust typed cache in the same MetadataCache.
+  ASSERT_AND_ASSIGN(auto cg_rust, api::ColumnGroupReader::create(schema_, (*cgs)[0], {"id", "name"}, rust_props,
+                                                                 nullptr, "", shared_cache));
+  auto rust_entry = shared_cache.get<parquet::ParquetRustFormatReader>()->get(RustTrait::cache_key(file, rust_props));
+  ASSERT_TRUE(rust_entry.has_value());
+  EXPECT_NE((*rust_entry)->payload.rust_metadata, nullptr);
+  EXPECT_NE(static_cast<const void*>(cpp_entry->get()), static_cast<const void*>(rust_entry->get()));
+
+  // 3. Alternating & concurrent sync/async ColumnGroupReader + ColumnGroupLazyReader reuse per-backend entries.
+  std::vector<std::thread> threads;
+  std::atomic<int> failures{0};
+  for (int t = 0; t < 4; ++t) {
+    threads.emplace_back([&, t]() {
+      const auto props = (t % 2 == 0) ? cpp_props : rust_props;
+      auto r_res =
+          api::ColumnGroupReader::create_async(schema_, (*cgs)[0], {"id", "value"}, props, nullptr, "", shared_cache)
+              .get();
+      if (!r_res.ok()) {
+        ++failures;
+        return;
+      }
+      auto chunk_res = (*r_res)->get_chunk(0);
+      if (!chunk_res.ok() || (*chunk_res)->num_rows() <= 0) {
+        ++failures;
+        return;
+      }
+      auto lazy_res = api::ColumnGroupLazyReader::create(schema_, (*cgs)[0], props, {"id"}, nullptr, shared_cache);
+      if (!lazy_res.ok()) {
+        ++failures;
+        return;
+      }
+      auto take_res = (*lazy_res)->take({0, 1}, 1);
+      if (!take_res.ok() || (*take_res)->num_rows() != 2) {
+        ++failures;
+      }
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+  EXPECT_EQ(failures.load(), 0);
+
+  // 4. An invalid parquet.backend (non-string or unknown string) in Properties must
+  // fail identically on both a cold cache and a warm cache before touching any cache entry.
+  auto invalid_props = std::make_shared<api::Properties>(*default_props);
+  (*invalid_props)[PROPERTY_PARQUET_BACKEND] = int32_t{42};
+  EXPECT_EQ(parquet::BackendCacheKeySuffix(invalid_props), ";backend=invalid");
+
+  MetadataCache cold_cache(true);
+  auto cold_res = api::ColumnGroupReader::create(schema_, (*cgs)[0], {"id"}, invalid_props, nullptr, "", cold_cache);
+  EXPECT_FALSE(cold_res.ok());
+  auto warm_res = api::ColumnGroupReader::create(schema_, (*cgs)[0], {"id"}, invalid_props, nullptr, "", shared_cache);
+  EXPECT_FALSE(warm_res.ok());
+  auto warm_async_res =
+      api::ColumnGroupReader::create_async(schema_, (*cgs)[0], {"id"}, invalid_props, nullptr, "", shared_cache).get();
+  EXPECT_FALSE(warm_async_res.ok());
+  auto warm_lazy_res =
+      api::ColumnGroupLazyReader::create(schema_, (*cgs)[0], invalid_props, {"id"}, nullptr, shared_cache);
+  EXPECT_FALSE(warm_lazy_res.ok());
+
+  // Both entries remain distinct and unchanged (same MetadataPtr addresses).
+  auto cpp_after = shared_cache.get<parquet::ParquetFormatReader>()->get(CppTrait::cache_key(file, cpp_props));
+  auto rust_after = shared_cache.get<parquet::ParquetRustFormatReader>()->get(RustTrait::cache_key(file, rust_props));
+  ASSERT_TRUE(cpp_after.has_value());
+  ASSERT_TRUE(rust_after.has_value());
+  EXPECT_EQ(cpp_after->get(), cpp_entry->get());
+  EXPECT_EQ(rust_after->get(), rust_entry->get());
+}
 
 }  // namespace milvus_storage::test

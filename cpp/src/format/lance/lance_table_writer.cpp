@@ -31,12 +31,13 @@
 #include <fmt/format.h>
 
 #include "milvus-storage/format/lance/lance_common.h"
+#include "milvus-storage/common/arrow_util.h"
 
 namespace milvus_storage::lance {
 
 LanceTableWriter::LanceTableWriter(const std::string& base_path,
                                    std::shared_ptr<arrow::Schema> schema,
-                                   const api::Properties& properties,
+                                   const std::shared_ptr<const api::Properties>& properties,
                                    LanceDataStorageFormat data_storage_format)
     : closed_(false),
       base_path_(base_path),
@@ -79,6 +80,14 @@ arrow::Status LanceTableWriter::Write(const std::shared_ptr<arrow::RecordBatch> 
 }
 
 arrow::Status LanceTableWriter::Flush() { return arrow::Status::OK(); }
+
+size_t LanceTableWriter::GetRetainedBufferSize() const {
+  size_t size = 0;
+  for (const auto& batch : record_batches_) {
+    size += GetRecordBatchMemorySize(batch);
+  }
+  return size;
+}
 
 arrow::Result<api::ColumnGroupFile> LanceTableWriter::Close() {
   assert(!closed_);

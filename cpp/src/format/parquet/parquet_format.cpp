@@ -15,19 +15,26 @@
 #include "milvus-storage/format/parquet/parquet_format.h"
 
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_writer.h"
 #include "milvus-storage/format/parquet/parquet_writer.h"
 
 namespace milvus_storage {
 
-std::shared_ptr<FormatReader> ParquetFormat::make_reader(
+arrow::Result<std::shared_ptr<FormatReader>> ParquetFormat::make_reader(
     const std::shared_ptr<arrow::fs::FileSystem>& fs,
     const std::shared_ptr<arrow::Schema>& /*read_schema*/,
     const std::string& resolved_path,
-    const api::Properties& properties,
+    const std::shared_ptr<const api::Properties>& properties,
     const std::vector<std::string>& needed_columns,
     const std::function<std::string(const std::string&)>& key_retriever,
     uint64_t file_size,
     uint64_t footer_size) {
+  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+  if (backend == parquet::Backend::Rust) {
+    return std::make_shared<parquet::ParquetRustFormatReader>(fs, resolved_path, properties, needed_columns,
+                                                              key_retriever, file_size, footer_size);
+  }
   return std::make_shared<parquet::ParquetFormatReader>(fs, resolved_path, properties, needed_columns, key_retriever,
                                                         file_size, footer_size);
 }
@@ -36,7 +43,11 @@ arrow::Result<std::unique_ptr<FormatWriter>> ParquetFormat::make_writer(
     const std::shared_ptr<arrow::fs::FileSystem>& fs,
     const std::shared_ptr<arrow::Schema>& schema,
     const std::string& file_path,
-    const api::Properties& properties) {
+    const std::shared_ptr<const api::Properties>& properties) {
+  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+  if (backend == parquet::Backend::Rust) {
+    return parquet::ParquetRustFileWriter::Make(fs, schema, file_path, properties);
+  }
   return parquet::ParquetFileWriter::Make(fs, schema, file_path, properties);
 }
 

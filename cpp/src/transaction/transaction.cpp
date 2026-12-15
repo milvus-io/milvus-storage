@@ -17,6 +17,7 @@
 #include <cassert>
 #include <charconv>
 #include <chrono>
+#include <filesystem>
 #include <set>
 #include <thread>
 #include <fmt/format.h>
@@ -92,13 +93,20 @@ arrow::Result<std::shared_ptr<Manifest>> applyUpdates(const std::shared_ptr<Mani
   // Apply dropped columns (MUST execute before AddColumnGroup validation)
   // Noop if column doesn't exist — consistent with DropIndex, supports idempotency
   for (const auto& col_name : updates.GetDroppedColumns()) {
+    bool removed = false;
     // Phase 1: remove the column name from every column group that contains it
     for (const auto& cg : cgs) {
       if (!cg) {
         return arrow::Status::Invalid("Unexpected null column group in manifest");
       }
       auto& cols = cg->columns;
+      const auto old_size = cols.size();
       cols.erase(std::remove(cols.begin(), cols.end(), col_name), cols.end());
+      removed |= cols.size() != old_size;
+    }
+
+    if (!removed) {
+      continue;
     }
 
     // Phase 2: drop any column group that became empty after removal
@@ -107,9 +115,10 @@ arrow::Result<std::shared_ptr<Manifest>> applyUpdates(const std::shared_ptr<Mani
               cgs.end());
 
     // Phase 3: auto-drop all indexes attached to this column
-    indexes.erase(
-        std::remove_if(indexes.begin(), indexes.end(), [&](const Index& idx) { return idx.column_name == col_name; }),
-        indexes.end());
+    // Milvus internal data columns use decimal FieldIDs, not user-visible schema names.
+    indexes.erase(std::remove_if(indexes.begin(), indexes.end(),
+                                 [&](const Index& idx) { return std::to_string(idx.field_id) == col_name; }),
+                  indexes.end());
   }
 
   // Validate: Check if adding column groups has existing column names
@@ -186,9 +195,10 @@ arrow::Result<std::shared_ptr<Manifest>> applyUpdates(const std::shared_ptr<Mani
   }
 
   // Resolve indexes: drop affected, apply DropIndex, apply AddIndex.
-  indexes.erase(std::remove_if(
-                    indexes.begin(), indexes.end(),
-                    [&](const Index& idx) { return affected_columns.find(idx.column_name) != affected_columns.end(); }),
+  indexes.erase(std::remove_if(indexes.begin(), indexes.end(),
+                               [&](const Index& idx) {
+                                 return affected_columns.find(std::to_string(idx.field_id)) != affected_columns.end();
+                               }),
                 indexes.end());
 
   for (const auto& dropped : updates.GetDroppedIndexes()) {
@@ -198,6 +208,13 @@ arrow::Result<std::shared_ptr<Manifest>> applyUpdates(const std::shared_ptr<Mani
   }
 
   for (const auto& new_idx : updates.GetAddedIndexes()) {
+    // Validate only newly added/replaced paths; keep the supplied representation.
+    const auto normalized = std::filesystem::path(new_idx.path).lexically_normal();
+    if (!normalized.empty() && *normalized.begin() == "..") {
+      return arrow::Status::Invalid(
+          fmt::format("Invalid index path '{}' for index {}: relative path must not start with '..'", new_idx.path,
+                      new_idx.index_id));
+    }
     indexes.erase(std::remove_if(indexes.begin(), indexes.end(),
                                  [&](const Index& idx) {
                                    // index_id is the stable identity of a user index. It
@@ -305,6 +322,7 @@ const Resolver& FailResolver = g_fail_resolver;
 arrow::Result<std::unique_ptr<Transaction>> Transaction::Open(const milvus_storage::ArrowFileSystemPtr& fs,
                                                               const std::string& base_path,
                                                               int64_t read_version,
+                                                              const int64_t manifest_size,
                                                               const Resolver& resolver,
                                                               uint32_t retry_limit) {
   ARROW_ASSIGN_OR_RAISE(auto storage_uri, milvus_storage::StorageUri::Parse(base_path));
@@ -323,7 +341,8 @@ arrow::Result<std::unique_ptr<Transaction>> Transaction::Open(const milvus_stora
 
   // Eagerly load manifest if version exists (version > 0)
   if (actual_read_version > 0) {
-    ARROW_ASSIGN_OR_RAISE(txn->read_manifest_, txn->read_manifest(actual_read_version));
+    ARROW_ASSIGN_OR_RAISE(txn->read_manifest_,
+                          txn->read_manifest(actual_read_version, read_version > 0 ? manifest_size : -1));
   } else {
     // Version 0: no manifest exists yet, create empty manifest
     txn->read_manifest_ = std::make_shared<Manifest>();
@@ -348,7 +367,7 @@ Transaction::Transaction(const milvus_storage::ArrowFileSystemPtr& fs,
       fs_(fs),
       retry_limit_(retry_limit) {}
 
-arrow::Result<int64_t> Transaction::Commit() {
+arrow::Result<int64_t> Transaction::Commit(int64_t* out_manifest_size) {
   // Fault injection point for testing
   FIU_RETURN_ON(FIUKEY_MANIFEST_COMMIT_FAIL,
                 arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_MANIFEST_COMMIT_FAIL)));
@@ -408,13 +427,17 @@ arrow::Result<int64_t> Transaction::Commit() {
     int64_t committed_version = latest_version + 1;
 
     // Try to commit the resolved manifest
-    auto status = write_manifest(resolved_manifest, latest_version, committed_version);
+    int64_t manifest_size = -1;
+    auto status = write_manifest(resolved_manifest, latest_version, committed_version, &manifest_size);
 
     // If commit succeeded, return the committed revision.
     if (status.ok()) {
       LOG_STORAGE_DEBUG_ << fmt::format(
           "Manifest committed successfully: [committed_version={}][read_version={}][retries={}]", committed_version,
           read_version_, retry_count);
+      if (out_manifest_size) {
+        *out_manifest_size = manifest_size;
+      }
       return committed_version;
     }
 
@@ -437,11 +460,11 @@ arrow::Result<int64_t> Transaction::Commit() {
       continue;
     }
 
-    // Other errors (not conflict-related) should be returned immediately
-    return arrow::Status::IOError(
+    // Keep the storage error's code and detail so FFI callers can decide whether to retry.
+    return status.WithMessage(
         fmt::format("Commit failed: write manifest error, "
                     "[read_version={}][latest_version={}][committed_version={}]: {}",
-                    read_version_, latest_version, committed_version, status.ToString()));
+                    read_version_, latest_version, committed_version, status.message()));
   }
 
   // This should never be reached, but included for safety
@@ -459,7 +482,7 @@ arrow::Result<std::shared_ptr<Manifest>> Transaction::GetManifest() {
 
 int64_t Transaction::GetReadVersion() const { return read_version_; }
 
-arrow::Result<std::shared_ptr<Manifest>> Transaction::read_manifest(int64_t version) {
+arrow::Result<std::shared_ptr<Manifest>> Transaction::read_manifest(int64_t version, const int64_t manifest_size) {
   // Fault injection point for testing
   FIU_RETURN_ON(FIUKEY_MANIFEST_READ_FAIL,
                 arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_MANIFEST_READ_FAIL)));
@@ -470,7 +493,7 @@ arrow::Result<std::shared_ptr<Manifest>> Transaction::read_manifest(int64_t vers
   }
 
   auto path = get_manifest_filepath(base_path_, version);
-  return Manifest::ReadFrom(fs_, path);
+  return Manifest::ReadFrom(fs_, path, manifest_size);
 }
 
 Transaction& Transaction::DropColumn(const std::string& column_name) {
@@ -557,7 +580,8 @@ arrow::Result<int64_t> Transaction::get_latest_version() {
 
 arrow::Status Transaction::write_manifest(const std::shared_ptr<Manifest>& manifest,
                                           int64_t old_version,
-                                          int64_t new_version) {
+                                          int64_t new_version,
+                                          int64_t* out_manifest_size) {
   // Fault injection point for testing
   FIU_RETURN_ON(FIUKEY_MANIFEST_WRITE_FAIL,
                 arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_MANIFEST_WRITE_FAIL)));
@@ -567,7 +591,7 @@ arrow::Status Transaction::write_manifest(const std::shared_ptr<Manifest>& manif
   // transaction sneak in and claim the same target version first.
   FIU_DO_ON(FIUKEY_SLEEP_BEFORE_COMMIT_MANIFEST, { std::this_thread::sleep_for(std::chrono::seconds(5)); });
 
-  return Manifest::WriteTo(fs_, get_manifest_filepath(base_path_, new_version), *manifest);
+  return Manifest::WriteTo(fs_, get_manifest_filepath(base_path_, new_version), *manifest, out_manifest_size);
 }
 
 }  // namespace milvus_storage::api::transaction

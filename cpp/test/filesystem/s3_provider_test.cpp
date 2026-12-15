@@ -13,13 +13,17 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
+#include <cctype>
 #include <mutex>
 #include <fstream>
+#include <future>
 #include <map>
 #include <memory>
 #include <queue>
@@ -27,6 +31,14 @@
 #include <thread>
 #include <vector>
 
+#include <openssl/err.h>
+#include <openssl/evp.h>
+
+#include <folly/ScopeGuard.h>
+#include <glog/logging.h>
+
+#include <aws/core/auth/AWSCredentialsProviderChain.h>
+#include <aws/core/auth/STSCredentialsProvider.h>
 #include <aws/core/http/HttpClient.h>
 #include <aws/core/http/HttpClientFactory.h>
 #include <aws/core/http/HttpRequest.h>
@@ -35,13 +47,20 @@
 #include <aws/core/http/standard/StandardHttpResponse.h>
 #include <aws/core/http/HttpTypes.h>
 #include <aws/core/utils/stream/ResponseStream.h>
+#include <aws/core/utils/HashingUtils.h>
 
+#include "milvus-storage/filesystem/s3/provider/AwsCredentialBrokerProvider.h"
+#include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/filesystem/s3/provider/AliyunCredentialsProvider.h"
 #include "milvus-storage/filesystem/s3/provider/AliyunOIDCAssumeRoleChainProvider.h"
 #include "milvus-storage/filesystem/s3/provider/AliyunRAMCredentialsProvider.h"
 #include "milvus-storage/filesystem/s3/provider/AliyunRAMSTSClient.h"
 #include "milvus-storage/filesystem/s3/provider/TencentCloudCredentialsProvider.h"
+#include "milvus-storage/filesystem/s3/provider/TencentCloudOIDCAssumeRoleChainProvider.h"
 #include "milvus-storage/filesystem/s3/provider/HuaweiCloudCredentialsProvider.h"
+#include "milvus-storage/filesystem/s3/provider/VolcengineCredentialsProvider.h"
+#include "milvus-storage/filesystem/s3/provider/VolcengineOIDCAssumeRoleChainProvider.h"
+#include "milvus-storage/filesystem/s3/provider/VolcengineSTSClient.h"
 #include "milvus-storage/filesystem/s3/s3_filesystem_producer.h"
 #include "milvus-storage/filesystem/s3/s3_global.h"
 #include "milvus-storage/common/arrow_util.h"
@@ -147,7 +166,7 @@ struct MockResponseSpec {
 
 class MockHttpClient : public Aws::Http::HttpClient {
   public:
-  MockHttpClient() {}
+  explicit MockHttpClient(bool consume_request_bodies = false) : consume_request_bodies_(consume_request_bodies) {}
 
   std::shared_ptr<Aws::Http::HttpResponse> MakeRequest(
       const std::shared_ptr<Aws::Http::HttpRequest>& request,
@@ -168,9 +187,7 @@ class MockHttpClient : public Aws::Http::HttpClient {
     }
 
     // Default: return 404 for unmatched requests (e.g., background SDK requests)
-    auto resp = Aws::MakeShared<Aws::Http::Standard::StandardHttpResponse>("MockHttpClient", request);
-    resp->SetResponseCode(Aws::Http::HttpResponseCode::NOT_FOUND);
-    return resp;
+    return BuildResponse(request, {Aws::Http::HttpResponseCode::NOT_FOUND, "", {}});
   }
 
   void EnqueueResponse(const std::string& url_match,
@@ -185,10 +202,25 @@ class MockHttpClient : public Aws::Http::HttpClient {
     return recorded_requests_;
   }
 
+  std::vector<std::string> GetRecordedRequestBodies() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return recorded_request_bodies_;
+  }
+
   private:
-  static std::shared_ptr<Aws::Http::HttpResponse> BuildResponse(const std::shared_ptr<Aws::Http::HttpRequest>& request,
-                                                                const MockResponseSpec& spec) {
+  std::shared_ptr<Aws::Http::HttpResponse> BuildResponse(const std::shared_ptr<Aws::Http::HttpRequest>& request,
+                                                         const MockResponseSpec& spec) const {
     auto resp = Aws::MakeShared<Aws::Http::Standard::StandardHttpResponse>("MockHttpClient", request);
+    // Curl and CRT create the response stream before consuming the POST body.
+    if (consume_request_bodies_) {
+      const auto& body = request->GetContentBody();
+      std::string sent_body;
+      if (body) {
+        sent_body.assign(std::istreambuf_iterator<char>(*body), std::istreambuf_iterator<char>());
+        body->setstate(std::ios::eofbit | std::ios::failbit);
+      }
+      recorded_request_bodies_.push_back(std::move(sent_body));
+    }
     resp->SetResponseCode(spec.code);
     for (const auto& h : spec.headers) {
       resp->AddHeader(h.first, h.second);
@@ -199,9 +231,11 @@ class MockHttpClient : public Aws::Http::HttpClient {
     return resp;
   }
 
+  const bool consume_request_bodies_;
   mutable std::mutex mutex_;
   mutable std::map<std::string, std::queue<MockResponseSpec>> response_map_;
   mutable std::vector<std::shared_ptr<Aws::Http::HttpRequest>> recorded_requests_;
+  mutable std::vector<std::string> recorded_request_bodies_;
 };
 
 class MockHttpClientFactory : public Aws::Http::HttpClientFactory {
@@ -244,11 +278,7 @@ class S3ProviderTest : public ::testing::Test {
     if (provider.ok() && provider.ValueOrDie() != kCloudProviderAWS) {
       return;
     }
-    ASSERT_TRUE(EnsureS3Initialized().ok());
-    // Register S3 cleanup at process exit, so it runs after all test suites
-    // but before AwsInstance's static destructor (which would warn otherwise).
-    static std::once_flag flag;
-    std::call_once(flag, [] { std::atexit([] { EnsureS3Finalized().ok(); }); });
+    ASSERT_STATUS_OK(S3FileSystemProducer(ArrowFileSystemConfig{}).InitS3());
   }
 
   void SetUp() override {
@@ -467,6 +497,623 @@ TEST_F(S3ProviderTest, TestAliyunProvider) {
     AliyunSTSAssumeRoleWebIdentityCredentialsProvider provider("acs:ram::111:role/tenant-A", "tenant-A-session");
     auto creds = provider.GetAWSCredentials();
     EXPECT_TRUE(creds.GetAWSAccessKeyId().empty());
+  }
+}
+
+// ============================================================================
+// Volcengine Provider Tests
+// ============================================================================
+
+TEST_F(S3ProviderTest, TestVolcengineProvider) {
+  // Sub-test: Env-only ctor, uninitialized (missing env vars) → empty creds
+  {
+    ScopedEnvUnset unset_arn("VOLCENGINE_OIDC_ROLE_TRN");
+    ScopedEnvUnset unset_token("VOLCENGINE_OIDC_TOKEN_FILE");
+    ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+    VolcengineSTSAssumeRoleWebIdentityCredentialsProvider provider(/*duration_seconds=*/900);
+    auto creds = provider.GetAWSCredentials();
+    EXPECT_TRUE(creds.GetAWSAccessKeyId().empty());
+    EXPECT_TRUE(creds.GetAWSSecretKey().empty());
+    EXPECT_TRUE(creds.GetSessionToken().empty());
+  }
+
+  // Sub-test: Env-only ctor, missing token file env → empty creds
+  {
+    ScopedEnvVar set_arn("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::123456:role/test-role");
+    ScopedEnvUnset unset_token("VOLCENGINE_OIDC_TOKEN_FILE");
+    ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+    VolcengineSTSAssumeRoleWebIdentityCredentialsProvider provider(/*duration_seconds=*/900);
+    auto creds = provider.GetAWSCredentials();
+    EXPECT_TRUE(creds.GetAWSAccessKeyId().empty());
+  }
+
+  // Sub-test: Env-only ctor, missing role trn → empty creds
+  {
+    ScopedEnvUnset unset_arn("VOLCENGINE_OIDC_ROLE_TRN");
+    ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", "/tmp/some_token");
+    ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+    VolcengineSTSAssumeRoleWebIdentityCredentialsProvider provider(/*duration_seconds=*/900);
+    auto creds = provider.GetAWSCredentials();
+    EXPECT_TRUE(creds.GetAWSAccessKeyId().empty());
+  }
+
+  // Sub-test: Env-only ctor, token file path set but file missing on disk
+  // → empty creds (Reload fails to open)
+  {
+    ScopedEnvVar set_arn("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::123456:role/test-role");
+    ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", "/tmp/nonexistent_volc_token_file_12345");
+    ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+    VolcengineSTSAssumeRoleWebIdentityCredentialsProvider provider(/*duration_seconds=*/900);
+    auto creds = provider.GetAWSCredentials();
+    EXPECT_TRUE(creds.GetAWSAccessKeyId().empty());
+  }
+
+  // Sub-test: Env-only ctor, success flow — mock returns valid JSON
+  {
+    TempFile token_file("mock_oidc_token_content");
+
+    ScopedEnvVar set_arn("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::123456:role/test-role");
+    ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", token_file.path());
+    ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+    std::string json_response = R"({
+        "ResponseMetadata": {"RequestId": "TEST-REQUEST-ID"},
+        "Result": {
+            "Credentials": {
+                "AccessKeyId": "MOCK_AK",
+                "SecretAccessKey": "MOCK_SK",
+                "SessionToken": "MOCK_TOKEN",
+                "Expiration": "2099-12-31T23:59:59Z"
+            }
+        }
+    })";
+
+    mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, json_response);
+
+    VolcengineSTSAssumeRoleWebIdentityCredentialsProvider provider(/*duration_seconds=*/900);
+    auto creds = provider.GetAWSCredentials();
+    EXPECT_EQ(creds.GetAWSAccessKeyId(), "MOCK_AK");
+    EXPECT_EQ(creds.GetAWSSecretKey(), "MOCK_SK");
+    EXPECT_EQ(creds.GetSessionToken(), "MOCK_TOKEN");
+  }
+
+  // Sub-test: STS returns empty body → empty credentials
+  {
+    TempFile token_file("mock_oidc_token_content");
+
+    ScopedEnvVar set_arn("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::123456:role/test-role");
+    ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", token_file.path());
+    ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+    mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, "");
+
+    VolcengineSTSAssumeRoleWebIdentityCredentialsProvider provider(/*duration_seconds=*/900);
+    auto creds = provider.GetAWSCredentials();
+    EXPECT_TRUE(creds.GetAWSAccessKeyId().empty());
+  }
+
+  // Sub-test: Parameterized (per-tenant) ctor — the arg RoleTrn/session drive
+  // the request, while the OIDC token file is still read from env. Volcengine
+  // carries RoleTrn in the URL query string (not the body), so assert on the
+  // recorded request URI. The env has a DIFFERENT role to prove args win.
+  {
+    TempFile token_file("mock_oidc_token_content");
+
+    ScopedEnvVar set_arn_env("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::000:role/env-role");
+    ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", token_file.path());
+    ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+    std::string json_response = R"({
+        "Result": {
+            "Credentials": {
+                "AccessKeyId": "ARG_AK",
+                "SecretAccessKey": "ARG_SK",
+                "SessionToken": "ARG_TOKEN",
+                "Expiration": "2099-12-31T23:59:59Z"
+            }
+        }
+    })";
+
+    mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, json_response);
+
+    VolcengineSTSAssumeRoleWebIdentityCredentialsProvider provider("trn:iam::111:role/tenant-A", "tenant-A-session",
+                                                                   /*duration_seconds=*/900);
+    auto creds = provider.GetAWSCredentials();
+    EXPECT_EQ(creds.GetAWSAccessKeyId(), "ARG_AK");
+    EXPECT_EQ(creds.GetAWSSecretKey(), "ARG_SK");
+    EXPECT_EQ(creds.GetSessionToken(), "ARG_TOKEN");
+
+    // Verify the STS request used the arg role (in the URL RoleTrn query), not
+    // the env role, and that the session name arg reached the request body.
+    auto recorded = mock_client_->GetRecordedRequests();
+    ASSERT_FALSE(recorded.empty());
+    auto& req = recorded.back();
+    auto uri = req->GetURIString();
+    EXPECT_NE(uri.find("tenant-A"), std::string::npos) << "URI should contain tenant-A role: " << uri;
+    EXPECT_EQ(uri.find("env-role"), std::string::npos) << "URI should not contain env role: " << uri;
+
+    auto body_stream = req->GetContentBody();
+    ASSERT_NE(body_stream, nullptr);
+    std::string body((std::istreambuf_iterator<char>(*body_stream)), std::istreambuf_iterator<char>());
+    EXPECT_NE(body.find("tenant-A-session"), std::string::npos) << "body should contain arg session: " << body;
+  }
+
+  // Sub-test: Parameterized ctor — missing OIDC_TOKEN_FILE env → empty creds
+  {
+    ScopedEnvUnset unset_token("VOLCENGINE_OIDC_TOKEN_FILE");
+
+    VolcengineSTSAssumeRoleWebIdentityCredentialsProvider provider("trn:iam::111:role/tenant-A", "tenant-A-session",
+                                                                   /*duration_seconds=*/900);
+    auto creds = provider.GetAWSCredentials();
+    EXPECT_TRUE(creds.GetAWSAccessKeyId().empty());
+  }
+
+  // Sub-test: Parameterized ctor — token file path set but file missing on disk
+  // → empty creds (Reload fails to open)
+  {
+    ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", "/tmp/nonexistent_volc_token_param_ctor");
+
+    VolcengineSTSAssumeRoleWebIdentityCredentialsProvider provider("trn:iam::111:role/tenant-A", "tenant-A-session",
+                                                                   /*duration_seconds=*/900);
+    auto creds = provider.GetAWSCredentials();
+    EXPECT_TRUE(creds.GetAWSAccessKeyId().empty());
+  }
+}
+
+// ============================================================================
+// Volcengine V4 signing — golden vector
+// ============================================================================
+
+// Locks the hand-rolled Volcengine V4 signer against a reference vector
+// computed independently (Python hmac/hashlib). If any of the 5 Volcengine-vs-
+// AWS-SigV4 differences regress (AWS4 prefix, aws4_request tail, X-Amz-* header
+// names, algorithm token), this signature diverges and the test fails.
+TEST_F(S3ProviderTest, TestVolcengineV4SignGoldenVector) {
+  const Aws::String ak = "AKGOLDEN";
+  const Aws::String sk = "SKGOLDENSECRET";
+  const Aws::String region = "cn-beijing";
+  const Aws::String service = "sts";
+  const Aws::String host = "sts.volcengineapi.com";
+  const Aws::String canonical_query = "Action=AssumeRole&Version=2018-01-01";
+  // RoleTrn percent-encoded (colons -> %3A, slash -> %2F) exactly as the
+  // production body builder emits it.
+  const Aws::String body = "RoleTrn=trn%3Aiam%3A%3A2112796134%3Arole%2Fllqtestexternal&RoleSessionName=golden-session";
+  const Aws::String content_type = "application/x-www-form-urlencoded";
+  const Aws::String x_date = "20260717T120000Z";
+  const Aws::String scope_date = "20260717";
+
+  auto sig = VolcengineSTSCredentialsClient::SignRequestV4(ak, sk, region, service, host, canonical_query, body,
+                                                           content_type, x_date, scope_date);
+
+  EXPECT_EQ(sig.xContentSha256, "2060595ad22ad6cfd245503adb78bb3701cc0ebbaff38add038cf0be8fd85347");
+  EXPECT_EQ(sig.signature, "3ef4e60d3d6990843010c51f1d92e021c5f7a6a087fc9fa03b7a35cbc361a5c2");
+  EXPECT_EQ(sig.signedHeaders, "content-type;host;x-content-sha256;x-date");
+  EXPECT_EQ(sig.authorization,
+            "HMAC-SHA256 Credential=AKGOLDEN/20260717/cn-beijing/sts/request, "
+            "SignedHeaders=content-type;host;x-content-sha256;x-date, "
+            "Signature=3ef4e60d3d6990843010c51f1d92e021c5f7a6a087fc9fa03b7a35cbc361a5c2");
+}
+
+// ============================================================================
+// Volcengine OIDC AssumeRole chain provider (two-step)
+// ============================================================================
+
+namespace {
+
+// Read the form-urlencoded body of a recorded POST request.
+std::string ReadRequestBody(const std::shared_ptr<Aws::Http::HttpRequest>& req) {
+  auto& stream = req->GetContentBody();
+  if (!stream)
+    return {};
+  stream->seekg(0);
+  return {std::istreambuf_iterator<char>(*stream), std::istreambuf_iterator<char>()};
+}
+
+// step-1 AssumeRoleWithOIDC success (big-account machine identity).
+constexpr const char* kVolcInnerOidcSuccessJson = R"({
+  "ResponseMetadata": {"RequestId": "INNER-RID"},
+  "Result": {
+    "Credentials": {
+      "AccessKeyId": "INNER_AK",
+      "SecretAccessKey": "INNER_SK",
+      "SessionToken": "INNER_TOKEN",
+      "Expiration": "2099-12-31T23:59:59Z"
+    }
+  }
+})";
+
+// step-2 sts:AssumeRole success (customer target role). Volcengine's AssumeRole
+// response names the expiry "ExpiredTime" (not "Expiration", which is what the
+// OIDC step returns) and carries a +08:00 offset rather than a Z suffix — mirror
+// that here so the mock matches the real wire format the provider must parse.
+constexpr const char* kVolcOuterAssumeRoleSuccessJson = R"({
+  "ResponseMetadata": {"RequestId": "OUTER-RID"},
+  "Result": {
+    "Credentials": {
+      "AccessKeyId": "OUTER_AK",
+      "SecretAccessKey": "OUTER_SK",
+      "SessionToken": "OUTER_TOKEN",
+      "ExpiredTime": "2099-12-31T23:59:59+08:00"
+    }
+  }
+})";
+
+}  // namespace
+
+TEST_F(S3ProviderTest, TestVolcengineOIDCProviderRejectsInvalidExpiry) {
+  TempFile token_file("oidc-jwt-payload");
+  ScopedEnvVar set_machine_role("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::2100211764:role/MilvusTos");
+  ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", token_file.path());
+
+  for (const char* expiry_field : {R"(,"Expiration":"4102415999")", R"(,"Expiration":"")", ""}) {
+    SCOPED_TRACE(expiry_field);
+    mock_client_ = std::make_shared<MockHttpClient>();
+    Aws::Http::SetHttpClientFactory(std::make_shared<MockHttpClientFactory>(mock_client_));
+    const std::string response = std::string(R"({"Result":{"Credentials":{"AccessKeyId":"INVALID_AK",)") +
+                                 R"("SecretAccessKey":"INNER_SK","SessionToken":"INNER_TOKEN")" + expiry_field + "}}}";
+    mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, response);
+    mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, kVolcInnerOidcSuccessJson);
+
+    VolcengineSTSAssumeRoleWebIdentityCredentialsProvider provider(/*duration_seconds=*/900);
+    EXPECT_TRUE(provider.GetAWSCredentials().IsEmpty());
+    // A rejected response must not be cached or prevent the next valid refresh.
+    EXPECT_EQ(provider.GetAWSCredentials().GetAWSAccessKeyId(), "INNER_AK");
+    EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 2);
+  }
+}
+
+TEST_F(S3ProviderTest, TestVolcengineStsHonorsExpirationTimezoneOffsets) {
+  const Aws::Utils::DateTime expiration("2099-12-31T16:30:00Z", Aws::Utils::DateFormat::ISO_8601);
+  for (const auto* expired_at :
+       {"2099-12-31T16:30:00Z", "2100-01-01T00:30:00+08:00", "2099-12-31T12:00:00-04:30", "2100-01-01T00:30:00+0800",
+        "2099-12-31T12:00:00.1-0430", "2100-01-01T00:30:00.123456789+08:00"}) {
+    SCOPED_TRACE(expired_at);
+    auto inner = nlohmann::json::parse(kVolcInnerOidcSuccessJson);
+    inner["Result"]["Credentials"]["Expiration"] = expired_at;
+    auto outer = nlohmann::json::parse(kVolcOuterAssumeRoleSuccessJson);
+    outer["Result"]["Credentials"]["ExpiredTime"] = expired_at;
+    mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, inner.dump());
+    mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, outer.dump());
+
+    VolcengineSTSCredentialsClient client(MakeNoImdsClientConfiguration(), 900);
+    const auto oidc = client.GetAssumeRoleWithWebIdentityCredentials({"oidc-token", "machine-role", "session"});
+    EXPECT_EQ(oidc.creds.GetAWSAccessKeyId(), "INNER_AK");
+    EXPECT_EQ(oidc.creds.GetExpiration().Millis(), expiration.Millis());
+    const auto assumed =
+        client.GetAssumeRoleCredentials({"INNER_AK", "INNER_SK", "INNER_TOKEN", "target-role", "session"});
+    EXPECT_EQ(assumed.creds.GetAWSAccessKeyId(), "OUTER_AK");
+    EXPECT_EQ(assumed.creds.GetExpiration().Millis(), expiration.Millis());
+  }
+}
+
+TEST_F(S3ProviderTest, TestVolcengineStsErrorRetryClassification) {
+  using Aws::Http::HttpResponseCode;
+  const struct {
+    HttpResponseCode status;
+    const char* code;
+    bool retryable;
+  } cases[] = {
+      {HttpResponseCode::SERVICE_UNAVAILABLE, "ServiceUnavailableTemp", true},
+      {HttpResponseCode::SERVICE_UNAVAILABLE, "", true},  // Empty responses bypass the error marshaller.
+      {HttpResponseCode::TOO_MANY_REQUESTS, "FlowLimitExceeded", true},
+      {HttpResponseCode::BAD_REQUEST, "Throttling", true},
+      {HttpResponseCode::BAD_REQUEST, "RequestLimitExceeded", true},
+      {HttpResponseCode::BAD_REQUEST, "InvalidOIDCToken", false},
+      {HttpResponseCode::FORBIDDEN, "AccessDenied", false},
+      {HttpResponseCode::BAD_REQUEST, "UnknownStsError", false},
+  };
+  TempFile token_file("oidc-jwt-payload");
+  ScopedEnvVar set_machine_role("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::2100211764:role/MilvusTos");
+  ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", token_file.path());
+
+  for (const bool chain : {false, true}) {
+    SCOPED_TRACE(chain ? "AssumeRole" : "AssumeRoleWithOIDC");
+    for (const auto& test_case : cases) {
+      SCOPED_TRACE(test_case.code[0] == '\0' ? "empty error response" : test_case.code);
+      mock_client_ = std::make_shared<MockHttpClient>(/*consume_request_bodies=*/true);
+      Aws::Http::SetHttpClientFactory(std::make_shared<MockHttpClientFactory>(mock_client_));
+      if (chain) {
+        mock_client_->EnqueueResponse("sts.volcengineapi.com", HttpResponseCode::OK, kVolcInnerOidcSuccessJson);
+      }
+      const std::string error_json =
+          test_case.code[0] == '\0'
+              ? ""
+              : std::string(R"({"ResponseMetadata":{"RequestId":"retry-test","Error":{"Code":")") + test_case.code +
+                    R"(","Message":"STS request failed"}}})";
+      mock_client_->EnqueueResponse("sts.volcengineapi.com", test_case.status, error_json);
+      if (test_case.retryable) {
+        mock_client_->EnqueueResponse("sts.volcengineapi.com", HttpResponseCode::OK,
+                                      chain ? kVolcOuterAssumeRoleSuccessJson : kVolcInnerOidcSuccessJson);
+      }
+
+      Aws::Auth::AWSCredentials creds;
+      if (chain) {
+        VolcengineOIDCAssumeRoleChainProvider provider("trn:iam::2112796134:role/target", "session", 900);
+        creds = provider.GetAWSCredentials();
+      } else {
+        VolcengineSTSAssumeRoleWebIdentityCredentialsProvider provider(900);
+        creds = provider.GetAWSCredentials();
+      }
+      if (test_case.retryable) {
+        EXPECT_EQ(creds.GetAWSAccessKeyId(), chain ? "OUTER_AK" : "INNER_AK");
+      } else {
+        EXPECT_TRUE(creds.IsEmpty());
+      }
+      EXPECT_EQ(mock_client_->GetRecordedRequests().size(), (chain ? 1 : 0) + (test_case.retryable ? 2 : 1));
+      if (test_case.retryable) {
+        const auto bodies = mock_client_->GetRecordedRequestBodies();
+        ASSERT_EQ(bodies.size(), chain ? 3 : 2);
+        const auto& first_attempt = bodies[chain ? 1 : 0];
+        EXPECT_FALSE(first_attempt.empty());
+        EXPECT_EQ(bodies.back(), first_attempt) << "Retries must resend the complete POST body";
+      }
+    }
+  }
+}
+
+TEST_F(S3ProviderTest, TestVolcengineStsErrorPreservesDiagnostics) {
+  class DiagnosticLogSink final : public google::LogSink {
+ public:
+    void send(google::LogSeverity,
+              const char*,
+              const char*,
+              int,
+              const google::LogMessageTime&,
+              const char* message,
+              const size_t message_len) override {
+      std::lock_guard<std::mutex> lock(mutex_);
+      messages.append(message, message_len);
+      messages.push_back('\n');
+    }
+
+    std::string messages;
+
+ private:
+    std::mutex mutex_;
+  } sink;
+
+  mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::FORBIDDEN, R"({
+    "ResponseMetadata": {
+      "RequestId": "diagnostic-request-123",
+      "Error": {"Code": "AccessDenied", "Message": "role trust policy denies the caller"}
+    }
+  })");
+  VolcengineSTSCredentialsClient client(MakeNoImdsClientConfiguration(), 900);
+  {
+    // Capture storage's glog output and unregister before inspecting the buffer.
+    google::AddLogSink(&sink);
+    const auto remove_sink = folly::makeGuard([&sink] { google::RemoveLogSink(&sink); });
+    const auto result =
+        client.GetAssumeRoleWithWebIdentityCredentials({"oidc-token", "trn:iam::123:role/test", "session"});
+    EXPECT_TRUE(result.creds.IsEmpty());
+  }
+  const auto& messages = sink.messages;
+  EXPECT_NE(messages.find("AccessDenied"), std::string::npos) << messages;
+  EXPECT_NE(messages.find("role trust policy denies the caller"), std::string::npos) << messages;
+  EXPECT_NE(messages.find("diagnostic-request-123"), std::string::npos) << messages;
+  EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 1);
+}
+
+TEST_F(S3ProviderTest, TestVolcengineOIDCChainProviderEndToEnd) {
+  // Two responses queued under the same STS URL; consumed FIFO. The chain
+  // issues AssumeRoleWithOIDC first (inner) then sts:AssumeRole (outer).
+  mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, kVolcInnerOidcSuccessJson);
+  mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK,
+                                kVolcOuterAssumeRoleSuccessJson);
+
+  TempFile token_file("oidc-jwt-payload");
+  ScopedEnvVar set_machine_role("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::2100211764:role/MilvusTos");
+  ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", token_file.path());
+  ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+  VolcengineOIDCAssumeRoleChainProvider provider("trn:iam::2112796134:role/llqtestexternal", "tenant-A-session",
+                                                 /*duration_seconds=*/900);
+  auto creds = provider.GetAWSCredentials();
+  EXPECT_EQ(creds.GetAWSAccessKeyId(), "OUTER_AK");
+  EXPECT_EQ(creds.GetAWSSecretKey(), "OUTER_SK");
+  EXPECT_EQ(creds.GetSessionToken(), "OUTER_TOKEN");
+  // AssumeRole reports expiry as "ExpiredTime" with a +08:00 offset; the provider
+  // must read that field (not "Expiration") and fold the offset to UTC, so the
+  // 23:59:59+08:00 instant lands at 15:59:59Z. A regression on either the field
+  // name or the offset math would throw "Invalid RFC3339 time" and fail earlier.
+  EXPECT_EQ(creds.GetExpiration().Millis(),
+            Aws::Utils::DateTime("2099-12-31T15:59:59Z", Aws::Utils::DateFormat::ISO_8601).Millis())
+      << "ExpiredTime +08:00 must normalize to the equivalent UTC Z instant";
+
+  const auto recorded = mock_client_->GetRecordedRequests();
+  std::vector<std::shared_ptr<Aws::Http::HttpRequest>> sts_reqs;
+  for (const auto& r : recorded) {
+    if (r->GetURIString().find("sts.volcengineapi.com") != Aws::String::npos) {
+      sts_reqs.push_back(r);
+    }
+  }
+  ASSERT_EQ(sts_reqs.size(), 2u) << "chain must issue exactly two STS calls";
+
+  // Inner request: AssumeRoleWithOIDC against the env-driven machine-identity
+  // role. Customer's target role must NOT appear here — that was the bug this
+  // provider exists to fix. Volcengine carries RoleTrn in the URL query.
+  const auto inner_uri = sts_reqs[0]->GetURIString();
+  EXPECT_NE(inner_uri.find("Action=AssumeRoleWithOIDC"), std::string::npos) << inner_uri;
+  EXPECT_NE(inner_uri.find("MilvusTos"), std::string::npos) << inner_uri;
+  EXPECT_EQ(inner_uri.find("llqtestexternal"), std::string::npos)
+      << "inner OIDC step must not carry the customer target role: " << inner_uri;
+
+  // Outer request: sts:AssumeRole signed by the inner step's STS creds. RoleTrn
+  // rides in the body (percent-encoded); the caller session token rides in the
+  // X-Security-Token header; the Authorization credential names INNER_AK.
+  const auto outer_uri = sts_reqs[1]->GetURIString();
+  EXPECT_NE(outer_uri.find("Action=AssumeRole"), std::string::npos) << outer_uri;
+  const auto outer_body = ReadRequestBody(sts_reqs[1]);
+  EXPECT_NE(outer_body.find("RoleTrn=trn%3Aiam%3A%3A2112796134%3Arole%2Fllqtestexternal"), std::string::npos)
+      << outer_body;
+  EXPECT_NE(outer_body.find("RoleSessionName=tenant-A-session"), std::string::npos) << outer_body;
+
+  const auto& outer_headers = sts_reqs[1]->GetHeaders();
+  auto header_value = [&](const std::string& lname) -> std::string {
+    for (const auto& h : outer_headers) {
+      std::string key(h.first.c_str());
+      std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
+      if (key == lname)
+        return std::string(h.second.c_str());
+    }
+    return {};
+  };
+  EXPECT_EQ(header_value("x-security-token"), "INNER_TOKEN") << "step-1 session token must ride in X-Security-Token";
+  const auto authz = header_value("authorization");
+  EXPECT_NE(authz.find("HMAC-SHA256 Credential=INNER_AK/"), std::string::npos)
+      << "outer request must be signed by the inner step's AK: " << authz;
+  EXPECT_NE(authz.find("/cn-beijing/sts/request"), std::string::npos) << authz;
+}
+
+TEST_F(S3ProviderTest, TestVolcengineOIDCChainProviderInnerStepFailsReturnsEmpty) {
+  // Inner AssumeRoleWithOIDC returns empty — outer must never fire and the
+  // provider surfaces empty creds rather than falling back to anonymous.
+  mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, "");
+
+  TempFile token_file("oidc-jwt-payload");
+  ScopedEnvVar set_machine_role("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::2100211764:role/MilvusTos");
+  ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", token_file.path());
+  ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+  VolcengineOIDCAssumeRoleChainProvider provider("trn:iam::2112796134:role/llqtestexternal", "sess",
+                                                 /*duration_seconds=*/900);
+  auto creds = provider.GetAWSCredentials();
+  EXPECT_TRUE(creds.IsEmpty());
+
+  size_t sts_calls = 0;
+  for (const auto& r : mock_client_->GetRecordedRequests()) {
+    if (r->GetURIString().find("sts.volcengineapi.com") != Aws::String::npos)
+      ++sts_calls;
+  }
+  EXPECT_EQ(sts_calls, 1u) << "outer AssumeRole must be skipped when inner step fails";
+}
+
+TEST_F(S3ProviderTest, TestVolcengineOIDCChainProviderOuterStepEmptyReturnsEmpty) {
+  // Inner succeeds, outer AssumeRole returns empty (e.g. cross-account trust
+  // policy not yet configured). Provider must surface empty creds, not the
+  // inner step's creds — those would let the caller into the customer bucket
+  // using the big account's identity.
+  mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, kVolcInnerOidcSuccessJson);
+  mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, "");
+
+  TempFile token_file("oidc-jwt-payload");
+  ScopedEnvVar set_machine_role("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::2100211764:role/MilvusTos");
+  ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", token_file.path());
+  ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+  VolcengineOIDCAssumeRoleChainProvider provider("trn:iam::2112796134:role/llqtestexternal", "sess",
+                                                 /*duration_seconds=*/900);
+  auto creds = provider.GetAWSCredentials();
+  EXPECT_TRUE(creds.IsEmpty());
+}
+
+TEST_F(S3ProviderTest, TestVolcengineOIDCChainProviderShortCircuitsWhenTargetEqualsMachineRole) {
+  // Single-account degradation: target role == step-1 machine role. Step 2
+  // must be skipped and the step-1 creds returned directly, so historical
+  // single-account role_arn deployments keep working without the target role
+  // needing to trust itself for sts:AssumeRole. Only ONE STS call fires.
+  mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, kVolcInnerOidcSuccessJson);
+
+  TempFile token_file("oidc-jwt-payload");
+  ScopedEnvVar set_machine_role("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::2100211764:role/MilvusTos");
+  ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", token_file.path());
+  ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+  VolcengineOIDCAssumeRoleChainProvider provider("trn:iam::2100211764:role/MilvusTos", "sess",
+                                                 /*duration_seconds=*/900);
+  auto creds = provider.GetAWSCredentials();
+  EXPECT_EQ(creds.GetAWSAccessKeyId(), "INNER_AK") << "single-account path must reuse step-1 credentials";
+  EXPECT_EQ(creds.GetSessionToken(), "INNER_TOKEN");
+
+  size_t sts_calls = 0;
+  for (const auto& r : mock_client_->GetRecordedRequests()) {
+    if (r->GetURIString().find("sts.volcengineapi.com") != Aws::String::npos)
+      ++sts_calls;
+  }
+  EXPECT_EQ(sts_calls, 1u) << "short-circuit must skip the step-2 AssumeRole";
+}
+
+TEST_F(S3ProviderTest, TestVolcengineOIDCChainProviderShortCircuitsWhenTargetEmpty) {
+  // Empty target role is also the single-account path (extfs.role_arn unset):
+  // return step-1 creds, no second STS call.
+  mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, kVolcInnerOidcSuccessJson);
+
+  TempFile token_file("oidc-jwt-payload");
+  ScopedEnvVar set_machine_role("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::2100211764:role/MilvusTos");
+  ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", token_file.path());
+  ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+  VolcengineOIDCAssumeRoleChainProvider provider(/*target_role_trn=*/"", "sess", /*duration_seconds=*/900);
+  auto creds = provider.GetAWSCredentials();
+  EXPECT_EQ(creds.GetAWSAccessKeyId(), "INNER_AK");
+
+  size_t sts_calls = 0;
+  for (const auto& r : mock_client_->GetRecordedRequests()) {
+    if (r->GetURIString().find("sts.volcengineapi.com") != Aws::String::npos)
+      ++sts_calls;
+  }
+  EXPECT_EQ(sts_calls, 1u);
+}
+
+TEST_F(S3ProviderTest, TestVolcengineOIDCChainProviderEmptySessionNameDefaults) {
+  // Empty target session name should be replaced by a UUID — the outer
+  // AssumeRole body must never carry an empty RoleSessionName.
+  mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, kVolcInnerOidcSuccessJson);
+  mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK,
+                                kVolcOuterAssumeRoleSuccessJson);
+
+  TempFile token_file("oidc-jwt-payload");
+  ScopedEnvVar set_machine_role("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::2100211764:role/MilvusTos");
+  ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", token_file.path());
+  ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+  VolcengineOIDCAssumeRoleChainProvider provider("trn:iam::2112796134:role/llqtestexternal",
+                                                 /*target_session_name=*/"", /*duration_seconds=*/900);
+  auto creds = provider.GetAWSCredentials();
+  EXPECT_EQ(creds.GetAWSAccessKeyId(), "OUTER_AK");
+
+  std::shared_ptr<Aws::Http::HttpRequest> outer_req;
+  for (const auto& r : mock_client_->GetRecordedRequests()) {
+    if (r->GetURIString().find("Action=AssumeRole&") != std::string::npos) {
+      outer_req = r;
+    }
+  }
+  ASSERT_NE(outer_req, nullptr);
+  const auto body = ReadRequestBody(outer_req);
+  const auto pos = body.find("RoleSessionName=");
+  ASSERT_NE(pos, std::string::npos) << body;
+  const auto value_start = pos + std::string("RoleSessionName=").size();
+  const auto value_end = body.find('&', value_start);
+  const auto value = body.substr(value_start, value_end - value_start);
+  EXPECT_FALSE(value.empty());
+}
+
+TEST_F(S3ProviderTest, TestVolcengineOIDCChainProviderRejectsInvalidExpiry) {
+  TempFile token_file("oidc-jwt-payload");
+  ScopedEnvVar set_machine_role("VOLCENGINE_OIDC_ROLE_TRN", "trn:iam::2100211764:role/MilvusTos");
+  ScopedEnvVar set_token("VOLCENGINE_OIDC_TOKEN_FILE", token_file.path());
+  ScopedEnvUnset unset_session("VOLCENGINE_OIDC_ROLE_SESSION_NAME");
+
+  for (const char* expiry_field : {R"(,"ExpiredTime":"4102415999")", R"(,"ExpiredTime":"")", ""}) {
+    SCOPED_TRACE(expiry_field);
+    mock_client_ = std::make_shared<MockHttpClient>();
+    Aws::Http::SetHttpClientFactory(std::make_shared<MockHttpClientFactory>(mock_client_));
+    const std::string response = std::string(R"({"Result":{"Credentials":{"AccessKeyId":"INVALID_AK",)") +
+                                 R"("SecretAccessKey":"OUTER_SK","SessionToken":"OUTER_TOKEN")" + expiry_field + "}}}";
+    mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, kVolcInnerOidcSuccessJson);
+    mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK, response);
+    mock_client_->EnqueueResponse("sts.volcengineapi.com", Aws::Http::HttpResponseCode::OK,
+                                  kVolcOuterAssumeRoleSuccessJson);
+
+    VolcengineOIDCAssumeRoleChainProvider provider("trn:iam::2112796134:role/llqtestexternal", "tenant-A-session",
+                                                   /*duration_seconds=*/900);
+    EXPECT_TRUE(provider.GetAWSCredentials().IsEmpty());
+    EXPECT_EQ(provider.GetAWSCredentials().GetAWSAccessKeyId(), "OUTER_AK");
+    EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 3);
   }
 }
 
@@ -1178,15 +1825,6 @@ TEST_F(S3ProviderTest, TestHuaweiProviderStep2InvalidExpiresAtFormat) {
 
 namespace {
 
-// Read the form-urlencoded body of a recorded POST request.
-std::string ReadRequestBody(const std::shared_ptr<Aws::Http::HttpRequest>& req) {
-  auto& stream = req->GetContentBody();
-  if (!stream)
-    return {};
-  stream->seekg(0);
-  return {std::istreambuf_iterator<char>(*stream), std::istreambuf_iterator<char>()};
-}
-
 constexpr const char* kSTSSuccessXml = R"(<?xml version='1.0' encoding='UTF-8'?>
 <AssumeRoleResponse>
   <RequestId>TEST-RID</RequestId>
@@ -1217,6 +1855,562 @@ constexpr const char* kAwsStsSuccessXml = R"(<?xml version="1.0" encoding="UTF-8
 
 }  // namespace
 
+TEST_F(S3ProviderTest, AwsIamCredentialsPreferEnvironmentThenWebIdentityThenInstanceProfile) {
+  ScopedEnvVar set_access_key("AWS_ACCESS_KEY_ID", "ENV_AK");
+  ScopedEnvVar set_secret_key("AWS_SECRET_ACCESS_KEY", "ENV_SK");
+  ScopedEnvUnset unset_session_token("AWS_SESSION_TOKEN");
+  ScopedEnvVar set_region("AWS_DEFAULT_REGION", "us-east-1");
+  ScopedEnvVar enable_instance_profile("AWS_EC2_METADATA_ENABLE", "TrUe");
+  ScopedEnvVar enable_imds("AWS_EC2_METADATA_DISABLED", "false");
+  ScopedEnvUnset unset_container_uri("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
+  ScopedEnvUnset unset_container_full_uri("AWS_CONTAINER_CREDENTIALS_FULL_URI");
+
+  ArrowFileSystemConfig config;
+  config.cloud_provider = kCloudProviderAWS;
+  config.use_iam = true;
+
+  S3FileSystemProducer producer(config);
+  ASSERT_AND_ASSIGN(auto options, producer.CreateS3Options());
+  const auto credentials = options.credentials_provider->GetAWSCredentials();
+  EXPECT_EQ(credentials.GetAWSAccessKeyId(), "ENV_AK");
+  EXPECT_EQ(credentials.GetAWSSecretKey(), "ENV_SK");
+  EXPECT_TRUE(credentials.GetSessionToken().empty());
+
+  // Keep EC2 instance credentials behind environment credentials and Web Identity.
+  const auto chain = std::dynamic_pointer_cast<AwsCredentialsProviderChain>(options.credentials_provider);
+  ASSERT_NE(chain, nullptr);
+  const auto& providers = chain->GetProviders();
+  ASSERT_EQ(providers.size(), 3u);
+  EXPECT_NE(std::dynamic_pointer_cast<Aws::Auth::EnvironmentAWSCredentialsProvider>(providers[0]), nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<Aws::Auth::STSAssumeRoleWebIdentityCredentialsProvider>(providers[1]), nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<Aws::Auth::InstanceProfileCredentialsProvider>(providers[2]), nullptr);
+
+  // External callers can construct the same policy through the public header.
+  const auto external_chain = std::make_shared<AwsCredentialsProviderChain>();
+  EXPECT_EQ(external_chain->GetAWSCredentials().GetAWSAccessKeyId(), "ENV_AK");
+  EXPECT_TRUE(external_chain->GetAWSCredentials().GetSessionToken().empty());
+}
+
+TEST_F(S3ProviderTest, AwsIamCredentialsExcludeInstanceProfileUnlessEnabled) {
+  ScopedEnvVar set_access_key("AWS_ACCESS_KEY_ID", "ENV_AK");
+  ScopedEnvVar set_secret_key("AWS_SECRET_ACCESS_KEY", "ENV_SK");
+  ScopedEnvVar set_region("AWS_DEFAULT_REGION", "us-east-1");
+  ScopedEnvVar enable_imds("AWS_EC2_METADATA_DISABLED", "false");
+  ScopedEnvUnset restore_enable("AWS_EC2_METADATA_ENABLE");
+
+  ArrowFileSystemConfig config;
+  config.cloud_provider = kCloudProviderAWS;
+  config.use_iam = true;
+  S3FileSystemProducer producer(config);
+
+  const char* const disabled_values[] = {nullptr, "", "false", "1"};
+  for (const auto* const value : disabled_values) {
+    SCOPED_TRACE(value == nullptr ? "unset" : value);
+    if (value == nullptr) {
+      ASSERT_EQ(unsetenv("AWS_EC2_METADATA_ENABLE"), 0);
+    } else {
+      ASSERT_EQ(setenv("AWS_EC2_METADATA_ENABLE", value, 1), 0);
+    }
+    ASSERT_AND_ASSIGN(auto options, producer.CreateS3Options());
+    EXPECT_EQ(options.credentials_provider->GetAWSCredentials().GetAWSAccessKeyId(), "ENV_AK");
+    const auto chain = std::dynamic_pointer_cast<Aws::Auth::AWSCredentialsProviderChain>(options.credentials_provider);
+    ASSERT_NE(chain, nullptr);
+    const auto& providers = chain->GetProviders();
+    ASSERT_EQ(providers.size(), 2u);
+    EXPECT_NE(std::dynamic_pointer_cast<Aws::Auth::EnvironmentAWSCredentialsProvider>(providers[0]), nullptr);
+    EXPECT_NE(std::dynamic_pointer_cast<Aws::Auth::STSAssumeRoleWebIdentityCredentialsProvider>(providers[1]), nullptr);
+  }
+}
+
+TEST_F(S3ProviderTest, AwsIamCredentialsDoNotFallBackToProfileAfterEnvironmentCredentialsDisappear) {
+  TempFile credentials_file(
+      "[milvus-storage-credential-chain-test]\n"
+      "aws_access_key_id = PROFILE_AK\n"
+      "aws_secret_access_key = PROFILE_SK\n");
+  TempFile config_file("");
+  ScopedEnvVar set_credentials_file("AWS_SHARED_CREDENTIALS_FILE", credentials_file.path());
+  ScopedEnvVar set_config_file("AWS_CONFIG_FILE", config_file.path());
+  ScopedEnvVar set_profile("AWS_PROFILE", "milvus-storage-credential-chain-test");
+  ScopedEnvVar set_default_profile("AWS_DEFAULT_PROFILE", "milvus-storage-credential-chain-test");
+  ScopedEnvVar set_access_key("AWS_ACCESS_KEY_ID", "ENV_AK");
+  ScopedEnvVar set_secret_key("AWS_SECRET_ACCESS_KEY", "ENV_SK");
+  ScopedEnvVar set_session_token("AWS_SESSION_TOKEN", "ENV_TOKEN");
+  ScopedEnvVar set_region("AWS_DEFAULT_REGION", "us-east-1");
+  ScopedEnvUnset unset_role("AWS_ROLE_ARN");
+  ScopedEnvUnset unset_token_file("AWS_WEB_IDENTITY_TOKEN_FILE");
+  ScopedEnvVar enable_imds("AWS_EC2_METADATA_DISABLED", "false");
+  ScopedEnvUnset disable_instance_profile("AWS_EC2_METADATA_ENABLE");
+  ScopedEnvUnset unset_container_uri("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
+  ScopedEnvUnset unset_container_full_uri("AWS_CONTAINER_CREDENTIALS_FULL_URI");
+
+  ArrowFileSystemConfig config;
+  config.cloud_provider = kCloudProviderAWS;
+  config.use_iam = true;
+
+  S3FileSystemProducer producer(config);
+  ASSERT_AND_ASSIGN(auto options, producer.CreateS3Options());
+  {
+    ScopedEnvUnset unset_access_key("AWS_ACCESS_KEY_ID");
+    ScopedEnvUnset unset_secret_key("AWS_SECRET_ACCESS_KEY");
+    ScopedEnvUnset unset_session_token("AWS_SESSION_TOKEN");
+    EXPECT_TRUE(options.credentials_provider->GetAWSCredentials().IsEmpty());
+  }
+  // A failed lookup must not pin the chain to another identity after recovery.
+  EXPECT_EQ(options.credentials_provider->GetAWSCredentials().GetAWSAccessKeyId(), "ENV_AK");
+}
+
+TEST_F(S3ProviderTest, AwsExplicitCredentialsTakePrecedenceOverEnvironment) {
+  ScopedEnvVar set_access_key("AWS_ACCESS_KEY_ID", "ENV_AK");
+  ScopedEnvVar set_secret_key("AWS_SECRET_ACCESS_KEY", "ENV_SK");
+
+  ArrowFileSystemConfig config;
+  config.cloud_provider = kCloudProviderAWS;
+  config.use_iam = false;
+  config.access_key_id = "CONFIG_AK";
+  config.access_key_value = "CONFIG_SK";
+
+  S3FileSystemProducer producer(config);
+  ASSERT_AND_ASSIGN(auto options, producer.CreateS3Options());
+  const auto credentials = options.credentials_provider->GetAWSCredentials();
+  EXPECT_EQ(credentials.GetAWSAccessKeyId(), "CONFIG_AK");
+  EXPECT_EQ(credentials.GetAWSSecretKey(), "CONFIG_SK");
+}
+
+// Opt-in, read-only integration test. The reference bytes must come from an
+// independent read of an existing S3 object. No mock HTTP factory is installed.
+TEST(AwsBrokerLiveTest, ReadsExistingObjectWithBrokerCredentials) {
+  const char* case_path = std::getenv("TEST_ENV_AWS_BROKER_CASE");
+  if (case_path == nullptr) {
+    GTEST_SKIP() << "Set TEST_ENV_AWS_BROKER_CASE to a JSON file with properties, key, size, and reference";
+  }
+  std::ifstream case_file(case_path);
+  ASSERT_TRUE(case_file.good());
+  const auto live = nlohmann::json::parse(case_file);
+  api::Properties properties;
+  for (const auto& [key, value] : live.at("properties").items()) {
+    ASSERT_EQ(api::SetValue(properties, key.c_str(), value.get<std::string>().c_str()), std::nullopt);
+  }
+  std::ifstream reference(live.at("reference").get<std::string>(), std::ios::binary);
+  ASSERT_TRUE(reference.good());
+  const std::string expected{std::istreambuf_iterator<char>(reference), std::istreambuf_iterator<char>()};
+  ASSERT_FALSE(expected.empty());
+  ASSERT_LE(expected.size(), 1024);
+  const auto key = live.at("key").get<std::string>();
+  const auto lookup = live.value("lookup", std::string());
+  const auto cleanup = folly::makeGuard([] { FilesystemCache::getInstance().clean(); });
+  const auto shared_properties = std::make_shared<const api::Properties>(std::move(properties));
+  ASSERT_AND_ASSIGN(const auto fs, FilesystemCache::getInstance().get(shared_properties, lookup));
+  ASSERT_AND_ASSIGN(const auto cached, FilesystemCache::getInstance().get(shared_properties, lookup));
+  ASSERT_EQ(fs.get(), cached.get());
+  ASSERT_AND_ASSIGN(const auto info, fs->GetFileInfo(key));
+  ASSERT_EQ(info.size(), live.at("size").get<int64_t>());
+  RecordProperty("object_size", std::to_string(info.size()));
+  RecordProperty("compared_bytes", std::to_string(expected.size()));
+  ASSERT_AND_ASSIGN(const auto input, fs->OpenInputFile(key));
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_AND_ASSIGN(const auto bytes, input->ReadAt(0, expected.size()));
+    EXPECT_TRUE(bytes->ToString() == expected);
+  }
+  std::vector<std::future<arrow::Result<std::shared_ptr<arrow::Buffer>>>> reads;
+  for (int i = 0; i < 8; ++i) {
+    reads.push_back(
+        std::async(std::launch::async, [input, length = expected.size()] { return input->ReadAt(0, length); }));
+  }
+  for (auto& read : reads) {
+    ASSERT_AND_ASSIGN(const auto bytes, read.get());
+    EXPECT_TRUE(bytes->ToString() == expected);
+  }
+  if (live.value("async", false)) {
+    auto* async_input = dynamic_cast<NonBlockingRandomAccessFile*>(input.get());
+    ASSERT_NE(async_input, nullptr);
+    std::vector<uint8_t> output(expected.size());
+    const auto future = async_input->ReadAtAsyncInto(0, output.size(), output.data());
+    ASSERT_AND_ASSIGN(const auto count, future.result());
+    EXPECT_EQ(count, expected.size());
+    EXPECT_TRUE(std::equal(output.begin(), output.end(), expected.begin(),
+                           [](uint8_t actual, char wanted) { return actual == static_cast<uint8_t>(wanted); }));
+  }
+  ASSERT_STATUS_OK(input->Close());
+
+  ASSERT_AND_ASSIGN(const auto config, FilesystemCache::resolve_config(shared_properties, lookup));
+  // Broker IAM has no caller-selected target identity or external ID to invalidate.
+  if (config.use_iam) {
+    return;
+  }
+  // A fresh provider with the wrong identity must return the real Broker cause,
+  // even though the successful filesystem has already cached valid credentials.
+  AwsCredentialBrokerProvider denied({config.credential_endpoint, config.region, config.role_arn,
+                                      config.external_id + "-invalid", config.load_frequency,
+                                      config.cred_request_timeout_ms});
+  const auto credentials = denied.GetCredentials();
+  ASSERT_FALSE(credentials.ok());
+  EXPECT_NE(credentials.status().message().find("AWS credential broker"), std::string::npos);
+  EXPECT_NE(credentials.status().message().find("AccessDenied"), std::string::npos);
+  RecordProperty("invalid_identity_status", credentials.status().ToString());
+}
+
+static std::string AwsBrokerResponse(const std::string& key, const Aws::Utils::DateTime& expires) {
+  return nlohmann::json({{"success", true},
+                         {"credentials",
+                          {{"tempAk", key},
+                           {"tempSk", "broker-secret"},
+                           {"sessionToken", "broker-session"},
+                           {"expiredAt", std::string(expires.ToGmtString(Aws::Utils::DateFormat::ISO_8601))}}}})
+      .dump();
+}
+
+TEST_F(S3ProviderTest, AwsBrokerSdkGetterFetchesLazilyAndCachesCredentials) {
+  auto provider = std::make_shared<AwsCredentialBrokerProvider>(
+      AwsCredentialBrokerConfig{"http://broker/v1/credentials/assume-role", "us-west-2", "role", "", 900, 1000});
+  EXPECT_TRUE(mock_client_->GetRecordedRequests().empty());
+  mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK,
+                                AwsBrokerResponse("sdk-key", Aws::Utils::DateTime::Now() + std::chrono::seconds(900)));
+  EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "sdk-key");
+  EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "sdk-key");
+  EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 1);
+}
+
+TEST_F(S3ProviderTest, AwsBrokerRequestsAndRefreshesCredentialsThroughSdkGetter) {
+  auto now = Aws::Utils::DateTime::Now();
+  auto provider = std::make_shared<AwsCredentialBrokerProvider>(
+      AwsCredentialBrokerConfig{"http://broker/v1/credentials/assume-role", "us-west-2",
+                                "arn:aws:iam::123456789012:role/reader", "external-id", 1800, 1000},
+      [&now] { return now; });
+  mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role",
+                                Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE, "unavailable");
+  mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK,
+                                "{invalid-json}");
+  mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK,
+                                R"({"success":false,"msg":"temporarily unavailable"})");
+  mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK,
+                                AwsBrokerResponse("first-key", now + std::chrono::seconds(1800)));
+  const auto started = std::chrono::steady_clock::now();
+  const auto credentials = provider->GetAWSCredentials();
+  ASSERT_FALSE(credentials.IsEmpty());
+  EXPECT_GE(std::chrono::steady_clock::now() - started, std::chrono::milliseconds(700));
+  EXPECT_EQ(credentials.GetAWSAccessKeyId(), "first-key");
+  EXPECT_EQ(credentials.GetAWSSecretKey(), "broker-secret");
+  EXPECT_EQ(credentials.GetSessionToken(), "broker-session");
+  const auto requests = mock_client_->GetRecordedRequests();
+  ASSERT_EQ(requests.size(), 4);
+  for (const auto& request : requests) {
+    EXPECT_EQ(request->GetMethod(), Aws::Http::HttpMethod::HTTP_POST);
+    EXPECT_FALSE(request->HasHeader("Authorization"));
+    EXPECT_EQ(nlohmann::json::parse(ReadRequestBody(request)),
+              nlohmann::json({{"csp", "aws"},
+                              {"region", "us-west-2"},
+                              {"roleArn", "arn:aws:iam::123456789012:role/reader"},
+                              {"externalId", "external-id"},
+                              {"durationSeconds", 1800}}));
+  }
+  EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "first-key");
+  EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 4);
+  now = now + std::chrono::seconds(1741);
+  mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK,
+                                AwsBrokerResponse("second-key", now + std::chrono::seconds(1800)));
+  EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "second-key");
+  EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 5);
+}
+
+TEST_F(S3ProviderTest, AwsBrokerConcurrentRequestsShareOneRefresh) {
+  auto provider = std::make_shared<AwsCredentialBrokerProvider>(
+      AwsCredentialBrokerConfig{"http://broker/v1/credentials/assume-role", "us-west-2", "role", "", 900, 1000});
+  mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role",
+                                Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE, "unavailable");
+  mock_client_->EnqueueResponse(
+      "http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK,
+      AwsBrokerResponse("shared-key", Aws::Utils::DateTime::Now() + std::chrono::seconds(900)));
+  std::promise<void> start;
+  const auto ready = start.get_future().share();
+  std::vector<std::future<Aws::Auth::AWSCredentials>> results;
+  for (int i = 0; i < 16; ++i) {
+    results.push_back(std::async(std::launch::async, [provider, ready] {
+      ready.wait();
+      return provider->GetAWSCredentials();
+    }));
+  }
+  start.set_value();
+  for (auto& result : results) {
+    EXPECT_EQ(result.get().GetAWSAccessKeyId(), "shared-key");
+  }
+  EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 2);
+}
+
+TEST_F(S3ProviderTest, AwsBrokerHonorsExpirationTimezoneOffsets) {
+  // CRT parses expiry at second resolution. Keep the expected instant independent
+  // of whether the SDK DateTime parser preserves fractional seconds.
+  const Aws::Utils::DateTime expiration("2026-10-14T04:00:00Z", Aws::Utils::DateFormat::ISO_8601);
+  for (const auto* expired_at :
+       {"2026-10-14T04:00:00.125Z", "2026-10-14T04:00:00.125+00:00", "2026-10-14T12:00:00.125+08:00",
+        "2026-10-13T23:30:00.125-04:30", "2026-10-14T09:45:00.125+0545", "2026-10-13T23:30:00.125-0430"}) {
+    SCOPED_TRACE(expired_at);
+    auto now = expiration - std::chrono::seconds(900);
+    AwsCredentialBrokerProvider provider(
+        {"http://broker/v1/credentials/assume-role", "us-west-2", "role", "", 900, 1000}, [&now] { return now; });
+    auto body = nlohmann::json::parse(AwsBrokerResponse("first-key", expiration));
+    body["credentials"]["expiredAt"] = expired_at;
+    mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK,
+                                  body.dump());
+    ASSERT_AND_ASSIGN(const auto credentials, provider.GetCredentials());
+    EXPECT_EQ(credentials.GetExpiration().Millis(), expiration.Millis());
+
+    now = expiration - std::chrono::seconds(61);
+    EXPECT_EQ(provider.GetAWSCredentials().GetAWSAccessKeyId(), "first-key");
+    now = expiration - std::chrono::seconds(60);
+    mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK,
+                                  AwsBrokerResponse("refreshed-key", now + std::chrono::seconds(900)));
+    EXPECT_EQ(provider.GetAWSCredentials().GetAWSAccessKeyId(), "refreshed-key");
+  }
+  EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 12);
+}
+
+TEST_F(S3ProviderTest, AwsBrokerRejectsExpiredCredentialsWithTimezoneOffset) {
+  const Aws::Utils::DateTime now("2026-10-14T04:00:00Z", Aws::Utils::DateFormat::ISO_8601);
+  AwsCredentialBrokerProvider provider({"http://broker/v1/credentials/assume-role", "us-west-2", "role", "", 900, 1000},
+                                       [now] { return now; });
+  auto body = nlohmann::json::parse(AwsBrokerResponse("expired-key", now));
+  body["credentials"]["expiredAt"] = "2026-10-14T12:00:00+08:00";
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK,
+                                  body.dump());
+  }
+  const auto result = provider.GetCredentials();
+  ASSERT_FALSE(result.ok());
+  EXPECT_TRUE(result.status().IsIOError());
+  EXPECT_NE(result.status().ToString().find("expired credentials"), std::string::npos);
+  EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 4);
+}
+
+TEST_F(S3ProviderTest, AwsBrokerRefreshFailureReturnsOldCredentialsAndRetriesEveryRequest) {
+  auto now = Aws::Utils::DateTime::Now();
+  auto provider = std::make_shared<AwsCredentialBrokerProvider>(
+      AwsCredentialBrokerConfig{"http://broker/v1/credentials/assume-role", "us-west-2", "role", "", 900, 1000},
+      [&now] { return now; });
+  mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK,
+                                AwsBrokerResponse("first-key", now + std::chrono::seconds(900)));
+  ASSERT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "first-key");
+  now = now + std::chrono::seconds(850);
+  const std::string denied = R"({"success":false,"msg":"assume role failed","detail":"AccessDenied: trust policy"})";
+  mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK, denied);
+  EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "first-key");
+  now = now + std::chrono::seconds(60);
+  mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK, denied);
+  ASSERT_AND_ASSIGN(auto expired_credentials, provider->GetCredentials());
+  EXPECT_EQ(expired_credentials.GetAWSAccessKeyId(), "first-key");
+  EXPECT_LT(expired_credentials.GetExpiration(), now);
+  mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK, denied);
+  EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "first-key");
+  EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 4);
+  mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK,
+                                AwsBrokerResponse("recovered-key", now + std::chrono::seconds(900)));
+  EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "recovered-key");
+  EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "recovered-key");
+  EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 5);
+}
+
+TEST_F(S3ProviderTest, AwsBrokerRejectsInvalidResponses) {
+  const auto now = Aws::Utils::DateTime::Now();
+  const auto valid = nlohmann::json::parse(AwsBrokerResponse("test-key", now + std::chrono::seconds(900)));
+  std::vector<std::string> bodies = {"invalid JSON", R"({"success":true})", R"({"success":"true"})",
+                                     AwsBrokerResponse("key", now - std::chrono::seconds(1))};
+  for (const auto* field : {"tempAk", "tempSk", "sessionToken", "expiredAt"}) {
+    auto body = valid;
+    body["credentials"][field] = "";
+    bodies.push_back(body.dump());
+  }
+  auto invalid_date = valid;
+  invalid_date["credentials"]["expiredAt"] = "not-a-date";
+  bodies.push_back(invalid_date.dump());
+  for (const auto& body : bodies) {
+    auto provider = std::make_shared<AwsCredentialBrokerProvider>(
+        AwsCredentialBrokerConfig{"http://broker/v1/credentials/assume-role", "us-west-2", "role", "", 900, 1000});
+    for (int attempt = 0; attempt < 4; ++attempt) {
+      mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK, body);
+    }
+    EXPECT_FALSE(provider->GetCredentials().ok());
+  }
+  auto provider = std::make_shared<AwsCredentialBrokerProvider>(
+      AwsCredentialBrokerConfig{"http://broker/v1/credentials/assume-role", "us-west-2", "role", "", 900, 1000});
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role",
+                                  Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE,
+                                  R"({"msg":"broker unavailable","detail":"upstream timeout"})");
+  }
+  const auto result = provider->GetCredentials();
+  ASSERT_FALSE(result.ok());
+  EXPECT_NE(result.status().ToString().find("503"), std::string::npos);
+  EXPECT_NE(result.status().ToString().find("upstream timeout"), std::string::npos);
+}
+
+TEST_F(S3ProviderTest, AwsBrokerRetriesAfterInitialFailure) {
+  ArrowFileSystemConfig config;
+  config.region = "us-west-2";
+  config.role_arn = "role";
+  config.credential_endpoint = "http://broker/v1/credentials/assume-role";
+  config.request_timeout_ms = 9100;
+  config.cred_request_timeout_ms = 1000;
+  for (const int32_t retry_count : {0, 1, 3}) {
+    SCOPED_TRACE(retry_count);
+    config.cred_request_retry_count = retry_count;
+    ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config).CreateS3Options());
+    EXPECT_DOUBLE_EQ(options.request_timeout, 9.1);
+    auto provider = std::dynamic_pointer_cast<AwsCredentialBrokerProvider>(options.credentials_provider);
+    ASSERT_NE(provider, nullptr);
+    const auto previous_requests = mock_client_->GetRecordedRequests().size();
+    for (int32_t attempt = 0; attempt <= retry_count; ++attempt) {
+      mock_client_->EnqueueResponse(
+          config.credential_endpoint, Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE,
+          nlohmann::json({{"msg", "broker unavailable"}, {"detail", "attempt " + std::to_string(attempt)}}).dump());
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = provider->GetCredentials();
+    ASSERT_FALSE(result.ok());
+    if (retry_count == 3) {
+      EXPECT_GE(std::chrono::steady_clock::now() - started, std::chrono::milliseconds(700));
+    }
+    EXPECT_NE(result.status().ToString().find("503"), std::string::npos);
+    EXPECT_NE(result.status().ToString().find("attempt " + std::to_string(retry_count)), std::string::npos);
+    ASSERT_EQ(mock_client_->GetRecordedRequests().size() - previous_requests, static_cast<size_t>(retry_count + 1));
+    mock_client_->EnqueueResponse(
+        config.credential_endpoint, Aws::Http::HttpResponseCode::OK,
+        AwsBrokerResponse("recovered-key", Aws::Utils::DateTime::Now() + std::chrono::seconds(900)));
+    EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "recovered-key");
+    EXPECT_EQ(provider->GetAWSCredentials().GetAWSAccessKeyId(), "recovered-key");
+    EXPECT_EQ(mock_client_->GetRecordedRequests().size() - previous_requests, static_cast<size_t>(retry_count + 2));
+  }
+}
+
+TEST_F(S3ProviderTest, AwsBrokerDispatcherSelectsBrokerInsteadOfDirectSts) {
+  const std::array<std::pair<const char*, const char*>, 3> clouds = {
+      {{kCloudProviderAWS, "aws"}, {kCloudProviderAliyun, "ali"}, {kCloudProviderTencent, "tc"}}};
+  for (const auto& [cloud, csp] : clouds) {
+    for (const bool use_iam : {false, true}) {
+      SCOPED_TRACE(cloud);
+      SCOPED_TRACE(use_iam);
+      ArrowFileSystemConfig config;
+      config.cloud_provider = cloud;
+      config.region = "us-west-2";
+      config.use_iam = use_iam;
+      config.role_arn = std::string(cloud) == kCloudProviderAliyun    ? "acs:ram::1234567890123456:role/reader"
+                        : std::string(cloud) == kCloudProviderTencent ? "qcs::cam::uin/100000000001:roleName/reader"
+                                                                      : "arn:aws:iam::123456789012:role/reader";
+      config.external_id = "external-id";
+      EXPECT_FALSE(config.IsAwsCredentialBrokerEnabled());
+      config.credential_endpoint = "http://broker/v1/credentials/assume-role";
+      ASSERT_TRUE(config.IsAwsCredentialBrokerEnabled());
+      const auto request_count = mock_client_->GetRecordedRequests().size();
+      if (use_iam) {
+        mock_client_->EnqueueResponse(config.credential_endpoint, Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE,
+                                      R"({"msg":"temporarily unavailable"})");
+      }
+      mock_client_->EnqueueResponse(
+          config.credential_endpoint, Aws::Http::HttpResponseCode::OK,
+          AwsBrokerResponse("broker-key", Aws::Utils::DateTime::Now() + std::chrono::seconds(900)));
+      ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config).CreateS3Options());
+      ASSERT_NE(std::dynamic_pointer_cast<AwsCredentialBrokerProvider>(options.credentials_provider), nullptr);
+      EXPECT_EQ(options.credentials_provider->GetAWSCredentials().GetAWSAccessKeyId(), "broker-key");
+      EXPECT_EQ(options.credentials_provider->GetAWSCredentials().GetSessionToken(), "broker-session");
+      const auto requests = mock_client_->GetRecordedRequests();
+      ASSERT_EQ(requests.size(), request_count + (use_iam ? 2 : 1));
+      nlohmann::json expected = {{"csp", csp}, {"region", "us-west-2"}, {"durationSeconds", 900}};
+      if (use_iam) {
+        expected["credentialType"] = "iam";
+      } else {
+        expected["roleArn"] = config.role_arn;
+        expected["externalId"] = "external-id";
+      }
+      for (size_t i = request_count; i < requests.size(); ++i) {
+        EXPECT_EQ(requests[i]->GetURIString(), config.credential_endpoint.c_str());
+        EXPECT_EQ(requests[i]->GetMethod(), Aws::Http::HttpMethod::HTTP_POST);
+        EXPECT_FALSE(requests[i]->HasHeader("Authorization"));
+        EXPECT_EQ(nlohmann::json::parse(ReadRequestBody(requests[i])), expected);
+      }
+    }
+  }
+  for (const auto* cloud : {kCloudProviderHuawei, kCloudProviderVolcengine, kCloudProviderAzure, kCloudProviderGCP}) {
+    SCOPED_TRACE(cloud);
+    ArrowFileSystemConfig config;
+    config.cloud_provider = cloud;
+    config.credential_endpoint = "http://broker/v1/credentials/assume-role";
+    EXPECT_FALSE(config.IsAwsCredentialBrokerEnabled());
+  }
+}
+
+TEST_F(S3ProviderTest, AwsBrokerOptionsCompareIdentityWithoutFetchingCredentials) {
+  ArrowFileSystemConfig config;
+  config.cloud_provider = kCloudProviderAWS;
+  config.region = "us-west-2";
+  config.role_arn = "arn:aws:iam::123456789012:role/reader";
+  config.credential_endpoint = "http://broker/v1/credentials/assume-role";
+  ASSERT_AND_ASSIGN(auto first, S3FileSystemProducer(config).CreateS3Options());
+  ASSERT_AND_ASSIGN(auto same, S3FileSystemProducer(config).CreateS3Options());
+  EXPECT_TRUE(first.Equals(same));
+  auto tuned_config = config;
+  tuned_config.cred_request_timeout_ms = 1200;
+  ASSERT_AND_ASSIGN(auto tuned_timeout, S3FileSystemProducer(tuned_config).CreateS3Options());
+  EXPECT_FALSE(first.Equals(tuned_timeout));
+  tuned_config.cred_request_timeout_ms = DEFAULT_CREDENTIAL_REQUEST_TIMEOUT_MS;
+  tuned_config.cred_request_retry_count = 1;
+  ASSERT_AND_ASSIGN(auto tuned_retry_count, S3FileSystemProducer(tuned_config).CreateS3Options());
+  EXPECT_FALSE(first.Equals(tuned_retry_count));
+  config.credential_endpoint = "http://other-broker/v1/credentials/assume-role";
+  ASSERT_AND_ASSIGN(auto other, S3FileSystemProducer(config).CreateS3Options());
+  EXPECT_FALSE(first.Equals(other));
+  config.use_iam = true;
+  ASSERT_AND_ASSIGN(auto iam, S3FileSystemProducer(config).CreateS3Options());
+  ASSERT_NE(std::dynamic_pointer_cast<AwsCredentialBrokerProvider>(iam.credentials_provider), nullptr);
+  EXPECT_FALSE(other.Equals(iam));
+  config.role_arn = "unused-role";
+  config.external_id = "unused-external-id";
+  config.session_name = "unused-session";
+  ASSERT_AND_ASSIGN(auto same_iam, S3FileSystemProducer(config).CreateS3Options());
+  EXPECT_TRUE(iam.Equals(same_iam));
+  config.cloud_provider = kCloudProviderAliyun;
+  ASSERT_AND_ASSIGN(auto aliyun_iam, S3FileSystemProducer(config).CreateS3Options());
+  EXPECT_FALSE(iam.Equals(aliyun_iam));
+  config.cloud_provider = kCloudProviderTencent;
+  ASSERT_AND_ASSIGN(auto tencent_iam, S3FileSystemProducer(config).CreateS3Options());
+  EXPECT_FALSE(aliyun_iam.Equals(tencent_iam));
+  EXPECT_TRUE(mock_client_->GetRecordedRequests().empty());
+}
+
+TEST_F(S3ProviderTest, AwsBrokerCredentialsSignS3Requests) {
+  ScopedEnvVar disable_imds("AWS_EC2_METADATA_DISABLED", "true");
+  ScopedEnvVar default_region("AWS_DEFAULT_REGION", "us-west-2");
+  auto options = S3Options::Defaults();
+  options.region = "us-west-2";
+  options.endpoint_override = "storage.test";
+  options.scheme = "http";
+  options.cloud_provider = kCloudProviderAWS;
+  auto now = Aws::Utils::DateTime::Now();
+  options.credentials_provider = std::make_shared<AwsCredentialBrokerProvider>(
+      AwsCredentialBrokerConfig{"http://broker/v1/credentials/assume-role", "us-west-2", "role", "", 900, 1000},
+      [&now] { return now; });
+  options.use_crt = false;
+  mock_client_->EnqueueResponse(
+      "http://broker/v1/credentials/assume-role", Aws::Http::HttpResponseCode::OK,
+      AwsBrokerResponse("broker-key", Aws::Utils::DateTime::Now() + std::chrono::seconds(900)));
+  mock_client_->EnqueueResponse("storage.test", Aws::Http::HttpResponseCode::OK, "", {{"content-length", "4"}});
+  // SDK client construction may resolve credentials before the first S3 call.
+  ASSERT_AND_ASSIGN(auto filesystem, S3FileSystem::Make(options));
+  ASSERT_AND_ASSIGN(auto info, filesystem->GetFileInfo("bucket/file"));
+  EXPECT_EQ(info.size(), 4);
+  const auto requests = mock_client_->GetRecordedRequests();
+  ASSERT_EQ(requests.size(), 2);
+  EXPECT_NE(requests[1]->GetHeaderValue("Authorization").find("broker-key/"), Aws::String::npos);
+  EXPECT_EQ(requests[1]->GetHeaderValue("x-amz-security-token"), "broker-session");
+
+  now = now + std::chrono::seconds(901);
+  mock_client_->EnqueueResponse("http://broker/v1/credentials/assume-role",
+                                Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE, R"({"msg":"broker unavailable"})");
+  mock_client_->EnqueueResponse("storage.test", Aws::Http::HttpResponseCode::OK, "", {{"content-length", "4"}});
+  ASSERT_AND_ASSIGN(auto cached_info, filesystem->GetFileInfo("bucket/file"));
+  EXPECT_EQ(cached_info.size(), 4);
+  const auto cached_requests = mock_client_->GetRecordedRequests();
+  EXPECT_NE(cached_requests.back()->GetHeaderValue("Authorization").find("broker-key/"), Aws::String::npos);
+  EXPECT_EQ(cached_requests.back()->GetHeaderValue("x-amz-security-token"), "broker-session");
+}
+
 TEST_F(S3ProviderTest, AwsAssumeRoleForwardsFilesystemConfigurationToSts) {
   ScopedEnvVar set_access_key("AWS_ACCESS_KEY_ID", "BASE_AK");
   ScopedEnvVar set_secret_key("AWS_SECRET_ACCESS_KEY", "BASE_SK");
@@ -1234,6 +2428,7 @@ TEST_F(S3ProviderTest, AwsAssumeRoleForwardsFilesystemConfigurationToSts) {
   config.session_name = "reader-session";
   config.external_id = "tenant-external-id";
   config.load_frequency = 1800;
+  config.use_iam = true;
 
   S3FileSystemProducer producer(config);
   ASSERT_AND_ASSIGN(auto options, producer.CreateS3Options());
@@ -1287,6 +2482,44 @@ TEST_F(S3ProviderTest, AwsAssumeRoleFallsBackToAwsRegionWhenFilesystemRegionIsEm
   ASSERT_TRUE((*sts_request)->HasHeader("Authorization"));
   const std::string authorization = (*sts_request)->GetHeaderValue("Authorization").c_str();
   EXPECT_NE(authorization.find("/us-east-1/sts/aws4_request"), std::string::npos) << authorization;
+}
+
+TEST_F(S3ProviderTest, AwsAssumeRolePreservesProfileSourceCredentials) {
+  TempFile credentials_file(
+      "[milvus-storage-arn-test]\n"
+      "aws_access_key_id = PROFILE_AK\n"
+      "aws_secret_access_key = PROFILE_SK\n");
+  TempFile config_file("");
+  ScopedEnvVar set_credentials_file("AWS_SHARED_CREDENTIALS_FILE", credentials_file.path());
+  ScopedEnvVar set_config_file("AWS_CONFIG_FILE", config_file.path());
+  ScopedEnvVar set_profile("AWS_PROFILE", "milvus-storage-arn-test");
+  ScopedEnvVar set_default_profile("AWS_DEFAULT_PROFILE", "milvus-storage-arn-test");
+  ScopedEnvUnset unset_access_key("AWS_ACCESS_KEY_ID");
+  ScopedEnvUnset unset_secret_key("AWS_SECRET_ACCESS_KEY");
+  ScopedEnvUnset unset_session_token("AWS_SESSION_TOKEN");
+  ScopedEnvVar set_region("AWS_DEFAULT_REGION", "us-east-1");
+  ScopedEnvVar disable_imds("AWS_EC2_METADATA_DISABLED", "true");
+
+  mock_client_->EnqueueResponse("sts.", Aws::Http::HttpResponseCode::OK, kAwsStsSuccessXml);
+
+  ArrowFileSystemConfig config;
+  config.cloud_provider = kCloudProviderAWS;
+  config.region = "us-west-2";
+  config.role_arn = "arn:aws:iam::123456789012:role/reader-role";
+  config.session_name = "reader-session";
+  config.use_iam = true;
+
+  S3FileSystemProducer producer(config);
+  ASSERT_AND_ASSIGN(auto options, producer.CreateS3Options());
+  EXPECT_EQ(options.credentials_provider->GetAWSCredentials().GetAWSAccessKeyId(), "ASSUMED_AK");
+
+  const auto recorded = mock_client_->GetRecordedRequests();
+  const auto sts_request = std::find_if(recorded.begin(), recorded.end(), [](const auto& request) {
+    return request->GetURIString().find("sts") != Aws::String::npos;
+  });
+  ASSERT_NE(sts_request, recorded.end());
+  const std::string authorization = (*sts_request)->GetHeaderValue("Authorization").c_str();
+  EXPECT_NE(authorization.find("Credential=PROFILE_AK/"), std::string::npos) << authorization;
 }
 
 TEST_F(S3ProviderTest, TestAliyunRAMSTSClientSuccess) {
@@ -1852,6 +3085,210 @@ TEST_F(S3ProviderTest, TestAliyunOIDCChainProviderEmptySessionNameDefaults) {
   const auto value_end = body.find('&', value_start);
   const auto value = body.substr(value_start, value_end - value_start);
   EXPECT_FALSE(value.empty());
+}
+
+namespace {
+std::string TencentCredentials(const std::string& id, int64_t expires = 4102444800) {
+  return "{\"Response\":{\"Credentials\":{\"TmpSecretId\":\"" + id +
+         "\",\"TmpSecretKey\":\"SECRET\",\"Token\":\"TOKEN\"},\"ExpiredTime\":" + std::to_string(expires) + "}}";
+}
+
+struct TencentEnvironment {
+  TempFile token{"token-before-rotation"};
+  ScopedEnvVar region{"TKE_REGION", "ap-shanghai"};
+  ScopedEnvVar role{"TKE_ROLE_ARN", "qcs::cam::uin/1:roleName/worker"};
+  ScopedEnvVar file{"TKE_WEB_IDENTITY_TOKEN_FILE", token.path()};
+  ScopedEnvVar provider{"TKE_PROVIDER_ID", "cluster-provider"};
+};
+}  // namespace
+
+TEST_F(S3ProviderTest, TencentChainUsesExplicitTargetAndSignsWithWorker) {
+  TencentEnvironment env;
+  mock_client_->EnqueueResponse("sts.tencentcloudapi.com", Aws::Http::HttpResponseCode::OK,
+                                TencentCredentials("WORKER"));
+  mock_client_->EnqueueResponse("sts.tencentcloudapi.com", Aws::Http::HttpResponseCode::OK,
+                                TencentCredentials("TARGET"));
+  TencentCloudOIDCAssumeRoleChainProvider provider("qcs::cam::uin/2:roleName/customer", "job-session", "tenant-2");
+  EXPECT_EQ(provider.GetAWSCredentials().GetAWSAccessKeyId(), "TARGET");
+  EXPECT_EQ(provider.GetAWSCredentials().GetAWSAccessKeyId(), "TARGET");
+  auto requests = mock_client_->GetRecordedRequests();
+  ASSERT_EQ(requests.size(), 2u);
+  EXPECT_EQ(requests[0]->GetHeaderValue("X-TC-Action"), "AssumeRoleWithWebIdentity");
+  EXPECT_EQ(requests[0]->GetHeaderValue("Authorization"), "SKIP");
+  Aws::Utils::Json::JsonValue first(ReadRequestBody(requests[0]));
+  EXPECT_EQ(first.View().GetString("RoleArn"), "qcs::cam::uin/1:roleName/worker");
+  EXPECT_FALSE(first.View().ValueExists("ExternalId"));
+  auto request = requests[1];
+  EXPECT_EQ(request->GetHeaderValue("X-TC-Action"), "AssumeRole");
+  EXPECT_EQ(request->GetHeaderValue("X-TC-Token"), "TOKEN");
+  EXPECT_EQ(request->GetHeaderValue("X-TC-Version"), "2018-08-13");
+  const auto body = ReadRequestBody(request);
+  Aws::Utils::Json::JsonValue second(body);
+  EXPECT_EQ(second.View().GetString("RoleArn"), "qcs::cam::uin/2:roleName/customer");
+  EXPECT_EQ(second.View().GetString("RoleSessionName"), "job-session");
+  EXPECT_EQ(second.View().GetString("ExternalId"), "tenant-2");
+
+  // Recompute the signature from the captured wire request with the AWS crypto
+  // implementation; production uses OpenSSL HMAC directly.
+  using Aws::Utils::HashingUtils;
+  auto bytes = [](const Aws::String& text) {
+    return Aws::Utils::ByteBuffer(reinterpret_cast<const unsigned char*>(text.data()), text.size());
+  };
+  const auto timestamp = request->GetHeaderValue("X-TC-Timestamp");
+  const auto date = Aws::Utils::DateTime(static_cast<double>(std::stoll(timestamp))).ToGmtString("%Y-%m-%d");
+  const auto scope = date + "/sts/tc3_request";
+  const auto canonical = "POST\n/\n\ncontent-type:" + request->GetContentType() +
+                         "\nhost:" + request->GetHeaderValue("Host") + "\n\ncontent-type;host\n" +
+                         HashingUtils::HexEncode(HashingUtils::CalculateSHA256(body));
+  const auto to_sign = "TC3-HMAC-SHA256\n" + timestamp + "\n" + scope + "\n" +
+                       HashingUtils::HexEncode(HashingUtils::CalculateSHA256(canonical));
+  auto key = HashingUtils::CalculateSHA256HMAC(bytes(date), bytes("TC3SECRET"));
+  key = HashingUtils::CalculateSHA256HMAC(bytes("sts"), key);
+  key = HashingUtils::CalculateSHA256HMAC(bytes("tc3_request"), key);
+  const auto signature = HashingUtils::HexEncode(HashingUtils::CalculateSHA256HMAC(bytes(to_sign), key));
+  EXPECT_EQ(request->GetHeaderValue("Authorization"),
+            "TC3-HMAC-SHA256 Credential=WORKER/" + scope + ", SignedHeaders=content-type;host, Signature=" + signature);
+}
+
+TEST_F(S3ProviderTest, TencentChainDoesNotUseWorkerWhenTargetFails) {
+  TencentEnvironment env;
+  mock_client_->EnqueueResponse("sts.tencentcloudapi.com", Aws::Http::HttpResponseCode::OK,
+                                TencentCredentials("WORKER"));
+  mock_client_->EnqueueResponse("sts.tencentcloudapi.com", Aws::Http::HttpResponseCode::OK,
+                                R"({"Response":{"Error":{"Code":"AuthFailure"}}})");
+  TencentCloudOIDCAssumeRoleChainProvider provider("qcs::cam::uin/2:roleName/customer", "session");
+  EXPECT_TRUE(provider.GetAWSCredentials().IsEmpty());
+  auto requests = mock_client_->GetRecordedRequests();
+  ASSERT_EQ(requests.size(), 2u);
+  Aws::Utils::Json::JsonValue second(ReadRequestBody(requests[1]));
+  EXPECT_FALSE(second.View().ValueExists("ExternalId"));
+}
+
+TEST_F(S3ProviderTest, TencentChainStopsAfterInvalidWorkerResponse) {
+  TencentEnvironment env;
+  mock_client_->EnqueueResponse("sts.tencentcloudapi.com", Aws::Http::HttpResponseCode::OK, "not-json");
+  TencentCloudOIDCAssumeRoleChainProvider provider("qcs::cam::uin/2:roleName/customer", "session");
+  EXPECT_TRUE(provider.GetAWSCredentials().IsEmpty());
+  EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 1u);
+}
+
+TEST_F(S3ProviderTest, TencentChainRenewsBothHopsAndReadsRotatedToken) {
+  TencentEnvironment env;
+  auto near_expiration = Aws::Utils::DateTime::Now().Seconds() + 60;
+  for (const auto& response :
+       {TencentCredentials("WORKER-OLD", near_expiration), TencentCredentials("TARGET-OLD", near_expiration),
+        TencentCredentials("WORKER-NEW"), TencentCredentials("TARGET-NEW")}) {
+    mock_client_->EnqueueResponse("sts.tencentcloudapi.com", Aws::Http::HttpResponseCode::OK, response);
+  }
+  TencentCloudOIDCAssumeRoleChainProvider provider("qcs::cam::uin/2:roleName/customer", "session");
+  EXPECT_EQ(provider.GetAWSCredentials().GetAWSAccessKeyId(), "TARGET-OLD");
+  {
+    std::ofstream file(env.token.path());
+    file << "token-after-rotation";
+  }
+  EXPECT_EQ(provider.GetAWSCredentials().GetAWSAccessKeyId(), "TARGET-NEW");
+  auto requests = mock_client_->GetRecordedRequests();
+  ASSERT_EQ(requests.size(), 4u);
+  Aws::Utils::Json::JsonValue third(ReadRequestBody(requests[2]));
+  EXPECT_EQ(third.View().GetString("WebIdentityToken"), "token-after-rotation");
+  EXPECT_NE(requests[3]->GetHeaderValue("Authorization").find("Credential=WORKER-NEW/"), Aws::String::npos);
+}
+
+TEST_F(S3ProviderTest, TencentChainConcurrentReadsShareOnlyTheirTargetCache) {
+  TencentEnvironment env;
+  mock_client_->EnqueueResponse("sts.tencentcloudapi.com", Aws::Http::HttpResponseCode::OK,
+                                TencentCredentials("WORKER"));
+  mock_client_->EnqueueResponse("sts.tencentcloudapi.com", Aws::Http::HttpResponseCode::OK,
+                                TencentCredentials("TARGET-A"));
+  TencentCloudOIDCAssumeRoleChainProvider first("qcs::cam::uin/2:roleName/a", "session");
+  std::vector<std::thread> readers;
+  for (int i = 0; i < 12; ++i)
+    readers.emplace_back([&] { EXPECT_EQ(first.GetAWSCredentials().GetAWSAccessKeyId(), "TARGET-A"); });
+  for (auto& thread : readers) thread.join();
+  EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 2u);
+  mock_client_->EnqueueResponse("sts.tencentcloudapi.com", Aws::Http::HttpResponseCode::OK,
+                                TencentCredentials("WORKER"));
+  mock_client_->EnqueueResponse("sts.tencentcloudapi.com", Aws::Http::HttpResponseCode::OK,
+                                TencentCredentials("TARGET-B"));
+  TencentCloudOIDCAssumeRoleChainProvider second("qcs::cam::uin/2:roleName/b", "session");
+  EXPECT_EQ(second.GetAWSCredentials().GetAWSAccessKeyId(), "TARGET-B");
+  EXPECT_EQ(first.GetAWSCredentials().GetAWSAccessKeyId(), "TARGET-A");
+  EXPECT_EQ(mock_client_->GetRecordedRequests().size(), 4u);
+}
+
+TEST_F(S3ProviderTest, TencentChainRejectsIncompleteTkeIdentity) {
+  TencentEnvironment env;
+  for (const char* missing : {"TKE_REGION", "TKE_ROLE_ARN", "TKE_WEB_IDENTITY_TOKEN_FILE", "TKE_PROVIDER_ID"}) {
+    ScopedEnvUnset absent(missing);
+    TencentCloudOIDCAssumeRoleChainProvider provider("qcs::cam::uin/2:roleName/customer", "session");
+    EXPECT_TRUE(provider.GetAWSCredentials().IsEmpty());
+  }
+  EXPECT_TRUE(mock_client_->GetRecordedRequests().empty());
+}
+
+TEST_F(S3ProviderTest, TencentChainRequiresAllTkeInputsWithoutFallback) {
+  TencentEnvironment env;
+  for (const char* missing : {"TKE_REGION", "TKE_ROLE_ARN", "TKE_WEB_IDENTITY_TOKEN_FILE", "TKE_PROVIDER_ID"}) {
+    ScopedEnvUnset absent(missing);
+    TencentCloudOIDCAssumeRoleChainProvider provider("qcs::cam::uin/2:roleName/customer", "session");
+    EXPECT_TRUE(provider.GetAWSCredentials().IsEmpty());
+    ArrowFileSystemConfig config;
+    config.cloud_provider = kCloudProviderTencent;
+    config.role_arn = "qcs::cam::uin/2:roleName/customer";
+    EXPECT_FALSE(S3FileSystemProducer(config).CreateS3Options().ok());
+  }
+  EXPECT_TRUE(mock_client_->GetRecordedRequests().empty());
+}
+
+TEST_F(S3ProviderTest, TencentDispatcherSelectsTargetRole) {
+  TencentEnvironment env;
+  mock_client_->EnqueueResponse("sts.tencentcloudapi.com", Aws::Http::HttpResponseCode::OK,
+                                TencentCredentials("WORKER"));
+  mock_client_->EnqueueResponse("sts.tencentcloudapi.com", Aws::Http::HttpResponseCode::OK,
+                                TencentCredentials("TARGET"));
+  ArrowFileSystemConfig config;
+  config.cloud_provider = kCloudProviderTencent;
+  config.role_arn = "qcs::cam::uin/2:roleName/customer";
+  config.session_name = "job";
+  config.external_id = "customer-id";
+  config.address = "cos.ap-shanghai.myqcloud.com";
+  ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config).CreateS3Options());
+  EXPECT_TRUE(options.force_virtual_addressing);
+  EXPECT_EQ(options.credentials_provider->GetAWSCredentials().GetAWSAccessKeyId(), "TARGET");
+}
+
+TEST_F(S3ProviderTest, TencentStsRejectsInvalidCredentialResponses) {
+  TencentCloudSTSCredentialsClient client(MakeNoImdsClientConfiguration());
+  TencentCloudSTSCredentialsClient::STSAssumeRoleWithWebIdentityRequest request{"ap-shanghai", "provider", "token",
+                                                                                "role", "session"};
+  for (const auto& response : std::vector<std::string>{
+           "garbage", "[]", "{}", R"({"Response":null})", R"({"Response":{"Credentials":null}})",
+           R"({"Response":{"Credentials":{"TmpSecretId":"A","TmpSecretKey":"S","Token":""},"ExpiredTime":4102444800}})",
+           R"({"Response":{"Credentials":{"TmpSecretId":4,"TmpSecretKey":"S","Token":"T"},"ExpiredTime":4102444800}})",
+           R"({"Response":{"Credentials":{"TmpSecretId":"A","TmpSecretKey":"S","Token":"T"}}})",
+           TencentCredentials("EXPIRED", 1)}) {
+    mock_client_->EnqueueResponse("sts.tencentcloudapi.com", Aws::Http::HttpResponseCode::OK, response);
+    EXPECT_TRUE(client.GetAssumeRoleWithWebIdentityCredentials(request).creds.IsEmpty());
+  }
+}
+
+TEST_F(S3ProviderTest, TencentStsSigningFailureReturnsNoCredentials) {
+  TencentCloudSTSCredentialsClient client(MakeNoImdsClientConfiguration());
+  Aws::Auth::AWSCredentials caller("WORKER", "SECRET", "TOKEN");
+  caller.SetExpiration(Aws::Utils::DateTime(4102444800.0));
+  TencentCloudSTSCredentialsClient::STSAssumeRoleRequest request{caller, "ap-shanghai",
+                                                                 "qcs::cam::uin/2:roleName/customer", "session", ""};
+
+  // Force OpenSSL's HMAC operation to fail, then restore its default provider
+  // before any assertions that could stop the test or subsequent SDK teardown.
+  ASSERT_EQ(EVP_set_default_properties(nullptr, "provider=missing-tencent-test-provider"), 1);
+  Aws::Auth::AWSCredentials credentials;
+  EXPECT_NO_THROW(credentials = client.GetAssumeRoleCredentials(request));
+  EXPECT_EQ(EVP_set_default_properties(nullptr, ""), 1);
+  ERR_clear_error();
+
+  EXPECT_TRUE(credentials.IsEmpty());
+  EXPECT_TRUE(mock_client_->GetRecordedRequests().empty());
 }
 
 }  // namespace milvus_storage

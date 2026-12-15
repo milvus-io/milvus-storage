@@ -43,6 +43,7 @@ struct LobFileResult {
   int64_t total_rows;       // total number of rows in this file
   int64_t valid_rows;       // number of valid (non-deleted) rows
   int64_t file_size_bytes;  // size of the file in bytes
+  int64_t total_bytes;      // cumulative Arrow buffer bytes before writing to Vortex
 };
 
 // writer for a single LOB column (TEXT or BINARY)

@@ -18,8 +18,10 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -27,6 +29,7 @@
 #include <vector>
 
 #include <arrow/array.h>
+#include <arrow/array/builder_primitive.h>
 #include <arrow/array/concatenate.h>
 #include <arrow/buffer.h>
 #include <arrow/c/bridge.h>
@@ -40,12 +43,15 @@
 
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/filesystem/talon/talon_file_system_producer.h"
 #include "milvus-storage/format/vortex/vortex_footer_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_planner.h"
 #include "milvus-storage/format/vortex/vortex_translater.h"
 #include "milvus-storage/format/vortex/vortex_types.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
+#include "talon/talon_bridge.h"
+#include "recording_talon_server.h"
 #include "test_env.h"
 
 namespace milvus_storage {
@@ -78,8 +84,16 @@ class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::Random
     if (end > data_.size()) {
       data_.resize(end);
     }
-    std::memcpy(data_.data() + offset, data->data(), data->size());
-    write_ranges_.push_back(ByteRange{offset, static_cast<uint64_t>(data->size())});
+    const bool fail = static_cast<int64_t>(offset) == write_failure_offset_;
+    const auto written = fail ? data->size() / 2 : data->size();
+    std::memcpy(data_.data() + offset, data->data(), written);
+    write_ranges_.push_back(ByteRange{offset, static_cast<uint64_t>(written)});
+    if (fail) {
+      if (throw_write_failure_) {
+        throw std::runtime_error("injected partial write exception");
+      }
+      return arrow::Status::IOError("injected partial write failure");
+    }
     return arrow::Status::OK();
   }
 
@@ -96,6 +110,9 @@ class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::Random
 
     std::memset(out, 0, static_cast<size_t>(nbytes));
     std::lock_guard<std::mutex> lock(mutex_);
+    if (position == read_failure_offset_) {
+      return arrow::Status::IOError("injected source read failure");
+    }
     const auto offset = static_cast<uint64_t>(position);
     if (offset >= data_.size()) {
       return nbytes;
@@ -159,12 +176,26 @@ class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::Random
     return write_ranges_;
   }
 
+  void FailReadAt(int64_t offset) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    read_failure_offset_ = offset;
+  }
+
+  void FailWriteAt(int64_t offset, bool throw_failure = false) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    write_failure_offset_ = offset;
+    throw_write_failure_ = throw_failure;
+  }
+
   private:
   mutable std::mutex mutex_;
   std::vector<uint8_t> data_;
   std::vector<ByteRange> write_ranges_;
   int64_t position_ = 0;
   bool closed_ = false;
+  int64_t read_failure_offset_ = -1;
+  int64_t write_failure_offset_ = -1;
+  bool throw_write_failure_ = false;
 };
 
 class InMemoryVortexRangeFileSystem : public arrow::fs::LocalFileSystem, public VortexRangeFileProvider {
@@ -213,6 +244,154 @@ void AssertLoadableEmptyCellMetas(const VortexCellMetasPtr& cell_metas) {
 
 }  // namespace
 
+TEST(VortexTranslaterResourceTest, EstimatesRequestedCellsAndKeepsScratchPrivate) {
+  auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  auto cell_metas = std::make_shared<VortexCellMetas>(3);
+  (*cell_metas)[0].storage_bytes = 8;
+  (*cell_metas)[0].flat_segment_ranges = {{0, 8}, {4, 8}};
+  (*cell_metas)[1].storage_bytes = 20;
+  (*cell_metas)[1].flat_segment_ranges = {{8, 8}};
+  (*cell_metas)[2].storage_bytes = 16;
+  (*cell_metas)[2].flat_segment_ranges = {{64, 16}};
+  ASSERT_AND_ASSIGN(auto translater, VortexTranslater::Make(cell_metas, fs, "source", fs, "sparse"));
+
+  using milvus::cachinglayer::ResourceUsage;
+  auto usage = translater->estimated_loading_usage({0});
+  EXPECT_EQ(usage.resident, (ResourceUsage{12, 0}));
+  EXPECT_EQ(usage.private_overhead, usage.resident);
+  EXPECT_EQ(usage.shared_overhead, (ResourceUsage{0, 0}));
+
+  usage = translater->estimated_loading_usage({0, 1});
+  // Overlapping cells are still charged independently after loading.
+  EXPECT_EQ(usage.resident, (ResourceUsage{32, 0}));
+  EXPECT_EQ(usage.private_overhead, usage.resident);
+  EXPECT_EQ(usage.shared_overhead, (ResourceUsage{0, 0}));
+
+  usage = translater->estimated_loading_usage({2, 0});
+  EXPECT_EQ(usage.resident, (ResourceUsage{28, 0}));
+  EXPECT_EQ(usage.private_overhead, usage.resident);
+  EXPECT_EQ(usage.shared_overhead, (ResourceUsage{0, 0}));
+
+  usage = translater->estimated_loading_usage({});
+  EXPECT_EQ(usage.resident, (ResourceUsage{0, 0}));
+  EXPECT_EQ(usage.private_overhead, (ResourceUsage{0, 0}));
+  EXPECT_EQ(usage.shared_overhead, (ResourceUsage{0, 0}));
+}
+
+TEST(VortexTranslaterResourceTest, OpenOnlyPolicyDisablesDataHandleBeforeCellLoadsAndReloads) {
+  auto origin = std::make_shared<InMemoryVortexRangeFileSystem>();
+  ASSERT_AND_ASSIGN(auto source, origin->GetInMemoryFile("test-bucket/source"));
+  ASSERT_STATUS_OK(source->WriteAt(0, arrow::Buffer::FromString("cell-data")));
+  ArrowFileSystemConfig config;
+  config.storage_type = "remote";
+  config.cloud_provider = kCloudProviderAWS;
+  config.bucket_name = "test-bucket";
+  config.talon_mode = TalonMode::Full;
+  config.talon_open_only = true;
+  config.talon_coordinator = "127.0.0.1:0";
+  ASSERT_AND_ASSIGN(auto fs, TalonFileSystemProducer(config, origin).Make());
+  auto cells = std::make_shared<VortexCellMetas>(1);
+  (*cells)[0].storage_bytes = 9;
+  (*cells)[0].flat_segment_ranges = {{0, 9}};
+  auto sparse = std::make_shared<InMemoryVortexRangeFileSystem>();
+  ASSERT_AND_ASSIGN(auto translator, VortexTranslater::Make(cells, fs, "test-bucket/source", sparse, "sparse",
+                                                            CacheWarmupPolicy::CacheWarmupPolicy_Disable));
+  ASSERT_AND_ASSIGN(auto output, sparse->GetInMemoryFile("sparse"));
+  for (int reload = 0; reload < 2; ++reload) {
+    auto loaded = translator->get_cells(nullptr, {0});
+    ASSERT_EQ(loaded.size(), 1);
+    ASSERT_AND_ASSIGN(auto data, output->ReadAt(0, 9));
+    EXPECT_EQ(data->ToString(), "cell-data");
+  }
+  auto observable = std::dynamic_pointer_cast<Observable>(fs);
+  ASSERT_NE(observable, nullptr);
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kTalonMetricsSource));
+  ASSERT_NE(metrics, nullptr);
+  EXPECT_EQ(metrics->GetReadCount(), 0);
+}
+
+TEST(VortexTranslaterResourceTest, RejectsInvalidCellsAndOverflowingBatches) {
+  auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  auto cell_metas = std::make_shared<VortexCellMetas>(3);
+  (*cell_metas)[0].storage_bytes = std::numeric_limits<int64_t>::max();
+  (*cell_metas)[1].storage_bytes = 1;
+  (*cell_metas)[2].storage_bytes = std::numeric_limits<uint64_t>::max();
+  ASSERT_AND_ASSIGN(auto translater, VortexTranslater::Make(cell_metas, fs, "source", fs, "sparse"));
+
+  EXPECT_EQ(translater->estimated_loading_usage({0}).resident.memory_bytes, std::numeric_limits<int64_t>::max());
+  EXPECT_THROW((void)translater->estimated_loading_usage({-1}), std::out_of_range);
+  EXPECT_THROW((void)translater->estimated_loading_usage({0, 3}), std::out_of_range);
+  EXPECT_THROW((void)translater->estimated_loading_usage({0, 1}), std::overflow_error);
+  EXPECT_THROW((void)translater->estimated_loading_usage({2}), std::overflow_error);
+  EXPECT_THROW((void)translater->estimated_loading_usage({2, 1}), std::overflow_error);
+}
+
+TEST(VortexTranslaterResourceTest, FailedLoadsReleaseRequestedRangesAndCanRetry) {
+  enum class Failure { Read, PartialWrite, WriteException };
+  for (const auto failure : {Failure::Read, Failure::PartialWrite, Failure::WriteException}) {
+    SCOPED_TRACE(static_cast<int>(failure));
+    auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+    ASSERT_AND_ASSIGN(auto source, fs->GetInMemoryFile("source"));
+    ASSERT_STATUS_OK(source->WriteAt(0, arrow::Buffer::FromString(std::string(40, 'x'))));
+    ASSERT_AND_ASSIGN(auto sparse, fs->GetInMemoryFile("sparse"));
+    ASSERT_STATUS_OK(sparse->WriteAt(8, arrow::Buffer::FromString(std::string(8, 'f'))));
+
+    auto cell_metas = std::make_shared<VortexCellMetas>(3);
+    for (size_t i = 0; i < cell_metas->size(); ++i) {
+      (*cell_metas)[i].cell_id = i;
+      (*cell_metas)[i].storage_bytes = 8;
+      (*cell_metas)[i].flat_segment_ranges = {{i * 16, 8}};
+    }
+    ASSERT_AND_ASSIGN(auto translater, VortexTranslater::Make(cell_metas, fs, "source", fs, "sparse"));
+    auto retained = translater->get_cells(nullptr, {2});
+    const auto writes_before = sparse->WriteRanges().size();
+
+    // Validate the complete request before creating cleanup owners.
+    EXPECT_THROW((void)translater->get_cells(nullptr, {2, -1}), std::out_of_range);
+    EXPECT_EQ(sparse->WriteRanges().size(), writes_before);
+
+    if (failure == Failure::Read) {
+      source->FailReadAt(16);
+    } else {
+      sparse->FailWriteAt(16, failure == Failure::WriteException);
+    }
+    EXPECT_THROW((void)translater->get_cells(nullptr, {0, 1}), std::runtime_error);
+    const auto writes = sparse->WriteRanges();
+    ASSERT_GT(writes.size(), writes_before);
+    EXPECT_EQ(writes[writes_before].offset, 0u);
+    EXPECT_EQ(writes[writes_before].length, 8u);
+    if (failure != Failure::Read) {
+      EXPECT_EQ(writes.back().offset, 16u);
+      EXPECT_EQ(writes.back().length, 4u);
+    }
+    for (const auto offset : {0, 16}) {
+      ASSERT_AND_ASSIGN(auto data, sparse->ReadAt(offset, 8));
+      EXPECT_EQ(std::string(reinterpret_cast<const char*>(data->data()), 8), std::string(8, '\0'));
+    }
+    ASSERT_AND_ASSIGN(auto footer, sparse->ReadAt(8, 8));
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(footer->data()), 8), std::string(8, 'f'));
+    ASSERT_AND_ASSIGN(auto retained_data, sparse->ReadAt(32, 8));
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(retained_data->data()), 8), std::string(8, 'x'));
+
+    source->FailReadAt(-1);
+    sparse->FailWriteAt(-1);
+    {
+      auto retried = translater->get_cells(nullptr, {0, 1});
+      ASSERT_EQ(retried.size(), 2u);
+      for (const auto offset : {0, 16}) {
+        ASSERT_AND_ASSIGN(auto data, sparse->ReadAt(offset, 8));
+        EXPECT_EQ(std::string(reinterpret_cast<const char*>(data->data()), 8), std::string(8, 'x'));
+      }
+    }
+    for (const auto offset : {0, 16}) {
+      ASSERT_AND_ASSIGN(auto data, sparse->ReadAt(offset, 8));
+      EXPECT_EQ(std::string(reinterpret_cast<const char*>(data->data()), 8), std::string(8, '\0'));
+    }
+    ASSERT_AND_ASSIGN(auto still_retained, sparse->ReadAt(32, 8));
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(still_retained->data()), 8), std::string(8, 'x'));
+  }
+}
+
 class VortexLocalFormatTest : public ::testing::Test {
   protected:
   void SetUp() override {
@@ -226,7 +405,7 @@ class VortexLocalFormatTest : public ::testing::Test {
       record_batches_.emplace_back(std::move(rb));
     }
 
-    ASSERT_AND_ASSIGN(file_system_, GetFileSystem(properties_));
+    ASSERT_AND_ASSIGN(file_system_, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
   }
 
   void TearDown() override {
@@ -258,7 +437,8 @@ class VortexLocalFormatTest : public ::testing::Test {
 
   arrow::Result<api::ColumnGroupFile> WriteVortexFile() {
     ARROW_ASSIGN_OR_RAISE(auto vx_writer,
-                          vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                          vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                         std::make_shared<const api::Properties>(properties_)));
     for (const auto& rb : record_batches_) {
       ARROW_RETURN_NOT_OK(vx_writer->Write(rb));
     }
@@ -268,7 +448,8 @@ class VortexLocalFormatTest : public ::testing::Test {
 
   arrow::Result<api::ColumnGroupFile> WriteEmptyVortexFile() {
     ARROW_ASSIGN_OR_RAISE(auto vx_writer,
-                          vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                          vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                         std::make_shared<const api::Properties>(properties_)));
     ARROW_ASSIGN_OR_RAISE(auto empty_rb, CreateTestData(schema_, 0, false, 0, 4, 50, needed_columns_));
     ARROW_RETURN_NOT_OK(vx_writer->Write(empty_rb));
     ARROW_RETURN_NOT_OK(vx_writer->Flush());
@@ -302,14 +483,23 @@ TEST_F(VortexLocalFormatTest, TestFooterReaderOpensZeroRowVortexFile) {
   ASSERT_GT(cgfile.Get<uint64_t>(api::kPropertyFileSize), 0);
   ASSERT_GT(cgfile.Get<uint64_t>(api::kPropertyFooterSize), 0);
 
+  auto footer_reader = MakeFooterReader(cgfile, std::make_shared<InMemoryVortexRangeFileSystem>());
+  ASSERT_STATUS_OK(footer_reader->Open(file_system_));
+  ASSERT_TRUE(footer_reader->opened());
+  ASSERT_EQ(footer_reader->rows(), 0);
+  ASSERT_NE(footer_reader->file_schema(), nullptr);
+  const auto physical_footer_size = footer_reader->footer_size();
+  ASSERT_GT(physical_footer_size, 0);
+  ASSERT_LE(physical_footer_size, cgfile.Get<uint64_t>(api::kPropertyFooterSize));
+
   auto too_small_footer_file = cgfile;
-  too_small_footer_file.Set(api::kPropertyFooterSize, cgfile.Get<uint64_t>(api::kPropertyFooterSize) - 1);
+  too_small_footer_file.Set(api::kPropertyFooterSize, physical_footer_size - 1);
   auto too_small_footer_reader =
       MakeFooterReader(too_small_footer_file, std::make_shared<InMemoryVortexRangeFileSystem>());
   ASSERT_STATUS_OK(too_small_footer_reader->Open(file_system_));
   ASSERT_TRUE(too_small_footer_reader->opened());
   ASSERT_EQ(too_small_footer_reader->rows(), 0);
-  ASSERT_EQ(too_small_footer_reader->footer_size(), cgfile.Get<uint64_t>(api::kPropertyFooterSize));
+  ASSERT_EQ(too_small_footer_reader->footer_size(), physical_footer_size);
 
   auto tiny_footer_file = cgfile;
   tiny_footer_file.Set(api::kPropertyFooterSize, static_cast<uint64_t>(1));
@@ -317,14 +507,7 @@ TEST_F(VortexLocalFormatTest, TestFooterReaderOpensZeroRowVortexFile) {
   ASSERT_STATUS_OK(tiny_footer_reader->Open(file_system_));
   ASSERT_TRUE(tiny_footer_reader->opened());
   ASSERT_EQ(tiny_footer_reader->rows(), 0);
-  ASSERT_EQ(tiny_footer_reader->footer_size(), cgfile.Get<uint64_t>(api::kPropertyFooterSize));
-
-  auto footer_reader = MakeFooterReader(cgfile, std::make_shared<InMemoryVortexRangeFileSystem>());
-  ASSERT_STATUS_OK(footer_reader->Open(file_system_));
-  ASSERT_TRUE(footer_reader->opened());
-  ASSERT_EQ(footer_reader->rows(), 0);
-  ASSERT_EQ(footer_reader->footer_size(), cgfile.Get<uint64_t>(api::kPropertyFooterSize));
-  ASSERT_NE(footer_reader->file_schema(), nullptr);
+  ASSERT_EQ(tiny_footer_reader->footer_size(), physical_footer_size);
 
   ASSERT_AND_ASSIGN(auto cell_metas, BuildVortexCellMetas(footer_reader, "id"));
   AssertLoadableEmptyCellMetas(cell_metas);
@@ -334,7 +517,8 @@ TEST_F(VortexLocalFormatTest, TestFooterReaderOpensZeroRowVortexFile) {
 
 TEST_F(VortexLocalFormatTest, TestFooterReaderOpenAfterWriterCloseWithoutWriteIfFileExists) {
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
   ASSERT_EQ(0, cgfile.end_index);
 
@@ -367,6 +551,72 @@ TEST_F(VortexLocalFormatTest, TestFooterReaderMissingFilePreservesEnoent) {
   EXPECT_EQ(arrow::internal::ErrnoFromStatus(status), ENOENT);
 }
 
+TEST_F(VortexLocalFormatTest, TestFooterReaderRefillsLargeUnknownFooter) {
+  constexpr uint64_t kInitialTailSize = 256 * 1024;
+  constexpr const char* kSparsePath = "test-file.vx.sparse";
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS, "true"), std::nullopt);
+  // Make the serialized schema larger than the initial tail.
+  const auto& ids = record_batches_.front()->column(0);
+  const std::string name_suffix(20 * 1024, 'x');
+  arrow::FieldVector fields;
+  arrow::ArrayVector columns;
+  for (int i = 0; i < 16; ++i) {
+    fields.push_back(arrow::field(std::to_string(i) + name_suffix, ids->type()));
+    columns.push_back(ids);
+  }
+  const auto schema = arrow::schema(std::move(fields));
+  const auto batch = arrow::RecordBatch::Make(schema, ids->length(), std::move(columns));
+  ASSERT_AND_ASSIGN(auto writer, VortexFileWriter::Open(file_system_, schema, test_file_name_,
+                                                        std::make_shared<const api::Properties>(properties_)));
+  ASSERT_STATUS_OK(writer->Write(batch));
+  ASSERT_AND_ASSIGN(auto cgfile, writer->Close());
+  const auto file_size = cgfile.Get<uint64_t>(api::kPropertyFileSize);
+  const auto footer_size_hint = cgfile.Get<uint64_t>(api::kPropertyFooterSize);
+  const auto prefetch_tail_size = footer_size_hint + VortexEofSize();
+  ASSERT_LT(prefetch_tail_size, file_size);
+
+  // V2's tail hint covers ZoneMaps as well as the physical footer.
+  auto fs_holder = std::make_shared<FileSystemWrapper>(file_system_);
+  ASSERT_AND_ASSIGN(auto vxfile, VortexFile::Open(reinterpret_cast<uint8_t*>(fs_holder.get()), test_file_name_,
+                                                  file_size, footer_size_hint));
+  ASSERT_AND_ASSIGN(auto footer_range, vxfile.FooterByteRange(file_size));
+  ASSERT_EQ(footer_range.size(), 2u);
+  ASSERT_GT(footer_range[1], kInitialTailSize);
+  ASSERT_LT(footer_range[1], prefetch_tail_size);
+  const auto physical_footer_size = footer_range[1] - VortexEofSize();
+
+  auto sparse_fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  VortexFooterReader unknown(sparse_fs, kSparsePath, test_file_name_, file_size);
+  ASSERT_STATUS_OK(unknown.Open(file_system_, false));
+  EXPECT_EQ(unknown.footer_size(), physical_footer_size);
+  EXPECT_EQ(unknown.rows(), static_cast<uint64_t>(batch->num_rows()));
+  ASSERT_NE(unknown.file_schema(), nullptr);
+  EXPECT_TRUE(unknown.file_schema()->Equals(*schema));
+
+  ASSERT_AND_ASSIGN(auto sparse_file, sparse_fs->GetInMemoryFile(kSparsePath));
+  const auto ranges = sparse_file->WriteRanges();
+  ASSERT_FALSE(ranges.empty());
+  EXPECT_EQ(ranges.front().length, kInitialTailSize);
+  ASSERT_GT(ranges.size(), 1u);
+  auto next_end = file_size;
+  for (const auto& range : ranges) {
+    EXPECT_GT(range.length, 0u);
+    EXPECT_EQ(range.offset + range.length, next_end);
+    next_end = range.offset;
+  }
+  EXPECT_LE(next_end, footer_range[0]);
+
+  auto known_sparse_fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  auto known = MakeFooterReader(cgfile, known_sparse_fs);
+  ASSERT_STATUS_OK(known->Open(file_system_, false));
+  EXPECT_EQ(known->footer_size(), physical_footer_size);
+  ASSERT_AND_ASSIGN(auto known_sparse_file, known_sparse_fs->GetInMemoryFile(kSparsePath));
+  const auto known_ranges = known_sparse_file->WriteRanges();
+  ASSERT_EQ(known_ranges.size(), 1u);
+  EXPECT_EQ(known_ranges.front().offset, file_size - prefetch_tail_size);
+  EXPECT_EQ(known_ranges.front().length, prefetch_tail_size);
+}
+
 TEST_F(VortexLocalFormatTest, TestFooterReaderDoesNotPrefetchHeaderRangeWhenFooterSizeKnown) {
   ASSERT_AND_ASSIGN(auto cgfile, WriteVortexFile());
   const auto file_size = cgfile.Get<uint64_t>(api::kPropertyFileSize);
@@ -396,11 +646,12 @@ TEST_F(VortexLocalFormatTest, TestFooterReaderOptionalZoneMapLoadControlsPruning
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS, "true");
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, std::to_string(128 * 1024).c_str());
   ASSERT_AND_ASSIGN(auto cgfile, WriteVortexFile());
+  const auto file_size = cgfile.Get<uint64_t>(api::kPropertyFileSize);
+  const auto footer_size = cgfile.Get<uint64_t>(api::kPropertyFooterSize);
 
   auto fs_holder = std::make_shared<FileSystemWrapper>(file_system_);
   ASSERT_AND_ASSIGN(auto vxfile, VortexFile::Open(reinterpret_cast<uint8_t*>(fs_holder.get()), test_file_name_,
-                                                  cgfile.Get<uint64_t>(api::kPropertyFileSize),
-                                                  cgfile.Get<uint64_t>(api::kPropertyFooterSize)));
+                                                  file_size, footer_size));
   ASSERT_EQ(vxfile.RootLayoutEncoding(), "milvus.v2_zoned_row_group");
   ASSERT_AND_ASSIGN(auto row_group_zonemap_count, vxfile.RowGroupZoneMapCount());
   ASSERT_GT(row_group_zonemap_count, 1u);
@@ -418,11 +669,95 @@ TEST_F(VortexLocalFormatTest, TestFooterReaderOptionalZoneMapLoadControlsPruning
   ASSERT_EQ(unpruned_row_groups, candidate_row_group_ids);
   ASSERT_STATUS_NOT_OK(no_zonemap_footer_reader->Open(file_system_));
 
-  auto zonemap_footer_reader = MakeFooterReader(cgfile, std::make_shared<InMemoryVortexRangeFileSystem>());
+  auto zonemap_sparse_fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  auto zonemap_footer_reader = MakeFooterReader(cgfile, zonemap_sparse_fs);
   ASSERT_STATUS_OK(zonemap_footer_reader->Open(file_system_));
   ASSERT_AND_ASSIGN(auto pruned_row_groups,
                     zonemap_footer_reader->PruneRowGroups("id >= 1000000", candidate_row_group_ids));
   ASSERT_TRUE(pruned_row_groups.empty());
+
+  constexpr auto kSparsePath = "test-file.vx.sparse";
+  ASSERT_AND_ASSIGN(auto sparse_file, zonemap_sparse_fs->GetInMemoryFile(kSparsePath));
+  const auto reads = sparse_file->WriteRanges();
+  ASSERT_EQ(reads.size(), 1u);
+  ASSERT_AND_ASSIGN(auto zone_map_segment_ids, vxfile.ZoneMapSegmentIds());
+  ASSERT_FALSE(zone_map_segment_ids.empty());
+  uint64_t zone_map_start = file_size;
+  for (const auto segment_id : zone_map_segment_ids) {
+    ASSERT_AND_ASSIGN(auto range, vxfile.SegmentBytes(segment_id));
+    zone_map_start = std::min(zone_map_start, range[0]);
+  }
+  EXPECT_EQ(reads[0].offset, zone_map_start);
+  EXPECT_EQ(reads[0].length, footer_size + VortexEofSize());
+
+  // A manifest written with the old hint includes only the physical footer.
+  ASSERT_AND_ASSIGN(auto footer_range, vxfile.FooterByteRange(file_size));
+  auto legacy_hint_file = cgfile;
+  legacy_hint_file.Set(api::kPropertyFooterSize, footer_range[1] - VortexEofSize());
+  auto legacy_sparse_fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  auto legacy_reader = MakeFooterReader(legacy_hint_file, legacy_sparse_fs);
+  ASSERT_STATUS_OK(legacy_reader->Open(file_system_));
+  ASSERT_AND_ASSIGN(auto legacy_pruned, legacy_reader->PruneRowGroups("id >= 1000000", candidate_row_group_ids));
+  EXPECT_TRUE(legacy_pruned.empty());
+  ASSERT_AND_ASSIGN(auto legacy_sparse_file, legacy_sparse_fs->GetInMemoryFile(kSparsePath));
+  EXPECT_GT(legacy_sparse_file->WriteRanges().size(), 1u);
+}
+
+TEST_F(VortexLocalFormatTest, TalonFooterReaderUsesOrdinaryRoutingForZoneMaps) {
+  test::RecordingTalonServer server(/*fill_byte=*/0x5a, /*fail_reads=*/true);
+  ASSERT_AND_ASSIGN(auto dir, arrow::internal::TemporaryDir::Make("loon-talon-vortex-zonemap-"));
+  auto origin = std::make_shared<test::TalonFixtureOrigin>(dir->path().ToString());
+  ArrowFileSystemConfig config;
+  config.storage_type = "remote";
+  config.cloud_provider = kCloudProviderAWS;
+  config.bucket_name = "test-bucket";
+  config.talon_mode = TalonMode::Full;
+  config.talon_open_only = true;
+  config.talon_coordinator = server.Address();
+  ASSERT_STATUS_OK(origin->CreateDir(config.bucket_name));
+  ASSERT_AND_ASSIGN(auto wrapped, TalonFileSystemProducer(config, origin).Make());
+  auto fs = std::make_shared<FileSystemProxy>(config.bucket_name, std::move(wrapped));
+  auto writer_fs = std::make_shared<FileSystemProxy>(config.bucket_name, origin);
+  api::Properties properties;
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_WRITER_VORTEX_FORMAT_VERSION, "2"), std::nullopt);
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS, "true"), std::nullopt);
+  ASSERT_EQ(api::SetValue(properties, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, "131072"), std::nullopt);
+  const auto props = std::make_shared<const api::Properties>(properties);
+  ASSERT_AND_ASSIGN(auto writer, VortexFileWriter::Open(writer_fs, schema_, test_file_name_, props));
+  for (const auto& batch : record_batches_) {
+    ASSERT_STATUS_OK(writer->Write(batch));
+  }
+  ASSERT_AND_ASSIGN(auto file, writer->Close());
+  const auto file_size = file.Get<uint64_t>(api::kPropertyFileSize);
+  const auto probe_size = std::min<uint64_t>(file_size, 256 * 1024);
+  auto sparse_fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  VortexFooterReader probe_reader(sparse_fs, "probe.vx", test_file_name_, file_size);
+  ASSERT_STATUS_OK(probe_reader.Open(fs, /*load_zonemap=*/false));
+  const auto probe_reads = server.Reads();
+  ASSERT_FALSE(probe_reads.empty());
+  EXPECT_EQ(probe_reads.front().msg_type, 12);  // GetExactRange.
+  EXPECT_EQ(probe_reads.front().offset, file_size - probe_size);
+  EXPECT_EQ(probe_reads.front().length, probe_size);
+
+  // The speculative tail can already cover the zonemaps. Use the physical footer
+  // size to exercise separate zonemap reads when reopening the file.
+  ASSERT_GT(probe_reader.footer_size(), 0);
+  VortexFooterReader reader(sparse_fs, "sparse.vx", test_file_name_, file_size, probe_reader.footer_size());
+  ASSERT_STATUS_OK(reader.Open(fs, /*load_zonemap=*/true));
+  EXPECT_EQ(reader.rows(), recordBatchsRows());
+  const auto reads = server.Reads();
+  const auto first_footer_read = probe_reads.size();
+  ASSERT_GT(reads.size(), first_footer_read + 1);
+  EXPECT_EQ(reads[first_footer_read].msg_type, 12);  // GetExactRange.
+  const auto footer_tail_size = probe_reader.footer_size() + VortexEofSize();
+  EXPECT_EQ(reads[first_footer_read].offset, file_size - footer_tail_size);
+  EXPECT_EQ(reads[first_footer_read].length, footer_tail_size);
+  for (size_t i = first_footer_read + 1; i < reads.size(); ++i) {
+    EXPECT_EQ(reads[i].msg_type, 10);  // GetVersionedRange.
+    EXPECT_LT(reads[i].length, talon::TalonMaxExactReadBytes());
+  }
+  ASSERT_AND_ASSIGN(auto pruned, reader.PruneRowGroups("id >= 1000000", {0}));
+  EXPECT_TRUE(pruned.empty());
 }
 
 TEST_F(VortexLocalFormatTest, TestPlannerBuildsRangeAndTakePlans) {
@@ -512,9 +847,9 @@ TEST_F(VortexLocalFormatTest, TestReadByPlanAppliesPredicate) {
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, std::to_string(128 * 1024).c_str());
   ASSERT_AND_ASSIGN(auto cgfile, WriteVortexFile());
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_, properties_, data_columns(),
-                                              cgfile.Get<uint64_t>(api::kPropertyFileSize),
-                                              cgfile.Get<uint64_t>(api::kPropertyFooterSize));
+  auto vx_reader = vortex::VortexFormatReader(
+      file_system_, schema_, test_file_name_, std::make_shared<const api::Properties>(properties_), data_columns(),
+      cgfile.Get<uint64_t>(api::kPropertyFileSize), cgfile.Get<uint64_t>(api::kPropertyFooterSize));
   ASSERT_STATUS_OK(vx_reader.open());
 
   ASSERT_AND_ASSIGN(auto array_stream, vx_reader.read_with_plan(VortexReadPlan{
@@ -538,9 +873,9 @@ TEST_F(VortexLocalFormatTest, TestReadByPlanAppliesPredicate) {
 TEST_F(VortexLocalFormatTest, TestReadByPlanEmptyRangeReturnsEmptyStream) {
   ASSERT_AND_ASSIGN(auto cgfile, WriteVortexFile());
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_, properties_, data_columns(),
-                                              cgfile.Get<uint64_t>(api::kPropertyFileSize),
-                                              cgfile.Get<uint64_t>(api::kPropertyFooterSize));
+  auto vx_reader = vortex::VortexFormatReader(
+      file_system_, schema_, test_file_name_, std::make_shared<const api::Properties>(properties_), data_columns(),
+      cgfile.Get<uint64_t>(api::kPropertyFileSize), cgfile.Get<uint64_t>(api::kPropertyFooterSize));
   ASSERT_STATUS_OK(vx_reader.open());
 
   ASSERT_AND_ASSIGN(auto array_stream, vx_reader.read_with_plan(VortexReadPlan{
@@ -552,6 +887,65 @@ TEST_F(VortexLocalFormatTest, TestReadByPlanEmptyRangeReturnsEmptyStream) {
                                        }));
   ASSERT_AND_ASSIGN(auto chunked_array, arrow::ImportChunkedArray(&array_stream));
   ASSERT_EQ(chunked_array->length(), 0);
+}
+
+TEST_F(VortexLocalFormatTest, ReuseReaderOpenedBeforeSparseCellIsLoaded) {
+  constexpr int64_t kRows = 1024;
+  constexpr const char* kSparsePath = "test-file.vx.sparse";
+  const auto schema = arrow::schema({arrow::field("id", arrow::int64())});
+  auto properties = std::make_shared<api::Properties>(properties_);
+  ASSERT_AND_ASSIGN(auto cache_initial_read,
+                    api::GetValue<bool>(properties, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
+  ASSERT_TRUE(cache_initial_read);
+  ASSERT_EQ(api::SetValue(*properties, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ, "false"), std::nullopt);
+  arrow::Int64Builder builder;
+  std::mt19937 rng(42);
+  for (int64_t i = 0; i < kRows; ++i) {
+    ASSERT_STATUS_OK(builder.Append(1LL + rng()));
+  }
+  ASSERT_AND_ASSIGN(auto expected, builder.Finish());
+  ASSERT_AND_ASSIGN(auto writer, VortexFileWriter::Open(file_system_, schema, test_file_name_, properties));
+  ASSERT_STATUS_OK(writer->Write(arrow::RecordBatch::Make(schema, kRows, {expected})));
+  ASSERT_STATUS_OK(writer->Flush());
+  ASSERT_AND_ASSIGN(auto file, writer->Close());
+  const auto file_size = file.Get<uint64_t>(api::kPropertyFileSize);
+  // The initial footer read must cover the complete data segment for this regression.
+  ASSERT_LT(file_size, std::numeric_limits<uint16_t>::max());
+
+  for (const bool async_open : {false, true}) {
+    SCOPED_TRACE(async_open);
+    auto sparse_fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+    auto footer = MakeFooterReader(file, sparse_fs);
+    ASSERT_STATUS_OK(footer->Open(file_system_, /*load_zonemap=*/false));
+    ASSERT_AND_ASSIGN(auto metas, BuildVortexCellMetas(footer, "id"));
+    ASSERT_EQ(metas->size(), 1u);
+    ASSERT_FALSE(metas->front().flat_segment_ranges.empty());
+    const auto& range = metas->front().flat_segment_ranges.front();
+    ASSERT_GT(range.length, 0u);
+    ASSERT_AND_ASSIGN(auto planner, VortexPlanner::Make(footer, "id", metas));
+    ASSERT_AND_ASSIGN(auto plan, planner->PlanForRowRange(0, kRows));
+    ASSERT_AND_ASSIGN(auto translater,
+                      VortexTranslater::Make(metas, file_system_, test_file_name_, sparse_fs, kSparsePath));
+    ASSERT_AND_ASSIGN(auto sparse_file, sparse_fs->GetInMemoryFile(kSparsePath));
+    auto reader =
+        std::make_shared<VortexFormatReader>(sparse_fs, schema, kSparsePath, properties, std::vector<std::string>{"id"},
+                                             file_size, file.Get<uint64_t>(api::kPropertyFooterSize));
+    ASSERT_STATUS_OK(async_open ? reader->open_async().get() : reader->open());
+
+    for (int load = 0; load < 2; ++load) {
+      SCOPED_TRACE(load);
+      ASSERT_AND_ASSIGN(auto hole, sparse_file->ReadAt(range.offset, range.length));
+      ASSERT_TRUE(std::all_of(hole->data(), hole->data() + hole->size(), [](uint8_t b) { return b == 0; }));
+      auto cells = translater->get_cells(nullptr, {0});
+      ASSERT_EQ(cells.size(), 1u);
+      ASSERT_AND_ASSIGN(auto stream, reader->read_with_plan(plan.read_plan));
+      ASSERT_AND_ASSIGN(auto array, arrow::ImportChunkedArray(&stream));
+      ASSERT_AND_ASSIGN(auto batch, ChunkedArrayToRecordBatch(array));
+      EXPECT_TRUE(batch->column(0)->Equals(expected));
+      ASSERT_AND_ASSIGN(auto taken, reader->take({kRows - 1}));
+      EXPECT_TRUE(taken->column(0)->Equals(arrow::ChunkedArray(expected->Slice(kRows - 1, 1))));
+    }
+  }
 }
 
 TEST_F(VortexLocalFormatTest, TestTranslaterLoadsAndReleasesCellRanges) {
@@ -578,9 +972,10 @@ TEST_F(VortexLocalFormatTest, TestTranslaterLoadsAndReleasesCellRanges) {
   for (const auto& range : MergeByteRanges((*cell_metas)[0].flat_segment_ranges)) {
     expected_pinned_bytes += range.length;
   }
-  auto [loaded, loading_overhead] = translater->estimated_byte_size_of_cell(0);
-  ASSERT_GT(loaded.memory_bytes, 0);
-  ASSERT_EQ(loaded.memory_bytes, loading_overhead.memory_bytes);
+  const auto usage = translater->estimated_loading_usage({0});
+  ASSERT_GT(usage.resident.memory_bytes, 0);
+  ASSERT_EQ(usage.resident, usage.private_overhead);
+  ASSERT_EQ(usage.shared_overhead, (milvus::cachinglayer::ResourceUsage{0, 0}));
 
   ASSERT_AND_ASSIGN(auto sparse_file, sparse_fs->GetInMemoryFile(kSparsePath));
   ASSERT_EQ(sparse_file->Size(), cgfile.Get<uint64_t>(api::kPropertyFileSize));
@@ -606,7 +1001,9 @@ TEST_F(VortexLocalFormatTest, TestTranslaterLoadsAndReleasesCellRanges) {
                     sparse_file->ReadAt(static_cast<int64_t>((*cell_metas)[0].flat_segment_ranges[0].offset), 1));
   ASSERT_EQ(punched_data->data()[0], 0);
 
-  EXPECT_THROW((void)translater->estimated_byte_size_of_cell(translater->num_cells()), std::out_of_range);
+  EXPECT_THROW(
+      (void)translater->estimated_loading_usage({static_cast<milvus::cachinglayer::cid_t>(translater->num_cells())}),
+      std::out_of_range);
   EXPECT_THROW(
       (void)translater->cells_storage_bytes({static_cast<milvus::cachinglayer::cid_t>(translater->num_cells())}),
       std::out_of_range);

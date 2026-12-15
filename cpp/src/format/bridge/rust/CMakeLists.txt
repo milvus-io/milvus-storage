@@ -18,15 +18,11 @@ corrosion_set_env_vars(rust_bridge
     "RUSTFLAGS=-C force-frame-pointers=yes"
 )
 
-# corrosion_add_cxxbridge can only import a single static library; 
+# corrosion_add_cxxbridge can only import a single static library;
 # otherwise, `rlib` will conflict.
-set(CXX_BRIDGE_FILES lib.rs)
-if (WITH_TALON)
-    list(APPEND CXX_BRIDGE_FILES talon/talon_bridge.rs)
-endif()
 corrosion_add_cxxbridge(rust-bridge
     CRATE rust_bridge
-    FILES ${CXX_BRIDGE_FILES})
+    FILES lib.rs talon/talon_bridge.rs)
 
 target_include_directories(rust-bridge PUBLIC ${Arrow_INCLUDE_DIRS}
     ${CMAKE_CURRENT_BINARY_DIR}/corrosion_generated/cxxbridge/rust-bridge/include
@@ -37,9 +33,6 @@ target_include_directories(rust-bridge PUBLIC ${Arrow_INCLUDE_DIRS}
 file(GLOB_RECURSE CPP_SOURCE_FILE CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
 )
-if (NOT WITH_TALON)
-    list(FILTER CPP_SOURCE_FILE EXCLUDE REGEX ".*/talon_bridge\\.cpp$")
-endif()
 
 add_library(prsbridge STATIC ${CPP_SOURCE_FILE})
 
@@ -52,8 +45,5 @@ target_include_directories(prsbridge PUBLIC ${Arrow_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/include
 )
-target_include_directories(prsbridge PRIVATE
-    $<TARGET_PROPERTY:milvus-common::milvus-common,INTERFACE_INCLUDE_DIRECTORIES>
-)
 
-target_link_libraries(prsbridge PUBLIC rust-bridge)
+target_link_libraries(prsbridge PUBLIC rust-bridge PRIVATE milvus-common nlohmann_json::nlohmann_json)

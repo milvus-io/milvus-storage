@@ -46,7 +46,7 @@ LoonFFIResult loon_filesystem_get(const ::LoonProperties* properties,
       RETURN_ERROR(LOON_INVALID_ARGS, "properties and out_handle must not be null");
     }
 
-    milvus_storage::api::Properties properties_map;
+    std::shared_ptr<const milvus_storage::api::Properties> properties_map;
     auto opt = ConvertFFIProperties(properties_map, properties);
     if (opt != std::nullopt) {
       RETURN_ERROR(LOON_INVALID_PROPERTIES, "Failed to parse properties [", opt->c_str(), "]");
@@ -70,6 +70,25 @@ LoonFFIResult loon_filesystem_get(const ::LoonProperties* properties,
   }
 
   RETURN_UNREACHABLE();
+}
+
+LoonFFIResult loon_filesystem_evict(const ::LoonProperties* properties, const char* path, uint32_t path_len) {
+  try {
+    if (properties == nullptr || (path == nullptr && path_len != 0)) {
+      RETURN_ERROR(LOON_INVALID_ARGS, "properties must not be null and a non-empty path requires a pointer");
+    }
+    std::shared_ptr<const api::Properties> properties_map;
+    const auto error = ConvertFFIProperties(properties_map, properties);
+    if (error.has_value()) {
+      RETURN_ERROR(LOON_INVALID_PROPERTIES, "Failed to parse properties [", *error, "]");
+    }
+    const std::string path_str = path_len == 0 ? std::string() : std::string(path, path_len);
+    const auto status = FilesystemCache::getInstance().evict(properties_map, path_str);
+    RETURN_ARROW_ERROR_IF(status, LOON_ARROW_ERROR, status.ToString());
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
 }
 
 void loon_filesystem_destroy(FileSystemHandle handle) {
@@ -190,6 +209,23 @@ LoonFFIResult loon_filesystem_writer_close(FileSystemWriterHandle handle) {
     auto output_stream = reinterpret_cast<OutputStreamWrapper*>(handle)->get();
     auto close_result = output_stream->Close();
     RETURN_ARROW_ERROR_IF(close_result, LOON_ARROW_ERROR, close_result.ToString());
+
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
+  RETURN_UNREACHABLE();
+}
+
+extern "C" LoonFFIResult loon_filesystem_writer_abort(FileSystemWriterHandle handle) {
+  try {
+    if (!handle) {
+      RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments: handle must not be null");
+    }
+
+    auto output_stream = reinterpret_cast<OutputStreamWrapper*>(handle)->get();
+    auto abort_result = output_stream->Abort();
+    RETURN_ARROW_ERROR_IF(abort_result, LOON_ARROW_ERROR, abort_result.ToString());
 
     RETURN_SUCCESS();
   } catch (const std::exception& e) {
@@ -408,6 +444,62 @@ LoonFFIResult loon_filesystem_reader_readat(FileSystemReaderHandle handle,
   RETURN_UNREACHABLE();
 }
 
+// Internal read policy hook. The Rust owner keeps the handle alive during the transition.
+extern "C" bool loon_filesystem_reader_control_talon(FileSystemReaderHandle handle, bool enable) noexcept {
+  auto input_file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
+  return talon::internal::ControlTalonForFile(input_file.get(), enable);
+}
+
+extern "C" LoonFFIResult loon_filesystem_reader_get_size(FileSystemReaderHandle handle, uint64_t* out_size) {
+  try {
+    if (!handle || !out_size) {
+      RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments to reader get size");
+    }
+    auto file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
+    auto size = file->GetSize();
+    RETURN_ARROW_ERROR_IF(size.status(), LOON_ARROW_ERROR, size.status().ToString());
+    if (*size < 0) {
+      RETURN_ERROR(LOON_LOGICAL_ERROR, "Negative file size");
+    }
+    *out_size = static_cast<uint64_t>(*size);
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
+}
+
+using LoonFileSystemGetSizeAsyncCallback = void (*)(void*, LoonFFIResult, uint64_t);
+
+extern "C" LoonFFIResult loon_filesystem_reader_get_size_async(FileSystemReaderHandle handle,
+                                                               LoonFileSystemGetSizeAsyncCallback callback,
+                                                               void* user_data) {
+  try {
+    if (!handle || !callback) {
+      RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments to async reader get size");
+    }
+    auto file = reinterpret_cast<RandomAccessFileWrapper*>(handle)->get();
+    auto* native = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
+    if (!native) {
+      RETURN_ERROR(LOON_NOT_SUPPORT, "Reader does not support async get size");
+    }
+    native->GetSizeAsync().AddCallback([file, callback, user_data](const arrow::Result<int64_t>& size) mutable {
+      // The waiting Rust task still owns its reader until callback wakes it.
+      file.reset();
+      if (!size.ok()) {
+        auto code = FFIErrorCodeFromExtendStatus(size.status(), LOON_ARROW_ERROR);
+        callback(user_data, CreateFFIResult(code, size.status().ToString()), 0);
+      } else if (*size < 0) {
+        callback(user_data, CreateFFIResult(LOON_LOGICAL_ERROR, "Negative file size"), 0);
+      } else {
+        callback(user_data, LoonFFIResult{LOON_SUCCESS, nullptr}, static_cast<uint64_t>(*size));
+      }
+    });
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
+}
+
 LoonFFIResult loon_filesystem_reader_supports_async(FileSystemReaderHandle handle, bool* out_supported) {
   try {
     if (!handle || !out_supported) {
@@ -429,6 +521,7 @@ LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
                                                   uint64_t offset,
                                                   uint64_t nbytes,
                                                   uint8_t* out_data,
+                                                  bool should_exact_read,
                                                   LoonFileSystemReadAsyncCallback callback,
                                                   void* user_data) {
   try {
@@ -443,7 +536,9 @@ LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
       RETURN_ERROR(LOON_NOT_SUPPORT, "Reader does not support async read-at");
     }
 
-    auto future = async_file->ReadAtAsyncInto(offset, nbytes, out_data);
+    auto* talon_file = should_exact_read ? dynamic_cast<talon::internal::TalonInputFile*>(async_file) : nullptr;
+    auto future = talon_file ? talon_file->ReadExactAtAsync(offset, nbytes, out_data)
+                             : async_file->ReadAtAsyncInto(offset, nbytes, out_data);
     future.AddCallback(
         [input_file, callback, user_data, nbytes, offset](const arrow::Result<int64_t>& read_result) mutable {
           (void)input_file;

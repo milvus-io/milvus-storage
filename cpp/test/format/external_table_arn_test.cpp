@@ -12,11 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Integration tests for reading external tables via AWS AssumeRole (ARN).
-//
-// These tests verify that the storage layer can use an IAM role ARN to
-// access data in an external S3 bucket. Test data is written with explicit
-// AKSK credentials, then read back using only the role ARN.
+// External-table integration tests with independent authentication fixtures.
+// Shared data builders and read scenarios below exercise the same formats
+// through AWS roles, GCP impersonation, Azure/S3 brokers, and OSS/COS roles.
 //
 // Required environment variables (all must be set, otherwise tests are skipped):
 //
@@ -35,10 +33,14 @@
 #define ARN_ENV_ROLE_ARN "ARN_TEST_ENV_ROLE_ARN"        // IAM role ARN to assume for reading
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -50,6 +52,7 @@
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <curl/curl.h>
+#include <folly/ScopeGuard.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/properties.h>
 
@@ -65,11 +68,12 @@
 #include "milvus-storage/manifest.h"
 #include "lance/lance_bridge.h"
 #include "iceberg/iceberg_bridge.h"
+#include "deltalake_test_util.h"
 #include "test_env.h"
 
 namespace milvus_storage {
 
-static void ValidateRowGroupInfos(const std::vector<RowGroupInfo>& rg_infos, uint64_t expected_logical_rows) {
+static void ValidateRowGroupInfos(const std::vector<ChunkMetadata>& rg_infos, uint64_t expected_logical_rows) {
   ASSERT_FALSE(rg_infos.empty());
   ASSERT_EQ(rg_infos.front().start_offset, 0u);
   for (size_t i = 1; i < rg_infos.size(); ++i) {
@@ -90,7 +94,7 @@ struct ArnWriteResult {
 static arrow::Result<ArnWriteResult> WritePlainFormatFile(const std::string& format,
                                                           uint64_t num_rows,
                                                           const ArrowFileSystemPtr& write_fs,
-                                                          const api::Properties& write_props,
+                                                          const std::shared_ptr<const api::Properties>& write_props,
                                                           const std::string& test_base,
                                                           const std::string& uri_scheme,
                                                           const std::string& address,
@@ -112,6 +116,194 @@ static arrow::Result<ArnWriteResult> WritePlainFormatFile(const std::string& for
   return ArnWriteResult{std::move(cgfile), std::move(schema), num_rows, std::move(explore_dir), 0};
 }
 
+static arrow::Result<ArnWriteResult> WriteLanceTable(const uint64_t num_rows,
+                                                     const std::shared_ptr<const api::Properties>& write_props,
+                                                     const std::string& path,
+                                                     const std::string& explore_dir) {
+  ARROW_ASSIGN_OR_RAISE(auto schema, CreateTestSchema({true, true, true, false}));
+  ARROW_ASSIGN_OR_RAISE(auto batch, CreateTestData(schema, 0, false, num_rows, 4, 50, {true, true, true, false}));
+  lance::LanceTableWriter writer(path, schema, write_props);
+  ARROW_RETURN_NOT_OK(writer.Write(batch));
+  ARROW_ASSIGN_OR_RAISE(auto cgfile, writer.Close());
+  return ArnWriteResult{std::move(cgfile), std::move(schema), num_rows, explore_dir, 0};
+}
+
+static arrow::Result<ArnWriteResult> WriteIcebergTable(const uint64_t num_rows,
+                                                       const std::shared_ptr<const api::Properties>& write_props,
+                                                       const ArrowFileSystemPtr& write_fs,
+                                                       const std::string& table_uri,
+                                                       const std::string& address,
+                                                       const std::string& record_scheme = "",
+                                                       const std::string& explore_scheme = "") {
+  ArrowFileSystemConfig write_config;
+  ARROW_RETURN_NOT_OK(ArrowFileSystemConfig::create_file_system_config(write_props, write_config));
+  ARROW_ASSIGN_OR_RAISE(auto storage_options, iceberg::ToWriterOptions(write_config));
+  ARROW_ASSIGN_OR_RAISE(auto table_info,
+                        iceberg::CreateTestTable(table_uri, num_rows, false, {}, storage_options, record_scheme));
+
+  api::ColumnGroupFile cgfile;
+  if (!record_scheme.empty()) {
+    // GCP writes through S3 HMAC but records gs:// throughout the metadata.
+    // Avoid constructing an AWS filesystem before the native GCP read path.
+    cgfile = {iceberg::ToMilvusUri(table_info.data_file_uri, address), 0, static_cast<int64_t>(num_rows), {}};
+  } else {
+    ARROW_ASSIGN_OR_RAISE(auto files, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, write_fs,
+                                                         iceberg::ToReaderOptions(write_config)));
+    if (files.empty()) {
+      return arrow::Status::Invalid("PlanFiles returned no files");
+    }
+    cgfile = {
+        iceberg::ToMilvusUri(files[0].data_file_path, address), 0, static_cast<int64_t>(files[0].record_count), {}};
+  }
+
+  auto explore_dir = iceberg::ToMilvusUri(table_info.metadata_location, address);
+  if (!explore_scheme.empty()) {
+    // Azure's external-source URI uses the azure:// alias for abfss:// metadata.
+    ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(table_info.metadata_location, false));
+    uri.scheme = explore_scheme;
+    uri.address = address;
+    ARROW_ASSIGN_OR_RAISE(explore_dir, StorageUri::Make(uri));
+  }
+  return ArnWriteResult{std::move(cgfile), nullptr, num_rows, std::move(explore_dir), table_info.snapshot_id};
+}
+
+static arrow::Result<ArnWriteResult> WriteDeltaTable(uint64_t num_rows,
+                                                     const ArrowFileSystemPtr& write_fs,
+                                                     const api::Properties& write_props,
+                                                     const std::string& test_base) {
+  const auto path = test_base + "/delta";
+  // Exercise delegated reads of the Delta log, the data file and the sidecar DV.
+  constexpr std::array<int64_t, 1> deleted_rows{1};
+  ARROW_ASSIGN_OR_RAISE(auto schema,
+                        deltalake::test::WriteTable(write_fs, path, num_rows + deleted_rows.size(), 1, deleted_rows));
+  ARROW_ASSIGN_OR_RAISE(auto config, GetFileSystemConfig(std::make_shared<const api::Properties>(write_props)));
+  ARROW_ASSIGN_OR_RAISE(auto uri, deltalake::test::ExploreUri(config, path));
+  return ArnWriteResult{{}, std::move(schema), num_rows, std::move(uri), 0};
+}
+
+static arrow::Result<ArnWriteResult> WriteParquetFiles(const uint64_t num_files,
+                                                       const uint64_t rows_per_file,
+                                                       const ArrowFileSystemPtr& write_fs,
+                                                       const std::string& dir,
+                                                       const std::string& explore_dir) {
+  ARROW_ASSIGN_OR_RAISE(auto schema, CreateTestSchema({true, true, true, false}));
+  const auto writer_props = ::parquet::WriterProperties::Builder().compression(::parquet::Compression::ZSTD)->build();
+  for (uint64_t i = 0; i < num_files; ++i) {
+    ARROW_ASSIGN_OR_RAISE(auto batch, CreateTestData(schema, static_cast<int64_t>(i * rows_per_file), false,
+                                                     rows_per_file, 4, 50, {true, true, true, false}));
+    const auto path = dir + "/file_" + std::to_string(i) + ".parquet";
+    ARROW_ASSIGN_OR_RAISE(auto sink, write_fs->OpenOutputStream(path));
+    ARROW_ASSIGN_OR_RAISE(
+        auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink, writer_props));
+    ARROW_RETURN_NOT_OK(writer->NewBufferedRowGroup());
+    ARROW_RETURN_NOT_OK(writer->WriteRecordBatch(*batch));
+    ARROW_RETURN_NOT_OK(writer->Close());
+    ARROW_RETURN_NOT_OK(sink->Close());
+  }
+  return ArnWriteResult{{}, std::move(schema), num_files * rows_per_file, explore_dir, 0};
+}
+
+// Shared data path. Authentication fixtures supply properties and URIs; this
+// scenario owns the FFI resources and checks discovery, metadata, and reads.
+using TestPropertyPairs = std::vector<std::pair<std::string, std::string>>;
+
+class ExternalTableReadScenario {
+  public:
+  explicit ExternalTableReadScenario(std::string format) : format_(std::move(format)) {}
+  ExternalTableReadScenario(const ExternalTableReadScenario&) = delete;
+  ExternalTableReadScenario& operator=(const ExternalTableReadScenario&) = delete;
+
+  ~ExternalTableReadScenario() {
+    if (manifest_) {
+      loon_manifest_destroy(manifest_);
+    }
+    std::free(manifest_path_);
+    loon_properties_free(&properties_);
+  }
+
+  void Explore(const ArnWriteResult& data, const std::string& manifest_base, TestPropertyPairs props) {
+    if (format_ == LOON_FORMAT_ICEBERG_TABLE) {
+      props.emplace_back(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, std::to_string(data.iceberg_snapshot_id));
+    }
+    std::vector<const char*> keys, values;
+    for (const auto& [key, value] : props) {
+      keys.push_back(key.c_str());
+      values.push_back(value.c_str());
+    }
+    auto rc = loon_properties_create(keys.data(), values.data(), keys.size(), &properties_);
+    auto release_result = folly::makeGuard([&] { loon_ffi_free_result(&rc); });
+    ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
+    loon_ffi_free_result(&rc);
+
+    const char* columns[] = {"id", "name", "value"};
+    uint64_t num_files = 0;
+    rc = loon_exttable_explore(columns, 3, format_.c_str(), manifest_base.c_str(), data.explore_dir.c_str(),
+                               &properties_, &num_files, &manifest_path_);
+    ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
+    ASSERT_GT(num_files, 0u);
+    ASSERT_NE(manifest_path_, nullptr);
+    loon_ffi_free_result(&rc);
+    rc = loon_exttable_read_manifest(manifest_path_, &properties_, &manifest_);
+    ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
+    ASSERT_NE(manifest_, nullptr);
+    ASSERT_EQ(manifest_->column_groups.num_of_column_groups, 1u);
+    const auto& group = manifest_->column_groups.column_group_array[0];
+    ASSERT_EQ(group.num_of_files, num_files);
+    for (uint64_t i = 0; i < num_files; ++i) {
+      const auto& file = group.files[i];
+      api::ColumnGroupFile cgfile{file.path, file.start_index, file.end_index, {}};
+      for (uint32_t p = 0; p < file.num_properties; ++p) {
+        cgfile.properties[file.property_keys[p]] = file.property_values[p];
+      }
+      files_.push_back(std::move(cgfile));
+    }
+  }
+
+  void CheckFileRows(const uint64_t expected_rows) const {
+    for (const auto& file : files_) {
+      SCOPED_TRACE(file.path);
+      uint64_t rows = 0;
+      auto rc = loon_exttable_get_file_info(format_.c_str(), file.path.c_str(), &properties_, &rows);
+      auto release_result = folly::makeGuard([&] { loon_ffi_free_result(&rc); });
+      ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
+      ASSERT_EQ(rows, expected_rows);
+    }
+  }
+
+  void ReadAndCheck(const std::shared_ptr<arrow::Schema>& schema,
+                    const std::vector<api::ColumnGroupFile>& files,
+                    const std::shared_ptr<const api::Properties>& read_props,
+                    const uint64_t expected_rows) {
+    batches_.clear();
+    int64_t total_rows = 0;
+    for (const auto& file : files) {
+      SCOPED_TRACE(file.path);
+      ASSERT_AND_ASSIGN(auto reader,
+                        FormatReader::create(schema, format_, file, read_props, {"id", "name", "value"}, nullptr));
+      ASSERT_AND_ASSIGN(auto row_groups, reader->get_chunk_metadatas());
+      for (size_t i = 0; i < row_groups.size(); ++i) {
+        ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(i));
+        total_rows += batch->num_rows();
+        batches_.push_back(std::move(batch));
+      }
+    }
+    ASSERT_EQ(total_rows, static_cast<int64_t>(expected_rows));
+  }
+
+  const std::vector<api::ColumnGroupFile>& files() const { return files_; }
+  const std::vector<std::shared_ptr<arrow::RecordBatch>>& batches() const { return batches_; }
+
+  private:
+  const std::string format_;
+  LoonProperties properties_{};
+  char* manifest_path_ = nullptr;
+  LoonManifest* manifest_ = nullptr;
+  std::vector<api::ColumnGroupFile> files_;
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches_;
+};
+
+// Authentication fixtures configure setup, external-read, and manifest credentials.
+// Data tests below each fixture compose the shared scenario with auth-specific checks.
 class ExternalTableArnTest : public ::testing::TestWithParam<std::string> {
   protected:
   void SetUp() override {
@@ -157,12 +349,33 @@ class ExternalTableArnTest : public ::testing::TestWithParam<std::string> {
     api::SetValue(read_props_, "extfs.arn.role_arn", role_arn_.c_str());
 
     // Create write filesystem for cleanup
-    ASSERT_AND_ASSIGN(write_fs_, GetFileSystem(write_props_));
+    ASSERT_AND_ASSIGN(write_fs_, GetFileSystem(std::make_shared<const api::Properties>(write_props_)));
 
     FilesystemCache::getInstance().clean();
 
     auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
     test_base_ = "zc/arn-test-" + std::to_string(ts);
+  }
+
+  TestPropertyPairs BaseProps() const {
+    return {
+        // Default fs: our-side bucket with IAM for manifest storage
+        {PROPERTY_FS_STORAGE_TYPE, "remote"},
+        {PROPERTY_FS_CLOUD_PROVIDER, our_cloud_provider_},
+        {PROPERTY_FS_ADDRESS, our_address_},
+        {PROPERTY_FS_BUCKET_NAME, our_bucket_},
+        {PROPERTY_FS_REGION, our_region_},
+        {PROPERTY_FS_USE_SSL, "true"},
+        {PROPERTY_FS_USE_IAM, "true"},
+        // extfs.arn: ARN role for external data access
+        {"extfs.arn.storage_type", "remote"},
+        {"extfs.arn.cloud_provider", "aws"},
+        {"extfs.arn.address", address_},
+        {"extfs.arn.bucket_name", arn_bucket_},
+        {"extfs.arn.region", region_},
+        {"extfs.arn.use_ssl", "true"},
+        {"extfs.arn.role_arn", role_arn_},
+    };
   }
 
   void TearDown() override {
@@ -177,8 +390,11 @@ class ExternalTableArnTest : public ::testing::TestWithParam<std::string> {
       return CreateLanceTable(num_rows);
     } else if (format == LOON_FORMAT_ICEBERG_TABLE) {
       return CreateIcebergTable(num_rows);
+    } else if (format == LOON_FORMAT_DELTALAKE_TABLE) {
+      return WriteDeltaTable(num_rows, write_fs_, write_props_, test_base_);
     } else if (format == LOON_FORMAT_PARQUET || format == LOON_FORMAT_VORTEX) {
-      return WritePlainFormatFile(format, num_rows, write_fs_, write_props_, test_base_, "s3", address_, arn_bucket_);
+      return WritePlainFormatFile(format, num_rows, write_fs_, std::make_shared<const api::Properties>(write_props_),
+                                  test_base_, "s3", address_, arn_bucket_);
     }
     return arrow::Status::Invalid("Unknown format: " + format);
   }
@@ -203,157 +419,38 @@ class ExternalTableArnTest : public ::testing::TestWithParam<std::string> {
 
   private:
   arrow::Result<ArnWriteResult> CreateLanceTable(uint64_t num_rows) {
-    ARROW_ASSIGN_OR_RAISE(auto schema, CreateTestSchema({true, true, true, false}));
-    ARROW_ASSIGN_OR_RAISE(auto batch, CreateTestData(schema, 0, false, num_rows, 4, 50, {true, true, true, false}));
-    auto path = test_base_ + "/lance";
-    lance::LanceTableWriter writer(path, schema, write_props_);
-    ARROW_RETURN_NOT_OK(writer.Write(batch));
-    ARROW_ASSIGN_OR_RAISE(auto cgfile, writer.Close());
-    std::cout << "[ARN Test] Lance cgfile: " << cgfile.ToString() << std::endl;
-    // explore_dir: s3://address/bucket/path (with address for extfs matching)
-    auto explore_dir = "s3://" + address_ + "/" + arn_bucket_ + "/" + path;
-    return ArnWriteResult{std::move(cgfile), schema, num_rows, explore_dir, 0};
+    const auto path = test_base_ + "/lance";
+    return WriteLanceTable(num_rows, std::make_shared<const api::Properties>(write_props_), path,
+                           "s3://" + address_ + "/" + arn_bucket_ + "/" + path);
   }
 
   arrow::Result<ArnWriteResult> CreateIcebergTable(uint64_t num_rows) {
-    auto path = test_base_ + "/iceberg";
-    auto table_uri = "s3://" + arn_bucket_ + "/" + path;
-
-    ArrowFileSystemConfig write_config;
-    ARROW_RETURN_NOT_OK(ArrowFileSystemConfig::create_file_system_config(write_props_, write_config));
-    ARROW_ASSIGN_OR_RAISE(auto storage_options, iceberg::ToWriterOptions(write_config));
-
-    ARROW_ASSIGN_OR_RAISE(auto table_info, iceberg::CreateTestTable(table_uri, num_rows, false, {}, storage_options));
-    ARROW_ASSIGN_OR_RAISE(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id,
-                                                              write_fs_, iceberg::ToReaderOptions(write_config)));
-    if (file_infos.empty()) {
-      return arrow::Status::Invalid("PlanFiles returned no files");
-    }
-
-    auto milvus_path = iceberg::ToMilvusUri(file_infos[0].data_file_path, address_);
-    api::ColumnGroupFile cg_file{milvus_path, 0, static_cast<int64_t>(file_infos[0].record_count), {}};
-    std::cout << "[ARN Test] Iceberg cgfile: " << cg_file.ToString() << std::endl;
-    // explore_dir for iceberg: metadata location converted to milvus URI format (with address)
-    auto explore_dir = iceberg::ToMilvusUri(table_info.metadata_location, address_);
-    return ArnWriteResult{std::move(cg_file), nullptr, num_rows, explore_dir, table_info.snapshot_id};
+    ARROW_ASSIGN_OR_RAISE(
+        const auto provider,
+        api::GetValue<std::string>(std::make_shared<const api::Properties>(write_props_), PROPERTY_FS_CLOUD_PROVIDER));
+    const std::string scheme = provider == kCloudProviderAliyun ? "oss://" : "s3://";
+    return WriteIcebergTable(num_rows, std::make_shared<const api::Properties>(write_props_), write_fs_,
+                             scheme + arn_bucket_ + "/" + test_base_ + "/iceberg", address_);
   }
 };
 
 TEST_P(ExternalTableArnTest, ReadWithArnRole) {
   const auto& format = GetParam();
-  const uint64_t num_rows = 100;
-
-  // Step 1: Write test data using AKSK credentials
+  constexpr uint64_t num_rows = 100;
   ASSERT_AND_ASSIGN(auto result, CreateTestTable(format, num_rows));
-
-  std::cout << "[ARN Test] Format: " << format << std::endl;
-  std::cout << "[ARN Test] Written to: " << result.cgfile.path << std::endl;
-  std::cout << "[ARN Test] Explore dir: " << result.explore_dir << std::endl;
-  std::cout << "[ARN Test] Role ARN: " << role_arn_ << std::endl;
-
-  // Step 2: Build properties for loon_exttable_explore
-  //   - fs.*: our-side S3 bucket (IAM) for writing manifest
-  //   - extfs.arn.*: ARN role for reading external data (explore_dir)
-  auto manifest_base = test_base_ + "/manifest";
-
-  std::vector<std::pair<std::string, std::string>> props = {
-      // Default fs: our-side bucket with IAM for manifest storage
-      {PROPERTY_FS_STORAGE_TYPE, "remote"},
-      {PROPERTY_FS_CLOUD_PROVIDER, our_cloud_provider_},
-      {PROPERTY_FS_ADDRESS, our_address_},
-      {PROPERTY_FS_BUCKET_NAME, our_bucket_},
-      {PROPERTY_FS_REGION, our_region_},
-      {PROPERTY_FS_USE_SSL, "true"},
-      {PROPERTY_FS_USE_IAM, "true"},
-      // extfs.arn: ARN role for external data access
-      {"extfs.arn.storage_type", "remote"},
-      {"extfs.arn.cloud_provider", "aws"},
-      {"extfs.arn.address", address_},
-      {"extfs.arn.bucket_name", arn_bucket_},
-      {"extfs.arn.region", region_},
-      {"extfs.arn.use_ssl", "true"},
-      {"extfs.arn.role_arn", role_arn_},
-  };
-  if (format == LOON_FORMAT_ICEBERG_TABLE) {
-    props.emplace_back(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, std::to_string(result.iceberg_snapshot_id));
-  }
-
-  std::vector<const char*> c_keys, c_values;
-  c_keys.reserve(props.size());
-  c_values.reserve(props.size());
-  for (const auto& [k, v] : props) {
-    c_keys.push_back(k.c_str());
-    c_values.push_back(v.c_str());
-  }
-
-  LoonProperties loon_props = {};
-  auto rc = loon_properties_create(c_keys.data(), c_values.data(), c_keys.size(), &loon_props);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-
-  // Step 3: Call loon_exttable_explore — discovers files via ARN role, writes manifest to our S3
-  const char* columns_arr[] = {"id", "name", "value"};
-  uint64_t out_num_files = 0;
-  char* out_manifest_path = nullptr;
-
-  rc = loon_exttable_explore(columns_arr, 3, format.c_str(), manifest_base.c_str(), result.explore_dir.c_str(),
-                             &loon_props, &out_num_files, &out_manifest_path);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_GT(out_num_files, 0u);
-  ASSERT_NE(out_manifest_path, nullptr);
-
-  std::cout << "[ARN Test] loon_exttable_explore: found " << out_num_files << " files, manifest=" << out_manifest_path
-            << std::endl;
-
-  // Step 4: Read manifest via FFI to get ColumnGroupFiles
-  LoonManifest* out_manifest = nullptr;
-  rc = loon_exttable_read_manifest(out_manifest_path, &loon_props, &out_manifest);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_NE(out_manifest, nullptr);
-  ASSERT_EQ(out_manifest->column_groups.num_of_column_groups, 1u);
-
-  auto* cg = &out_manifest->column_groups.column_group_array[0];
-  ASSERT_EQ(cg->num_of_files, out_num_files);
-
-  std::cout << "[ARN Test] manifest has " << cg->num_of_files << " files" << std::endl;
-
-  // Step 5: Read data using FormatReader with ARN role
-  std::vector<std::string> columns = {"id", "name", "value"};
-
-  int64_t total_rows = 0;
-  for (uint64_t f = 0; f < cg->num_of_files; ++f) {
-    auto& loon_file = cg->files[f];
-    api::ColumnGroupFile cgfile;
-    cgfile.path = loon_file.path;
-    cgfile.start_index = loon_file.start_index;
-    cgfile.end_index = loon_file.end_index;
-    // Copy file properties (e.g., iceberg delete metadata)
-    if (loon_file.property_keys != nullptr) {
-      for (uint32_t p = 0; p < loon_file.num_properties; ++p) {
-        cgfile.properties[loon_file.property_keys[p]] = loon_file.property_values[p];
-      }
-    }
-
-    ASSERT_AND_ASSIGN(auto reader, FormatReader::create(result.schema, format, cgfile, read_props_, columns, nullptr));
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
-
-    for (size_t i = 0; i < rg_infos.size(); ++i) {
-      ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(i));
-      total_rows += batch->num_rows();
-    }
-  }
-  ASSERT_EQ(total_rows, static_cast<int64_t>(num_rows));
-  std::cout << "[ARN Test] FormatReader read " << total_rows << " rows via ARN OK" << std::endl;
-
-  // Cleanup
-  loon_manifest_destroy(out_manifest);
-  free(out_manifest_path);
-  loon_properties_free(&loon_props);
+  ExternalTableReadScenario data(format);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", BaseProps()));
+  ASSERT_NO_FATAL_FAILURE(
+      data.ReadAndCheck(result.schema, data.files(), std::make_shared<const api::Properties>(read_props_), num_rows));
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ArnFormats,
-    ExternalTableArnTest,
-    ::testing::Values(LOON_FORMAT_LANCE_TABLE, LOON_FORMAT_ICEBERG_TABLE, LOON_FORMAT_PARQUET, LOON_FORMAT_VORTEX));
+INSTANTIATE_TEST_SUITE_P(ArnFormats,
+                         ExternalTableArnTest,
+                         ::testing::Values(LOON_FORMAT_LANCE_TABLE,
+                                           LOON_FORMAT_ICEBERG_TABLE,
+                                           LOON_FORMAT_PARQUET,
+                                           LOON_FORMAT_VORTEX,
+                                           LOON_FORMAT_DELTALAKE_TABLE));
 
 // ---------------------------------------------------------------------------
 // Lance-only: verify credential refresh works with short load_frequency.
@@ -377,9 +474,10 @@ TEST_F(ExternalTableArnTest, LanceCredentialRefresh) {
 
   // --- First read ---
   {
-    ASSERT_AND_ASSIGN(auto reader, FormatReader::create(result.schema, LOON_FORMAT_LANCE_TABLE, result.cgfile, props,
-                                                        columns, nullptr));
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto reader,
+                      FormatReader::create(result.schema, LOON_FORMAT_LANCE_TABLE, result.cgfile,
+                                           std::make_shared<const api::Properties>(props), columns, nullptr));
+    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
 
     int64_t total = 0;
     for (size_t i = 0; i < rg_infos.size(); ++i) {
@@ -397,9 +495,10 @@ TEST_F(ExternalTableArnTest, LanceCredentialRefresh) {
   // --- Second read (after credential refresh) ---
   {
     FilesystemCache::getInstance().clean();
-    ASSERT_AND_ASSIGN(auto reader, FormatReader::create(result.schema, LOON_FORMAT_LANCE_TABLE, result.cgfile, props,
-                                                        columns, nullptr));
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto reader,
+                      FormatReader::create(result.schema, LOON_FORMAT_LANCE_TABLE, result.cgfile,
+                                           std::make_shared<const api::Properties>(props), columns, nullptr));
+    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
 
     int64_t total = 0;
     for (size_t i = 0; i < rg_infos.size(); ++i) {
@@ -482,10 +581,10 @@ class ExternalTableGcpImpersonationTest : public ::testing::TestWithParam<std::s
     api::SetValue(plain_write_props_, PROPERTY_FS_USE_SSL, "true");
 
     // --- Read properties: extfs.gcpsa.* with gcp_target_service_account ---
-    // use_iam=true is required to reach IamImpersonateProvider on the C++
-    // side (gcp_credential_provider.cpp:160); without it the producer falls
-    // through to HmacProvider with empty AK/SK → no Authorization header,
-    // ACCESS_DENIED on parquet data reads.
+    // The target alone selects IamImpersonateProvider in
+    // BuildGcpProviderFromConfig; use_iam=true is accepted but not required.
+    // No credential_endpoint is configured, so use_iam keeps the source
+    // identity on this VM instead of selecting Broker IAM.
     api::SetValue(read_props_, "extfs.gcpsa.storage_type", "remote");
     api::SetValue(read_props_, "extfs.gcpsa.cloud_provider", "gcp");
     api::SetValue(read_props_, "extfs.gcpsa.address", address_.c_str());
@@ -500,6 +599,27 @@ class ExternalTableGcpImpersonationTest : public ::testing::TestWithParam<std::s
     test_base_ = "zc/gcp-imp-test-" + std::to_string(ts);
   }
 
+  TestPropertyPairs BaseProps() const {
+    return {
+        // Default fs: our-side bucket with IAM for manifest storage
+        {PROPERTY_FS_STORAGE_TYPE, "remote"},
+        {PROPERTY_FS_CLOUD_PROVIDER, our_cloud_provider_},
+        {PROPERTY_FS_ADDRESS, our_address_},
+        {PROPERTY_FS_BUCKET_NAME, our_bucket_},
+        {PROPERTY_FS_REGION, our_region_},
+        {PROPERTY_FS_USE_SSL, "true"},
+        {PROPERTY_FS_USE_IAM, "true"},
+        // extfs.gcpsa: SA impersonation for external data access
+        {"extfs.gcpsa.storage_type", "remote"},
+        {"extfs.gcpsa.cloud_provider", "gcp"},
+        {"extfs.gcpsa.address", address_},
+        {"extfs.gcpsa.bucket_name", bucket_},
+        {"extfs.gcpsa.use_ssl", "true"},
+        {"extfs.gcpsa.use_iam", "true"},
+        {"extfs.gcpsa.gcp_target_service_account", target_sa_},
+    };
+  }
+
   // No TearDown cleanup: Lance and Iceberg write through the S3-compatible
   // endpoint, while Parquet and Vortex use the native GCP filesystem. Avoid
   // another filesystem lookup after the read path has installed its HTTP
@@ -511,9 +631,14 @@ class ExternalTableGcpImpersonationTest : public ::testing::TestWithParam<std::s
       return CreateLanceTable(num_rows);
     } else if (format == LOON_FORMAT_ICEBERG_TABLE) {
       return CreateIcebergTable(num_rows);
+    } else if (format == LOON_FORMAT_DELTALAKE_TABLE) {
+      ARROW_ASSIGN_OR_RAISE(auto write_fs, GetFileSystem(std::make_shared<const api::Properties>(plain_write_props_)));
+      return WriteDeltaTable(num_rows, write_fs, plain_write_props_, test_base_);
     } else if (format == LOON_FORMAT_PARQUET || format == LOON_FORMAT_VORTEX) {
-      ARROW_ASSIGN_OR_RAISE(auto write_fs, GetFileSystem(plain_write_props_));
-      return WritePlainFormatFile(format, num_rows, write_fs, plain_write_props_, test_base_, "gs", address_, bucket_);
+      ARROW_ASSIGN_OR_RAISE(auto write_fs, GetFileSystem(std::make_shared<const api::Properties>(plain_write_props_)));
+      return WritePlainFormatFile(format, num_rows, write_fs,
+                                  std::make_shared<const api::Properties>(plain_write_props_), test_base_, "gs",
+                                  address_, bucket_);
     }
     return arrow::Status::Invalid("Unknown format: " + format);
   }
@@ -537,41 +662,14 @@ class ExternalTableGcpImpersonationTest : public ::testing::TestWithParam<std::s
 
   private:
   arrow::Result<ArnWriteResult> CreateLanceTable(uint64_t num_rows) {
-    ARROW_ASSIGN_OR_RAISE(auto schema, CreateTestSchema({true, true, true, false}));
-    ARROW_ASSIGN_OR_RAISE(auto batch, CreateTestData(schema, 0, false, num_rows, 4, 50, {true, true, true, false}));
-    auto path = test_base_ + "/lance";
-    lance::LanceTableWriter writer(path, schema, write_props_);
-    ARROW_RETURN_NOT_OK(writer.Write(batch));
-    ARROW_ASSIGN_OR_RAISE(auto cgfile, writer.Close());
-    std::cout << "[GCP Imp Test] Lance cgfile: " << cgfile.ToString() << std::endl;
-    // explore_dir: gs://address/bucket/path (with address for extfs matching)
-    auto explore_dir = "gs://" + address_ + "/" + bucket_ + "/" + path;
-    return ArnWriteResult{std::move(cgfile), schema, num_rows, explore_dir, 0};
+    const auto path = test_base_ + "/lance";
+    return WriteLanceTable(num_rows, std::make_shared<const api::Properties>(write_props_), path,
+                           "gs://" + address_ + "/" + bucket_ + "/" + path);
   }
 
   arrow::Result<ArnWriteResult> CreateIcebergTable(uint64_t num_rows) {
-    auto path = test_base_ + "/iceberg";
-    // Physical write goes via S3-compat (opendal routes s3:// → S3 backend +
-    // HMAC, the only HMAC-capable door to GCS). But pass record_scheme_override
-    // = "gs" so the Rust side rewrites every embedded URI across the metadata
-    // tree after writing — necessary because iceberg-rust bakes the write-time
-    // scheme into manifest list / manifest / metadata.json and never swaps it
-    // on read. Without this, the read path's `gs://` FileIO would reject the
-    // embedded `s3://` manifest-list reference (DataInvalid).
-    auto table_uri = "s3://" + bucket_ + "/" + path;
-
-    ArrowFileSystemConfig write_config;
-    ARROW_RETURN_NOT_OK(ArrowFileSystemConfig::create_file_system_config(write_props_, write_config));
-    ARROW_ASSIGN_OR_RAISE(auto storage_options, iceberg::ToWriterOptions(write_config));
-
-    ARROW_ASSIGN_OR_RAISE(auto table_info,
-                          iceberg::CreateTestTable(table_uri, num_rows, false, {}, storage_options, "gs"));
-
-    auto explore_dir = iceberg::ToMilvusUri(table_info.metadata_location, address_);
-    auto milvus_path = iceberg::ToMilvusUri(table_info.data_file_uri, address_);
-    api::ColumnGroupFile cg_file{milvus_path, 0, static_cast<int64_t>(num_rows), {}};
-    std::cout << "[GCP Imp Test] Iceberg cgfile: " << cg_file.ToString() << std::endl;
-    return ArnWriteResult{std::move(cg_file), nullptr, num_rows, explore_dir, table_info.snapshot_id};
+    return WriteIcebergTable(num_rows, std::make_shared<const api::Properties>(write_props_), nullptr,
+                             "s3://" + bucket_ + "/" + test_base_ + "/iceberg", address_, "gs");
   }
 };
 
@@ -602,120 +700,21 @@ class ExternalTableGcpImpersonationTest : public ::testing::TestWithParam<std::s
 //                                                         provider across calls)
 TEST_P(ExternalTableGcpImpersonationTest, ReadWithImpersonation) {
   const auto& format = GetParam();
-  const uint64_t num_rows = 100;
-
-  // Step 1: Write test data using HMAC credentials
+  constexpr uint64_t num_rows = 100;
   ASSERT_AND_ASSIGN(auto result, CreateTestTable(format, num_rows));
-
-  std::cout << "[GCP Imp Test] Format: " << format << std::endl;
-  std::cout << "[GCP Imp Test] Written to: " << result.cgfile.path << std::endl;
-  std::cout << "[GCP Imp Test] Explore dir: " << result.explore_dir << std::endl;
-  std::cout << "[GCP Imp Test] Target SA: " << target_sa_ << std::endl;
-
-  // Step 2: Build properties for loon_exttable_explore
-  //   - fs.*: write filesystem for writing manifest (base_path)
-  //   - extfs.gcpsa.*: SA impersonation for reading external data (explore_dir)
-  auto manifest_base = test_base_ + "/manifest";
-
-  std::vector<std::pair<std::string, std::string>> props = {
-      // Default fs: our-side bucket with IAM for manifest storage
-      {PROPERTY_FS_STORAGE_TYPE, "remote"},
-      {PROPERTY_FS_CLOUD_PROVIDER, our_cloud_provider_},
-      {PROPERTY_FS_ADDRESS, our_address_},
-      {PROPERTY_FS_BUCKET_NAME, our_bucket_},
-      {PROPERTY_FS_REGION, our_region_},
-      {PROPERTY_FS_USE_SSL, "true"},
-      {PROPERTY_FS_USE_IAM, "true"},
-      // extfs.gcpsa: SA impersonation for external data access
-      {"extfs.gcpsa.storage_type", "remote"},
-      {"extfs.gcpsa.cloud_provider", "gcp"},
-      {"extfs.gcpsa.address", address_},
-      {"extfs.gcpsa.bucket_name", bucket_},
-      {"extfs.gcpsa.use_ssl", "true"},
-      {"extfs.gcpsa.use_iam", "true"},
-      {"extfs.gcpsa.gcp_target_service_account", target_sa_},
-  };
-  if (format == LOON_FORMAT_ICEBERG_TABLE) {
-    props.emplace_back(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, std::to_string(result.iceberg_snapshot_id));
-  }
-
-  std::vector<const char*> c_keys, c_values;
-  c_keys.reserve(props.size());
-  c_values.reserve(props.size());
-  for (const auto& [k, v] : props) {
-    c_keys.push_back(k.c_str());
-    c_values.push_back(v.c_str());
-  }
-
-  LoonProperties loon_props = {};
-  auto rc = loon_properties_create(c_keys.data(), c_values.data(), c_keys.size(), &loon_props);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-
-  // Step 3: Call loon_exttable_explore — discovers files via SA impersonation, writes manifest to GCS
-  const char* columns_arr[] = {"id", "name", "value"};
-  uint64_t out_num_files = 0;
-  char* out_manifest_path = nullptr;
-
-  rc = loon_exttable_explore(columns_arr, 3, format.c_str(), manifest_base.c_str(), result.explore_dir.c_str(),
-                             &loon_props, &out_num_files, &out_manifest_path);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_GT(out_num_files, 0u);
-  ASSERT_NE(out_manifest_path, nullptr);
-
-  std::cout << "[GCP Imp Test] loon_exttable_explore: found " << out_num_files
-            << " files, manifest=" << out_manifest_path << std::endl;
-
-  // Step 4: Read manifest via FFI to get ColumnGroupFiles
-  LoonManifest* out_manifest = nullptr;
-  rc = loon_exttable_read_manifest(out_manifest_path, &loon_props, &out_manifest);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_NE(out_manifest, nullptr);
-  ASSERT_EQ(out_manifest->column_groups.num_of_column_groups, 1u);
-
-  auto* cg = &out_manifest->column_groups.column_group_array[0];
-  ASSERT_EQ(cg->num_of_files, out_num_files);
-
-  std::cout << "[GCP Imp Test] manifest has " << cg->num_of_files << " files" << std::endl;
-
-  // Step 5: Read data using FormatReader with SA impersonation
-  std::vector<std::string> columns = {"id", "name", "value"};
-
-  int64_t total_rows = 0;
-  for (uint64_t f = 0; f < cg->num_of_files; ++f) {
-    auto& loon_file = cg->files[f];
-    api::ColumnGroupFile cgfile;
-    cgfile.path = loon_file.path;
-    cgfile.start_index = loon_file.start_index;
-    cgfile.end_index = loon_file.end_index;
-    // Copy file properties (e.g., iceberg delete metadata)
-    if (loon_file.property_keys != nullptr) {
-      for (uint32_t p = 0; p < loon_file.num_properties; ++p) {
-        cgfile.properties[loon_file.property_keys[p]] = loon_file.property_values[p];
-      }
-    }
-    std::cout << "[GCP Imp Test] reading cgfile[" << f << "]: " << cgfile.ToString() << std::endl;
-
-    ASSERT_AND_ASSIGN(auto reader, FormatReader::create(result.schema, format, cgfile, read_props_, columns, nullptr));
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
-
-    for (size_t i = 0; i < rg_infos.size(); ++i) {
-      ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(i));
-      total_rows += batch->num_rows();
-    }
-  }
-  ASSERT_EQ(total_rows, static_cast<int64_t>(num_rows));
-  std::cout << "[GCP Imp Test] FormatReader read " << total_rows << " rows via SA impersonation OK" << std::endl;
-
-  // Cleanup
-  loon_manifest_destroy(out_manifest);
-  free(out_manifest_path);
-  loon_properties_free(&loon_props);
+  ExternalTableReadScenario data(format);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", BaseProps()));
+  ASSERT_NO_FATAL_FAILURE(
+      data.ReadAndCheck(result.schema, data.files(), std::make_shared<const api::Properties>(read_props_), num_rows));
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    GcpImpersonationFormats,
-    ExternalTableGcpImpersonationTest,
-    ::testing::Values(LOON_FORMAT_LANCE_TABLE, LOON_FORMAT_ICEBERG_TABLE, LOON_FORMAT_PARQUET, LOON_FORMAT_VORTEX));
+INSTANTIATE_TEST_SUITE_P(GcpImpersonationFormats,
+                         ExternalTableGcpImpersonationTest,
+                         ::testing::Values(LOON_FORMAT_LANCE_TABLE,
+                                           LOON_FORMAT_ICEBERG_TABLE,
+                                           LOON_FORMAT_PARQUET,
+                                           LOON_FORMAT_VORTEX,
+                                           LOON_FORMAT_DELTALAKE_TABLE));
 
 // ===========================================================================
 // Integration tests for reading external Azure tables via brokered SAS tokens.
@@ -740,19 +739,50 @@ class OneShotHttpPostRelay {
       : upstream_endpoint_(std::move(upstream_endpoint)),
         acceptor_(io_context_, boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address_v4("127.0.0.1"), 0)) {
     endpoint_ = "http://127.0.0.1:" + std::to_string(acceptor_.local_endpoint().port());
+    Accept();
+    worker_ = std::thread([this] { io_context_.run(); });
+  }
+
+  ~OneShotHttpPostRelay() {
+    io_context_.stop();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+  }
+
+  const std::string& endpoint() const { return endpoint_; }
+
+  size_t request_count() const { return request_count_.load(std::memory_order_relaxed); }
+
+  std::string error() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return error_;
+  }
+
+  private:
+  void Accept() {
     acceptor_.async_accept([this](const boost::system::error_code& error, boost::asio::ip::tcp::socket socket) {
       if (error) {
         return;
       }
 
-      boost::system::error_code close_error;
-      acceptor_.close(close_error);
-      request_count_.fetch_add(1, std::memory_order_relaxed);
+      // Keep accepting after the first response so failed refresh attempts are
+      // counted even when the provider falls back to its unexpired credentials.
+      Accept();
 
       try {
         boost::beast::flat_buffer buffer;
         boost::beast::http::request<boost::beast::http::string_body> request;
         boost::beast::http::read(socket, buffer, request);
+        if (request_count_.fetch_add(1, std::memory_order_relaxed) != 0) {
+          boost::beast::http::response<boost::beast::http::string_body> response(
+              boost::beast::http::status::service_unavailable, request.version());
+          response.keep_alive(false);
+          response.body() = "Only the first credential request is forwarded";
+          response.prepare_payload();
+          boost::beast::http::write(socket, response);
+          return;
+        }
 
         std::string response_body;
         char curl_error[CURL_ERROR_SIZE] = {};
@@ -802,26 +832,8 @@ class OneShotHttpPostRelay {
       boost::system::error_code shutdown_error;
       socket.shutdown(boost::asio::ip::tcp::socket::shutdown_both, shutdown_error);
     });
-    worker_ = std::thread([this] { io_context_.run(); });
   }
 
-  ~OneShotHttpPostRelay() {
-    io_context_.stop();
-    if (worker_.joinable()) {
-      worker_.join();
-    }
-  }
-
-  const std::string& endpoint() const { return endpoint_; }
-
-  size_t request_count() const { return request_count_.load(std::memory_order_relaxed); }
-
-  std::string error() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return error_;
-  }
-
-  private:
   static size_t AppendResponseBody(char* data, size_t size, size_t count, void* output) {
     auto bytes = size * count;
     static_cast<std::string*>(output)->append(data, bytes);
@@ -868,9 +880,9 @@ class ExternalTableAzureArnTest : public ::testing::TestWithParam<std::string> {
     api::SetValue(write_props_, PROPERTY_FS_ACCESS_KEY_ID, account_name_.c_str());
     api::SetValue(write_props_, PROPERTY_FS_AZURE_CLIENT_ID, client_id_.c_str());
     api::SetValue(write_props_, PROPERTY_FS_AZURE_TENANT_ID, tenant_id_.c_str());
-    api::SetValue(write_props_, PROPERTY_FS_AZURE_CREDENTIAL_ENDPOINT, credential_endpoint_.c_str());
+    api::SetValue(write_props_, PROPERTY_FS_CREDENTIAL_ENDPOINT, credential_endpoint_.c_str());
     api::SetValue(write_props_, PROPERTY_FS_LOAD_FREQUENCY, "3600");
-    api::SetValue(write_props_, PROPERTY_FS_REQUEST_TIMEOUT_MS, "10000");
+    api::SetValue(write_props_, PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS, "10000");
     api::SetValue(write_props_, PROPERTY_FS_USE_SSL, "true");
 
     // Read properties: broker configuration only. No account key is forwarded.
@@ -882,9 +894,9 @@ class ExternalTableAzureArnTest : public ::testing::TestWithParam<std::string> {
     api::SetValue(read_props_, "extfs.azsas.access_key_id", account_name_.c_str());
     api::SetValue(read_props_, "extfs.azsas.azure_client_id", client_id_.c_str());
     api::SetValue(read_props_, "extfs.azsas.azure_tenant_id", tenant_id_.c_str());
-    api::SetValue(read_props_, "extfs.azsas.azure_credential_endpoint", credential_endpoint_.c_str());
+    api::SetValue(read_props_, "extfs.azsas.credential_endpoint", credential_endpoint_.c_str());
     api::SetValue(read_props_, "extfs.azsas.load_frequency", "3600");
-    api::SetValue(read_props_, "extfs.azsas.request_timeout_ms", "10000");
+    api::SetValue(read_props_, "extfs.azsas.cred_request_timeout_ms", "10000");
     api::SetValue(read_props_, "extfs.azsas.use_ssl", "true");
 
     FilesystemCache::getInstance().clean();
@@ -896,8 +908,29 @@ class ExternalTableAzureArnTest : public ::testing::TestWithParam<std::string> {
     api::SetValue(manifest_props_, PROPERTY_FS_STORAGE_TYPE, "local");
     api::SetValue(manifest_props_, PROPERTY_FS_ROOT_PATH, manifest_root_.c_str());
 
-    ASSERT_AND_ASSIGN(write_fs_, GetFileSystem(write_props_));
-    ASSERT_AND_ASSIGN(manifest_fs_, GetFileSystem(manifest_props_));
+    ASSERT_AND_ASSIGN(write_fs_, GetFileSystem(std::make_shared<const api::Properties>(write_props_)));
+    ASSERT_AND_ASSIGN(manifest_fs_, GetFileSystem(std::make_shared<const api::Properties>(manifest_props_)));
+  }
+
+  TestPropertyPairs BaseProps() const {
+    return {
+        // The manifest is local; only external table access goes through Azure.
+        {PROPERTY_FS_STORAGE_TYPE, "local"},
+        {PROPERTY_FS_ROOT_PATH, manifest_root_},
+        // extfs.azsas: brokered SAS access to the customer container.
+        {"extfs.azsas.storage_type", "remote"},
+        {"extfs.azsas.cloud_provider", kCloudProviderAzure},
+        {"extfs.azsas.address", address_},
+        {"extfs.azsas.bucket_name", container_},
+        {"extfs.azsas.region", region_},
+        {"extfs.azsas.access_key_id", account_name_},
+        {"extfs.azsas.azure_client_id", client_id_},
+        {"extfs.azsas.azure_tenant_id", tenant_id_},
+        {"extfs.azsas.credential_endpoint", credential_endpoint_},
+        {"extfs.azsas.load_frequency", "3600"},
+        {"extfs.azsas.cred_request_timeout_ms", "10000"},
+        {"extfs.azsas.use_ssl", "true"},
+    };
   }
 
   void TearDown() override {
@@ -915,8 +948,11 @@ class ExternalTableAzureArnTest : public ::testing::TestWithParam<std::string> {
       return CreateLanceTable(num_rows);
     } else if (format == LOON_FORMAT_ICEBERG_TABLE) {
       return CreateIcebergTable(num_rows);
+    } else if (format == LOON_FORMAT_DELTALAKE_TABLE) {
+      return WriteDeltaTable(num_rows, write_fs_, write_props_, test_base_);
     } else if (format == LOON_FORMAT_PARQUET || format == LOON_FORMAT_VORTEX) {
-      return WritePlainFormatFile(format, num_rows, write_fs_, write_props_, test_base_, "az", address_, container_);
+      return WritePlainFormatFile(format, num_rows, write_fs_, std::make_shared<const api::Properties>(write_props_),
+                                  test_base_, "az", address_, container_);
     }
     return arrow::Status::Invalid("Unknown format: " + format);
   }
@@ -939,150 +975,31 @@ class ExternalTableAzureArnTest : public ::testing::TestWithParam<std::string> {
 
   private:
   arrow::Result<ArnWriteResult> CreateLanceTable(uint64_t num_rows) {
-    ARROW_ASSIGN_OR_RAISE(auto schema, CreateTestSchema({true, true, true, false}));
-    ARROW_ASSIGN_OR_RAISE(auto batch, CreateTestData(schema, 0, false, num_rows, 4, 50, {true, true, true, false}));
-    auto path = test_base_ + "/lance";
-    lance::LanceTableWriter writer(path, schema, write_props_);
-    ARROW_RETURN_NOT_OK(writer.Write(batch));
-    ARROW_ASSIGN_OR_RAISE(auto cgfile, writer.Close());
-    std::cout << "[Azure ARN Test] Lance cgfile: " << cgfile.ToString() << std::endl;
-    auto explore_dir = "az://" + address_ + "/" + container_ + "/" + path;
-    return ArnWriteResult{std::move(cgfile), schema, num_rows, explore_dir, 0};
+    const auto path = test_base_ + "/lance";
+    return WriteLanceTable(num_rows, std::make_shared<const api::Properties>(write_props_), path,
+                           "az://" + address_ + "/" + container_ + "/" + path);
   }
 
   arrow::Result<ArnWriteResult> CreateIcebergTable(uint64_t num_rows) {
-    auto path = test_base_ + "/iceberg";
-    auto table_uri = "abfss://" + container_ + "/" + path;
-
-    ArrowFileSystemConfig write_config;
-    ARROW_RETURN_NOT_OK(ArrowFileSystemConfig::create_file_system_config(write_props_, write_config));
-    ARROW_ASSIGN_OR_RAISE(auto storage_options, iceberg::ToWriterOptions(write_config));
-
-    ARROW_ASSIGN_OR_RAISE(auto table_info, iceberg::CreateTestTable(table_uri, num_rows, false, {}, storage_options));
-    ARROW_ASSIGN_OR_RAISE(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id,
-                                                              write_fs_, iceberg::ToReaderOptions(write_config)));
-    if (file_infos.empty()) {
-      return arrow::Status::Invalid("PlanFiles returned no files");
-    }
-
-    auto milvus_path = iceberg::ToMilvusUri(file_infos[0].data_file_path, address_);
-    api::ColumnGroupFile cg_file{milvus_path, 0, static_cast<int64_t>(file_infos[0].record_count), {}};
-    std::cout << "[Azure ARN Test] Iceberg cgfile: " << cg_file.ToString() << std::endl;
-    // Match the Milvus external-source contract. The filesystem-backed
-    // Iceberg adapter accepts this alias and maps it to the bound container.
-    ARROW_ASSIGN_OR_RAISE(auto explore_uri, StorageUri::Parse(table_info.metadata_location, false));
-    explore_uri.scheme = "azure";
-    explore_uri.address = address_;
-    ARROW_ASSIGN_OR_RAISE(auto explore_dir, StorageUri::Make(explore_uri));
-    return ArnWriteResult{std::move(cg_file), nullptr, num_rows, explore_dir, table_info.snapshot_id};
+    return WriteIcebergTable(num_rows, std::make_shared<const api::Properties>(write_props_), write_fs_,
+                             "abfss://" + container_ + "/" + test_base_ + "/iceberg", address_, "", "azure");
   }
 };
 
 TEST_P(ExternalTableAzureArnTest, ReadWithBrokeredSas) {
   const auto& format = GetParam();
-  const uint64_t num_rows = 100;
-
-  // Step 1: Write test data using a brokered SAS token.
+  constexpr uint64_t num_rows = 100;
   ASSERT_AND_ASSIGN(auto result, CreateTestTable(format, num_rows));
-
-  std::cout << "[Azure ARN Test] Format: " << format << std::endl;
-  std::cout << "[Azure ARN Test] Written to: " << result.cgfile.path << std::endl;
-  std::cout << "[Azure ARN Test] Explore dir: " << result.explore_dir << std::endl;
-
-  // Step 2: Build properties for loon_exttable_explore.
-  auto manifest_base = test_base_ + "/manifest";
-  std::vector<std::pair<std::string, std::string>> props = {
-      // The manifest is local; only external table access goes through Azure.
-      {PROPERTY_FS_STORAGE_TYPE, "local"},
-      {PROPERTY_FS_ROOT_PATH, manifest_root_},
-      // extfs.azsas: brokered SAS access to the customer container.
-      {"extfs.azsas.storage_type", "remote"},
-      {"extfs.azsas.cloud_provider", kCloudProviderAzure},
-      {"extfs.azsas.address", address_},
-      {"extfs.azsas.bucket_name", container_},
-      {"extfs.azsas.region", region_},
-      {"extfs.azsas.access_key_id", account_name_},
-      {"extfs.azsas.azure_client_id", client_id_},
-      {"extfs.azsas.azure_tenant_id", tenant_id_},
-      {"extfs.azsas.azure_credential_endpoint", credential_endpoint_},
-      {"extfs.azsas.load_frequency", "3600"},
-      {"extfs.azsas.request_timeout_ms", "10000"},
-      {"extfs.azsas.use_ssl", "true"},
-  };
-  if (format == LOON_FORMAT_ICEBERG_TABLE) {
-    props.emplace_back(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, std::to_string(result.iceberg_snapshot_id));
-  }
-
-  std::vector<const char*> c_keys, c_values;
-  c_keys.reserve(props.size());
-  c_values.reserve(props.size());
-  for (const auto& [k, v] : props) {
-    c_keys.push_back(k.c_str());
-    c_values.push_back(v.c_str());
-  }
-
-  LoonProperties loon_props = {};
-  auto rc = loon_properties_create(c_keys.data(), c_values.data(), c_keys.size(), &loon_props);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-
-  // Step 3: Discover files through the brokered SAS and write the manifest.
-  const char* columns_arr[] = {"id", "name", "value"};
-  uint64_t out_num_files = 0;
-  char* out_manifest_path = nullptr;
-
-  rc = loon_exttable_explore(columns_arr, 3, format.c_str(), manifest_base.c_str(), result.explore_dir.c_str(),
-                             &loon_props, &out_num_files, &out_manifest_path);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_GT(out_num_files, 0u);
-  ASSERT_NE(out_manifest_path, nullptr);
-
-  std::cout << "[Azure ARN Test] loon_exttable_explore: found " << out_num_files
-            << " files, manifest=" << out_manifest_path << std::endl;
-
-  // Step 4: Read the generated manifest.
-  LoonManifest* out_manifest = nullptr;
-  rc = loon_exttable_read_manifest(out_manifest_path, &loon_props, &out_manifest);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_NE(out_manifest, nullptr);
-  ASSERT_EQ(out_manifest->column_groups.num_of_column_groups, 1u);
-
-  auto* cg = &out_manifest->column_groups.column_group_array[0];
-  ASSERT_EQ(cg->num_of_files, out_num_files);
-
-  // Step 5: Read the discovered data using the broker configuration.
-  std::vector<std::string> columns = {"id", "name", "value"};
-  int64_t total_rows = 0;
-  for (uint64_t f = 0; f < cg->num_of_files; ++f) {
-    auto& loon_file = cg->files[f];
-    api::ColumnGroupFile cgfile;
-    cgfile.path = loon_file.path;
-    cgfile.start_index = loon_file.start_index;
-    cgfile.end_index = loon_file.end_index;
-    if (loon_file.property_keys != nullptr) {
-      for (uint32_t p = 0; p < loon_file.num_properties; ++p) {
-        cgfile.properties[loon_file.property_keys[p]] = loon_file.property_values[p];
-      }
-    }
-
-    ASSERT_AND_ASSIGN(auto reader, FormatReader::create(result.schema, format, cgfile, read_props_, columns, nullptr));
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
-    for (size_t i = 0; i < rg_infos.size(); ++i) {
-      ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(i));
-      total_rows += batch->num_rows();
-    }
-  }
-  ASSERT_EQ(total_rows, static_cast<int64_t>(num_rows));
-  std::cout << "[Azure ARN Test] FormatReader read " << total_rows << " rows via brokered SAS OK" << std::endl;
-
-  loon_manifest_destroy(out_manifest);
-  free(out_manifest_path);
-  loon_properties_free(&loon_props);
+  ExternalTableReadScenario data(format);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", BaseProps()));
+  ASSERT_NO_FATAL_FAILURE(
+      data.ReadAndCheck(result.schema, data.files(), std::make_shared<const api::Properties>(read_props_), num_rows));
 }
 
 TEST_P(ExternalTableAzureArnTest, CachedReadsFetchBrokeredSasOnce) {
   const auto& format = GetParam();
-  if (format != LOON_FORMAT_LANCE_TABLE && format != LOON_FORMAT_ICEBERG_TABLE) {
-    GTEST_SKIP() << "Cache reuse is covered only by Lance and Iceberg";
+  if (format == LOON_FORMAT_PARQUET || format == LOON_FORMAT_VORTEX) {
+    GTEST_SKIP() << "Cache reuse is covered by the table formats";
   }
 
   const uint64_t num_rows = 100;
@@ -1090,8 +1007,10 @@ TEST_P(ExternalTableAzureArnTest, CachedReadsFetchBrokeredSasOnce) {
 
   OneShotHttpPostRelay broker_relay(credential_endpoint_);
   auto cache_read_props = read_props_;
-  api::SetValue(cache_read_props, "extfs.azsas.azure_credential_endpoint", broker_relay.endpoint().c_str());
-  ASSERT_AND_ASSIGN(auto fs_config, FilesystemCache::resolve_config(cache_read_props, result.explore_dir.c_str()));
+  api::SetValue(cache_read_props, "extfs.azsas.credential_endpoint", broker_relay.endpoint().c_str());
+  ASSERT_AND_ASSIGN(auto fs_config,
+                    FilesystemCache::resolve_config(std::make_shared<const api::Properties>(cache_read_props),
+                                                    result.explore_dir.c_str()));
 
   constexpr size_t cache_hit_iterations = 10;
   if (format == LOON_FORMAT_LANCE_TABLE) {
@@ -1104,11 +1023,12 @@ TEST_P(ExternalTableAzureArnTest, CachedReadsFetchBrokeredSasOnce) {
     std::shared_ptr<FormatReader> reader;
     for (size_t iteration = 0; iteration < cache_hit_iterations; ++iteration) {
       SCOPED_TRACE(::testing::Message() << "cache hit iteration " << iteration);
-      ASSERT_AND_ASSIGN(reader,
-                        FormatReader::create(result.schema, format, result.cgfile, cache_read_props, columns, nullptr));
+      ASSERT_AND_ASSIGN(
+          reader, FormatReader::create(result.schema, format, result.cgfile,
+                                       std::make_shared<const api::Properties>(cache_read_props), columns, nullptr));
     }
 
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
     ValidateRowGroupInfos(rg_infos, num_rows);
     int64_t total_rows = 0;
     for (size_t i = 0; i < rg_infos.size(); ++i) {
@@ -1117,17 +1037,20 @@ TEST_P(ExternalTableAzureArnTest, CachedReadsFetchBrokeredSasOnce) {
     }
     ASSERT_EQ(total_rows, static_cast<int64_t>(num_rows));
   } else {
-    auto snapshot_id = std::to_string(result.iceberg_snapshot_id);
-    api::SetValue(cache_read_props, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, snapshot_id.c_str());
+    if (format == LOON_FORMAT_ICEBERG_TABLE) {
+      auto snapshot_id = std::to_string(result.iceberg_snapshot_id);
+      api::SetValue(cache_read_props, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, snapshot_id.c_str());
 
-    auto reader_options = iceberg::ToReaderOptions(fs_config);
-    EXPECT_EQ(reader_options, (std::unordered_map<std::string, std::string>{
-                                  {"milvus_fs_is_local", "false"}, {"milvus_fs_bucket", fs_config.bucket_name}}));
+      auto reader_options = iceberg::ToReaderOptions(fs_config);
+      EXPECT_EQ(reader_options, (std::unordered_map<std::string, std::string>{
+                                    {"milvus_fs_is_local", "false"}, {"milvus_fs_bucket", fs_config.bucket_name}}));
+    }
 
-    ASSERT_AND_ASSIGN(auto* iceberg_format, Format::get(format));
+    ASSERT_AND_ASSIGN(auto* table_format, Format::get(format));
     for (size_t iteration = 0; iteration < cache_hit_iterations; ++iteration) {
       SCOPED_TRACE(::testing::Message() << "cache hit iteration " << iteration);
-      ASSERT_AND_ASSIGN(auto files, iceberg_format->explore(result.explore_dir, cache_read_props));
+      ASSERT_AND_ASSIGN(auto files, table_format->explore(result.explore_dir,
+                                                          std::make_shared<const api::Properties>(cache_read_props)));
       ASSERT_FALSE(files.empty());
     }
   }
@@ -1136,14 +1059,174 @@ TEST_P(ExternalTableAzureArnTest, CachedReadsFetchBrokeredSasOnce) {
   ASSERT_TRUE(broker_relay.error().empty()) << broker_relay.error();
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    AzureArnFormats,
-    ExternalTableAzureArnTest,
-    ::testing::Values(LOON_FORMAT_LANCE_TABLE, LOON_FORMAT_ICEBERG_TABLE, LOON_FORMAT_PARQUET, LOON_FORMAT_VORTEX));
+INSTANTIATE_TEST_SUITE_P(AzureArnFormats,
+                         ExternalTableAzureArnTest,
+                         ::testing::Values(LOON_FORMAT_LANCE_TABLE,
+                                           LOON_FORMAT_ICEBERG_TABLE,
+                                           LOON_FORMAT_PARQUET,
+                                           LOON_FORMAT_VORTEX,
+                                           LOON_FORMAT_DELTALAKE_TABLE));
 
 // ===========================================================================
-// Integration test for reading external OSS tables via Aliyun
-// AssumeRoleWithOIDC.
+// External-table reads through an S3-compatible temporary-credential broker.
+// The cloud provider is supplied by the environment (aws, aliyun, or tencent).
+// Setup credentials are used only to prepare/clean up data. Manifest storage is local.
+// ===========================================================================
+#define S3_BROKER_ENV_CLOUD_PROVIDER "S3_BROKER_TEST_ENV_CLOUD_PROVIDER"
+#define S3_BROKER_ENV_ADDRESS "S3_BROKER_TEST_ENV_ADDRESS"
+#define S3_BROKER_ENV_REGION "S3_BROKER_TEST_ENV_REGION"
+#define S3_BROKER_ENV_BUCKET "S3_BROKER_TEST_ENV_BUCKET"
+#define S3_BROKER_ENV_ACCESS_KEY "S3_BROKER_TEST_ENV_ACCESS_KEY"
+#define S3_BROKER_ENV_SECRET_KEY "S3_BROKER_TEST_ENV_SECRET_KEY"
+#define S3_BROKER_ENV_ROLE_ARN "S3_BROKER_TEST_ENV_ROLE_ARN"
+#define S3_BROKER_ENV_CREDENTIAL_ENDPOINT "S3_BROKER_TEST_ENV_CREDENTIAL_ENDPOINT"
+// Optional: use the default credential chain (including session tokens) for setup.
+#define S3_BROKER_ENV_USE_IAM "S3_BROKER_TEST_ENV_USE_IAM"
+// Optional: trust-policy external ID and HTTP storage endpoints for local fixtures.
+#define S3_BROKER_ENV_EXTERNAL_ID "S3_BROKER_TEST_ENV_EXTERNAL_ID"
+#define S3_BROKER_ENV_USE_SSL "S3_BROKER_TEST_ENV_USE_SSL"
+
+class ExternalTableS3BrokerTest : public ExternalTableArnTest {
+  protected:
+  void SetUp() override {
+    cloud_provider_ = GetEnvVar(S3_BROKER_ENV_CLOUD_PROVIDER).ValueOr("");
+    address_ = GetEnvVar(S3_BROKER_ENV_ADDRESS).ValueOr("");
+    region_ = GetEnvVar(S3_BROKER_ENV_REGION).ValueOr("");
+    arn_bucket_ = GetEnvVar(S3_BROKER_ENV_BUCKET).ValueOr("");
+    arn_ak_ = GetEnvVar(S3_BROKER_ENV_ACCESS_KEY).ValueOr("");
+    arn_sk_ = GetEnvVar(S3_BROKER_ENV_SECRET_KEY).ValueOr("");
+    role_arn_ = GetEnvVar(S3_BROKER_ENV_ROLE_ARN).ValueOr("");
+    const auto endpoint = GetEnvVar(S3_BROKER_ENV_CREDENTIAL_ENDPOINT).ValueOr("");
+    const auto external_id = GetEnvVar(S3_BROKER_ENV_EXTERNAL_ID).ValueOr("");
+    const auto use_ssl = GetEnvVar(S3_BROKER_ENV_USE_SSL).ValueOr("true");
+    const auto use_iam = GetEnvVar(S3_BROKER_ENV_USE_IAM).ValueOr("false");
+    if (cloud_provider_.empty() || address_.empty() || region_.empty() || arn_bucket_.empty() ||
+        (use_iam != "true" && (arn_ak_.empty() || arn_sk_.empty())) || role_arn_.empty() || endpoint.empty()) {
+      GTEST_SKIP() << "S3 broker tests require S3_BROKER_TEST_ENV_{CLOUD_PROVIDER,ADDRESS,REGION,BUCKET,"
+                      "ROLE_ARN,CREDENTIAL_ENDPOINT} and either ACCESS_KEY/SECRET_KEY or USE_IAM=true";
+    }
+    ArrowFileSystemConfig broker_config;
+    broker_config.cloud_provider = cloud_provider_;
+    broker_config.credential_endpoint = endpoint;
+    ASSERT_TRUE(broker_config.IsAwsCredentialBrokerEnabled())
+        << "Unsupported S3 Broker test provider: " << cloud_provider_;
+
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    test_base_ = "zc/s3-broker-test-" + std::to_string(ts);
+    const auto manifest_root = (std::filesystem::temp_directory_path() / "milvus-storage-s3-broker-test").string();
+    FilesystemCache::getInstance().clean();
+
+    // Native Lance/Iceberg writers use the AWS S3 backend for Tencent.
+    const auto write_provider = cloud_provider_ == kCloudProviderTencent ? kCloudProviderAWS : cloud_provider_;
+    if (GetParam() == LOON_FORMAT_LANCE_TABLE && write_provider != cloud_provider_) {
+      // Lance's URI builder rejects Tencent on the read path.
+      GTEST_SKIP() << "Lance reads do not support cloud provider: " << cloud_provider_;
+    }
+    const std::vector<std::pair<std::string, std::string>> write_properties = {
+        {PROPERTY_FS_STORAGE_TYPE, "remote"},    {PROPERTY_FS_CLOUD_PROVIDER, write_provider},
+        {PROPERTY_FS_ADDRESS, address_},         {PROPERTY_FS_REGION, region_},
+        {PROPERTY_FS_BUCKET_NAME, arn_bucket_},  {PROPERTY_FS_ACCESS_KEY_ID, arn_ak_},
+        {PROPERTY_FS_ACCESS_KEY_VALUE, arn_sk_}, {PROPERTY_FS_USE_SSL, use_ssl},
+        {PROPERTY_FS_USE_IAM, use_iam},
+    };
+    for (const auto& [key, value] : write_properties) {
+      const auto error = api::SetValue(write_props_, key.c_str(), value.c_str());
+      ASSERT_FALSE(error.has_value()) << error.value_or("");
+    }
+    ASSERT_AND_ASSIGN(write_fs_, GetFileSystem(std::make_shared<const api::Properties>(write_props_)));
+
+    // Only one broker response is available. Repeated reads must reuse it,
+    // and the request count detects an accidental fallback to another auth path.
+    broker_relay_ = std::make_unique<OneShotHttpPostRelay>(endpoint);
+    property_pairs_ = {
+        {PROPERTY_FS_STORAGE_TYPE, "local"},
+        {PROPERTY_FS_ROOT_PATH, manifest_root},
+        {"extfs.s3broker.storage_type", "remote"},
+        {"extfs.s3broker.cloud_provider", cloud_provider_},
+        {"extfs.s3broker.address", address_},
+        {"extfs.s3broker.region", region_},
+        {"extfs.s3broker.bucket_name", arn_bucket_},
+        {"extfs.s3broker.use_ssl", use_ssl},
+        {"extfs.s3broker.role_arn", role_arn_},
+        {"extfs.s3broker.external_id", external_id},
+        {"extfs.s3broker.credential_endpoint", broker_relay_->endpoint()},
+        {"extfs.s3broker.load_frequency", "3600"},
+        {"extfs.s3broker.request_timeout_ms", "75000"},
+        {"extfs.s3broker.cred_request_timeout_ms", "75000"},
+    };
+    for (const auto& [key, value] : property_pairs_) {
+      const auto error = api::SetValue(read_props_, key.c_str(), value.c_str());
+      ASSERT_FALSE(error.has_value()) << error.value_or("");
+    }
+    ASSERT_AND_ASSIGN(manifest_fs_, GetFileSystem(std::make_shared<const api::Properties>(read_props_)));
+  }
+
+  void TearDown() override {
+    if (manifest_fs_) {
+      (void)DeleteTestDir(manifest_fs_, test_base_);
+    }
+    ExternalTableArnTest::TearDown();
+  }
+
+  std::string cloud_provider_;
+  std::vector<std::pair<std::string, std::string>> property_pairs_;
+  std::unique_ptr<OneShotHttpPostRelay> broker_relay_;
+  ArrowFileSystemPtr manifest_fs_;
+};
+
+TEST_P(ExternalTableS3BrokerTest, ReadWithBrokeredCredentials) {
+  const auto& format = GetParam();
+  constexpr uint64_t num_rows = 100;
+  ASSERT_AND_ASSIGN(auto result, CreateTestTable(format, num_rows));
+  if (format == LOON_FORMAT_ICEBERG_TABLE) {
+    api::SetValue(read_props_, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID,
+                  std::to_string(result.iceberg_snapshot_id).c_str());
+  }
+  ExternalTableReadScenario data(format);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", property_pairs_));
+  ASSERT_NO_FATAL_FAILURE(
+      data.ReadAndCheck(result.schema, data.files(), std::make_shared<const api::Properties>(read_props_), num_rows));
+  EXPECT_EQ(broker_relay_->request_count(), 1u) << "External reads must use the configured credential broker";
+  EXPECT_TRUE(broker_relay_->error().empty()) << broker_relay_->error();
+}
+
+TEST_P(ExternalTableS3BrokerTest, CachedReadsFetchBrokerCredentialsOnce) {
+  const auto& format = GetParam();
+  constexpr uint64_t num_rows = 100;
+  ASSERT_AND_ASSIGN(auto result, CreateTestTable(format, num_rows));
+  if (format == LOON_FORMAT_ICEBERG_TABLE) {
+    const auto snapshot = std::to_string(result.iceberg_snapshot_id);
+    api::SetValue(read_props_, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, snapshot.c_str());
+  }
+  ASSERT_AND_ASSIGN(auto* format_impl, Format::get(format));
+  ASSERT_AND_ASSIGN(auto cached_fs, FilesystemCache::getInstance().get(
+                                        std::make_shared<const api::Properties>(read_props_), result.explore_dir));
+  for (size_t iteration = 0; iteration < 3; ++iteration) {
+    SCOPED_TRACE(iteration);
+    ASSERT_AND_ASSIGN(auto fs, FilesystemCache::getInstance().get(std::make_shared<const api::Properties>(read_props_),
+                                                                  result.explore_dir));
+    EXPECT_EQ(fs.get(), cached_fs.get());
+    ASSERT_AND_ASSIGN(auto files,
+                      format_impl->explore(result.explore_dir, std::make_shared<const api::Properties>(read_props_)));
+    ASSERT_FALSE(files.empty());
+    ExternalTableReadScenario data(format);
+    ASSERT_NO_FATAL_FAILURE(
+        data.ReadAndCheck(result.schema, files, std::make_shared<const api::Properties>(read_props_), num_rows));
+    EXPECT_EQ(broker_relay_->request_count(), 1u);
+    EXPECT_TRUE(broker_relay_->error().empty()) << broker_relay_->error();
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(S3BrokerFormats,
+                         ExternalTableS3BrokerTest,
+                         ::testing::Values(LOON_FORMAT_LANCE_TABLE,
+                                           LOON_FORMAT_ICEBERG_TABLE,
+                                           LOON_FORMAT_PARQUET,
+                                           LOON_FORMAT_VORTEX,
+                                           LOON_FORMAT_DELTALAKE_TABLE));
+
+// ===========================================================================
+// Integration tests for reading external OSS/COS tables via role ARN.
 //
 // Exercises both halves of the Aliyun role_arn feature end-to-end:
 //   * C++ native S3FS path — our-side manifest storage through
@@ -1162,39 +1245,54 @@ INSTANTIATE_TEST_SUITE_P(
 //
 // Required environment variables (all must be set; test is skipped otherwise):
 //
-// Our-side OSS bucket (for writing manifest). Unlike the AWS fixture, this
+// Our-side bucket (for writing manifest). Unlike the AWS fixture, this
 // uses static AK/SK rather than `use_iam=true`: our Aliyun credential provider
 // implements AssumeRoleWithOIDC (the K8s RAM-for-Service-Account flow), not
 // ECS instance RAM role. A vanilla ECS host without the RAM-for-SA env vars
 // cannot use `use_iam=true` for the our-side bucket, so the test uses AK/SK
 // there. Only the *customer-side* read path exercises the role_arn flow.
 //   OUR_TEST_ENV_ADDRESS, OUR_TEST_ENV_BUCKET, OUR_TEST_ENV_REGION,
-//   OUR_TEST_ENV_CLOUD_PROVIDER (set to "aliyun"),
+//   OUR_TEST_ENV_CLOUD_PROVIDER (set to "aliyun" or "tencent"),
 //   OUR_TEST_ENV_ACCESS_KEY, OUR_TEST_ENV_SECRET_KEY
 //
-// Customer-side OSS bucket (ARN-based, for reading external data):
+// Customer-side OSS/COS bucket (ARN-based, for reading external data):
 // ===========================================================================
-#define OUR_ENV_ACCESS_KEY "OUR_TEST_ENV_ACCESS_KEY"                // AK for our-side bucket (Aliyun only)
-#define OUR_ENV_SECRET_KEY "OUR_TEST_ENV_SECRET_KEY"                // SK for our-side bucket (Aliyun only)
-#define ALIYUN_ARN_ENV_ADDRESS "ALIYUN_ARN_TEST_ENV_ADDRESS"        // e.g. "oss-cn-hangzhou.aliyuncs.com"
-#define ALIYUN_ARN_ENV_REGION "ALIYUN_ARN_TEST_ENV_REGION"          // e.g. "cn-hangzhou"
-#define ALIYUN_ARN_ENV_BUCKET "ALIYUN_ARN_TEST_ENV_BUCKET"          // target bucket
-#define ALIYUN_ARN_ENV_ACCESS_KEY "ALIYUN_ARN_TEST_ENV_ACCESS_KEY"  // AK with write to bucket
-#define ALIYUN_ARN_ENV_SECRET_KEY "ALIYUN_ARN_TEST_ENV_SECRET_KEY"  // SK
-#define ALIYUN_ARN_ENV_ROLE_ARN "ALIYUN_ARN_TEST_ENV_ROLE_ARN"      // acs:ram::xxx:role/... to assume
+#define OUR_ENV_ACCESS_KEY "OUR_TEST_ENV_ACCESS_KEY"                          // AK for our-side bucket
+#define OUR_ENV_SECRET_KEY "OUR_TEST_ENV_SECRET_KEY"                          // SK for our-side bucket
+#define S3_COMP_ARN_ENV_CLOUD_PROVIDER "S3_COMP_ARN_TEST_ENV_CLOUD_PROVIDER"  // "aliyun" or "tencent"
+#define S3_COMP_ARN_ENV_ADDRESS "S3_COMP_ARN_TEST_ENV_ADDRESS"                // endpoint without scheme or bucket
+#define S3_COMP_ARN_ENV_REGION "S3_COMP_ARN_TEST_ENV_REGION"                  // bucket region
+#define S3_COMP_ARN_ENV_BUCKET "S3_COMP_ARN_TEST_ENV_BUCKET"                  // target bucket
+#define S3_COMP_ARN_ENV_ACCESS_KEY "S3_COMP_ARN_TEST_ENV_ACCESS_KEY"          // AK with write to bucket
+#define S3_COMP_ARN_ENV_SECRET_KEY "S3_COMP_ARN_TEST_ENV_SECRET_KEY"          // SK
+#define S3_COMP_ARN_ENV_ROLE_ARN "S3_COMP_ARN_TEST_ENV_ROLE_ARN"              // target role to assume
 
 // Optional sts:ExternalId for the target role's trust policy.
-#define ALIYUN_ARN_ENV_EXTERNAL_ID "ALIYUN_ARN_TEST_ENV_EXTERNAL_ID"
+#define S3_COMP_ARN_ENV_EXTERNAL_ID "S3_COMP_ARN_TEST_ENV_EXTERNAL_ID"
 
-// Machine identity (pod-level, not per-test): the process env MUST also carry
-// ALIBABA_CLOUD_OIDC_TOKEN_FILE and ALIBABA_CLOUD_OIDC_PROVIDER_ARN. On an
+// Aliyun OIDC machine identity (pod-level, not per-test): the process env must
+// carry ALIBABA_CLOUD_OIDC_TOKEN_FILE and ALIBABA_CLOUD_OIDC_PROVIDER_ARN. On an
 // Aliyun RAM-for-Service-Account pod these are K8s-injected; we do NOT set
 // them here — the dispatch in s3_filesystem_producer.cpp fails fast if they're
 // missing, which is the intended safety net.
 
-class ExternalTableAliyunArnTest : public ::testing::Test {
+// Shared role-ARN fixture. Tencent runs the Parquet case; the other formats
+// below retain their existing Aliyun-only coverage.
+// Both providers use S3_COMP_ARN_TEST_ENV_* for the customer-side bucket and
+// OUR_TEST_ENV_* for the manifest bucket. Select the fixture's provider with
+// S3_COMP_ARN_TEST_ENV_CLOUD_PROVIDER; other providers' fixtures are skipped.
+// Tencent additionally requires TKE_{REGION,ROLE_ARN,WEB_IDENTITY_TOKEN_FILE,
+// PROVIDER_ID}. The target role must differ from the TKE workload role.
+class ExternalTableRoleArnTest : public ::testing::Test {
   protected:
+  explicit ExternalTableRoleArnTest(const char* cloud_provider) : cloud_provider_(cloud_provider) {}
+
+  void ReadTwoParquetFilesWithArnRole();
   void SetUp() override {
+    if (GetEnvVar(S3_COMP_ARN_ENV_CLOUD_PROVIDER).ValueOr("") != cloud_provider_) {
+      GTEST_SKIP() << "Set " << S3_COMP_ARN_ENV_CLOUD_PROVIDER << "=" << cloud_provider_ << " to run this fixture";
+    }
+
     // Our-side bucket (AK/SK-based; see fixture-level comment for why not IAM).
     our_address_ = GetEnvVar(OUR_ENV_ADDRESS).ValueOr("");
     our_bucket_ = GetEnvVar(OUR_ENV_BUCKET).ValueOr("");
@@ -1203,51 +1301,57 @@ class ExternalTableAliyunArnTest : public ::testing::Test {
     our_ak_ = GetEnvVar(OUR_ENV_ACCESS_KEY).ValueOr("");
     our_sk_ = GetEnvVar(OUR_ENV_SECRET_KEY).ValueOr("");
 
-    // Customer-side OSS bucket (ARN-based)
-    address_ = GetEnvVar(ALIYUN_ARN_ENV_ADDRESS).ValueOr("");
-    region_ = GetEnvVar(ALIYUN_ARN_ENV_REGION).ValueOr("");
-    arn_bucket_ = GetEnvVar(ALIYUN_ARN_ENV_BUCKET).ValueOr("");
-    arn_ak_ = GetEnvVar(ALIYUN_ARN_ENV_ACCESS_KEY).ValueOr("");
-    arn_sk_ = GetEnvVar(ALIYUN_ARN_ENV_SECRET_KEY).ValueOr("");
-    role_arn_ = GetEnvVar(ALIYUN_ARN_ENV_ROLE_ARN).ValueOr("");
-    external_id_ = GetEnvVar(ALIYUN_ARN_ENV_EXTERNAL_ID).ValueOr("");
+    address_ = GetEnvVar(S3_COMP_ARN_ENV_ADDRESS).ValueOr("");
+    region_ = GetEnvVar(S3_COMP_ARN_ENV_REGION).ValueOr("");
+    arn_bucket_ = GetEnvVar(S3_COMP_ARN_ENV_BUCKET).ValueOr("");
+    arn_ak_ = GetEnvVar(S3_COMP_ARN_ENV_ACCESS_KEY).ValueOr("");
+    arn_sk_ = GetEnvVar(S3_COMP_ARN_ENV_SECRET_KEY).ValueOr("");
+    role_arn_ = GetEnvVar(S3_COMP_ARN_ENV_ROLE_ARN).ValueOr("");
+    external_id_ = GetEnvVar(S3_COMP_ARN_ENV_EXTERNAL_ID).ValueOr("");
 
     if (our_address_.empty() || our_bucket_.empty() || our_cloud_provider_.empty() || our_ak_.empty() ||
         our_sk_.empty() || address_.empty() || region_.empty() || arn_bucket_.empty() || arn_ak_.empty() ||
         arn_sk_.empty() || role_arn_.empty()) {
-      GTEST_SKIP() << "Aliyun ARN test requires env vars: " << OUR_ENV_ADDRESS << ", " << OUR_ENV_BUCKET << ", "
-                   << OUR_ENV_REGION << ", " << OUR_ENV_CLOUD_PROVIDER << ", " << OUR_ENV_ACCESS_KEY << ", "
-                   << OUR_ENV_SECRET_KEY << ", " << ALIYUN_ARN_ENV_ADDRESS << ", " << ALIYUN_ARN_ENV_REGION << ", "
-                   << ALIYUN_ARN_ENV_BUCKET << ", " << ALIYUN_ARN_ENV_ACCESS_KEY << ", " << ALIYUN_ARN_ENV_SECRET_KEY
-                   << ", " << ALIYUN_ARN_ENV_ROLE_ARN;
+      GTEST_SKIP() << cloud_provider_
+                   << " ARN test requires OUR_TEST_ENV_{ADDRESS,BUCKET,REGION,"
+                      "CLOUD_PROVIDER,ACCESS_KEY,SECRET_KEY} and "
+                      "S3_COMP_ARN_TEST_ENV_{ADDRESS,REGION,BUCKET,ACCESS_KEY,SECRET_KEY,ROLE_ARN}";
     }
 
-    // Two machine-identity modes are supported; which one we need depends on
-    // ALIYUN_ROLE_ARN_AUTH_MODE (kept in lockstep with the
-    // dispatch in s3_filesystem_producer.cpp):
-    //   - "ram":  ECS IMDS → sts:AssumeRole. No env vars required; the
-    //             metadata service supplies the caller identity. Only runs
-    //             on an ECS with a RAM role attached.
-    //   - default / "oidc": legacy AssumeRoleWithOIDC. Requires
-    //             ALIBABA_CLOUD_OIDC_TOKEN_FILE + _PROVIDER_ARN in process
-    //             env; without them the C++ filesystem path fails fast with
-    //             a clear configuration error.
-    const char* auth_mode_env = std::getenv("ALIYUN_ROLE_ARN_AUTH_MODE");
-    const bool ram_mode = auth_mode_env != nullptr && std::string(auth_mode_env) == "ram";
-    if (!ram_mode) {
-      if (std::getenv("ALIBABA_CLOUD_OIDC_TOKEN_FILE") == nullptr ||
-          std::getenv("ALIBABA_CLOUD_OIDC_PROVIDER_ARN") == nullptr) {
-        GTEST_SKIP() << "Aliyun ARN test requires ALIBABA_CLOUD_OIDC_TOKEN_FILE and "
-                        "ALIBABA_CLOUD_OIDC_PROVIDER_ARN in process env (pod-level machine identity), "
-                        "or set ALIYUN_ROLE_ARN_AUTH_MODE=ram to use the ECS IMDS path";
+    if (cloud_provider_ == kCloudProviderTencent) {
+      for (const char* name : {"TKE_REGION", "TKE_ROLE_ARN", "TKE_WEB_IDENTITY_TOKEN_FILE", "TKE_PROVIDER_ID"}) {
+        if (GetEnvVar(name).ValueOr("").empty()) {
+          GTEST_SKIP() << "Tencent ARN test requires " << name << " from the TKE workload identity";
+        }
+      }
+      ASSERT_NE(role_arn_, GetEnvVar("TKE_ROLE_ARN").ValueOr(""))
+          << "Use a distinct target role to exercise the second STS hop";
+    } else {
+      // Two machine-identity modes are supported; which one we need depends on
+      // ALIYUN_ROLE_ARN_AUTH_MODE (kept in lockstep with the
+      // dispatch in s3_filesystem_producer.cpp):
+      //   - "ram":  ECS IMDS → sts:AssumeRole. No env vars required; the
+      //             metadata service supplies the caller identity. Only runs
+      //             on an ECS with a RAM role attached.
+      //   - default / "oidc": legacy AssumeRoleWithOIDC. Requires
+      //             ALIBABA_CLOUD_OIDC_TOKEN_FILE + _PROVIDER_ARN in process
+      //             env; without them the C++ filesystem path fails fast with
+      //             a clear configuration error.
+      const char* auth_mode_env = std::getenv("ALIYUN_ROLE_ARN_AUTH_MODE");
+      const bool ram_mode = auth_mode_env != nullptr && std::string(auth_mode_env) == "ram";
+      if (!ram_mode) {
+        if (std::getenv("ALIBABA_CLOUD_OIDC_TOKEN_FILE") == nullptr ||
+            std::getenv("ALIBABA_CLOUD_OIDC_PROVIDER_ARN") == nullptr) {
+          GTEST_SKIP() << "Aliyun ARN test requires ALIBABA_CLOUD_OIDC_TOKEN_FILE and "
+                          "ALIBABA_CLOUD_OIDC_PROVIDER_ARN in process env (pod-level machine identity), "
+                          "or set ALIYUN_ROLE_ARN_AUTH_MODE=ram to use the ECS IMDS path";
+        }
       }
     }
 
-    // Write properties: AKSK to the customer bucket. opendal's Oss service
-    // accepts static AK/SK directly via reqsign's load_via_static — no
-    // indirection needed.
+    // Static credentials are used only to prepare and clean up test data.
     api::SetValue(write_props_, PROPERTY_FS_STORAGE_TYPE, "remote");
-    api::SetValue(write_props_, PROPERTY_FS_CLOUD_PROVIDER, kCloudProviderAliyun);
+    api::SetValue(write_props_, PROPERTY_FS_CLOUD_PROVIDER, cloud_provider_.c_str());
     api::SetValue(write_props_, PROPERTY_FS_ADDRESS, address_.c_str());
     api::SetValue(write_props_, PROPERTY_FS_BUCKET_NAME, arn_bucket_.c_str());
     api::SetValue(write_props_, PROPERTY_FS_REGION, region_.c_str());
@@ -1255,10 +1359,9 @@ class ExternalTableAliyunArnTest : public ::testing::Test {
     api::SetValue(write_props_, PROPERTY_FS_ACCESS_KEY_VALUE, arn_sk_.c_str());
     api::SetValue(write_props_, PROPERTY_FS_USE_SSL, "true");
 
-    // Read properties: role_arn selects the C++ filesystem's
-    // AssumeRoleWithOIDC path. No AK/SK are needed on this branch.
+    // Read through the workload identity -> target role chain, without AK/SK.
     api::SetValue(read_props_, "extfs.arn.storage_type", "remote");
-    api::SetValue(read_props_, "extfs.arn.cloud_provider", kCloudProviderAliyun);
+    api::SetValue(read_props_, "extfs.arn.cloud_provider", cloud_provider_.c_str());
     api::SetValue(read_props_, "extfs.arn.address", address_.c_str());
     api::SetValue(read_props_, "extfs.arn.bucket_name", arn_bucket_.c_str());
     api::SetValue(read_props_, "extfs.arn.region", region_.c_str());
@@ -1268,31 +1371,34 @@ class ExternalTableAliyunArnTest : public ::testing::Test {
       api::SetValue(read_props_, "extfs.arn.external_id", external_id_.c_str());
     }
 
+    auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    test_base_ = "zc/" + cloud_provider_ + "-arn-test-" + std::to_string(ts);
+
     // Create write filesystem for cleanup.
-    ASSERT_AND_ASSIGN(write_fs_, GetFileSystem(write_props_));
+    ASSERT_AND_ASSIGN(write_fs_, GetFileSystem(std::make_shared<const api::Properties>(write_props_)));
 
     FilesystemCache::getInstance().clean();
-
-    auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    test_base_ = "zc/aliyun-arn-test-" + std::to_string(ts);
   }
 
   void TearDown() override {
+    if (manifest_fs_) {
+      EXPECT_TRUE(DeleteTestDir(manifest_fs_, test_base_ + "/manifest").ok());
+    }
     if (write_fs_) {
       (void)DeleteTestDir(write_fs_, test_base_);
     }
     FilesystemCache::getInstance().clean();
   }
 
-  // FFI properties payload shared by all four formats. Iceberg additionally
-  // needs PROPERTY_READER_EXTTABLE_SNAPSHOT_ID; its test appends it.
+  // FFI properties payload shared by the formats. Iceberg additionally
+  // needs PROPERTY_READER_EXTTABLE_SNAPSHOT_ID; the shared scenario appends it.
   std::vector<std::pair<std::string, std::string>> BaseProps() const {
     std::vector<std::pair<std::string, std::string>> props = {
         {PROPERTY_FS_STORAGE_TYPE, "remote"},    {PROPERTY_FS_CLOUD_PROVIDER, our_cloud_provider_},
         {PROPERTY_FS_ADDRESS, our_address_},     {PROPERTY_FS_BUCKET_NAME, our_bucket_},
         {PROPERTY_FS_REGION, our_region_},       {PROPERTY_FS_ACCESS_KEY_ID, our_ak_},
         {PROPERTY_FS_ACCESS_KEY_VALUE, our_sk_}, {PROPERTY_FS_USE_SSL, "true"},
-        {"extfs.arn.storage_type", "remote"},    {"extfs.arn.cloud_provider", kCloudProviderAliyun},
+        {"extfs.arn.storage_type", "remote"},    {"extfs.arn.cloud_provider", cloud_provider_},
         {"extfs.arn.address", address_},         {"extfs.arn.bucket_name", arn_bucket_},
         {"extfs.arn.region", region_},           {"extfs.arn.use_ssl", "true"},
         {"extfs.arn.role_arn", role_arn_},
@@ -1304,16 +1410,9 @@ class ExternalTableAliyunArnTest : public ::testing::Test {
   }
 
   arrow::Result<ArnWriteResult> CreateLanceTable(uint64_t num_rows) {
-    ARROW_ASSIGN_OR_RAISE(auto schema, CreateTestSchema({true, true, true, false}));
-    ARROW_ASSIGN_OR_RAISE(auto batch, CreateTestData(schema, 0, false, num_rows, 4, 50, {true, true, true, false}));
-    auto path = test_base_ + "/lance";
-    lance::LanceTableWriter writer(path, schema, write_props_);
-    ARROW_RETURN_NOT_OK(writer.Write(batch));
-    ARROW_ASSIGN_OR_RAISE(auto cgfile, writer.Close());
-    std::cout << "[Aliyun ARN Test] Lance cgfile: " << cgfile.ToString() << std::endl;
-    // explore_dir: oss://address/bucket/path (cloud provider URI scheme is oss)
-    auto explore_dir = "oss://" + address_ + "/" + arn_bucket_ + "/" + path;
-    return ArnWriteResult{std::move(cgfile), schema, num_rows, explore_dir, 0};
+    const auto path = test_base_ + "/lance";
+    return WriteLanceTable(num_rows, std::make_shared<const api::Properties>(write_props_), path,
+                           "oss://" + address_ + "/" + arn_bucket_ + "/" + path);
   }
 
   // Writes an Iceberg v1 table to the customer bucket using the AK/SK-backed
@@ -1326,25 +1425,8 @@ class ExternalTableAliyunArnTest : public ::testing::Test {
   // we hand it, and the Rust bridge picks the factory off the `oss://` scheme
   // baked into the metadata_location.
   arrow::Result<ArnWriteResult> CreateIcebergTable(uint64_t num_rows) {
-    auto path = test_base_ + "/iceberg";
-    auto table_uri = "oss://" + arn_bucket_ + "/" + path;
-
-    ArrowFileSystemConfig write_config;
-    ARROW_RETURN_NOT_OK(ArrowFileSystemConfig::create_file_system_config(write_props_, write_config));
-    ARROW_ASSIGN_OR_RAISE(auto storage_options, iceberg::ToWriterOptions(write_config));
-
-    ARROW_ASSIGN_OR_RAISE(auto table_info, iceberg::CreateTestTable(table_uri, num_rows, false, {}, storage_options));
-    ARROW_ASSIGN_OR_RAISE(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id,
-                                                              write_fs_, iceberg::ToReaderOptions(write_config)));
-    if (file_infos.empty()) {
-      return arrow::Status::Invalid("PlanFiles returned no files");
-    }
-
-    auto milvus_path = iceberg::ToMilvusUri(file_infos[0].data_file_path, address_);
-    api::ColumnGroupFile cg_file{milvus_path, 0, static_cast<int64_t>(file_infos[0].record_count), {}};
-    std::cout << "[Aliyun ARN Test] Iceberg cgfile: " << cg_file.ToString() << std::endl;
-    auto explore_dir = iceberg::ToMilvusUri(table_info.metadata_location, address_);
-    return ArnWriteResult{std::move(cg_file), nullptr, num_rows, explore_dir, table_info.snapshot_id};
+    return WriteIcebergTable(num_rows, std::make_shared<const api::Properties>(write_props_), write_fs_,
+                             "oss://" + arn_bucket_ + "/" + test_base_ + "/iceberg", address_);
   }
 
   // Writes `num_files` parquet files of `rows_per_file` rows each into a fresh
@@ -1352,40 +1434,15 @@ class ExternalTableAliyunArnTest : public ::testing::Test {
   // write itself never touches the role_arn path; that's exercised by the
   // explore/read steps below). Returns the (full URI) explore directory the
   // caller passes to loon_exttable_explore, plus the schema for FormatReader.
-  struct ArnParquetWriteResult {
-    std::shared_ptr<arrow::Schema> schema;
-    uint64_t num_files;
-    uint64_t rows_per_file;
-    std::string explore_dir;  // oss://address/bucket/<dir>/   (trailing slash)
-  };
 
-  arrow::Result<ArnParquetWriteResult> CreateParquetFiles(uint64_t num_files, uint64_t rows_per_file) {
-    ARROW_ASSIGN_OR_RAISE(auto schema, CreateTestSchema({true, true, true, false}));
-    auto dir = test_base_ + "/parquet";
-
-    auto writer_props = ::parquet::WriterProperties::Builder().compression(::parquet::Compression::ZSTD)->build();
-
-    for (uint64_t i = 0; i < num_files; ++i) {
-      ARROW_ASSIGN_OR_RAISE(auto batch, CreateTestData(schema, /*start_offset=*/static_cast<int64_t>(i * rows_per_file),
-                                                       /*randdata=*/false, rows_per_file, /*vector_dim=*/4,
-                                                       /*str_length=*/50, {true, true, true, false}));
-      auto file_path = dir + "/file_" + std::to_string(i) + ".parquet";
-      ARROW_ASSIGN_OR_RAISE(auto sink, write_fs_->OpenOutputStream(file_path));
-      ARROW_ASSIGN_OR_RAISE(auto pq_writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(),
-                                                                               sink, writer_props));
-      ARROW_RETURN_NOT_OK(pq_writer->NewBufferedRowGroup());
-      ARROW_RETURN_NOT_OK(pq_writer->WriteRecordBatch(*batch));
-      ARROW_RETURN_NOT_OK(pq_writer->Close());
-      ARROW_RETURN_NOT_OK(sink->Close());
-      std::cout << "[Aliyun ARN Test] Parquet file written: " << file_path << std::endl;
-    }
-
-    // Trailing slash matches what the existing FFI tests pass to explore for
-    // a "directory of parquet" — explore lists the prefix and treats every
-    // matching object as a parquet file in a single column group.
-    auto explore_dir = "oss://" + address_ + "/" + arn_bucket_ + "/" + dir + "/";
-    return ArnParquetWriteResult{schema, num_files, rows_per_file, explore_dir};
+  arrow::Result<ArnWriteResult> CreateParquetFiles(uint64_t num_files, uint64_t rows_per_file) {
+    const auto dir = test_base_ + "/parquet";
+    const std::string scheme = cloud_provider_ == kCloudProviderTencent ? "s3://" : "oss://";
+    return WriteParquetFiles(num_files, rows_per_file, write_fs_, dir,
+                             scheme + address_ + "/" + arn_bucket_ + "/" + dir + "/");
   }
+
+  const std::string cloud_provider_;
 
   // Our-side
   std::string our_address_;
@@ -1406,94 +1463,27 @@ class ExternalTableAliyunArnTest : public ::testing::Test {
   api::Properties write_props_;
   api::Properties read_props_;
   ArrowFileSystemPtr write_fs_;
+  ArrowFileSystemPtr manifest_fs_;
   std::string test_base_;
 };
 
+class ExternalTableAliyunArnTest : public ExternalTableRoleArnTest {
+  protected:
+  ExternalTableAliyunArnTest() : ExternalTableRoleArnTest(kCloudProviderAliyun) {}
+};
+
+class ExternalTableTencentArnTest : public ExternalTableRoleArnTest {
+  protected:
+  ExternalTableTencentArnTest() : ExternalTableRoleArnTest(kCloudProviderTencent) {}
+};
+
 TEST_F(ExternalTableAliyunArnTest, ReadLanceWithArnRole) {
-  const uint64_t num_rows = 100;
-
-  // Step 1: Write test data using AKSK credentials (native OSS write via
-  // opendal's Oss service; reqsign::load_via_static picks up AK/SK).
+  constexpr uint64_t num_rows = 100;
   ASSERT_AND_ASSIGN(auto result, CreateLanceTable(num_rows));
-
-  std::cout << "[Aliyun ARN Test] Written to: " << result.cgfile.path << std::endl;
-  std::cout << "[Aliyun ARN Test] Explore dir: " << result.explore_dir << std::endl;
-  std::cout << "[Aliyun ARN Test] Role ARN: " << role_arn_ << std::endl;
-
-  // Step 2: Build properties for loon_exttable_explore.
-  //   - fs.*: our-side Aliyun OSS bucket with static AK/SK for manifest
-  //     storage (see fixture-level comment: ECS RAM-role is not supported).
-  //   - extfs.arn.*: Aliyun OSS + role_arn for reading the customer bucket.
-  auto manifest_base = test_base_ + "/manifest";
-
-  auto props = BaseProps();
-
-  std::vector<const char*> c_keys, c_values;
-  c_keys.reserve(props.size());
-  c_values.reserve(props.size());
-  for (const auto& [k, v] : props) {
-    c_keys.push_back(k.c_str());
-    c_values.push_back(v.c_str());
-  }
-
-  LoonProperties loon_props = {};
-  auto rc = loon_properties_create(c_keys.data(), c_values.data(), c_keys.size(), &loon_props);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-
-  // Step 3: Discover files via role_arn, write manifest to our-side bucket.
-  const char* columns_arr[] = {"id", "name", "value"};
-  uint64_t out_num_files = 0;
-  char* out_manifest_path = nullptr;
-
-  rc = loon_exttable_explore(columns_arr, 3, LOON_FORMAT_LANCE_TABLE, manifest_base.c_str(), result.explore_dir.c_str(),
-                             &loon_props, &out_num_files, &out_manifest_path);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_GT(out_num_files, 0u);
-  ASSERT_NE(out_manifest_path, nullptr);
-
-  std::cout << "[Aliyun ARN Test] loon_exttable_explore: found " << out_num_files
-            << " files, manifest=" << out_manifest_path << std::endl;
-
-  // Step 4: Read manifest.
-  LoonManifest* out_manifest = nullptr;
-  rc = loon_exttable_read_manifest(out_manifest_path, &loon_props, &out_manifest);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_NE(out_manifest, nullptr);
-  ASSERT_EQ(out_manifest->column_groups.num_of_column_groups, 1u);
-
-  auto* cg = &out_manifest->column_groups.column_group_array[0];
-  ASSERT_EQ(cg->num_of_files, out_num_files);
-
-  // Step 5: Read data using FormatReader with role_arn through the C++
-  // S3FileSystemProducer's Aliyun AssumeRoleWithOIDC provider.
-  std::vector<std::string> columns = {"id", "name", "value"};
-  int64_t total_rows = 0;
-  for (uint64_t f = 0; f < cg->num_of_files; ++f) {
-    auto& loon_file = cg->files[f];
-    api::ColumnGroupFile cgfile;
-    cgfile.path = loon_file.path;
-    cgfile.start_index = loon_file.start_index;
-    cgfile.end_index = loon_file.end_index;
-    if (loon_file.property_keys != nullptr) {
-      for (uint32_t p = 0; p < loon_file.num_properties; ++p) {
-        cgfile.properties[loon_file.property_keys[p]] = loon_file.property_values[p];
-      }
-    }
-
-    ASSERT_AND_ASSIGN(auto reader, FormatReader::create(result.schema, LOON_FORMAT_LANCE_TABLE, cgfile, read_props_,
-                                                        columns, nullptr));
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
-    for (size_t i = 0; i < rg_infos.size(); ++i) {
-      ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(i));
-      total_rows += batch->num_rows();
-    }
-  }
-  ASSERT_EQ(total_rows, static_cast<int64_t>(num_rows));
-  std::cout << "[Aliyun ARN Test] FormatReader read " << total_rows << " rows via Aliyun ARN OK" << std::endl;
-
-  loon_manifest_destroy(out_manifest);
-  free(out_manifest_path);
-  loon_properties_free(&loon_props);
+  ExternalTableReadScenario data(LOON_FORMAT_LANCE_TABLE);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", BaseProps()));
+  ASSERT_NO_FATAL_FAILURE(
+      data.ReadAndCheck(result.schema, data.files(), std::make_shared<const api::Properties>(read_props_), num_rows));
 }
 
 // Iceberg variant: writes an iceberg v1 table with AK/SK to the customer
@@ -1508,270 +1498,84 @@ TEST_F(ExternalTableAliyunArnTest, ReadLanceWithArnRole) {
 // is passing PROPERTY_READER_EXTTABLE_SNAPSHOT_ID so loon_exttable_explore pins the
 // scan to the snapshot we just wrote.
 TEST_F(ExternalTableAliyunArnTest, ReadIcebergWithArnRole) {
-  const uint64_t num_rows = 100;
-
-  // Step 1: Write iceberg table using AKSK credentials.
+  constexpr uint64_t num_rows = 100;
   ASSERT_AND_ASSIGN(auto result, CreateIcebergTable(num_rows));
+  ExternalTableReadScenario data(LOON_FORMAT_ICEBERG_TABLE);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", BaseProps()));
+  ASSERT_NO_FATAL_FAILURE(
+      data.ReadAndCheck(result.schema, data.files(), std::make_shared<const api::Properties>(read_props_), num_rows));
+}
 
-  std::cout << "[Aliyun ARN Test] Iceberg metadata: " << result.explore_dir << std::endl;
-  std::cout << "[Aliyun ARN Test] Role ARN: " << role_arn_ << std::endl;
-
-  // Step 2: Build properties — our-side AKSK for manifest storage, customer-side
-  // role_arn for reading. Iceberg also needs PROPERTY_READER_EXTTABLE_SNAPSHOT_ID so the
-  // Rust bridge pins the scan to our freshly-written snapshot.
-  auto manifest_base = test_base_ + "/manifest";
-
-  auto props = BaseProps();
-  props.emplace_back(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, std::to_string(result.iceberg_snapshot_id));
-
-  std::vector<const char*> c_keys, c_values;
-  c_keys.reserve(props.size());
-  c_values.reserve(props.size());
-  for (const auto& [k, v] : props) {
-    c_keys.push_back(k.c_str());
-    c_values.push_back(v.c_str());
-  }
-
-  LoonProperties loon_props = {};
-  auto rc = loon_properties_create(c_keys.data(), c_values.data(), c_keys.size(), &loon_props);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-
-  // Step 3: explore (iceberg metadata read) via role_arn.
-  const char* columns_arr[] = {"id", "name", "value"};
-  uint64_t out_num_files = 0;
-  char* out_manifest_path = nullptr;
-
-  rc = loon_exttable_explore(columns_arr, 3, LOON_FORMAT_ICEBERG_TABLE, manifest_base.c_str(),
-                             result.explore_dir.c_str(), &loon_props, &out_num_files, &out_manifest_path);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_GT(out_num_files, 0u);
-  ASSERT_NE(out_manifest_path, nullptr);
-
-  std::cout << "[Aliyun ARN Test] loon_exttable_explore(iceberg): found " << out_num_files
-            << " files, manifest=" << out_manifest_path << std::endl;
-
-  // Step 4: Read manifest.
-  LoonManifest* out_manifest = nullptr;
-  rc = loon_exttable_read_manifest(out_manifest_path, &loon_props, &out_manifest);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_NE(out_manifest, nullptr);
-  ASSERT_EQ(out_manifest->column_groups.num_of_column_groups, 1u);
-
-  auto* cg = &out_manifest->column_groups.column_group_array[0];
-  ASSERT_EQ(cg->num_of_files, out_num_files);
-
-  // Step 5: Read data via FormatReader (each data file re-enters
-  // AliyunOssStorage::read through the role_arn path). iceberg_test_table
-  // writes a schema the read_props_ have to pick up at FormatReader::create
-  // time — we ask the bridge to provide it via loon_exttable_get_schema so
-  // the test doesn't hard-code the schema shape.
-  std::vector<std::string> columns = {"id", "name", "value"};
-  int64_t total_rows = 0;
-  for (uint64_t f = 0; f < cg->num_of_files; ++f) {
-    auto& loon_file = cg->files[f];
-    api::ColumnGroupFile cgfile;
-    cgfile.path = loon_file.path;
-    cgfile.start_index = loon_file.start_index;
-    cgfile.end_index = loon_file.end_index;
-    if (loon_file.property_keys != nullptr) {
-      for (uint32_t p = 0; p < loon_file.num_properties; ++p) {
-        cgfile.properties[loon_file.property_keys[p]] = loon_file.property_values[p];
-      }
-    }
-
-    ASSERT_AND_ASSIGN(auto reader, FormatReader::create(result.schema, LOON_FORMAT_ICEBERG_TABLE, cgfile, read_props_,
-                                                        columns, nullptr));
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
-    for (size_t i = 0; i < rg_infos.size(); ++i) {
-      ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(i));
-      total_rows += batch->num_rows();
-    }
-  }
-  ASSERT_EQ(total_rows, static_cast<int64_t>(num_rows));
-  std::cout << "[Aliyun ARN Test] FormatReader read " << total_rows << " rows from iceberg via Aliyun ARN OK"
-            << std::endl;
-
-  loon_manifest_destroy(out_manifest);
-  free(out_manifest_path);
-  loon_properties_free(&loon_props);
+TEST_F(ExternalTableAliyunArnTest, ReadDeltaLakeWithArnRole) {
+  constexpr uint64_t num_rows = 100;
+  ASSERT_AND_ASSIGN(auto result, WriteDeltaTable(num_rows, write_fs_, write_props_, test_base_));
+  ExternalTableReadScenario data(LOON_FORMAT_DELTALAKE_TABLE);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", BaseProps()));
+  ASSERT_NO_FATAL_FAILURE(
+      data.ReadAndCheck(result.schema, data.files(), std::make_shared<const api::Properties>(read_props_), num_rows));
 }
 
 // Parquet variant: writes 2 parquet files with AK/SK to the customer bucket,
 // then exercises loon_exttable_explore + loon_exttable_get_file_info via the
 // role_arn. Verifies the per-file row count from get_file_info before falling
 // through to the same manifest-read + FormatReader pipeline as the Lance test.
-TEST_F(ExternalTableAliyunArnTest, ReadTwoParquetFilesWithArnRole) {
-  const uint64_t num_files = 2;
-  const uint64_t rows_per_file = 50;
-  const uint64_t total_rows = num_files * rows_per_file;
-
-  // Step 1: Write parquet files with AK/SK (no role_arn involved on this leg).
+void ExternalTableRoleArnTest::ReadTwoParquetFilesWithArnRole() {
+  constexpr uint64_t num_files = 2;
+  constexpr uint64_t rows_per_file = 50;
+  constexpr uint64_t total_rows = num_files * rows_per_file;
   ASSERT_AND_ASSIGN(auto result, CreateParquetFiles(num_files, rows_per_file));
-
-  std::cout << "[Aliyun ARN Test] Explore dir: " << result.explore_dir << std::endl;
-  std::cout << "[Aliyun ARN Test] Role ARN: " << role_arn_ << std::endl;
-
-  // Step 2: Build properties for loon_exttable_explore — same structure as
-  // the Lance variant so the role_arn dispatch is identical.
-  auto manifest_base = test_base_ + "/manifest";
-
-  auto props = BaseProps();
-
-  std::vector<const char*> c_keys, c_values;
-  c_keys.reserve(props.size());
-  c_values.reserve(props.size());
-  for (const auto& [k, v] : props) {
-    c_keys.push_back(k.c_str());
-    c_values.push_back(v.c_str());
+  const auto props = BaseProps();
+  api::Properties manifest_props;
+  for (const auto& [key, value] : props) {
+    api::SetValue(manifest_props, key.c_str(), value.c_str());
   }
-
-  LoonProperties loon_props = {};
-  auto rc = loon_properties_create(c_keys.data(), c_values.data(), c_keys.size(), &loon_props);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-
-  // Step 3: Discover the 2 parquet files via role_arn, write manifest to our-side bucket.
-  const char* columns_arr[] = {"id", "name", "value"};
-  uint64_t out_num_files = 0;
-  char* out_manifest_path = nullptr;
-
-  rc = loon_exttable_explore(columns_arr, 3, LOON_FORMAT_PARQUET, manifest_base.c_str(), result.explore_dir.c_str(),
-                             &loon_props, &out_num_files, &out_manifest_path);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_EQ(out_num_files, num_files);
-  ASSERT_NE(out_manifest_path, nullptr);
-
-  std::cout << "[Aliyun ARN Test] loon_exttable_explore: found " << out_num_files
-            << " parquet files, manifest=" << out_manifest_path << std::endl;
-
-  // Step 4: Read manifest.
-  LoonManifest* out_manifest = nullptr;
-  rc = loon_exttable_read_manifest(out_manifest_path, &loon_props, &out_manifest);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_NE(out_manifest, nullptr);
-  ASSERT_EQ(out_manifest->column_groups.num_of_column_groups, 1u);
-
-  auto* cg = &out_manifest->column_groups.column_group_array[0];
-  ASSERT_EQ(cg->num_of_files, num_files);
-
-  // Step 5: For each discovered file call loon_exttable_get_file_info via the
-  // same loon_props (so the read goes through the role_arn path). Each file
-  // must report exactly rows_per_file rows.
-  for (uint64_t f = 0; f < cg->num_of_files; ++f) {
-    auto& loon_file = cg->files[f];
-    uint64_t per_file_rows = 0;
-    rc = loon_exttable_get_file_info(LOON_FORMAT_PARQUET, loon_file.path, &loon_props, &per_file_rows);
-    ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-    ASSERT_EQ(per_file_rows, rows_per_file) << "File " << f << " (" << loon_file.path << ") row count mismatch";
-    std::cout << "[Aliyun ARN Test] get_file_info[" << f << "]: " << loon_file.path << " rows=" << per_file_rows
-              << std::endl;
-  }
-
-  // Step 6: Read data with FormatReader (same as the Lance variant).
-  std::vector<std::string> columns = {"id", "name", "value"};
-  int64_t total_rows_read = 0;
-  for (uint64_t f = 0; f < cg->num_of_files; ++f) {
-    auto& loon_file = cg->files[f];
-    api::ColumnGroupFile cgfile;
-    cgfile.path = loon_file.path;
-    cgfile.start_index = loon_file.start_index;
-    cgfile.end_index = loon_file.end_index;
-    if (loon_file.property_keys != nullptr) {
-      for (uint32_t p = 0; p < loon_file.num_properties; ++p) {
-        cgfile.properties[loon_file.property_keys[p]] = loon_file.property_values[p];
-      }
-    }
-
-    ASSERT_AND_ASSIGN(auto reader,
-                      FormatReader::create(result.schema, LOON_FORMAT_PARQUET, cgfile, read_props_, columns, nullptr));
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
-    for (size_t i = 0; i < rg_infos.size(); ++i) {
-      ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(i));
-      total_rows_read += batch->num_rows();
+  ASSERT_AND_ASSIGN(manifest_fs_, GetFileSystem(std::make_shared<const api::Properties>(manifest_props)));
+  ExternalTableReadScenario data(LOON_FORMAT_PARQUET);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", props));
+  ASSERT_EQ(data.files().size(), num_files);
+  ASSERT_NO_FATAL_FAILURE(data.CheckFileRows(rows_per_file));
+  ASSERT_NO_FATAL_FAILURE(
+      data.ReadAndCheck(result.schema, data.files(), std::make_shared<const api::Properties>(read_props_), total_rows));
+  std::vector<int64_t> ids;
+  for (const auto& batch : data.batches()) {
+    ASSERT_TRUE(batch->schema()->Equals(result.schema)) << batch->schema()->ToString();
+    auto id_column = std::static_pointer_cast<arrow::Int64Array>(batch->GetColumnByName("id"));
+    auto name_column = std::static_pointer_cast<arrow::StringArray>(batch->GetColumnByName("name"));
+    auto value_column = std::static_pointer_cast<arrow::DoubleArray>(batch->GetColumnByName("value"));
+    ASSERT_EQ(id_column->null_count(), 0);
+    ASSERT_EQ(name_column->null_count(), 0);
+    ASSERT_EQ(value_column->null_count(), 0);
+    for (int64_t row = 0; row < batch->num_rows(); ++row) {
+      const auto id = id_column->Value(row);
+      ids.push_back(id);
+      EXPECT_EQ(name_column->GetString(row), "name_" + std::to_string(id));
+      EXPECT_DOUBLE_EQ(value_column->Value(row), id * 1.5);
     }
   }
-  ASSERT_EQ(total_rows_read, static_cast<int64_t>(total_rows));
-  std::cout << "[Aliyun ARN Test] FormatReader read " << total_rows_read << " rows from " << num_files
-            << " parquet files via Aliyun ARN OK" << std::endl;
-
-  loon_manifest_destroy(out_manifest);
-  free(out_manifest_path);
-  loon_properties_free(&loon_props);
+  ASSERT_EQ(ids.size(), total_rows);
+  std::sort(ids.begin(), ids.end());
+  for (uint64_t i = 0; i < total_rows; ++i) {
+    EXPECT_EQ(ids[i], static_cast<int64_t>(i));
+  }
 }
+
+TEST_F(ExternalTableAliyunArnTest, ReadTwoParquetFilesWithArnRole) { ReadTwoParquetFilesWithArnRole(); }
+
+TEST_F(ExternalTableTencentArnTest, ReadTwoParquetFilesWithArnRole) { ReadTwoParquetFilesWithArnRole(); }
 
 // Vortex follows the same plain-format path as Parquet. This verifies that
 // discovery, metadata loading, and data reads all use the customer role ARN.
 TEST_F(ExternalTableAliyunArnTest, ReadVortexWithArnRole) {
-  const uint64_t num_rows = 100;
-
-  ASSERT_AND_ASSIGN(auto result, WritePlainFormatFile(LOON_FORMAT_VORTEX, num_rows, write_fs_, write_props_, test_base_,
+  constexpr uint64_t num_rows = 100;
+  ASSERT_AND_ASSIGN(auto result, WritePlainFormatFile(LOON_FORMAT_VORTEX, num_rows, write_fs_,
+                                                      std::make_shared<const api::Properties>(write_props_), test_base_,
                                                       "oss", address_, arn_bucket_));
-
-  std::cout << "[Aliyun ARN Test] Vortex explore dir: " << result.explore_dir << std::endl;
-  std::cout << "[Aliyun ARN Test] Role ARN: " << role_arn_ << std::endl;
-
-  auto manifest_base = test_base_ + "/manifest";
-  auto props = BaseProps();
-
-  std::vector<const char*> c_keys, c_values;
-  c_keys.reserve(props.size());
-  c_values.reserve(props.size());
-  for (const auto& [k, v] : props) {
-    c_keys.push_back(k.c_str());
-    c_values.push_back(v.c_str());
-  }
-
-  LoonProperties loon_props = {};
-  auto rc = loon_properties_create(c_keys.data(), c_values.data(), c_keys.size(), &loon_props);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-
-  const char* columns_arr[] = {"id", "name", "value"};
-  uint64_t out_num_files = 0;
-  char* out_manifest_path = nullptr;
-  rc = loon_exttable_explore(columns_arr, 3, LOON_FORMAT_VORTEX, manifest_base.c_str(), result.explore_dir.c_str(),
-                             &loon_props, &out_num_files, &out_manifest_path);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_EQ(out_num_files, 1u);
-  ASSERT_NE(out_manifest_path, nullptr);
-
-  LoonManifest* out_manifest = nullptr;
-  rc = loon_exttable_read_manifest(out_manifest_path, &loon_props, &out_manifest);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_NE(out_manifest, nullptr);
-  ASSERT_EQ(out_manifest->column_groups.num_of_column_groups, 1u);
-
-  auto* cg = &out_manifest->column_groups.column_group_array[0];
-  ASSERT_EQ(cg->num_of_files, 1u);
-
-  auto& loon_file = cg->files[0];
-  uint64_t file_rows = 0;
-  rc = loon_exttable_get_file_info(LOON_FORMAT_VORTEX, loon_file.path, &loon_props, &file_rows);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_EQ(file_rows, num_rows);
-
-  api::ColumnGroupFile cgfile;
-  cgfile.path = loon_file.path;
-  cgfile.start_index = loon_file.start_index;
-  cgfile.end_index = loon_file.end_index;
-  if (loon_file.property_keys != nullptr) {
-    for (uint32_t p = 0; p < loon_file.num_properties; ++p) {
-      cgfile.properties[loon_file.property_keys[p]] = loon_file.property_values[p];
-    }
-  }
-
-  std::vector<std::string> columns = {"id", "name", "value"};
-  ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(result.schema, LOON_FORMAT_VORTEX, cgfile, read_props_, columns, nullptr));
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
-  int64_t total_rows_read = 0;
-  for (size_t i = 0; i < rg_infos.size(); ++i) {
-    ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(i));
-    total_rows_read += batch->num_rows();
-  }
-  ASSERT_EQ(total_rows_read, static_cast<int64_t>(num_rows));
-
-  loon_manifest_destroy(out_manifest);
-  free(out_manifest_path);
-  loon_properties_free(&loon_props);
+  ExternalTableReadScenario data(LOON_FORMAT_VORTEX);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", BaseProps()));
+  ASSERT_EQ(data.files().size(), 1u);
+  ASSERT_NO_FATAL_FAILURE(data.CheckFileRows(num_rows));
+  ASSERT_NO_FATAL_FAILURE(
+      data.ReadAndCheck(result.schema, data.files(), std::make_shared<const api::Properties>(read_props_), num_rows));
 }
 
 // ===========================================================================
@@ -1792,13 +1596,17 @@ TEST_F(ExternalTableAliyunArnTest, ReadVortexWithArnRole) {
 // template — fill in the token absolute path, then `source` it before
 // running the test. The fixture itself doesn't read any files, just env.
 //
-// Optional `ALIYUN_ARN_TEST_ENV_EXTERNAL_ID` — set only if the customer's
+// Optional `S3_COMP_ARN_TEST_ENV_EXTERNAL_ID` — set only if the customer's
 // role trust policy carries a matching `sts:ExternalId` condition. Empty
 // means no `ExternalId` parameter is sent on the step-2 AssumeRole.
 // ===========================================================================
 class ExternalTableAliyunOIDCArnTest : public ::testing::Test {
   protected:
   void SetUp() override {
+    if (GetEnvVar(S3_COMP_ARN_ENV_CLOUD_PROVIDER).ValueOr("") != kCloudProviderAliyun) {
+      GTEST_SKIP() << "Set " << S3_COMP_ARN_ENV_CLOUD_PROVIDER << "=aliyun to run this fixture";
+    }
+
     // 1. Machine identity must be in process env. The dispatch in
     //    s3_filesystem_producer.cpp fails fast if missing, but skipping
     //    here gives a clearer diagnostic when the user just forgot to
@@ -1819,25 +1627,25 @@ class ExternalTableAliyunOIDCArnTest : public ::testing::Test {
     our_ak_ = GetEnvVar(OUR_ENV_ACCESS_KEY).ValueOr("");
     our_sk_ = GetEnvVar(OUR_ENV_SECRET_KEY).ValueOr("");
 
-    address_ = GetEnvVar(ALIYUN_ARN_ENV_ADDRESS).ValueOr("");
-    region_ = GetEnvVar(ALIYUN_ARN_ENV_REGION).ValueOr("");
-    arn_bucket_ = GetEnvVar(ALIYUN_ARN_ENV_BUCKET).ValueOr("");
-    arn_ak_ = GetEnvVar(ALIYUN_ARN_ENV_ACCESS_KEY).ValueOr("");
-    arn_sk_ = GetEnvVar(ALIYUN_ARN_ENV_SECRET_KEY).ValueOr("");
-    role_arn_ = GetEnvVar(ALIYUN_ARN_ENV_ROLE_ARN).ValueOr("");
+    address_ = GetEnvVar(S3_COMP_ARN_ENV_ADDRESS).ValueOr("");
+    region_ = GetEnvVar(S3_COMP_ARN_ENV_REGION).ValueOr("");
+    arn_bucket_ = GetEnvVar(S3_COMP_ARN_ENV_BUCKET).ValueOr("");
+    arn_ak_ = GetEnvVar(S3_COMP_ARN_ENV_ACCESS_KEY).ValueOr("");
+    arn_sk_ = GetEnvVar(S3_COMP_ARN_ENV_SECRET_KEY).ValueOr("");
+    role_arn_ = GetEnvVar(S3_COMP_ARN_ENV_ROLE_ARN).ValueOr("");
     // ExternalId is optional. Empty == not sent (the chain provider's
     // step-2 body omits the parameter entirely; see
     // TestAliyunOIDCChainProviderForwardsExternalIdToStep2Only).
-    external_id_ = GetEnvVar(ALIYUN_ARN_ENV_EXTERNAL_ID).ValueOr("");
+    external_id_ = GetEnvVar(S3_COMP_ARN_ENV_EXTERNAL_ID).ValueOr("");
 
     if (our_address_.empty() || our_bucket_.empty() || our_cloud_provider_.empty() || our_ak_.empty() ||
         our_sk_.empty() || address_.empty() || region_.empty() || arn_bucket_.empty() || arn_ak_.empty() ||
         arn_sk_.empty() || role_arn_.empty()) {
       GTEST_SKIP() << "Aliyun OIDC chain test requires env vars: " << OUR_ENV_ADDRESS << ", " << OUR_ENV_BUCKET << ", "
                    << OUR_ENV_REGION << ", " << OUR_ENV_CLOUD_PROVIDER << ", " << OUR_ENV_ACCESS_KEY << ", "
-                   << OUR_ENV_SECRET_KEY << ", " << ALIYUN_ARN_ENV_ADDRESS << ", " << ALIYUN_ARN_ENV_REGION << ", "
-                   << ALIYUN_ARN_ENV_BUCKET << ", " << ALIYUN_ARN_ENV_ACCESS_KEY << ", " << ALIYUN_ARN_ENV_SECRET_KEY
-                   << ", " << ALIYUN_ARN_ENV_ROLE_ARN << " (plus optional " << ALIYUN_ARN_ENV_EXTERNAL_ID << ")";
+                   << OUR_ENV_SECRET_KEY << ", " << S3_COMP_ARN_ENV_ADDRESS << ", " << S3_COMP_ARN_ENV_REGION << ", "
+                   << S3_COMP_ARN_ENV_BUCKET << ", " << S3_COMP_ARN_ENV_ACCESS_KEY << ", " << S3_COMP_ARN_ENV_SECRET_KEY
+                   << ", " << S3_COMP_ARN_ENV_ROLE_ARN << " (plus optional " << S3_COMP_ARN_ENV_EXTERNAL_ID << ")";
     }
 
     // 4. write_props_ — AKSK against the customer bucket. Same as
@@ -1865,7 +1673,7 @@ class ExternalTableAliyunOIDCArnTest : public ::testing::Test {
       api::SetValue(read_props_, "extfs.arn.external_id", external_id_.c_str());
     }
 
-    ASSERT_AND_ASSIGN(write_fs_, GetFileSystem(write_props_));
+    ASSERT_AND_ASSIGN(write_fs_, GetFileSystem(std::make_shared<const api::Properties>(write_props_)));
     FilesystemCache::getInstance().clean();
 
     auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -1907,8 +1715,8 @@ class ExternalTableAliyunOIDCArnTest : public ::testing::Test {
     bool had_old_value_ = false;
   };
 
-  // FFI properties payload shared by all four formats. Iceberg additionally
-  // needs PROPERTY_READER_EXTTABLE_SNAPSHOT_ID; callers append.
+  // FFI properties payload shared by the formats. Iceberg additionally
+  // needs PROPERTY_READER_EXTTABLE_SNAPSHOT_ID; the shared scenario appends it.
   std::vector<std::pair<std::string, std::string>> BaseProps() const {
     std::vector<std::pair<std::string, std::string>> props = {
         {PROPERTY_FS_STORAGE_TYPE, "remote"},    {PROPERTY_FS_CLOUD_PROVIDER, our_cloud_provider_},
@@ -1927,62 +1735,21 @@ class ExternalTableAliyunOIDCArnTest : public ::testing::Test {
   }
 
   arrow::Result<ArnWriteResult> CreateLanceTable(uint64_t num_rows) {
-    ARROW_ASSIGN_OR_RAISE(auto schema, CreateTestSchema({true, true, true, false}));
-    ARROW_ASSIGN_OR_RAISE(auto batch, CreateTestData(schema, 0, false, num_rows, 4, 50, {true, true, true, false}));
-    auto path = test_base_ + "/lance";
-    lance::LanceTableWriter writer(path, schema, write_props_);
-    ARROW_RETURN_NOT_OK(writer.Write(batch));
-    ARROW_ASSIGN_OR_RAISE(auto cgfile, writer.Close());
-    auto explore_dir = "oss://" + address_ + "/" + arn_bucket_ + "/" + path;
-    return ArnWriteResult{std::move(cgfile), schema, num_rows, explore_dir, 0};
+    const auto path = test_base_ + "/lance";
+    return WriteLanceTable(num_rows, std::make_shared<const api::Properties>(write_props_), path,
+                           "oss://" + address_ + "/" + arn_bucket_ + "/" + path);
   }
 
   arrow::Result<ArnWriteResult> CreateIcebergTable(uint64_t num_rows) {
-    auto path = test_base_ + "/iceberg";
-    auto table_uri = "oss://" + arn_bucket_ + "/" + path;
-    ArrowFileSystemConfig write_config;
-    ARROW_RETURN_NOT_OK(ArrowFileSystemConfig::create_file_system_config(write_props_, write_config));
-    ARROW_ASSIGN_OR_RAISE(auto storage_options, iceberg::ToWriterOptions(write_config));
-
-    ARROW_ASSIGN_OR_RAISE(auto table_info, iceberg::CreateTestTable(table_uri, num_rows, false, {}, storage_options));
-    ARROW_ASSIGN_OR_RAISE(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id,
-                                                              write_fs_, iceberg::ToReaderOptions(write_config)));
-    if (file_infos.empty()) {
-      return arrow::Status::Invalid("PlanFiles returned no files");
-    }
-    auto milvus_path = iceberg::ToMilvusUri(file_infos[0].data_file_path, address_);
-    api::ColumnGroupFile cg_file{milvus_path, 0, static_cast<int64_t>(file_infos[0].record_count), {}};
-    auto explore_dir = iceberg::ToMilvusUri(table_info.metadata_location, address_);
-    return ArnWriteResult{std::move(cg_file), nullptr, num_rows, explore_dir, table_info.snapshot_id};
+    return WriteIcebergTable(num_rows, std::make_shared<const api::Properties>(write_props_), write_fs_,
+                             "oss://" + arn_bucket_ + "/" + test_base_ + "/iceberg", address_);
   }
 
-  struct ParquetWriteResult {
-    std::shared_ptr<arrow::Schema> schema;
-    uint64_t num_files;
-    uint64_t rows_per_file;
-    std::string explore_dir;
-  };
-
-  arrow::Result<ParquetWriteResult> CreateParquetFiles(uint64_t num_files, uint64_t rows_per_file) {
-    ARROW_ASSIGN_OR_RAISE(auto schema, CreateTestSchema({true, true, true, false}));
-    auto dir = test_base_ + "/parquet";
-    auto writer_props = ::parquet::WriterProperties::Builder().compression(::parquet::Compression::ZSTD)->build();
-
-    for (uint64_t i = 0; i < num_files; ++i) {
-      ARROW_ASSIGN_OR_RAISE(auto batch, CreateTestData(schema, /*start_offset=*/static_cast<int64_t>(i * rows_per_file),
-                                                       /*randdata=*/false, rows_per_file, /*vector_dim=*/4,
-                                                       /*str_length=*/50, {true, true, true, false}));
-      auto file_path = dir + "/file_" + std::to_string(i) + ".parquet";
-      ARROW_ASSIGN_OR_RAISE(auto sink, write_fs_->OpenOutputStream(file_path));
-      ARROW_ASSIGN_OR_RAISE(auto pq_writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(),
-                                                                               sink, writer_props));
-      ARROW_RETURN_NOT_OK(pq_writer->NewBufferedRowGroup());
-      ARROW_RETURN_NOT_OK(pq_writer->WriteRecordBatch(*batch));
-      ARROW_RETURN_NOT_OK(pq_writer->Close());
-      ARROW_RETURN_NOT_OK(sink->Close());
-    }
-    auto explore_dir = "oss://" + address_ + "/" + arn_bucket_ + "/" + dir + "/";
-    return ParquetWriteResult{schema, num_files, rows_per_file, explore_dir};
+  arrow::Result<ArnWriteResult> CreateParquetFiles(uint64_t num_files, uint64_t rows_per_file) {
+    const auto dir = test_base_ + "/parquet";
+    const std::string scheme = "oss://";
+    return WriteParquetFiles(num_files, rows_per_file, write_fs_, dir,
+                             scheme + address_ + "/" + arn_bucket_ + "/" + dir + "/");
   }
 
   // Our-side
@@ -2000,85 +1767,24 @@ class ExternalTableAliyunOIDCArnTest : public ::testing::Test {
 // loon_exttable_explore and FormatReader using the C++ filesystem's OIDC
 // chain.
 TEST_F(ExternalTableAliyunOIDCArnTest, ReadLanceWithOIDCChain) {
-  const uint64_t num_rows = 100;
+  constexpr uint64_t num_rows = 100;
   ASSERT_AND_ASSIGN(auto result, CreateLanceTable(num_rows));
-
-  // Keep the write leg on its normal settings, then force only the ARN read
-  // leg through a zero-burst 1 IOPS token bucket. The rate must be explicit
-  // extfs config because storage options take precedence over AIMD env vars.
   auto rate_limited_read_props = read_props_;
   api::SetValue(rate_limited_read_props, "extfs.arn.iops_initial_rate", "1");
   api::SetValue(rate_limited_read_props, "extfs.arn.iops_max_rate", "1");
   ScopedEnvVarOverride burst_capacity("LANCE_AIMD_BURST_CAPACITY", "0");
   ScopedEnvVarOverride max_retries("LANCE_AIMD_MAX_RETRIES", "3");
-
-  std::cout << "[Aliyun OIDC Test] Lance written to: " << result.cgfile.path << std::endl;
-  std::cout << "[Aliyun OIDC Test] Role ARN: " << role_arn_ << (external_id_.empty() ? "" : " (with external_id)")
-            << std::endl;
-
-  auto manifest_base = test_base_ + "/manifest";
   auto props = BaseProps();
   props.emplace_back("extfs.arn.iops_initial_rate", "1");
   props.emplace_back("extfs.arn.iops_max_rate", "1");
-
-  std::vector<const char*> c_keys, c_values;
-  c_keys.reserve(props.size());
-  c_values.reserve(props.size());
-  for (const auto& [k, v] : props) {
-    c_keys.push_back(k.c_str());
-    c_values.push_back(v.c_str());
-  }
-  LoonProperties loon_props = {};
-  auto rc = loon_properties_create(c_keys.data(), c_values.data(), c_keys.size(), &loon_props);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-
-  const char* columns_arr[] = {"id", "name", "value"};
-  uint64_t out_num_files = 0;
-  char* out_manifest_path = nullptr;
-  auto read_start = std::chrono::steady_clock::now();
-  rc = loon_exttable_explore(columns_arr, 3, LOON_FORMAT_LANCE_TABLE, manifest_base.c_str(), result.explore_dir.c_str(),
-                             &loon_props, &out_num_files, &out_manifest_path);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_GT(out_num_files, 0u);
-
-  LoonManifest* out_manifest = nullptr;
-  rc = loon_exttable_read_manifest(out_manifest_path, &loon_props, &out_manifest);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_NE(out_manifest, nullptr);
-  ASSERT_EQ(out_manifest->column_groups.num_of_column_groups, 1u);
-  auto* cg = &out_manifest->column_groups.column_group_array[0];
-  ASSERT_EQ(cg->num_of_files, out_num_files);
-
-  std::vector<std::string> columns = {"id", "name", "value"};
-  int64_t total_rows = 0;
-  for (uint64_t f = 0; f < cg->num_of_files; ++f) {
-    auto& loon_file = cg->files[f];
-    api::ColumnGroupFile cgfile;
-    cgfile.path = loon_file.path;
-    cgfile.start_index = loon_file.start_index;
-    cgfile.end_index = loon_file.end_index;
-    if (loon_file.property_keys != nullptr) {
-      for (uint32_t p = 0; p < loon_file.num_properties; ++p) {
-        cgfile.properties[loon_file.property_keys[p]] = loon_file.property_values[p];
-      }
-    }
-    ASSERT_AND_ASSIGN(auto reader, FormatReader::create(result.schema, LOON_FORMAT_LANCE_TABLE, cgfile,
-                                                        rate_limited_read_props, columns, nullptr));
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
-    for (size_t i = 0; i < rg_infos.size(); ++i) {
-      ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(i));
-      total_rows += batch->num_rows();
-    }
-  }
-  ASSERT_EQ(total_rows, static_cast<int64_t>(num_rows));
-  auto read_elapsed_ms =
+  ExternalTableReadScenario data(LOON_FORMAT_LANCE_TABLE);
+  const auto read_start = std::chrono::steady_clock::now();
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", std::move(props)));
+  ASSERT_NO_FATAL_FAILURE(data.ReadAndCheck(
+      result.schema, data.files(), std::make_shared<const api::Properties>(rate_limited_read_props), num_rows));
+  const auto read_elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - read_start).count();
-  std::cout << "[Aliyun OIDC Test] 1 IOPS ARN read phase: " << read_elapsed_ms << " ms" << std::endl;
   EXPECT_GE(read_elapsed_ms, 3000) << "Aliyun ARN reads bypassed the configured AIMD rate limit";
-
-  loon_manifest_destroy(out_manifest);
-  free(out_manifest_path);
-  loon_properties_free(&loon_props);
 }
 
 TEST_F(ExternalTableAliyunOIDCArnTest, LanceFilesystemCacheHitDoesNotReloadOidcToken) {
@@ -2089,7 +1795,9 @@ TEST_F(ExternalTableAliyunOIDCArnTest, LanceFilesystemCacheHitDoesNotReloadOidcT
   auto cache_read_props = read_props_;
   api::SetValue(cache_read_props, "extfs.arn.session_name", session_name.c_str());
 
-  ASSERT_AND_ASSIGN(auto fs_config, FilesystemCache::resolve_config(cache_read_props, result.explore_dir.c_str()));
+  ASSERT_AND_ASSIGN(auto fs_config,
+                    FilesystemCache::resolve_config(std::make_shared<const api::Properties>(cache_read_props),
+                                                    result.explore_dir.c_str()));
   auto storage_options = lance::ToReaderOptions(fs_config);
   auto cache_key = storage_options.find("milvus_fs_cache_key");
   ASSERT_NE(cache_key, storage_options.end());
@@ -2097,29 +1805,8 @@ TEST_F(ExternalTableAliyunOIDCArnTest, LanceFilesystemCacheHitDoesNotReloadOidcT
 
   auto props = BaseProps();
   props.emplace_back("extfs.arn.session_name", session_name);
-  std::vector<const char*> c_keys, c_values;
-  c_keys.reserve(props.size());
-  c_values.reserve(props.size());
-  for (const auto& [k, v] : props) {
-    c_keys.push_back(k.c_str());
-    c_values.push_back(v.c_str());
-  }
-
-  LoonProperties loon_props = {};
-  auto rc = loon_properties_create(c_keys.data(), c_values.data(), c_keys.size(), &loon_props);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-
-  const char* columns_arr[] = {"id", "name", "value"};
-  uint64_t out_num_files = 0;
-  char* out_manifest_path = nullptr;
-  auto manifest_base = test_base_ + "/lance-cache-manifest";
-  rc = loon_exttable_explore(columns_arr, 3, LOON_FORMAT_LANCE_TABLE, manifest_base.c_str(), result.explore_dir.c_str(),
-                             &loon_props, &out_num_files, &out_manifest_path);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_GT(out_num_files, 0u);
-  ASSERT_NE(out_manifest_path, nullptr);
-  free(out_manifest_path);
-  loon_properties_free(&loon_props);
+  ExternalTableReadScenario data(LOON_FORMAT_LANCE_TABLE);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/lance-cache-manifest", std::move(props)));
 
   {
     ScopedEnvVarOverride invalid_token_file("ALIBABA_CLOUD_OIDC_TOKEN_FILE",
@@ -2132,13 +1819,14 @@ TEST_F(ExternalTableAliyunOIDCArnTest, LanceFilesystemCacheHitDoesNotReloadOidcT
               << std::endl;
     for (size_t iteration = 0; iteration < cache_hit_iterations; ++iteration) {
       SCOPED_TRACE(::testing::Message() << "cache hit iteration " << iteration);
-      ASSERT_AND_ASSIGN(reader, FormatReader::create(result.schema, LOON_FORMAT_LANCE_TABLE, result.cgfile,
-                                                     cache_read_props, columns, nullptr));
+      ASSERT_AND_ASSIGN(
+          reader, FormatReader::create(result.schema, LOON_FORMAT_LANCE_TABLE, result.cgfile,
+                                       std::make_shared<const api::Properties>(cache_read_props), columns, nullptr));
     }
     std::cout << "[Aliyun OIDC Cache Test] Lance: completed " << cache_hit_iterations << " cache-hit opens"
               << std::endl;
 
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
     ValidateRowGroupInfos(rg_infos, num_rows);
 
     int64_t total_rows = 0;
@@ -2154,71 +1842,21 @@ TEST_F(ExternalTableAliyunOIDCArnTest, LanceFilesystemCacheHitDoesNotReloadOidcT
 // our-side manifest bucket plus extfs.arn.* read credentials, and appends the
 // snapshot id required by the Iceberg bridge.
 TEST_F(ExternalTableAliyunOIDCArnTest, ReadIcebergWithOIDCChain) {
-  const uint64_t num_rows = 100;
+  constexpr uint64_t num_rows = 100;
   ASSERT_AND_ASSIGN(auto result, CreateIcebergTable(num_rows));
+  ExternalTableReadScenario data(LOON_FORMAT_ICEBERG_TABLE);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", BaseProps()));
+  ASSERT_NO_FATAL_FAILURE(
+      data.ReadAndCheck(result.schema, data.files(), std::make_shared<const api::Properties>(read_props_), num_rows));
+}
 
-  std::cout << "[Aliyun OIDC Test] Iceberg metadata: " << result.explore_dir << std::endl;
-  std::cout << "[Aliyun OIDC Test] Role ARN: " << role_arn_ << (external_id_.empty() ? "" : " (with external_id)")
-            << std::endl;
-
-  auto manifest_base = test_base_ + "/manifest";
-  auto props = BaseProps();
-  props.emplace_back(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, std::to_string(result.iceberg_snapshot_id));
-
-  std::vector<const char*> c_keys, c_values;
-  c_keys.reserve(props.size());
-  c_values.reserve(props.size());
-  for (const auto& [k, v] : props) {
-    c_keys.push_back(k.c_str());
-    c_values.push_back(v.c_str());
-  }
-  LoonProperties loon_props = {};
-  auto rc = loon_properties_create(c_keys.data(), c_values.data(), c_keys.size(), &loon_props);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-
-  const char* columns_arr[] = {"id", "name", "value"};
-  uint64_t out_num_files = 0;
-  char* out_manifest_path = nullptr;
-  rc = loon_exttable_explore(columns_arr, 3, LOON_FORMAT_ICEBERG_TABLE, manifest_base.c_str(),
-                             result.explore_dir.c_str(), &loon_props, &out_num_files, &out_manifest_path);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_GT(out_num_files, 0u);
-  ASSERT_NE(out_manifest_path, nullptr);
-
-  LoonManifest* out_manifest = nullptr;
-  rc = loon_exttable_read_manifest(out_manifest_path, &loon_props, &out_manifest);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_NE(out_manifest, nullptr);
-  ASSERT_EQ(out_manifest->column_groups.num_of_column_groups, 1u);
-  auto* cg = &out_manifest->column_groups.column_group_array[0];
-  ASSERT_EQ(cg->num_of_files, out_num_files);
-
-  std::vector<std::string> columns = {"id", "name", "value"};
-  int64_t total_rows = 0;
-  for (uint64_t f = 0; f < cg->num_of_files; ++f) {
-    auto& loon_file = cg->files[f];
-    api::ColumnGroupFile cgfile;
-    cgfile.path = loon_file.path;
-    cgfile.start_index = loon_file.start_index;
-    cgfile.end_index = loon_file.end_index;
-    if (loon_file.property_keys != nullptr) {
-      for (uint32_t p = 0; p < loon_file.num_properties; ++p) {
-        cgfile.properties[loon_file.property_keys[p]] = loon_file.property_values[p];
-      }
-    }
-    ASSERT_AND_ASSIGN(auto reader, FormatReader::create(result.schema, LOON_FORMAT_ICEBERG_TABLE, cgfile, read_props_,
-                                                        columns, nullptr));
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
-    for (size_t i = 0; i < rg_infos.size(); ++i) {
-      ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(i));
-      total_rows += batch->num_rows();
-    }
-  }
-  ASSERT_EQ(total_rows, static_cast<int64_t>(num_rows));
-
-  loon_manifest_destroy(out_manifest);
-  free(out_manifest_path);
-  loon_properties_free(&loon_props);
+TEST_F(ExternalTableAliyunOIDCArnTest, ReadDeltaLakeWithOIDCChain) {
+  constexpr uint64_t num_rows = 100;
+  ASSERT_AND_ASSIGN(auto result, WriteDeltaTable(num_rows, write_fs_, write_props_, test_base_));
+  ExternalTableReadScenario data(LOON_FORMAT_DELTALAKE_TABLE);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", BaseProps()));
+  ASSERT_NO_FATAL_FAILURE(
+      data.ReadAndCheck(result.schema, data.files(), std::make_shared<const api::Properties>(read_props_), num_rows));
 }
 
 TEST_F(ExternalTableAliyunOIDCArnTest, IcebergFilesystemCacheHitDoesNotReloadOidcToken) {
@@ -2231,36 +1869,17 @@ TEST_F(ExternalTableAliyunOIDCArnTest, IcebergFilesystemCacheHitDoesNotReloadOid
   api::SetValue(cache_read_props, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID,
                 std::to_string(result.iceberg_snapshot_id).c_str());
 
-  ASSERT_AND_ASSIGN(auto fs_config, FilesystemCache::resolve_config(cache_read_props, result.explore_dir.c_str()));
+  ASSERT_AND_ASSIGN(auto fs_config,
+                    FilesystemCache::resolve_config(std::make_shared<const api::Properties>(cache_read_props),
+                                                    result.explore_dir.c_str()));
   auto reader_options = iceberg::ToReaderOptions(fs_config);
   EXPECT_EQ(reader_options, (std::unordered_map<std::string, std::string>{
                                 {"milvus_fs_is_local", "false"}, {"milvus_fs_bucket", fs_config.bucket_name}}));
 
   auto props = BaseProps();
   props.emplace_back("extfs.arn.session_name", session_name);
-  props.emplace_back(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, std::to_string(result.iceberg_snapshot_id));
-  std::vector<const char*> c_keys, c_values;
-  c_keys.reserve(props.size());
-  c_values.reserve(props.size());
-  for (const auto& [k, v] : props) {
-    c_keys.push_back(k.c_str());
-    c_values.push_back(v.c_str());
-  }
-
-  LoonProperties loon_props = {};
-  auto rc = loon_properties_create(c_keys.data(), c_values.data(), c_keys.size(), &loon_props);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-
-  const char* columns_arr[] = {"id", "name", "value"};
-  uint64_t first_num_files = 0;
-  char* first_manifest_path = nullptr;
-  auto first_manifest_base = test_base_ + "/iceberg-cache-manifest-first";
-  rc = loon_exttable_explore(columns_arr, 3, LOON_FORMAT_ICEBERG_TABLE, first_manifest_base.c_str(),
-                             result.explore_dir.c_str(), &loon_props, &first_num_files, &first_manifest_path);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_GT(first_num_files, 0u);
-  ASSERT_NE(first_manifest_path, nullptr);
-  free(first_manifest_path);
+  ExternalTableReadScenario data(LOON_FORMAT_ICEBERG_TABLE);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/iceberg-cache-manifest-first", std::move(props)));
 
   {
     ScopedEnvVarOverride invalid_token_file("ALIBABA_CLOUD_OIDC_TOKEN_FILE",
@@ -2272,14 +1891,13 @@ TEST_F(ExternalTableAliyunOIDCArnTest, IcebergFilesystemCacheHitDoesNotReloadOid
               << std::endl;
     for (size_t iteration = 0; iteration < cache_hit_iterations; ++iteration) {
       SCOPED_TRACE(::testing::Message() << "cache hit iteration " << iteration);
-      ASSERT_AND_ASSIGN(auto files, iceberg_format->explore(result.explore_dir, cache_read_props));
-      ASSERT_EQ(files.size(), first_num_files);
+      ASSERT_AND_ASSIGN(auto files, iceberg_format->explore(result.explore_dir,
+                                                            std::make_shared<const api::Properties>(cache_read_props)));
+      ASSERT_EQ(files.size(), data.files().size());
     }
     std::cout << "[Aliyun OIDC Cache Test] Iceberg: completed " << cache_hit_iterations << " cache-hit explores"
               << std::endl;
   }
-
-  loon_properties_free(&loon_props);
 }
 
 // Parquet variant — the format that surfaced the original prod bug
@@ -2289,152 +1907,30 @@ TEST_F(ExternalTableAliyunOIDCArnTest, IcebergFilesystemCacheHitDoesNotReloadOid
 // future refactor to fix table formats while leaving the parquet path
 // regressed.
 TEST_F(ExternalTableAliyunOIDCArnTest, ReadTwoParquetFilesWithOIDCChain) {
-  const uint64_t num_files = 2;
-  const uint64_t rows_per_file = 50;
-  const uint64_t total_rows = num_files * rows_per_file;
-
+  constexpr uint64_t num_files = 2;
+  constexpr uint64_t rows_per_file = 50;
   ASSERT_AND_ASSIGN(auto result, CreateParquetFiles(num_files, rows_per_file));
-
-  std::cout << "[Aliyun OIDC Test] Parquet explore dir: " << result.explore_dir << std::endl;
-
-  auto manifest_base = test_base_ + "/manifest";
-  auto props = BaseProps();
-
-  std::vector<const char*> c_keys, c_values;
-  c_keys.reserve(props.size());
-  c_values.reserve(props.size());
-  for (const auto& [k, v] : props) {
-    c_keys.push_back(k.c_str());
-    c_values.push_back(v.c_str());
-  }
-  LoonProperties loon_props = {};
-  auto rc = loon_properties_create(c_keys.data(), c_values.data(), c_keys.size(), &loon_props);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-
-  const char* columns_arr[] = {"id", "name", "value"};
-  uint64_t out_num_files = 0;
-  char* out_manifest_path = nullptr;
-  rc = loon_exttable_explore(columns_arr, 3, LOON_FORMAT_PARQUET, manifest_base.c_str(), result.explore_dir.c_str(),
-                             &loon_props, &out_num_files, &out_manifest_path);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_EQ(out_num_files, num_files);
-
-  LoonManifest* out_manifest = nullptr;
-  rc = loon_exttable_read_manifest(out_manifest_path, &loon_props, &out_manifest);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  auto* cg = &out_manifest->column_groups.column_group_array[0];
-  ASSERT_EQ(cg->num_of_files, num_files);
-
-  // get_file_info verifies the per-file row count via the same role_arn flow.
-  for (uint64_t f = 0; f < cg->num_of_files; ++f) {
-    auto& loon_file = cg->files[f];
-    uint64_t per_file_rows = 0;
-    rc = loon_exttable_get_file_info(LOON_FORMAT_PARQUET, loon_file.path, &loon_props, &per_file_rows);
-    ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-    ASSERT_EQ(per_file_rows, rows_per_file);
-  }
-
-  std::vector<std::string> columns = {"id", "name", "value"};
-  int64_t total_rows_read = 0;
-  for (uint64_t f = 0; f < cg->num_of_files; ++f) {
-    auto& loon_file = cg->files[f];
-    api::ColumnGroupFile cgfile;
-    cgfile.path = loon_file.path;
-    cgfile.start_index = loon_file.start_index;
-    cgfile.end_index = loon_file.end_index;
-    if (loon_file.property_keys != nullptr) {
-      for (uint32_t p = 0; p < loon_file.num_properties; ++p) {
-        cgfile.properties[loon_file.property_keys[p]] = loon_file.property_values[p];
-      }
-    }
-    ASSERT_AND_ASSIGN(auto reader,
-                      FormatReader::create(result.schema, LOON_FORMAT_PARQUET, cgfile, read_props_, columns, nullptr));
-    ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
-    for (size_t i = 0; i < rg_infos.size(); ++i) {
-      ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(i));
-      total_rows_read += batch->num_rows();
-    }
-  }
-  ASSERT_EQ(total_rows_read, static_cast<int64_t>(total_rows));
-
-  loon_manifest_destroy(out_manifest);
-  free(out_manifest_path);
-  loon_properties_free(&loon_props);
+  ExternalTableReadScenario data(LOON_FORMAT_PARQUET);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", BaseProps()));
+  ASSERT_EQ(data.files().size(), num_files);
+  ASSERT_NO_FATAL_FAILURE(data.CheckFileRows(rows_per_file));
+  ASSERT_NO_FATAL_FAILURE(data.ReadAndCheck(
+      result.schema, data.files(), std::make_shared<const api::Properties>(read_props_), num_files * rows_per_file));
 }
 
 // Vortex also uses the native C++ filesystem, so it must exercise the OIDC
 // chain independently of the Lance and Iceberg adapters.
 TEST_F(ExternalTableAliyunOIDCArnTest, ReadVortexWithOIDCChain) {
-  const uint64_t num_rows = 100;
-
-  ASSERT_AND_ASSIGN(auto result, WritePlainFormatFile(LOON_FORMAT_VORTEX, num_rows, write_fs_, write_props_, test_base_,
+  constexpr uint64_t num_rows = 100;
+  ASSERT_AND_ASSIGN(auto result, WritePlainFormatFile(LOON_FORMAT_VORTEX, num_rows, write_fs_,
+                                                      std::make_shared<const api::Properties>(write_props_), test_base_,
                                                       "oss", address_, arn_bucket_));
-
-  std::cout << "[Aliyun OIDC Test] Vortex explore dir: " << result.explore_dir << std::endl;
-
-  auto manifest_base = test_base_ + "/manifest";
-  auto props = BaseProps();
-
-  std::vector<const char*> c_keys, c_values;
-  c_keys.reserve(props.size());
-  c_values.reserve(props.size());
-  for (const auto& [k, v] : props) {
-    c_keys.push_back(k.c_str());
-    c_values.push_back(v.c_str());
-  }
-
-  LoonProperties loon_props = {};
-  auto rc = loon_properties_create(c_keys.data(), c_values.data(), c_keys.size(), &loon_props);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-
-  const char* columns_arr[] = {"id", "name", "value"};
-  uint64_t out_num_files = 0;
-  char* out_manifest_path = nullptr;
-  rc = loon_exttable_explore(columns_arr, 3, LOON_FORMAT_VORTEX, manifest_base.c_str(), result.explore_dir.c_str(),
-                             &loon_props, &out_num_files, &out_manifest_path);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_EQ(out_num_files, 1u);
-  ASSERT_NE(out_manifest_path, nullptr);
-
-  LoonManifest* out_manifest = nullptr;
-  rc = loon_exttable_read_manifest(out_manifest_path, &loon_props, &out_manifest);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_NE(out_manifest, nullptr);
-  ASSERT_EQ(out_manifest->column_groups.num_of_column_groups, 1u);
-
-  auto* cg = &out_manifest->column_groups.column_group_array[0];
-  ASSERT_EQ(cg->num_of_files, 1u);
-
-  auto& loon_file = cg->files[0];
-  uint64_t file_rows = 0;
-  rc = loon_exttable_get_file_info(LOON_FORMAT_VORTEX, loon_file.path, &loon_props, &file_rows);
-  ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
-  ASSERT_EQ(file_rows, num_rows);
-
-  api::ColumnGroupFile cgfile;
-  cgfile.path = loon_file.path;
-  cgfile.start_index = loon_file.start_index;
-  cgfile.end_index = loon_file.end_index;
-  if (loon_file.property_keys != nullptr) {
-    for (uint32_t p = 0; p < loon_file.num_properties; ++p) {
-      cgfile.properties[loon_file.property_keys[p]] = loon_file.property_values[p];
-    }
-  }
-
-  std::vector<std::string> columns = {"id", "name", "value"};
-  ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(result.schema, LOON_FORMAT_VORTEX, cgfile, read_props_, columns, nullptr));
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
-  int64_t total_rows_read = 0;
-  for (size_t i = 0; i < rg_infos.size(); ++i) {
-    ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(i));
-    total_rows_read += batch->num_rows();
-  }
-  ASSERT_EQ(total_rows_read, static_cast<int64_t>(num_rows));
-
-  loon_manifest_destroy(out_manifest);
-  free(out_manifest_path);
-  loon_properties_free(&loon_props);
+  ExternalTableReadScenario data(LOON_FORMAT_VORTEX);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", BaseProps()));
+  ASSERT_EQ(data.files().size(), 1u);
+  ASSERT_NO_FATAL_FAILURE(data.CheckFileRows(num_rows));
+  ASSERT_NO_FATAL_FAILURE(
+      data.ReadAndCheck(result.schema, data.files(), std::make_shared<const api::Properties>(read_props_), num_rows));
 }
 
 }  // namespace milvus_storage

@@ -43,6 +43,9 @@ class S3FileSystem : public arrow::fs::FileSystem, public UploadConditional, pub
   public:
   ~S3FileSystem() override;
 
+  // Sync and async operations share this filesystem's clients and IOContext.
+  arrow::Future<arrow::fs::FileInfoVector> GetFileInfoAsync(const std::vector<std::string>& paths) override;
+
   std::string type_name() const override;
 
   bool Equals(const FileSystem& other) const override;
@@ -82,6 +85,15 @@ class S3FileSystem : public arrow::fs::FileSystem, public UploadConditional, pub
 
   arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(const FileInfo& info) override;
 
+  arrow::Future<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFileAsync(const std::string& path) override;
+  arrow::Future<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFileAsync(const FileInfo& info) override;
+  arrow::Future<std::shared_ptr<arrow::io::InputStream>> OpenInputStreamAsync(const std::string& path) override;
+  arrow::Future<std::shared_ptr<arrow::io::InputStream>> OpenInputStreamAsync(const FileInfo& info) override;
+
+  // GCP uploads use the SDK path. Other providers use streaming multipart
+  // uploads when use_crt is enabled, including
+  // small objects. Their public async completions use io_context().executor(), which must remain
+  // available and schedule callbacks off CRT threads until completion.
   arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenOutputStream(
       const std::string& path, const std::shared_ptr<const arrow::KeyValueMetadata>& metadata) override;
 
@@ -89,7 +101,7 @@ class S3FileSystem : public arrow::fs::FileSystem, public UploadConditional, pub
       const std::string& path, const std::shared_ptr<const arrow::KeyValueMetadata>& metadata) override;
 
   /// \brief Get filesystem metrics via Observable interface
-  std::shared_ptr<FilesystemMetrics> GetMetrics() const override;
+  arrow::Result<std::unordered_map<std::string, std::shared_ptr<FilesystemMetrics>>> GetMetricsSources() const override;
 
   arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenConditionalOutputStream(
       const std::string& path, std::shared_ptr<arrow::KeyValueMetadata> metadata) override;
@@ -97,14 +109,14 @@ class S3FileSystem : public arrow::fs::FileSystem, public UploadConditional, pub
   arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenOutputStreamWithUploadSize(
       const std::string& s, const std::shared_ptr<const arrow::KeyValueMetadata>& metadata, int64_t part_size) override;
 
+  /// Return the signing region resolved by the S3 client configuration.
+  std::string region() const;
+
   protected:
   explicit S3FileSystem(const S3Options& options, const arrow::io::IOContext& io_context);
 
   /// Return the original S3 options when constructing the filesystem
   const S3Options& options() const;
-
-  /// Return the actual region this filesystem connects to
-  std::string region() const;
 
   class Impl;
   std::shared_ptr<Impl> impl_;

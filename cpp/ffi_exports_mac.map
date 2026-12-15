@@ -52,6 +52,8 @@ _loon_properties_fs_ssl_ca_cert
 _loon_properties_fs_use_iam
 _loon_properties_fs_use_virtual_host
 _loon_properties_fs_request_timeout_ms
+_loon_properties_fs_cred_request_timeout_ms
+_loon_properties_fs_cred_request_retry_count
 _loon_properties_fs_gcp_native_without_auth
 _loon_properties_fs_gcp_credential_json
 _loon_properties_fs_use_custom_part_upload
@@ -61,7 +63,8 @@ _loon_properties_fs_role_arn
 _loon_properties_fs_session_name
 _loon_properties_fs_external_id
 _loon_properties_fs_load_frequency
-_loon_properties_fs_s3_crt_async_read
+_loon_properties_fs_s3_use_crt
+_loon_properties_fs_azure_force_flat_namespace
 _loon_properties_fs_lance_io_parallelism
 _loon_properties_fs_iops_initial_rate
 _loon_properties_fs_iops_max_rate
@@ -101,16 +104,29 @@ _loon_writer_close
 _loon_writer_destroy
 _loon_free_cstr
 
+# Talon raw interface
+_loon_talon_client_create
+_loon_talon_client_destroy
+_loon_talon_read
+_loon_talon_read_async
+_loon_talon_stat
+_loon_talon_stat_async
+_loon_talon_load
+_loon_talon_load_async
+_loon_talon_batch_load
+_loon_talon_batch_load_async
+_loon_talon_result_free
+
 # FilesystemCache interface
 _loon_filesystem_get
+_loon_filesystem_evict
 _loon_filesystem_destroy
 _loon_close_filesystems
 
 # FilesystemMetrics interface
-_loon_filesystem_get_metrics
-_loon_filesystem_list_metrics
-_loon_filesystem_free_metrics_list
-_loon_filesystem_reset_metrics
+_loon_filesystem_get_metrics_sources
+_loon_filesystem_list_metrics_sources
+_loon_filesystem_free_metrics_sources
 
 # Reader interface
 _loon_reader_new
@@ -137,6 +153,9 @@ _loon_column_groups_destroy
 _loon_column_groups_debug_string
 
 # Manifest interface
+_loon_manifest_serialize
+_loon_manifest_deserialize
+_loon_manifest_free_buffer
 _loon_manifest_destroy
 _loon_manifest_debug_string
 
@@ -145,7 +164,7 @@ _loon_thread_pool_singleton
 _loon_thread_pool_singleton_release
 
 # Transaction interface
-_loon_transaction_begin
+_loon_transaction_open
 _loon_transaction_get_manifest
 _loon_transaction_get_read_version
 _loon_transaction_commit
@@ -225,3 +244,15 @@ _loon_fiukey_s3fs_read_fail
 _loon_fiukey_s3fs_readat_fail
 # ColumnGroup
 _loon_fiukey_column_group_write_fail
+
+_loon_transaction_commit_async
+_loon_transaction_open_async
+_loon_async_cancel
+_loon_async_release
+_loon_async_context_create
+_loon_async_context_shutdown
+_loon_async_context_destroy
+_loon_errcode_async_cancelled
+_loon_errcode_async_deadline
+_loon_errcode_async_overloaded
+_loon_errcode_async_busy

@@ -14,6 +14,7 @@
 
 #include "milvus-storage/format/lance/lance_format.h"
 
+#include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/format/lance/lance_table_reader.h"
 #include "milvus-storage/format/lance/lance_common.h"
 #include "milvus-storage/filesystem/fs.h"
@@ -24,8 +25,8 @@
 
 namespace milvus_storage {
 
-arrow::Result<std::vector<api::ColumnGroupFile>> LanceFormat::explore(const std::string& explore_dir,
-                                                                      const api::Properties& properties) {
+arrow::Result<std::vector<api::ColumnGroupFile>> LanceFormat::explore(
+    const std::string& explore_dir, const std::shared_ptr<const api::Properties>& properties) {
   ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, explore_dir));
   ARROW_ASSIGN_OR_RAISE(auto fs_config, FilesystemCache::resolve_config(properties, explore_dir.c_str()));
 
@@ -64,7 +65,7 @@ arrow::Result<std::vector<api::ColumnGroupFile>> LanceFormat::explore(const std:
 arrow::Result<std::shared_ptr<FormatReader>> LanceFormat::create_reader(
     const std::shared_ptr<arrow::Schema>& read_schema,
     const api::ColumnGroupFile& file,
-    const api::Properties& properties,
+    const std::shared_ptr<const api::Properties>& properties,
     const std::vector<std::string>& needed_columns,
     const std::function<std::string(const std::string&)>& /*key_retriever*/) {
   std::string base_path;
@@ -88,12 +89,45 @@ arrow::Result<std::shared_ptr<FormatReader>> LanceFormat::create_reader(
   return reader;
 }
 
+folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> LanceFormat::create_reader_async(
+    const std::shared_ptr<arrow::Schema>& read_schema,
+    const api::ColumnGroupFile& file,
+    const std::shared_ptr<const api::Properties>& properties,
+    const std::vector<std::string>& needed_columns,
+    const std::function<std::string(const std::string&)>& /*key_retriever*/) {
+  // Match PlainFormat's async factory: prepare the reader on the caller's
+  // executor, then let the native Rust runtime perform the open I/O.
+  return folly::makeSemiFuture().deferValue(
+      [read_schema, file, properties,
+       needed_columns](folly::Unit) -> folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> {
+        FOLLY_ARROW_ASSIGN_OR_RAISE(auto parsed_uri, lance::ParseLanceUri(file.path));
+        FOLLY_ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, parsed_uri.first));
+        uint64_t dataset_version = 0;
+        const auto version_it = file.properties.find(lance::kDatasetVersionProperty);
+        if (version_it != file.properties.end()) {
+          const auto [valid, version] = api::convert::convertFunc<uint64_t>(version_it->second);
+          if (!valid) {
+            return folly::makeSemiFuture(arrow::Result<std::shared_ptr<FormatReader>>(arrow::Status::Invalid(
+                "Invalid Lance dataset version for file ", file.path, ": ", version_it->second)));
+          }
+          dataset_version = version;
+        }
+        auto reader = std::make_shared<lance::LanceTableReader>(fs, parsed_uri.first, parsed_uri.second, read_schema,
+                                                                properties, needed_columns, dataset_version);
+        return reader->open_async().deferValue(
+            [reader = std::move(reader)](arrow::Status status) -> arrow::Result<std::shared_ptr<FormatReader>> {
+              ARROW_RETURN_NOT_OK(status);
+              return reader;
+            });
+      });
+}
+
 arrow::Result<std::unique_ptr<FormatWriter>> LanceFormat::create_writer(
     const std::shared_ptr<arrow::fs::FileSystem>& /*fs*/,
     const std::shared_ptr<arrow::Schema>& schema,
     const std::string& /*file_path*/,
     const std::string& base_path,
-    const api::Properties& properties) {
+    const std::shared_ptr<const api::Properties>& properties) {
 #ifdef BUILD_GTEST
   return std::make_unique<lance::LanceTableWriter>(base_path, schema, properties);
 #else

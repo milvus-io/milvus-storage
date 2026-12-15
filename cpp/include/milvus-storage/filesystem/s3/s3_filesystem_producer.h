@@ -15,6 +15,7 @@
 #pragma once
 
 #include <aws/core/Aws.h>
+#include <aws/core/auth/AWSCredentialsProviderChain.h>
 #include <aws/core/http/HttpClientFactory.h>
 #include <aws/core/http/curl/CurlHttpClient.h>
 #include <aws/core/http/standard/StandardHttpRequest.h>
@@ -27,6 +28,22 @@
 
 namespace milvus_storage {
 
+struct STSRequestOptions;
+
+/// Shared AWS credential-source policy for storage filesystems and external
+/// callers such as Milvus ChunkManager.
+///
+/// Initial lookup order: environment AK/SK (with an optional session token),
+/// then STS Web Identity (IRSA). EC2 instance-profile credentials are added last
+/// only when AWS_EC2_METADATA_ENABLE equals "true", ignoring case, at construction.
+/// No profile, SSO, or container credential providers are added. With EC2 enabled,
+/// an IRSA failure can fall back to the Node Role, which the SDK chain may cache.
+/// Construct and destroy this provider within the initialized AWS SDK lifetime.
+class AwsCredentialsProviderChain final : public Aws::Auth::AWSCredentialsProviderChain {
+  public:
+  AwsCredentialsProviderChain();
+};
+
 class S3FileSystemProducer : public FileSystemProducer {
   public:
   S3FileSystemProducer(const ArrowFileSystemConfig& config) : config_(config) {}
@@ -38,6 +55,13 @@ class S3FileSystemProducer : public FileSystemProducer {
   arrow::Status InitS3();
 
   private:
+  // Select broker, AssumeRole, IAM, or explicit credentials in priority order.
+  arrow::Status ConfigureCredentials(S3Options& options);
+  arrow::Status ConfigureAssumeRoleCredentials(S3Options& options) const;
+  arrow::Status ConfigureAliyunAssumeRoleCredentials(S3Options& options) const;
+  arrow::Status ConfigureVolcengineAssumeRoleCredentials(S3Options& options) const;
+  [[nodiscard]] STSRequestOptions GetSTSRequestOptions() const;
+
   std::shared_ptr<Aws::Auth::AWSCredentialsProvider> CreateCredentialsProvider();
 
   std::shared_ptr<Aws::Auth::AWSCredentialsProvider> CreateAwsCredentialsProvider();
@@ -47,6 +71,8 @@ class S3FileSystemProducer : public FileSystemProducer {
   std::shared_ptr<Aws::Auth::AWSCredentialsProvider> CreateTencentCredentialsProvider();
 
   std::shared_ptr<Aws::Auth::AWSCredentialsProvider> CreateHuaweiCredentialsProvider();
+
+  std::shared_ptr<Aws::Auth::AWSCredentialsProvider> CreateVolcengineCredentialsProvider();
 
   private:
   const ArrowFileSystemConfig config_;

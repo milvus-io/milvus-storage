@@ -43,7 +43,7 @@ class CloudFsTest : public ::testing::Test {
       GTEST_SKIP() << "S3 tests skipped in non-cloud environment";
     }
     ASSERT_STATUS_OK(InitTestProperties(properties_));
-    ASSERT_AND_ASSIGN(fs_, GetFileSystem(properties_));
+    ASSERT_AND_ASSIGN(fs_, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
   }
 
   milvus_storage::api::Properties properties_;
@@ -53,8 +53,7 @@ class CloudFsTest : public ::testing::Test {
 TEST_F(CloudFsTest, ConditionalWrite) {
   auto provider = GetEnvVar(ENV_VAR_CLOUD_PROVIDER);
   if (provider.ok() && provider.ValueOrDie() == "azure") {
-    GTEST_SKIP()
-        << "Azure conditional write has different semantics (fail on open, not close), see ConditionalWriteAzure";
+    GTEST_SKIP() << "Azure conditional writes are covered by ConditionalWriteAzure";
   }
   std::string file_to = "/test_conditional_write.txt";
 
@@ -113,49 +112,50 @@ TEST_F(CloudFsTest, ConditionalWrite) {
   }
 }
 
-// Azure conditional write fails at open time (Init creates blob with IfNoneMatch),
-// unlike S3 which fails at close time.
 TEST_F(CloudFsTest, ConditionalWriteAzure) {
   auto provider = GetEnvVar(ENV_VAR_CLOUD_PROVIDER);
   if (!provider.ok() || provider.ValueOrDie() != "azure") {
     GTEST_SKIP() << "Azure-specific conditional write test";
   }
-  std::string file_to = "/test_conditional_write_azure.txt";
+  const std::string file_to = "/test_conditional_write_azure.txt";
 
   (void)fs_->DeleteFile(file_to);
 
-  std::string content1 = "This is a test file for conditional write.";
-  std::string content2 = "This is a test file for conditional write 2.";
+  const std::string content1 = "This is a test file for conditional write.";
+  const std::string content2 = "This is a test file for conditional write 2.";
+  auto metadata = arrow::KeyValueMetadata::Make({"Content-Type", "writer"}, {"application/octet-stream", "first"});
+  const auto conditional_fs = std::dynamic_pointer_cast<UploadConditional>(fs_);
+  ASSERT_NE(conditional_fs, nullptr);
+  ASSERT_AND_ASSIGN(auto first, conditional_fs->OpenConditionalOutputStream(file_to, metadata));
+  ASSERT_AND_ASSIGN(auto second, conditional_fs->OpenConditionalOutputStream(file_to, nullptr));
+  ASSERT_AND_ASSIGN(auto after_open, fs_->GetFileInfo(file_to));
+  ASSERT_EQ(after_open.type(), arrow::fs::FileType::NotFound);
 
-  // First conditional write should succeed
-  {
-    auto buf = std::make_shared<arrow::Buffer>(reinterpret_cast<const uint8_t*>(content1.data()), content1.size());
-    auto conditional_fs = std::dynamic_pointer_cast<UploadConditional>(fs_);
-    ASSERT_NE(conditional_fs, nullptr);
-    ASSERT_AND_ASSIGN(auto out, conditional_fs->OpenConditionalOutputStream(file_to, nullptr));
-    ASSERT_STATUS_OK(out->Write(buf));
-    ASSERT_STATUS_OK(out->Close());
+  const auto split = content1.size() / 2;
+  ASSERT_STATUS_OK(first->Write(content1.data(), split));
+  ASSERT_STATUS_OK(first->Flush());
+  ASSERT_AND_ASSIGN(auto after_flush, fs_->GetFileInfo(file_to));
+  ASSERT_EQ(after_flush.type(), arrow::fs::FileType::NotFound);
+  ASSERT_STATUS_OK(first->Write(content1.data() + split, content1.size() - split));
+  ASSERT_STATUS_OK(second->Write(content2.data(), content2.size()));
 
-    ASSERT_AND_ASSIGN(auto info, fs_->GetFileInfo(file_to));
-    ASSERT_EQ(info.type(), arrow::fs::FileType::File);
-  }
-
-  // Second conditional write should fail at open (blob already exists)
-  {
-    auto conditional_fs = std::dynamic_pointer_cast<UploadConditional>(fs_);
-    ASSERT_NE(conditional_fs, nullptr);
-    auto result = conditional_fs->OpenConditionalOutputStream(file_to, nullptr);
-    ASSERT_FALSE(result.ok());
-    auto detail = ExtendStatusDetail::UnwrapStatus(result.status());
-    ASSERT_NE(detail, nullptr);
-    ASSERT_EQ(detail->code(), ExtendStatusCode::AwsErrorPreConditionFailed);
-  }
+  ASSERT_STATUS_OK(first->CloseAsync().status());
+  // Parse the conflict response on the test thread because the Azure SDK can
+  // clean up libxml2 before Arrow's global I/O pool shuts down.
+  const auto conflict = second->Close();
+  ASSERT_FALSE(conflict.ok());
+  const auto detail = ExtendStatusDetail::UnwrapStatus(conflict);
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->code(), ExtendStatusCode::AwsErrorPreConditionFailed);
 
   // Original content should be preserved
   {
     ASSERT_AND_ASSIGN(auto in, fs_->OpenInputStream(file_to));
     ASSERT_AND_ASSIGN(auto read_buf, in->Read(1024));
     EXPECT_EQ(read_buf->ToString(), content1);
+    ASSERT_AND_ASSIGN(auto stored_metadata, in->ReadMetadata());
+    ASSERT_AND_ASSIGN(auto writer, stored_metadata->Get("writer"));
+    EXPECT_EQ(writer, "first");
   }
 
   (void)fs_->DeleteFile(file_to);
@@ -207,7 +207,7 @@ TEST_F(CloudFsTest, BackgroundWritesConcurrent) {
     ASSERT_STATUS_OK(InitTestProperties(properties));
     api::SetValue(properties, PROPERTY_FS_BACKGROUND_WRITES, background_writes ? "true" : "false");
 
-    ASSERT_AND_ASSIGN(auto fs, GetFileSystem(properties));
+    ASSERT_AND_ASSIGN(auto fs, GetFileSystem(std::make_shared<const api::Properties>(properties)));
 
     std::string dir = base_dir + (background_writes ? "/bg_true" : "/bg_false");
     (void)fs->DeleteDirContents(dir, true);
@@ -287,7 +287,7 @@ TEST_F(CloudFsTest, Crc32cChecksumWriteAndRead) {
     // Use the minimum S3 part size (5MB) to trigger multipart upload with less data
     api::SetValue(properties, PROPERTY_FS_MULTI_PART_UPLOAD_SIZE, "5242880");
 
-    ASSERT_AND_ASSIGN(auto fs, GetFileSystem(properties));
+    ASSERT_AND_ASSIGN(auto fs, GetFileSystem(std::make_shared<const api::Properties>(properties)));
 
     std::string dir = base_dir + (use_crc32c ? "/crc32c_on" : "/crc32c_off");
     (void)fs->DeleteDirContents(dir, true);
@@ -645,7 +645,7 @@ TEST_F(CloudFsTest, OpenInputFileWithFileInfoUsesKnownSize) {
   std::shared_ptr<FilesystemMetrics> metrics;
   auto observable_fs = std::dynamic_pointer_cast<Observable>(fs_);
   if (observable_fs != nullptr) {
-    metrics = observable_fs->GetMetrics();
+    ASSERT_AND_ASSIGN(metrics, observable_fs->GetMetrics(kOriginMetricsSource));
     if (metrics != nullptr) {
       metrics->Reset();
     }
@@ -671,7 +671,7 @@ TEST_F(CloudFsTest, OpenInputFileMetricsStayLazyAfterCachedRead) {
   if (observable_fs == nullptr) {
     GTEST_SKIP() << "Current filesystem does not support metrics";
   }
-  auto metrics = observable_fs->GetMetrics();
+  ASSERT_AND_ASSIGN(auto metrics, observable_fs->GetMetrics(kOriginMetricsSource));
   if (metrics == nullptr) {
     GTEST_SKIP() << "Current filesystem does not provide metrics";
   }
@@ -899,11 +899,94 @@ TEST_F(CloudFsTest, OpenOutputStreamWithUploadSize) {
   (void)fs_->DeleteFile(path);
 }
 
+TEST_F(CloudFsTest, MultipartFlushCloseAndAbort) {
+  const auto provider = GetEnvVar(ENV_VAR_CLOUD_PROVIDER).ValueOr("");
+  if (provider == "azure") {
+    GTEST_SKIP() << "Requires S3 multipart upload";
+  }
+  ASSERT_FALSE(api::SetValue(properties_, PROPERTY_FS_MULTI_PART_UPLOAD_SIZE, "10485760").has_value());
+  ASSERT_AND_ASSIGN(auto fs, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
+  (void)fs->DeleteFile("multipart");
+  const std::string part(10 * 1024 * 1024, 'a');
+  auto sizable = std::dynamic_pointer_cast<UploadSizable>(fs);
+  ASSERT_NE(sizable, nullptr);
+  ASSERT_AND_ASSIGN(auto out, sizable->OpenOutputStreamWithUploadSize("multipart", nullptr, part.size()));
+  ASSERT_STATUS_OK(out->Write(arrow::Buffer::FromString(part)));
+  ASSERT_STATUS_OK(out->Flush());
+  ASSERT_STATUS_OK(out->Write("tail", 4));
+  ASSERT_STATUS_OK(out->CloseAsync().status());
+  ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile("multipart"));
+  ASSERT_AND_ASSIGN(auto bytes, file->Read(part.size() + 4));
+  EXPECT_EQ(bytes->ToString(), part + "tail");
+  ASSERT_STATUS_OK(file->Close());
+  ASSERT_STATUS_OK(fs->DeleteFile("multipart"));
+  for (const bool multipart : {false, true}) {
+    const auto path = multipart ? "abort-multipart" : "abort-buffer";
+    (void)fs->DeleteFile(path);
+    ASSERT_AND_ASSIGN(out, fs->OpenOutputStream(path));
+    ASSERT_STATUS_OK(out->Write(arrow::Buffer::FromString(multipart ? part : "buffer")));
+    ASSERT_STATUS_OK(out->Flush());
+    ASSERT_STATUS_OK(out->Abort());
+    EXPECT_TRUE(out->closed());
+    ASSERT_AND_ASSIGN(auto info, fs->GetFileInfo(path));
+    EXPECT_EQ(info.type(), arrow::fs::FileType::NotFound);
+  }
+}
+
+TEST_F(CloudFsTest, ConditionalMultipartPreservesExistingObject) {
+  const auto provider = GetEnvVar(ENV_VAR_CLOUD_PROVIDER).ValueOr("");
+  if (provider == "azure") {
+    GTEST_SKIP() << "Requires S3 multipart upload";
+  }
+  ASSERT_FALSE(api::SetValue(properties_, PROPERTY_FS_MULTI_PART_UPLOAD_SIZE, "10485760").has_value());
+  ASSERT_AND_ASSIGN(auto fs, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
+  auto conditional = std::dynamic_pointer_cast<UploadConditional>(fs);
+  ASSERT_NE(conditional, nullptr);
+  if (provider == "huawei") {
+    EXPECT_TRUE(conditional->OpenConditionalOutputStream("conditional", nullptr).status().IsNotImplemented());
+    return;
+  }
+  if (provider == kCloudProviderGCP) {
+    ASSERT_AND_ASSIGN(auto out, conditional->OpenConditionalOutputStream("conditional", nullptr));
+    EXPECT_TRUE(out->Write(arrow::Buffer::FromString(std::string(10 * 1024 * 1024, 'a'))).IsNotImplemented());
+    ASSERT_STATUS_OK(out->Abort());
+    return;
+  }
+  auto observable = std::dynamic_pointer_cast<Observable>(fs);
+  ASSERT_NE(observable, nullptr);
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
+  ASSERT_NE(metrics, nullptr);
+  const auto created = metrics->GetMultiPartUploadCreated();
+  const auto finished = metrics->GetMultiPartUploadFinished();
+  const int64_t size = 10 * 1024 * 1024 + 4;
+  const auto path = "conditional-" + std::to_string(size) + " #?+% 中文";
+  (void)fs->DeleteFile(path);
+  ASSERT_AND_ASSIGN(auto out, conditional->OpenConditionalOutputStream(path, nullptr));
+  ASSERT_STATUS_OK(out->Write(arrow::Buffer::FromString(std::string(size, 'a'))));
+  ASSERT_STATUS_OK(out->Close());
+  EXPECT_EQ(metrics->GetMultiPartUploadCreated(), created + 1);
+  EXPECT_EQ(metrics->GetMultiPartUploadFinished(), finished + 1);
+  ASSERT_AND_ASSIGN(auto conflict, conditional->OpenConditionalOutputStream(path, nullptr));
+  auto rejected = conflict->Write(arrow::Buffer::FromString(std::string(size, 'b')));
+  const bool rejected_on_write = !rejected.ok();
+  if (!rejected_on_write)
+    rejected = conflict->Close();
+  EXPECT_FALSE(rejected.ok());
+  EXPECT_EQ(metrics->GetMultiPartUploadCreated(), created + 2);
+  std::cout << "Conditional conflict reported by " << (rejected_on_write ? "Write" : "Close") << std::endl;
+  ASSERT_STATUS_OK(conflict->Abort());
+  ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile(path));
+  ASSERT_AND_ASSIGN(auto bytes, file->Read(size));
+  EXPECT_EQ(bytes->ToString(), std::string(size, 'a'));
+  ASSERT_STATUS_OK(file->Close());
+  ASSERT_STATUS_OK(fs->DeleteFile(path));
+}
+
 TEST_F(CloudFsTest, GetMetrics) {
   auto observable_fs = std::dynamic_pointer_cast<Observable>(fs_);
   ASSERT_NE(observable_fs, nullptr);
   // Should not crash; may return nullptr for providers that don't implement it yet
-  observable_fs->GetMetrics();
+  ASSERT_STATUS_OK(observable_fs->GetMetrics(kOriginMetricsSource).status());
 }
 
 TEST_F(CloudFsTest, OpenInputFileClosed) {

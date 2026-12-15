@@ -38,7 +38,8 @@ static const char STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG[] =
 static const int STS_CREDENTIAL_PROVIDER_EXPIRATION_GRACE_PERIOD =
     180 * 1000;  // [aliyun] supports 1800 second at most, here we use their default: 180s -> 180*1k ms
 
-AliyunSTSAssumeRoleWebIdentityCredentialsProvider::AliyunSTSAssumeRoleWebIdentityCredentialsProvider()
+AliyunSTSAssumeRoleWebIdentityCredentialsProvider::AliyunSTSAssumeRoleWebIdentityCredentialsProvider(
+    const STSRequestOptions& sts_options)
     : m_initialized(false) {
   // check environment variables
   // not need in [aliyun]
@@ -61,11 +62,11 @@ AliyunSTSAssumeRoleWebIdentityCredentialsProvider::AliyunSTSAssumeRoleWebIdentit
     }
   }
 
-  InitializeClient();
+  InitializeClient(sts_options);
 }
 
 AliyunSTSAssumeRoleWebIdentityCredentialsProvider::AliyunSTSAssumeRoleWebIdentityCredentialsProvider(
-    const Aws::String& role_arn, const Aws::String& session_name)
+    const Aws::String& role_arn, const Aws::String& session_name, const STSRequestOptions& sts_options)
     : m_initialized(false) {
   m_roleArn = role_arn;
   m_sessionName = session_name;
@@ -73,10 +74,10 @@ AliyunSTSAssumeRoleWebIdentityCredentialsProvider::AliyunSTSAssumeRoleWebIdentit
   // read by AliyunSTSCredentialsClient from env. Caller is authoritative for
   // role_arn / session_name, so no profile-config fallback here.
   m_tokenFile = Aws::Environment::GetEnv("ALIBABA_CLOUD_OIDC_TOKEN_FILE");
-  InitializeClient();
+  InitializeClient(sts_options);
 }
 
-void AliyunSTSAssumeRoleWebIdentityCredentialsProvider::InitializeClient() {
+void AliyunSTSAssumeRoleWebIdentityCredentialsProvider::InitializeClient(const STSRequestOptions& sts_options) {
   if (m_tokenFile.empty()) {
     LOG_STORAGE_WARNING_ << fmt::format(
         "[{}] Token file must be specified to use STS AssumeRole web identity creds "
@@ -119,6 +120,7 @@ void AliyunSTSAssumeRoleWebIdentityCredentialsProvider::InitializeClient() {
 
   Aws::Client::ClientConfiguration config(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
   config.scheme = Aws::Http::Scheme::HTTPS;
+  ApplySTSTimeouts(config, sts_options);
   // not need in [aliyun]
   // config.region = tmpRegion;
 
@@ -127,7 +129,7 @@ void AliyunSTSAssumeRoleWebIdentityCredentialsProvider::InitializeClient() {
   retryableErrors.emplace_back("InvalidIdentityToken");
 
   config.retryStrategy = Aws::MakeShared<Aws::Client::SpecifiedRetryableErrorsRetryStrategy>(
-      STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, retryableErrors, 3 /*maxRetries*/);
+      STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, retryableErrors, sts_options.retry_count);
 
   m_client = Aws::MakeUnique<AliyunSTSCredentialsClient>(STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, config);
   m_initialized = true;
@@ -143,11 +145,16 @@ Aws::Auth::AWSCredentials AliyunSTSAssumeRoleWebIdentityCredentialsProvider::Get
   }
   RefreshIfExpired();
   Aws::Utils::Threading::ReaderLockGuard guard(m_reloadLock);
+  // A failed refresh may leave the old tuple cached. Use it only until expiry;
+  // an empty result signals failure and the next call will attempt another refresh.
+  if (m_credentials.IsExpired()) {
+    return {};
+  }
   return m_credentials;
 }
 
 void AliyunSTSAssumeRoleWebIdentityCredentialsProvider::Reload() {
-  LOG_STORAGE_INFO_ << fmt::format("[{}] Credentials have expired, attempting to renew from STS.",
+  LOG_STORAGE_INFO_ << fmt::format("[{}] Credentials missing or expiring, attempting to renew from STS.",
                                    STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG);
 
   Aws::IFStream tokenFile(m_tokenFile.c_str());
@@ -162,8 +169,15 @@ void AliyunSTSAssumeRoleWebIdentityCredentialsProvider::Reload() {
   AliyunSTSCredentialsClient::STSAssumeRoleWithWebIdentityRequest request{m_sessionName, m_roleArn, m_token};
 
   auto result = m_client->GetAssumeRoleWithWebIdentityCredentials(request);
+  // The client returns either a complete tuple with a parsed expiration or an
+  // empty result. Recheck expiry at publication while holding the writer lock.
+  if (result.creds.IsExpiredOrEmpty()) {
+    LOG_STORAGE_WARNING_ << fmt::format("[{}] STS refresh failed; retaining cached credentials until expiration.",
+                                        STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG);
+    return;
+  }
+  m_credentials = std::move(result.creds);
   LOG_STORAGE_TRACE_ << fmt::format("[{}] Successfully retrieved credentials", STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG);
-  m_credentials = result.creds;
 }
 
 bool AliyunSTSAssumeRoleWebIdentityCredentialsProvider::ExpiresSoon() const {

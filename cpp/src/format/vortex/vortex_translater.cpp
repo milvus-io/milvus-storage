@@ -22,6 +22,8 @@
 #include <arrow/io/interfaces.h>
 #include <fmt/format.h>
 
+#include "milvus-storage/filesystem/talon/talon_file_system.h"
+
 namespace milvus_storage::vortex {
 
 namespace {
@@ -108,6 +110,8 @@ arrow::Result<std::unique_ptr<VortexTranslater>> VortexTranslater::Make(
   }
 
   ARROW_ASSIGN_OR_RAISE(auto input_file, source_fs->OpenInputFile(source_path));
+  // This handle only fills data cells; the footer was opened separately.
+  (void)talon::internal::ControlTalonForFile(input_file.get(), false);
 
   auto loader = [input_file, range_file,
                  cell_metas](const std::vector<milvus::cachinglayer::cid_t>& cids) -> arrow::Status {
@@ -139,16 +143,21 @@ VortexTranslater::VortexTranslater(VortexCellMetasPtr cell_metas,
 
 milvus::cachinglayer::cid_t VortexTranslater::cell_id_of(milvus::cachinglayer::uid_t uid) const { return uid; }
 
-std::pair<milvus::cachinglayer::ResourceUsage, milvus::cachinglayer::ResourceUsage>
-VortexTranslater::estimated_byte_size_of_cell(milvus::cachinglayer::cid_t cid) const {
+milvus::cachinglayer::LoadingResourceUsage VortexTranslater::estimated_loading_usage(
+    const std::vector<milvus::cachinglayer::cid_t>& cids) const {
+  uint64_t total = 0;
   const auto& cell_metas = *cell_metas_;
-  if (cid < 0 || static_cast<size_t>(cid) >= cell_metas.size()) {
-    throw std::out_of_range(fmt::format("Vortex cell id {} is out of range, num_cells={}", cid, cell_metas.size()));
+  for (auto cid : cids) {
+    if (cid < 0 || static_cast<size_t>(cid) >= cell_metas.size()) {
+      throw std::out_of_range(fmt::format("Vortex cell id {} is out of range, num_cells={}", cid, cell_metas.size()));
+    }
+    total = CheckedAddByteSize(total, PinnedByteSize(cell_metas[cid]), "Vortex cells byte size");
   }
-  const auto bytes = ToResourceBytes(PinnedByteSize(cell_metas[cid]), "Vortex cell byte size");
-  milvus::cachinglayer::ResourceUsage loaded(bytes, 0);
-  milvus::cachinglayer::ResourceUsage loading_overhead(bytes, 0);
-  return {loaded, loading_overhead};
+  const auto bytes = ToResourceBytes(total, "Vortex cells byte size");
+  // TODO: Accept the caller's admission group and per-task scratch bound before
+  // accounting for pool-limited reads as shared overhead. Keep scratch private
+  // until admission covers its full lifetime.
+  return {{bytes, 0}, {bytes, 0}, {0, 0}};
 }
 
 int64_t VortexTranslater::cells_storage_bytes(const std::vector<milvus::cachinglayer::cid_t>& cids) const {
@@ -175,12 +184,13 @@ std::vector<std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<VortexCellGua
       throw std::out_of_range(fmt::format("Vortex cell id {} is out of range, num_cells={}", cid, cell_metas.size()));
     }
   }
+  // Own the ranges before loading so failures also release partial writes.
+  for (auto cid : cids) {
+    cells.emplace_back(cid, std::make_unique<VortexCellGuard>(cell_metas_, static_cast<uint64_t>(cid), range_file_));
+  }
   auto status = cell_loader_(cids);
   if (!status.ok()) {
     throw std::runtime_error(status.ToString());
-  }
-  for (auto cid : cids) {
-    cells.emplace_back(cid, std::make_unique<VortexCellGuard>(cell_metas_, static_cast<uint64_t>(cid), range_file_));
   }
   return cells;
 }

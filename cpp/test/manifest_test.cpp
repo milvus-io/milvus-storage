@@ -18,9 +18,11 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <sstream>
 
 #include <arrow/api.h>
 #include <arrow/filesystem/localfs.h>
+#include <arrow/io/api.h>
 
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/common/config.h"
@@ -37,7 +39,7 @@ class ManifestTest : public ::testing::Test {
   void SetUp() override {
     Manifest::CleanCache();
     ASSERT_STATUS_OK(InitTestProperties(properties_));
-    ASSERT_AND_ASSIGN(fs_, GetFileSystem(properties_));
+    ASSERT_AND_ASSIGN(fs_, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
 
     base_path_ = GetTestBasePath("manifest-test");
     ASSERT_STATUS_OK(DeleteTestDir(fs_, base_path_));
@@ -76,6 +78,43 @@ class ManifestTest : public ::testing::Test {
 
 // ---------- Read-Write Roundtrip Tests ----------
 
+TEST_F(ManifestTest, KnownSizeSkipsMetadataLookup) {
+  class SizeOnlyFileSystem final : public arrow::fs::SubTreeFileSystem {
+ public:
+    explicit SizeOnlyFileSystem(const ArrowFileSystemPtr& fs) : SubTreeFileSystem("", fs) {}
+    arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(const std::string&) override {
+      return arrow::Status::IOError("Opening without a size would require HEAD");
+    }
+    arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(
+        const arrow::fs::FileInfo& info) override {
+      if (info.size() <= 0 || info.type() != arrow::fs::FileType::File) {
+        return arrow::Status::Invalid("Expected known manifest size");
+      }
+      return SubTreeFileSystem::OpenInputFile(info);
+    }
+  };
+  const auto path = get_manifest_filepath(base_path_, 1);
+  Manifest manifest({}, {{get_delta_filepath(base_path_, "delete"), DeltaLogType::PRIMARY_KEY, 7}});
+  int64_t size = -1;
+  ASSERT_STATUS_OK(Manifest::WriteTo(fs_, path, manifest, &size));
+  ASSERT_AND_ASSIGN(auto info, fs_->GetFileInfo(path));
+  ASSERT_EQ(size, info.size());
+  ASSERT_GT(size, 0);
+
+  auto sized_fs = std::make_shared<SizeOnlyFileSystem>(fs_);
+  Manifest::CleanCache();
+  ASSERT_AND_ASSIGN(auto read, Manifest::ReadFrom(sized_fs, path, size));
+  ASSERT_EQ(read->deltaLogs().size(), 1);
+  EXPECT_EQ(read->deltaLogs()[0].num_entries, 7);
+  Manifest::CleanCache();
+  EXPECT_FALSE(Manifest::ReadFrom(sized_fs, path).ok());
+
+  // A failed conditional write must not publish a size.
+  size = -1;
+  EXPECT_TRUE(Manifest::WriteTo(fs_, path, manifest, &size).IsAlreadyExists());
+  EXPECT_EQ(size, -1);
+}
+
 TEST_F(ManifestTest, EmptyManifestRoundTrip) {
   Manifest manifest;
   auto read_back = RoundTrip(manifest);
@@ -85,6 +124,93 @@ TEST_F(ManifestTest, EmptyManifestRoundTrip) {
   EXPECT_TRUE(read_back->stats().empty());
   EXPECT_TRUE(read_back->indexes().empty());
   EXPECT_TRUE(read_back->lobFiles().empty());
+}
+
+TEST_F(ManifestTest, IndexPathsUnderPrefixRoundTrip) {
+  for (const std::string root : {"", "R/", "tenant/root/"}) {
+    auto bucket = std::make_shared<arrow::fs::SubTreeFileSystem>(base_path_, fs_);
+    const auto segment = root + "insert_log/C/P/S";
+    ASSERT_STATUS_OK(bucket->CreateDir(get_manifest_path(segment), true));
+    const std::vector<std::string> suffixes = {"plain", "nested/file",       "directory/",
+                                               "./dot", "nested/../sibling", "..hidden"};
+    Manifest manifest;
+    for (const auto& suffix : suffixes) {
+      manifest.indexes().push_back(Index{.path = suffix});
+    }
+    for (int version = 1; version <= 3; ++version) {
+      const auto path = get_manifest_filepath(segment, version);
+      ASSERT_STATUS_OK(Manifest::WriteTo(bucket, path, manifest));
+      Manifest::CleanCache();
+      ASSERT_AND_ASSIGN(auto read, Manifest::ReadFrom(bucket, path));
+      ASSERT_EQ(read->indexes().size(), suffixes.size());
+      for (size_t i = 0; i < suffixes.size(); ++i) {
+        EXPECT_EQ(read->indexes()[i].path,
+                  (std::filesystem::path(segment) / "_index" / suffixes[i]).lexically_normal().string());
+      }
+      ASSERT_AND_ASSIGN(auto input, bucket->OpenInputFile(path));
+      ASSERT_AND_ASSIGN(auto size, input->GetSize());
+      ASSERT_AND_ASSIGN(auto buffer, input->Read(size));
+      ASSERT_STATUS_OK(input->Close());
+      std::istringstream stream(buffer->ToString());
+      Manifest raw;
+      ASSERT_STATUS_OK(raw.deserialize(stream));
+      ASSERT_EQ(raw.indexes().size(), suffixes.size());
+      for (size_t i = 0; i < suffixes.size(); ++i) {
+        EXPECT_EQ(raw.indexes()[i].path,
+                  version == 1 ? suffixes[i] : std::filesystem::path(suffixes[i]).lexically_normal().string());
+      }
+      manifest = *read;
+    }
+  }
+}
+
+TEST_F(ManifestTest, WriteToPreservesRelativeIndexPaths) {
+  const auto path = get_manifest_filepath(base_path_, 1);
+  Manifest manifest({}, {}, {}, {Index{.path = "../index_files/A"}});
+  ASSERT_STATUS_OK(Manifest::WriteTo(fs_, path, manifest));
+  ASSERT_AND_ASSIGN(auto input, fs_->OpenInputFile(path));
+  ASSERT_AND_ASSIGN(auto size, input->GetSize());
+  ASSERT_AND_ASSIGN(auto buffer, input->Read(size));
+  ASSERT_STATUS_OK(input->Close());
+  std::istringstream stream(buffer->ToString());
+  Manifest raw;
+  ASSERT_STATUS_OK(raw.deserialize(stream));
+  ASSERT_EQ(raw.indexes().size(), 1);
+  EXPECT_EQ(raw.indexes()[0].path, "../index_files/A");
+}
+
+TEST_F(ManifestTest, IndexPathsRebaseWhenStoredManifestIsCopied) {
+  Manifest manifest({}, {}, {}, {Index{.path = base_path_ + "/_index/plain"}});
+  RoundTrip(manifest);
+  const auto new_base = base_path_ + "/new-segment";
+  ASSERT_STATUS_OK(fs_->CreateDir(get_manifest_path(new_base), true));
+  const auto destination = get_manifest_filepath(new_base, 1);
+  ASSERT_STATUS_OK(fs_->CopyFile(get_manifest_filepath(base_path_, 1), destination));
+  Manifest::CleanCache();
+  ASSERT_AND_ASSIGN(auto moved, Manifest::ReadFrom(fs_, destination));
+  EXPECT_EQ(moved->indexes()[0].path, new_base + "/_index/plain");
+  ASSERT_STATUS_OK(Manifest::WriteTo(fs_, get_manifest_filepath(new_base, 2), *moved));
+}
+
+TEST_F(ManifestTest, LocalAbsoluteIndexPathsRemainSupported) {
+  if (IsCloudEnv()) {
+    GTEST_SKIP() << "Local absolute paths use a local filesystem";
+  }
+  auto* subtree = dynamic_cast<arrow::fs::SubTreeFileSystem*>(fs_.get());
+  ASSERT_NE(subtree, nullptr);
+  auto local = std::make_shared<arrow::fs::LocalFileSystem>();
+  const auto segment = (std::filesystem::path(subtree->base_path()) / base_path_ / "absolute").string();
+  const auto path = get_manifest_filepath(segment, 1);
+  Manifest manifest({}, {}, {}, {Index{.path = segment + "/_index/plain"}});
+  ASSERT_STATUS_OK(Manifest::WriteTo(local, path, manifest));
+  Manifest::CleanCache();
+  ASSERT_AND_ASSIGN(auto read, Manifest::ReadFrom(local, path));
+  EXPECT_EQ(read->indexes()[0].path, manifest.indexes()[0].path);
+  read->indexes()[0].path = segment + "/index_files/A";
+  ASSERT_STATUS_OK(Manifest::WriteTo(local, get_manifest_filepath(segment, 2), *read));
+  Manifest::CleanCache();
+  ASSERT_AND_ASSIGN(auto external, Manifest::ReadFrom(local, get_manifest_filepath(segment, 2)));
+  EXPECT_EQ(external->indexes()[0].path, segment + "/index_files/A");
 }
 
 TEST_F(ManifestTest, ColumnGroupsRoundTrip) {
@@ -211,9 +337,9 @@ TEST_F(ManifestTest, LobFilesRoundTrip) {
     lob_prefix += "/";
   lob_prefix += "lobs/";
 
-  LobFileInfo lob1{lob_prefix + "101/_data/lob_001.vortex", 101, 1000, 900, 1048576};
-  LobFileInfo lob2{lob_prefix + "101/_data/lob_002.vortex", 101, 2000, 1800, 2097152};
-  LobFileInfo lob3{lob_prefix + "102/_data/lob_001.vortex", 102, 500, 450, 524288};
+  LobFileInfo lob1{lob_prefix + "101/_data/lob_001.vortex", 101, 1000, 900, 1048576, 2097152};
+  LobFileInfo lob2{lob_prefix + "101/_data/lob_002.vortex", 101, 2000, 1800, 2097152, 4194304};
+  LobFileInfo lob3{lob_prefix + "102/_data/lob_001.vortex", 102, 500, 450, 524288, 1048576};
 
   Manifest manifest({}, {}, {}, {}, {lob1, lob2, lob3});
   auto read_back = RoundTrip(manifest);
@@ -268,7 +394,7 @@ TEST_F(ManifestTest, FullManifestRoundTrip) {
   if (!lob_prefix.empty())
     lob_prefix += "/";
   lob_prefix += "lobs/";
-  std::vector<LobFileInfo> lob_files = {{lob_prefix + "100/_data/lob_001.vortex", 100, 500, 480, 65536}};
+  std::vector<LobFileInfo> lob_files = {{lob_prefix + "100/_data/lob_001.vortex", 100, 500, 480, 65536, 131072}};
 
   Manifest manifest({cg1, cg2}, deltas, stats, indexes, lob_files);
   auto read_back = RoundTrip(manifest);

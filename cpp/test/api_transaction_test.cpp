@@ -21,6 +21,10 @@
 #include <vector>
 #include <thread>
 #include <future>
+#include <filesystem>
+#include <sstream>
+
+#include <folly/executors/CPUThreadPoolExecutor.h>
 
 #include <arrow/api.h>
 #include <arrow/filesystem/localfs.h>
@@ -45,7 +49,7 @@ class TransactionTest : public ::testing::Test {
     // Clean up manifest cache
     milvus_storage::api::Manifest::CleanCache();
     ASSERT_STATUS_OK(milvus_storage::InitTestProperties(properties_));
-    ASSERT_AND_ASSIGN(fs_, GetFileSystem(properties_));
+    ASSERT_AND_ASSIGN(fs_, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
     // Use a path structure that simulates real {partition}/{seg_id} layout
     // so that kLobPath (../lobs/) can correctly resolve LOB file paths
     partition_path_ = GetTestBasePath("transaction-test-partition");
@@ -83,9 +87,10 @@ class TransactionTest : public ::testing::Test {
     return manifest;
   }
 
-  arrow::Result<std::shared_ptr<ColumnGroups>> WriteColumnGroups(std::shared_ptr<arrow::Schema> schema,
-                                                                 std::shared_ptr<arrow::RecordBatch> batch,
-                                                                 const api::Properties& properties) {
+  arrow::Result<std::shared_ptr<ColumnGroups>> WriteColumnGroups(
+      std::shared_ptr<arrow::Schema> schema,
+      std::shared_ptr<arrow::RecordBatch> batch,
+      const std::shared_ptr<const api::Properties>& properties) {
     ARROW_ASSIGN_OR_RAISE(auto policy, ColumnGroupPolicy::create_column_group_policy(properties, schema));
     auto writer = Writer::create(base_path_, std::move(schema), std::move(policy), properties);
     ARROW_RETURN_NOT_OK(writer->write(batch));
@@ -100,6 +105,264 @@ class TransactionTest : public ::testing::Test {
   std::string base_path_;
 };
 
+TEST_F(TransactionTest, CommitReturnsManifestSize) {
+  ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
+  transaction->AddDeltaLog({get_delta_filepath(base_path_, "delete"), DeltaLogType::PRIMARY_KEY, 7});
+  int64_t size = -1;
+  ASSERT_AND_ASSIGN(const auto version, transaction->Commit(&size));
+  ASSERT_AND_ASSIGN(auto info, fs_->GetFileInfo(get_manifest_filepath(base_path_, version)));
+  ASSERT_EQ(size, info.size());
+  ASSERT_GT(size, 0);
+  Manifest::CleanCache();
+  ASSERT_AND_ASSIGN(auto read, Transaction::Open(fs_, base_path_, version, size, FailResolver, 1));
+  ASSERT_AND_ASSIGN(auto manifest, read->GetManifest());
+  ASSERT_EQ(manifest->deltaLogs().size(), 1);
+  EXPECT_EQ(manifest->deltaLogs()[0].num_entries, 7);
+
+  size = -1;
+  EXPECT_FALSE(transaction->Commit(&size).ok());
+  EXPECT_EQ(size, -1);
+
+  // LATEST cannot use the size of a caller's previously observed version.
+  Manifest::CleanCache();
+  ASSERT_AND_ASSIGN(auto latest, Transaction::Open(fs_, base_path_, LATEST, 1, FailResolver, 1));
+  EXPECT_EQ(latest->GetReadVersion(), version);
+}
+
+TEST_F(TransactionTest, IndexPathsSurviveIndependentCommits) {
+  // A bucket-like filesystem keeps manifest paths as object keys, without '/'.
+  auto bucket = std::make_shared<arrow::fs::SubTreeFileSystem>(base_path_, fs_);
+  folly::CPUThreadPoolExecutor executor(1);
+  for (bool async : {false, true}) {
+    for (const std::string root : {"", "R/", "tenant/root/"}) {
+      SCOPED_TRACE(root + (async ? "async" : "sync"));
+      const auto segment = root + "insert_log/C/P/" + (async ? "async" : "sync");
+      ASSERT_STATUS_OK(bucket->CreateDir(get_manifest_path(segment), true));
+      std::vector<Index> expected;
+      std::vector<std::string> stored_paths;
+      auto open = [&]() -> std::unique_ptr<Transaction> {
+        Manifest::CleanCache();
+        if (async) {
+          std::shared_ptr<AsyncOperation> operation;
+          auto result = Transaction::OpenAsync(segment, std::make_shared<const Properties>(), LATEST, -1, FailResolver,
+                                               1, 30000, operation, bucket)
+                            .via(&executor)
+                            .get();
+          EXPECT_TRUE(result.status.ok());
+          return std::move(result.transaction);
+        }
+        auto result = Transaction::Open(bucket, segment);
+        EXPECT_TRUE(result.ok()) << result.status();
+        return result.ok() ? std::move(result).ValueOrDie() : nullptr;
+      };
+      auto commit_and_check = [&](Transaction& transaction) {
+        int64_t version;
+        if (async) {
+          std::shared_ptr<AsyncOperation> operation;
+          auto result = transaction.CommitAsync(30000, operation).via(&executor).get();
+          ASSERT_TRUE(result.status.ok());
+          ASSERT_EQ(result.outcome, CommitOutcome::Committed);
+          version = result.version;
+        } else {
+          ASSERT_AND_ASSIGN(version, transaction.Commit());
+        }
+        const auto path = get_manifest_filepath(segment, version);
+        Manifest::CleanCache();
+        ASSERT_AND_ASSIGN(auto manifest, Manifest::ReadFrom(bucket, path));
+        ASSERT_EQ(manifest->indexes().size(), expected.size());
+        // Compare all persisted index fields, not only the newly published entry.
+        for (size_t i = 0; i < expected.size(); ++i) {
+          const auto& actual = manifest->indexes()[i];
+          EXPECT_EQ(actual.path, expected[i].path);
+          EXPECT_EQ(actual.index_id, expected[i].index_id);
+          EXPECT_EQ(actual.build_id, expected[i].build_id);
+          EXPECT_EQ(actual.index_file_keys, expected[i].index_file_keys);
+          EXPECT_EQ(actual.properties, expected[i].properties);
+          EXPECT_EQ(actual.field_id, expected[i].field_id);
+          EXPECT_EQ(actual.index_name, expected[i].index_name);
+          EXPECT_EQ(actual.column_name, expected[i].column_name);
+          EXPECT_EQ(actual.index_type, expected[i].index_type);
+          EXPECT_EQ(actual.index_version, expected[i].index_version);
+          EXPECT_EQ(actual.num_rows, expected[i].num_rows);
+          EXPECT_EQ(actual.serialized_size, expected[i].serialized_size);
+          EXPECT_EQ(actual.mem_size, expected[i].mem_size);
+          EXPECT_EQ(actual.current_index_version, expected[i].current_index_version);
+          EXPECT_EQ(actual.current_scalar_index_version, expected[i].current_scalar_index_version);
+          EXPECT_EQ(actual.index_store_path_version, expected[i].index_store_path_version);
+        }
+        ASSERT_AND_ASSIGN(auto input, bucket->OpenInputFile(path));
+        ASSERT_AND_ASSIGN(auto size, input->GetSize());
+        ASSERT_AND_ASSIGN(auto buffer, input->Read(size));
+        ASSERT_STATUS_OK(input->Close());
+        std::istringstream stream(buffer->ToString());
+        Manifest raw;
+        ASSERT_STATUS_OK(raw.deserialize(stream));
+        ASSERT_EQ(raw.indexes().size(), stored_paths.size());
+        for (size_t i = 0; i < stored_paths.size(); ++i) {
+          EXPECT_EQ(raw.indexes()[i].path, stored_paths[i]);
+          // Stored paths continue to work with the existing reader.
+          EXPECT_EQ((std::filesystem::path(segment) / "_index" / raw.indexes()[i].path).lexically_normal().string(),
+                    expected[i].path);
+        }
+      };
+      for (int i = 0; i < 10; ++i) {
+        auto transaction = open();
+        ASSERT_NE(transaction, nullptr);
+        const auto relative = "build-" + std::to_string(i);
+        const auto target = segment + "/_index/" + relative;
+        Index index{.column_name = "vector",
+                    .index_name = "index" + std::to_string(i),
+                    .index_type = "hnsw",
+                    .path = target,
+                    .field_id = 100,
+                    .index_id = i + 1,
+                    .build_id = 1000 + i,
+                    .index_version = 3,
+                    .num_rows = 42,
+                    .serialized_size = 1024,
+                    .mem_size = 2048,
+                    .current_index_version = 5,
+                    .current_scalar_index_version = 6,
+                    .index_store_path_version = i % 2,
+                    .index_file_keys = {"header", "data"},
+                    .properties = {{"M", "32"}}};
+        auto input_index = index;
+        input_index.path = relative;
+        transaction->AddIndexInfo(input_index);
+        expected.push_back(index);
+        stored_paths.push_back(relative);
+        ASSERT_NO_FATAL_FAILURE(commit_and_check(*transaction));
+      }
+      for (int update = 0; update < 4; ++update) {
+        auto transaction = open();
+        ASSERT_NE(transaction, nullptr);
+        if (update == 0) {
+          transaction->UpdateStat("bloom", Statistics{{"bloom.bin"}, {{"fpp", "0.01"}}});
+        } else if (update == 1) {
+          transaction->AddDeltaLog({"delete.parquet", DeltaLogType::PRIMARY_KEY, 7});
+        } else if (update == 2) {
+          auto replacement = expected.back();
+          replacement.path = segment + "/_index/replacement";
+          replacement.build_id = 9999;
+          transaction->AddIndexInfo(replacement);
+          expected.back() = replacement;
+          stored_paths.back() = "replacement";
+        } else {
+          transaction->DropIndex(expected.back().index_id);
+          expected.pop_back();
+          stored_paths.pop_back();
+        }
+        ASSERT_NO_FATAL_FAILURE(commit_and_check(*transaction));
+        auto reopened = open();
+        ASSERT_NE(reopened, nullptr);
+        ASSERT_AND_ASSIGN(auto manifest, reopened->GetManifest());
+        EXPECT_EQ(manifest->stats().at("bloom").paths[0], segment + "/_stats/bloom.bin");
+        if (update >= 1) {
+          ASSERT_EQ(manifest->deltaLogs().size(), 1);
+          EXPECT_EQ(manifest->deltaLogs()[0].num_entries, 7);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(TransactionTest, ApplyUpdatesValidatesOnlyAddedIndexPaths) {
+  auto manifest = std::make_shared<Manifest>();
+  manifest->indexes().push_back(Index{.path = "../existing", .index_id = 1});
+  // Applying stats/delta updates does not revalidate retained metadata.
+  Updates metadata;
+  metadata.UpdateStat("bloom", Statistics{{"bloom.bin"}, {}});
+  metadata.AddDeltaLog({"delete.parquet", DeltaLogType::PRIMARY_KEY, 7});
+  ASSERT_AND_ASSIGN(auto retained, applyUpdates(manifest, metadata));
+  ASSERT_EQ(retained->indexes().size(), 1);
+  EXPECT_EQ(retained->indexes()[0].path, "../existing");
+  EXPECT_EQ(retained->stats().size(), 1);
+  EXPECT_EQ(retained->deltaLogs().size(), 1);
+
+  for (int64_t index_id : {1, 2}) {
+    SCOPED_TRACE(index_id);  // Cover replacement and addition.
+    for (const std::string path : {"..", "../A", "../../index_files/A", "./../A", "nested/../../A"}) {
+      SCOPED_TRACE(path);
+      Updates updates;
+      updates.AddIndex(Index{.path = path, .index_id = index_id});
+      auto result = applyUpdates(manifest, updates);
+      EXPECT_TRUE(result.status().IsInvalid()) << result.status();
+    }
+    for (const std::string path : {"plain", "./plain", "nested/../plain", "..hidden", "segment/_index/plain",
+                                   "/absolute/plain", "s3://bucket/plain"}) {
+      SCOPED_TRACE(path);
+      Updates updates;
+      updates.AddIndex(Index{.path = path, .index_id = index_id});
+      ASSERT_AND_ASSIGN(auto result, applyUpdates(manifest, updates));
+      ASSERT_EQ(result->indexes().size(), static_cast<size_t>(index_id));
+      EXPECT_EQ(result->indexes().back().path, path);
+    }
+  }
+  // Neither successful updates nor rejected replacements mutate the input.
+  ASSERT_EQ(manifest->indexes().size(), 1);
+  EXPECT_EQ(manifest->indexes()[0].path, "../existing");
+  EXPECT_TRUE(manifest->stats().empty());
+  EXPECT_TRUE(manifest->deltaLogs().empty());
+}
+
+TEST_F(TransactionTest, ParentRelativeIndexPathRejectsCommit) {
+  folly::CPUThreadPoolExecutor executor(1);
+  for (bool async : {false, true}) {
+    const auto segment = base_path_ + "/reject-" + std::to_string(async);
+    const auto first = get_manifest_filepath(segment, 1);
+    ASSERT_STATUS_OK(fs_->CreateDir(get_manifest_path(segment), true));
+    // Seed a valid relative index path in the existing manifest.
+    Manifest raw({}, {}, {}, {Index{.path = "valid", .index_id = 1}});
+    std::ostringstream bytes;
+    ASSERT_STATUS_OK(raw.serialize(bytes));
+    ASSERT_AND_ASSIGN(auto output, fs_->OpenOutputStream(first));
+    ASSERT_STATUS_OK(output->Write(bytes.str()));
+    ASSERT_STATUS_OK(output->Close());
+    Manifest::CleanCache();
+    std::unique_ptr<Transaction> transaction;
+    if (async) {
+      std::shared_ptr<AsyncOperation> operation;
+      auto result = Transaction::OpenAsync(segment, std::make_shared<const Properties>(), LATEST, -1, FailResolver, 1,
+                                           30000, operation, fs_)
+                        .via(&executor)
+                        .get();
+      ASSERT_TRUE(result.status.ok());
+      transaction = std::move(result.transaction);
+    } else {
+      ASSERT_AND_ASSIGN(transaction, Transaction::Open(fs_, segment));
+    }
+    transaction->AddIndexInfo(Index{.path = "../../../../../index_files/B", .index_id = 2});
+    arrow::Status status;
+    if (async) {
+      std::shared_ptr<AsyncOperation> operation;
+      auto result = transaction->CommitAsync(30000, operation).via(&executor).get();
+      status = result.status.detail;
+      EXPECT_FALSE(result.status.ok());
+      EXPECT_EQ(result.version, -1);
+      EXPECT_EQ(result.manifest_size, -1);
+    } else {
+      int64_t size = 123;
+      auto result = transaction->Commit(&size);
+      status = result.status();
+      EXPECT_FALSE(result.ok());
+      EXPECT_EQ(size, 123);
+    }
+    EXPECT_NE(status.ToString().find("Invalid index path"), std::string::npos) << status;
+    ASSERT_AND_ASSIGN(auto info, fs_->GetFileInfo(get_manifest_filepath(segment, 2)));
+    EXPECT_EQ(info.type(), arrow::fs::FileType::NotFound);
+    Manifest::CleanCache();
+    ASSERT_AND_ASSIGN(auto reopened, Transaction::Open(fs_, segment));
+    EXPECT_EQ(reopened->GetReadVersion(), 1);
+    ASSERT_AND_ASSIGN(auto manifest, reopened->GetManifest());
+    EXPECT_TRUE(manifest->stats().empty());
+    EXPECT_EQ(manifest->indexes()[0].path, segment + "/_index/valid");
+    // A fresh transaction can commit a valid relative path after rejection.
+    reopened->AddIndexInfo(Index{.path = "replacement", .index_id = 2});
+    ASSERT_AND_ASSIGN(auto version, reopened->Commit());
+    EXPECT_EQ(version, 2);
+  }
+}
+
 TEST_F(TransactionTest, EmptyManifestTest) {
   // read latest manifest with empty directory
   {
@@ -109,8 +372,8 @@ TEST_F(TransactionTest, EmptyManifestTest) {
     ASSERT_AND_ASSIGN(auto latest_manifest, transaction->GetManifest());
     ASSERT_NE(latest_manifest, nullptr);
 
-    auto reader =
-        Reader::create(std::make_shared<ColumnGroups>(latest_manifest->columnGroups()), schema_, nullptr, properties_);
+    auto reader = Reader::create(std::make_shared<ColumnGroups>(latest_manifest->columnGroups()), schema_, nullptr,
+                                 std::make_shared<const api::Properties>(properties_));
     ASSERT_NE(reader, nullptr);
 
     // Test get_record_batch_reader with empty manifest
@@ -384,7 +647,7 @@ TEST_F(TransactionTest, ConflictResolveOverwriteTest) {
   }
 
   // overwrite from 3
-  ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_, 3, OverwriteResolver));
+  ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_, 3, -1, OverwriteResolver));
   ASSERT_AND_ASSIGN(auto manifest, transaction->GetManifest());
   ASSERT_EQ(manifest->columnGroups().size(), 1);
   ASSERT_EQ(manifest->columnGroups()[0]->files.size(), 3);
@@ -426,7 +689,7 @@ TEST_F(TransactionTest, CommitSkipsUnusedLatestManifestReadForOverwrite) {
   }
 
   // Open at read_version=1 so a subsequent commit sees version drift (latest=2).
-  ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_, 1, OverwriteResolver));
+  ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_, 1, -1, OverwriteResolver));
 
   // Corrupt manifest-2.avro so any attempt to read it fails. The filename still
   // exists so get_latest_version() still reports 2 and the drift branch fires.
@@ -463,7 +726,7 @@ TEST_F(TransactionTest, CommitSkipsUnusedLatestManifestReadForFailOnDrift) {
     ASSERT_EQ(v, 2);
   }
 
-  ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_, 1, FailResolver));
+  ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_, 1, -1, FailResolver));
 
   Manifest::CleanCache();
   std::string manifest_2_path = get_manifest_filepath(base_path_, 2);
@@ -554,7 +817,7 @@ TEST_F(TransactionTest, ManifestCacheKeyIncludesRootPath) {
   ASSERT_STATUS_OK(CreateTestDir(fs_, alt_base_path));
 
   // Write a different manifest under alt_base_path (same relative structure)
-  ASSERT_AND_ASSIGN(auto alt_fs, GetFileSystem(properties_));
+  ASSERT_AND_ASSIGN(auto alt_fs, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
   {
     ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(alt_fs, alt_base_path));
     ASSERT_AND_ASSIGN(auto manifest, CreateSampleManifest("/dummy_alt.parquet", {"id", "name", "value"}));
@@ -749,15 +1012,169 @@ TEST_F(TransactionTest, IndexUniqueConstraintTest) {
   }
 }
 
+// Exercise persisted transactions through both entry points, including cache-free reads.
+TEST_F(TransactionTest, IndexInvalidationUsesFieldID) {
+  folly::CPUThreadPoolExecutor executor(1);
+  for (bool async : {false, true}) {
+    for (bool drop : {false, true}) {
+      SCOPED_TRACE(std::string(async ? "async/" : "sync/") + (drop ? "drop" : "append"));
+      const auto segment = base_path_ + "/identity-" + std::to_string(async) + "-" + std::to_string(drop);
+      ASSERT_STATUS_OK(fs_->CreateDir(get_manifest_path(segment), true));
+      auto open = [&]() -> std::unique_ptr<Transaction> {
+        Manifest::CleanCache();
+        if (async) {
+          std::shared_ptr<AsyncOperation> operation;
+          auto result = Transaction::OpenAsync(segment, std::make_shared<const Properties>(), LATEST, -1, FailResolver,
+                                               1, 30000, operation, fs_)
+                            .via(&executor)
+                            .get();
+          EXPECT_TRUE(result.status.ok());
+          return std::move(result.transaction);
+        }
+        auto result = Transaction::Open(fs_, segment);
+        EXPECT_TRUE(result.ok()) << result.status();
+        return result.ok() ? std::move(result).ValueOrDie() : nullptr;
+      };
+      auto commit = [&](Transaction& txn) {
+        if (async) {
+          std::shared_ptr<AsyncOperation> operation;
+          auto result = txn.CommitAsync(30000, operation).via(&executor).get();
+          ASSERT_TRUE(result.status.ok());
+          ASSERT_EQ(result.outcome, CommitOutcome::Committed);
+        } else {
+          ASSERT_AND_ASSIGN(auto version, txn.Commit());
+          ASSERT_GT(version, 0);
+        }
+      };
+      auto group = [&](std::vector<std::string> columns, bool files) {
+        auto cg = std::make_shared<ColumnGroup>();
+        cg->columns = std::move(columns);
+        cg->format = LOON_FORMAT_PARQUET;
+        if (files)
+          cg->files = {{.path = segment + "/_data/file.parquet"}};
+        return cg;
+      };
+      std::vector<Index> expected;
+      auto add = [&](int64_t field, int64_t id, const std::string& name) {
+        expected.push_back(Index{.column_name = name,
+                                 .index_name = "idx-" + std::to_string(id),
+                                 .index_type = "inverted",
+                                 .path = segment + "/_index/" + std::to_string(id),
+                                 .field_id = field,
+                                 .index_id = id,
+                                 .build_id = id + 1000,
+                                 .index_file_keys = {"data"}});
+      };
+      add(102, 201, "embedding");
+      add(102, 202, "");
+      add(102, 203, "chunks[embedding]");
+      add(103, 204, "102");  // A misleading name must not invalidate another field.
+      add(104, 205, "same_group");
+      add(105, 206, "solo");
+      add(106, 207, "absent");
+      add(0, 208, "102");  // Legacy/default FieldID must not fall back to the name.
+      add(107, 209, "external_name");
+      auto check = [&](const Manifest& manifest) {
+        ASSERT_EQ(manifest.indexes().size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+          const auto& actual = manifest.indexes()[i];
+          EXPECT_EQ(actual.field_id, expected[i].field_id);
+          EXPECT_EQ(actual.index_id, expected[i].index_id);
+          EXPECT_EQ(actual.column_name, expected[i].column_name);
+          EXPECT_EQ(actual.index_name, expected[i].index_name);
+          EXPECT_EQ(actual.path, expected[i].path);
+          EXPECT_EQ(actual.index_type, expected[i].index_type);
+          EXPECT_EQ(actual.build_id, expected[i].build_id);
+          EXPECT_EQ(actual.index_file_keys, expected[i].index_file_keys);
+        }
+      };
+      auto txn = open();
+      ASSERT_NE(txn, nullptr);
+      txn->AppendFiles(
+          {group({"102", "104"}, true), group({"103"}, true), group({"105"}, true), group({"external_name"}, true)});
+      for (const auto& index : expected) txn->AddIndexInfo(index);
+      ASSERT_NO_FATAL_FAILURE(commit(*txn));
+
+      // Each independent update must retain indexes, including an orphan for absent column 106.
+      for (int update = 0; update < 5; ++update) {
+        txn = open();
+        ASSERT_NE(txn, nullptr);
+        ASSERT_AND_ASSIGN(auto before, txn->GetManifest());
+        ASSERT_NO_FATAL_FAILURE(check(*before));
+        if (update == 0) {
+          txn->DropColumn("106");
+        } else if (update == 1) {
+          txn->AppendFiles({group({"102", "104"}, false), group({"103"}, false), group({"105"}, false),
+                            group({"external_name"}, false)});
+        } else if (update == 2) {
+          txn->UpdateStat("bloom", Statistics{{"bloom.bin"}, {}});
+        } else if (update == 3) {
+          txn->AddDeltaLog({"delete.parquet", DeltaLogType::PRIMARY_KEY, 1});
+        } else {
+          txn->AddColumnGroup(group({"106"}, true));
+        }
+        ASSERT_NO_FATAL_FAILURE(commit(*txn));
+      }
+      txn = open();
+      ASSERT_NE(txn, nullptr);
+      ASSERT_AND_ASSIGN(auto before, txn->GetManifest());
+      ASSERT_NO_FATAL_FAILURE(check(*before));
+      // Explicit deletion removes just one of the same-field, same-type indexes.
+      txn->DropIndex(201);
+      expected.erase(expected.begin());
+      ASSERT_NO_FATAL_FAILURE(commit(*txn));
+      txn = open();
+      ASSERT_NE(txn, nullptr);
+      ASSERT_AND_ASSIGN(before, txn->GetManifest());
+      ASSERT_NO_FATAL_FAILURE(check(*before));
+      if (drop) {
+        txn->DropColumn("102").DropColumn("102").DropColumn("105").DropColumn("external_name");
+      } else {
+        txn->AppendFiles({group({"102", "104"}, true), group({"103"}, false), group({"105"}, true),
+                          group({"external_name"}, true), group({"106"}, false)});
+      }
+      expected.erase(std::remove_if(expected.begin(), expected.end(),
+                                    [&](const Index& index) {
+                                      return index.field_id == 102 || index.field_id == 105 ||
+                                             (!drop && index.field_id == 104);
+                                    }),
+                     expected.end());
+      // Data invalidation precedes new indexes even when AddIndexInfo is in the same commit.
+      add(102, 210, "rebuilt");
+      txn->AddIndexInfo(expected.back());
+      ASSERT_NO_FATAL_FAILURE(commit(*txn));
+      txn = open();
+      ASSERT_NE(txn, nullptr);
+      ASSERT_AND_ASSIGN(auto after, txn->GetManifest());
+      ASSERT_NO_FATAL_FAILURE(check(*after));
+      EXPECT_EQ(after->columnGroups().size(), drop ? 3 : 5);
+      EXPECT_EQ(after->columnGroups()[0]->columns,
+                drop ? std::vector<std::string>{"104"} : std::vector<std::string>({"102", "104"}));
+      EXPECT_EQ(after->columnGroups()[0]->files.size(), drop ? 1 : 2);
+      EXPECT_EQ(after->columnGroups()[1]->files.size(), 1);
+      if (drop) {
+        // Retrying the deletion cannot remove the newly added orphan index.
+        txn->DropColumn("102").DropColumn("105");
+        ASSERT_NO_FATAL_FAILURE(commit(*txn));
+        txn = open();
+        ASSERT_NE(txn, nullptr);
+        ASSERT_AND_ASSIGN(after, txn->GetManifest());
+        ASSERT_NO_FATAL_FAILURE(check(*after));
+      }
+    }
+  }
+}
+
 TEST_F(TransactionTest, IndexDeprecationOnAppendFilesTest) {
   // Initial commit with column groups and index
   {
     ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
-    ASSERT_AND_ASSIGN(auto manifest, CreateSampleManifest("/dummy_initial.parquet", {"id", "name"}));
+    ASSERT_AND_ASSIGN(auto manifest, CreateSampleManifest("/dummy_initial.parquet", {"100", "101"}));
     transaction->AppendFiles(manifest->columnGroups());
 
     Index idx;
     idx.column_name = "id";
+    idx.field_id = 100;
     idx.index_type = "hnsw";
     idx.path = base_path_ + "/_index/id_hnsw.idx";
     idx.properties = {};
@@ -775,7 +1192,7 @@ TEST_F(TransactionTest, IndexDeprecationOnAppendFilesTest) {
   // Append files to the same column group - index should be automatically deprecated
   {
     ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
-    ASSERT_AND_ASSIGN(auto manifest, CreateSampleManifest("/dummy_append.parquet", {"id", "name"}));
+    ASSERT_AND_ASSIGN(auto manifest, CreateSampleManifest("/dummy_append.parquet", {"100", "101"}));
     transaction->AppendFiles(manifest->columnGroups());
     ASSERT_AND_ASSIGN(auto committed_version, transaction->Commit());
     ASSERT_EQ(committed_version, 2);
@@ -834,13 +1251,13 @@ TEST_F(TransactionTest, IndexMultipleColumnsDeprecationTest) {
 
     // First column group
     auto cg1 = std::make_shared<ColumnGroup>();
-    cg1->columns = {"id", "name"};
+    cg1->columns = {"100", "101"};
     cg1->files = {{.path = base_path_ + "/cg1.parquet"}};
     cg1->format = LOON_FORMAT_PARQUET;
 
     // Second column group
     auto cg2 = std::make_shared<ColumnGroup>();
-    cg2->columns = {"value", "vector"};
+    cg2->columns = {"102", "103"};
     cg2->files = {{.path = base_path_ + "/cg2.parquet"}};
     cg2->format = LOON_FORMAT_PARQUET;
 
@@ -850,12 +1267,14 @@ TEST_F(TransactionTest, IndexMultipleColumnsDeprecationTest) {
     // Add indexes on both column groups
     Index idx1;
     idx1.column_name = "id";
+    idx1.field_id = 100;
     idx1.index_type = "hnsw";
     idx1.path = base_path_ + "/_index/id_hnsw.idx";
     idx1.properties = {};
 
     Index idx2;
     idx2.column_name = "vector";
+    idx2.field_id = 103;
     idx2.index_type = "ivf-pq";
     idx2.path = base_path_ + "/_index/vector_ivfpq.idx";
     idx2.properties = {};
@@ -876,12 +1295,12 @@ TEST_F(TransactionTest, IndexMultipleColumnsDeprecationTest) {
     ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
 
     auto cg1_append = std::make_shared<ColumnGroup>();
-    cg1_append->columns = {"id", "name"};
+    cg1_append->columns = {"100", "101"};
     cg1_append->files = {{.path = base_path_ + "/cg1_append.parquet"}};
     cg1_append->format = LOON_FORMAT_PARQUET;
 
     auto cg2_empty = std::make_shared<ColumnGroup>();
-    cg2_empty->columns = {"value", "vector"};
+    cg2_empty->columns = {"102", "103"};
     cg2_empty->files = {};  // No files appended to cg2
     cg2_empty->format = LOON_FORMAT_PARQUET;
 
@@ -909,7 +1328,7 @@ TEST_F(TransactionTest, AddLobFile) {
   // Add LOB file with absolute path (simulating real SegmentWriter behavior)
   // LOB files live at {partition}/lobs/{field_id}/_data/{uuid}.vx
   std::string lob_path = partition_path_ + "/lobs/101/_data/field101_001.vortex";
-  LobFileInfo lob1{lob_path, 101, 1000, 900, 1048576};
+  LobFileInfo lob1{lob_path, 101, 1000, 900, 1048576, 2097152};
   txn1->AddLobFile(lob1);
 
   ASSERT_AND_ASSIGN(auto version1, txn1->Commit());
@@ -925,6 +1344,7 @@ TEST_F(TransactionTest, AddLobFile) {
   EXPECT_EQ(read_manifest->lobFiles()[0].total_rows, 1000);
   EXPECT_EQ(read_manifest->lobFiles()[0].valid_rows, 900);
   EXPECT_EQ(read_manifest->lobFiles()[0].file_size_bytes, 1048576);
+  EXPECT_EQ(read_manifest->lobFiles()[0].total_bytes, 2097152);
 }
 
 TEST_F(TransactionTest, AddMultipleLobFiles) {
@@ -934,9 +1354,9 @@ TEST_F(TransactionTest, AddMultipleLobFiles) {
   txn1->AddColumnGroup(manifest1->columnGroups()[0]);
 
   // Add multiple LOB files with absolute paths
-  txn1->AddLobFile({partition_path_ + "/lobs/101/_data/field101_001.vortex", 101, 1000, 900, 1048576});
-  txn1->AddLobFile({partition_path_ + "/lobs/101/_data/field101_002.vortex", 101, 2000, 1800, 2097152});
-  txn1->AddLobFile({partition_path_ + "/lobs/102/_data/field102_001.vortex", 102, 500, 450, 524288});
+  txn1->AddLobFile({partition_path_ + "/lobs/101/_data/field101_001.vortex", 101, 1000, 900, 1048576, 2097152});
+  txn1->AddLobFile({partition_path_ + "/lobs/101/_data/field101_002.vortex", 101, 2000, 1800, 2097152, 4194304});
+  txn1->AddLobFile({partition_path_ + "/lobs/102/_data/field102_001.vortex", 102, 500, 450, 524288, 1048576});
 
   ASSERT_AND_ASSIGN(auto version1, txn1->Commit());
   ASSERT_EQ(version1, 1);
@@ -964,7 +1384,7 @@ TEST_F(TransactionTest, LobFilesPreservedAcrossTransactions) {
     ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_));
     ASSERT_AND_ASSIGN(auto manifest, CreateSampleManifest("/dummy1.parquet"));
     txn->AddColumnGroup(manifest->columnGroups()[0]);
-    txn->AddLobFile({partition_path_ + "/lobs/101/_data/field101_001.vortex", 101, 1000, 900, 1048576});
+    txn->AddLobFile({partition_path_ + "/lobs/101/_data/field101_001.vortex", 101, 1000, 900, 1048576, 2097152});
     ASSERT_AND_ASSIGN(auto version, txn->Commit());
     ASSERT_EQ(version, 1);
   }
@@ -974,7 +1394,7 @@ TEST_F(TransactionTest, LobFilesPreservedAcrossTransactions) {
     ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_));
     ASSERT_AND_ASSIGN(auto manifest, CreateSampleManifest("/dummy2.parquet"));
     txn->AppendFiles(manifest->columnGroups());
-    txn->AddLobFile({partition_path_ + "/lobs/101/_data/field101_002.vortex", 101, 2000, 1800, 2097152});
+    txn->AddLobFile({partition_path_ + "/lobs/101/_data/field101_002.vortex", 101, 2000, 1800, 2097152, 4194304});
     ASSERT_AND_ASSIGN(auto version, txn->Commit());
     ASSERT_EQ(version, 2);
   }
@@ -1007,9 +1427,9 @@ TEST_F(TransactionTest, EmptyLobFiles) {
 }
 
 TEST_F(TransactionTest, LobFileInfoEquality) {
-  LobFileInfo file1{"path.vortex", 101, 1000, 900, 1048576};
-  LobFileInfo file2{"path.vortex", 101, 1000, 900, 1048576};
-  LobFileInfo file3{"different.vortex", 101, 1000, 900, 1048576};
+  LobFileInfo file1{"path.vortex", 101, 1000, 900, 1048576, 2097152};
+  LobFileInfo file2{"path.vortex", 101, 1000, 900, 1048576, 2097152};
+  LobFileInfo file3{"different.vortex", 101, 1000, 900, 1048576, 2097152};
 
   EXPECT_EQ(file1, file2);
   EXPECT_FALSE(file1 == file3);
@@ -1024,7 +1444,8 @@ TEST_F(TransactionTest, SchemaBasedMixedLocalFormatsTransactionPath) {
   ASSERT_EQ(SetValue(writer_props, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "id|value,vector,name"), std::nullopt);
   ASSERT_EQ(SetValue(writer_props, PROPERTY_WRITER_SCHEMA_BASE_FORMATS, "vortex,parquet,parquet"), std::nullopt);
 
-  ASSERT_AND_ASSIGN(auto cgs_v1, WriteColumnGroups(schema_, batch_v1, writer_props));
+  ASSERT_AND_ASSIGN(auto cgs_v1,
+                    WriteColumnGroups(schema_, batch_v1, std::make_shared<const api::Properties>(writer_props)));
   ASSERT_EQ(cgs_v1->size(), 3);
   EXPECT_EQ((*cgs_v1)[0]->format, LOON_FORMAT_VORTEX);
   EXPECT_EQ((*cgs_v1)[1]->format, LOON_FORMAT_PARQUET);
@@ -1040,7 +1461,8 @@ TEST_F(TransactionTest, SchemaBasedMixedLocalFormatsTransactionPath) {
   ASSERT_AND_ASSIGN(auto batch_bad, CreateTestData(schema_, 100, false, 100));
   auto mismatch_props = writer_props;
   ASSERT_EQ(SetValue(mismatch_props, PROPERTY_WRITER_SCHEMA_BASE_FORMATS, "parquet,parquet,parquet"), std::nullopt);
-  ASSERT_AND_ASSIGN(auto cgs_bad, WriteColumnGroups(schema_, batch_bad, mismatch_props));
+  ASSERT_AND_ASSIGN(auto cgs_bad,
+                    WriteColumnGroups(schema_, batch_bad, std::make_shared<const api::Properties>(mismatch_props)));
   ASSERT_EQ((*cgs_bad)[0]->format, LOON_FORMAT_PARQUET);
 
   {
@@ -1053,7 +1475,8 @@ TEST_F(TransactionTest, SchemaBasedMixedLocalFormatsTransactionPath) {
   }
 
   ASSERT_AND_ASSIGN(auto batch_v2, CreateTestData(schema_, 100, false, 100));
-  ASSERT_AND_ASSIGN(auto cgs_v2, WriteColumnGroups(schema_, batch_v2, writer_props));
+  ASSERT_AND_ASSIGN(auto cgs_v2,
+                    WriteColumnGroups(schema_, batch_v2, std::make_shared<const api::Properties>(writer_props)));
   {
     ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_));
     txn->AppendFiles(*cgs_v2);
@@ -1190,7 +1613,7 @@ TEST_F(TransactionTest, DropColumnAutoDropsIndex) {
   // Initial commit
   {
     ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
-    ASSERT_AND_ASSIGN(auto manifest, CreateSampleManifest("/dummy_initial.parquet", {"id", "name"}));
+    ASSERT_AND_ASSIGN(auto manifest, CreateSampleManifest("/dummy_initial.parquet", {"100", "101"}));
     transaction->AppendFiles(manifest->columnGroups());
     ASSERT_AND_ASSIGN(auto committed_version, transaction->Commit());
     ASSERT_EQ(committed_version, 1);
@@ -1201,6 +1624,7 @@ TEST_F(TransactionTest, DropColumnAutoDropsIndex) {
     ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
     Index idx;
     idx.column_name = "name";
+    idx.field_id = 101;
     idx.index_type = "inverted";
     idx.path = base_path_ + "/_index/name_inverted.idx";
     transaction->AddIndexInfo(idx);
@@ -1208,10 +1632,10 @@ TEST_F(TransactionTest, DropColumnAutoDropsIndex) {
     ASSERT_EQ(committed_version, 2);
   }
 
-  // Drop "name" — index should also be removed
+  // Drop physical column "101" (schema name "name") — index should also be removed
   {
     ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
-    transaction->DropColumn("name");
+    transaction->DropColumn("101");
     ASSERT_AND_ASSIGN(auto committed_version, transaction->Commit());
     ASSERT_EQ(committed_version, 3);
 
@@ -1220,7 +1644,7 @@ TEST_F(TransactionTest, DropColumnAutoDropsIndex) {
     ASSERT_AND_ASSIGN(auto manifest, read_txn->GetManifest());
     ASSERT_EQ(manifest->columnGroups().size(), 1);
     ASSERT_EQ(manifest->columnGroups()[0]->columns.size(), 1);
-    ASSERT_EQ(manifest->columnGroups()[0]->columns[0], "id");
+    ASSERT_EQ(manifest->columnGroups()[0]->columns[0], "100");
     ASSERT_TRUE(manifest->indexes().empty());
   }
 }

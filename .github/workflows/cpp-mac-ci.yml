@@ -5,10 +5,12 @@ on:
     paths:
       - 'cpp/conanfile.py'
       - '.github/workflows/cpp-ci.yml'
+      - '.github/workflows/cpp-mac-ci.yml'
   pull_request:
     paths:
       - 'cpp/conanfile.py'
       - '.github/workflows/cpp-ci.yml'
+      - '.github/workflows/cpp-mac-ci.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -17,14 +19,16 @@ concurrency:
 jobs:
   mac-build:
     runs-on: macos-26
-    timeout-minutes: 180
+    # Building the full dependency graph now includes compiling the
+    # FetchContent-ed milvus-common, which pushes the mac run past 3 hours.
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
         uses: aminya/setup-cpp@v1
         with:
-          conan: 2.25.1
+          conan: 2.33.0
           cmake: 3.31.10
 
       - name: Install LLVM 18
@@ -39,7 +43,7 @@ jobs:
 
       - name: Setup Rust
         id: rust-toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.95.0
 
       - name: Restore rust build cache
         id: rust-cache
@@ -77,14 +81,16 @@ jobs:
             echo 'libsodium/*:tools.build:cflags=["-march=armv8-a+crypto+aes"]'
           } >> "${CONAN_HOME:-$HOME/.conan2}/profiles/default"
           conan profile show -pr:h default -pr:b default
-          # || true: Conan 2.x errors if the remote already exists (e.g. restored from cache)
-          conan remote add default-conan-local2 https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local2 || true
+          # --index 0 --force: keep the milvus remote first so its fork recipes
+          # (aws-c-* with aws-c-common/0.14.0) beat identical versions published
+          # later on conancenter (aws-c-event-stream/0.7.1 requires 0.14.5).
+          conan remote add default-conan-local2 https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local2 --index 0 --force || true
           conan remote list
 
       - name: Build
         working-directory: ./cpp
         run: |
-          make build WITH_TALON=True USE_ASAN=False libcxx_setting="-s:h compiler.libcxx=libc++ -s:h compiler.cppstd=20 -s:h arrow/*:compiler.cppstd=17 -s:b compiler.libcxx=libc++ -s:b compiler.cppstd=20"
+          make build USE_ASAN=False libcxx_setting="-s:h compiler.libcxx=libc++ -s:h compiler.cppstd=20 -s:h arrow/*:compiler.cppstd=17 -s:b compiler.libcxx=libc++ -s:b compiler.cppstd=20"
 
       - name: Upload mac gtest binary
         uses: actions/upload-artifact@v4
@@ -93,8 +99,13 @@ jobs:
           path: |
             cpp/build/Release/test/milvus_test
             cpp/build/Release/test/Test_FFI
+            cpp/build/Release/test/aliyun_credentials/aliyun_credentials_test
             cpp/build/Release/libs/
             cpp/build/Release/libmilvus-storage*
+
+      - name: Test Aliyun credential refresh
+        working-directory: ./cpp
+        run: ./build/Release/test/aliyun_credentials/aliyun_credentials_test
 
       - name: List gtest tests
         working-directory: ./cpp

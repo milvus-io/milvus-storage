@@ -27,9 +27,12 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
+#include "milvus-storage/format/parquet/parquet_format.h"
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/log.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/format/format_statistics.h"
+#include "milvus-storage/format/iceberg/iceberg_common.h"
 #include "milvus-storage/format/paimon/paimon_common.h"
 #include "paimon/paimon_bridge.h"
 
@@ -82,25 +85,25 @@ arrow::Result<ParsedMetadata> ParseMetadata(const std::string& json) {
   };
 }
 
-arrow::Result<std::vector<RowGroupInfo>> MakeLogicalRowGroups(uint64_t row_count, uint64_t chunk_rows) {
-  std::vector<RowGroupInfo> groups;
+arrow::Result<std::vector<ChunkMetadata>> MakeLogicalRowGroups(uint64_t row_count, uint64_t chunk_rows) {
+  std::vector<ChunkMetadata> groups;
   for (uint64_t start = 0; start < row_count;) {
     auto end = start + std::min(chunk_rows, row_count - start);
-    groups.push_back(RowGroupInfo{.start_offset = static_cast<size_t>(start),
-                                  .end_offset = static_cast<size_t>(end),
-                                  .memory_size = 0,
-                                  .memory_size_available = false});
+    groups.push_back(ChunkMetadata{.start_offset = static_cast<size_t>(start),
+                                   .end_offset = static_cast<size_t>(end),
+                                   .memory_size = 0,
+                                   .memory_size_available = false});
     start = end;
   }
   return groups;
 }
 
-arrow::Result<std::vector<RowGroupInfo>> MakeDirectLogicalRowGroups(const std::vector<RowGroupInfo>& physical,
-                                                                    const std::vector<uint64_t>& deletions) {
+arrow::Result<std::vector<ChunkMetadata>> MakeDirectLogicalRowGroups(const std::vector<ChunkMetadata>& physical,
+                                                                     const std::vector<uint64_t>& deletions) {
   if (deletions.empty()) {
     return physical;
   }
-  std::vector<RowGroupInfo> result;
+  std::vector<ChunkMetadata> result;
   result.reserve(physical.size());
   uint64_t logical_start = 0;
   for (const auto& group : physical) {
@@ -120,10 +123,11 @@ arrow::Result<std::vector<RowGroupInfo>> MakeDirectLogicalRowGroups(const std::v
       logical_memory_size =
           static_cast<uint64_t>(static_cast<unsigned __int128>(group.memory_size) * logical_rows / physical_rows);
     }
-    result.push_back(RowGroupInfo{.start_offset = static_cast<size_t>(logical_start),
-                                  .end_offset = static_cast<size_t>(logical_start + logical_rows),
-                                  .memory_size = logical_memory_size,
-                                  .memory_size_available = group.memory_size_available});
+    result.push_back(ChunkMetadata{.start_offset = static_cast<size_t>(logical_start),
+                                   .end_offset = static_cast<size_t>(logical_start + logical_rows),
+                                   .memory_size = logical_memory_size,
+                                   .memory_size_available = group.memory_size_available,
+                                   .column_statistics = ApplyLogicalChunkStatistics(group, logical_rows)});
     logical_start += logical_rows;
   }
   return result;
@@ -419,13 +423,16 @@ class DataSplitRangeReader final : public arrow::RecordBatchReader {
 
 }  // namespace
 
-std::string PaimonFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file) {
+std::string PaimonFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file,
+                                                     const std::shared_ptr<const api::Properties>& properties) {
   auto metadata = file.Get<std::string>(api::kPropertyMetadata);
-  return fmt::format("paimon|path:{}|metadata:{}", file.path, metadata);
+  return fmt::format("paimon|path:{}|metadata:{}{}", file.path, metadata, parquet::BackendCacheKeySuffix(properties));
 }
 
 arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::MetaTrait::load_metadata(
-    const api::ColumnGroupFile& file, const api::Properties& properties, const KeyRetriever& key_retriever) {
+    const api::ColumnGroupFile& file,
+    const std::shared_ptr<const api::Properties>& properties,
+    const KeyRetriever& key_retriever) {
   const auto metadata_json = file.Get<std::string>(api::kPropertyMetadata);
   if (metadata_json.empty()) {
     return arrow::Status::Invalid("Paimon column group is missing metadata");
@@ -436,10 +443,11 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
   }
   ARROW_ASSIGN_OR_RAISE(auto parsed, ParseMetadata(metadata_json));
   ARROW_ASSIGN_OR_RAISE(auto fs_config, FilesystemCache::resolve_config(properties, file.path));
-  ARROW_ASSIGN_OR_RAISE(auto storage_options, ToStorageOptions(fs_config));
+  ARROW_ASSIGN_OR_RAISE(auto filesystem, FilesystemCache::getInstance().get(properties, file.path));
+  const auto read_options = iceberg::ToReaderOptions(fs_config);
 
   auto metadata = std::make_shared<Metadata>();
-  metadata->cache_key = cache_key(file);
+  metadata->cache_key = cache_key(file, properties);
   metadata->path = file.path;
   metadata->payload.read_path = parsed.read_path;
   metadata->payload.data_format = parsed.data_format;
@@ -448,12 +456,22 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
   if (parsed.read_path == kDirectFileReadPath) {
     size_t direct_cache_size = 0;
     if (parsed.data_format == "parquet") {
-      ARROW_ASSIGN_OR_RAISE(auto parquet_metadata,
-                            parquet::ParquetFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
-      metadata->file_schema = parquet_metadata->file_schema;
-      metadata->payload.direct_physical_row_groups = parquet_metadata->row_group_infos;
-      direct_cache_size = parquet_metadata->cache_size;
-      metadata->payload.direct_file_metadata = std::move(parquet_metadata);
+      ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+      if (backend == parquet::Backend::Rust) {
+        ARROW_ASSIGN_OR_RAISE(auto parquet_metadata, parquet::ParquetRustFormatReader::MetaTrait::load_metadata(
+                                                         file, properties, key_retriever));
+        metadata->file_schema = parquet_metadata->file_schema;
+        metadata->payload.direct_physical_row_groups = parquet_metadata->row_group_infos;
+        direct_cache_size = parquet_metadata->cache_size;
+        metadata->payload.direct_file_metadata = std::move(parquet_metadata);
+      } else {
+        ARROW_ASSIGN_OR_RAISE(auto parquet_metadata,
+                              parquet::ParquetFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
+        metadata->file_schema = parquet_metadata->file_schema;
+        metadata->payload.direct_physical_row_groups = parquet_metadata->row_group_infos;
+        direct_cache_size = parquet_metadata->cache_size;
+        metadata->payload.direct_file_metadata = std::move(parquet_metadata);
+      }
     } else if (parsed.data_format == "vortex") {
       ARROW_ASSIGN_OR_RAISE(auto vortex_metadata,
                             vortex::VortexFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
@@ -489,8 +507,8 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
         return arrow::Status::Invalid("Paimon deletion_file has invalid path or range");
       }
       ARROW_ASSIGN_OR_RAISE(auto positions,
-                            ReadDeletionVector(path, static_cast<uint64_t>(offset), static_cast<uint64_t>(length),
-                                               cardinality, storage_options));
+                            ReadDeletionVector(path, ToStandardUri(file.path), static_cast<uint64_t>(offset),
+                                               static_cast<uint64_t>(length), cardinality, filesystem, read_options));
       deletions->reserve(positions.size());
       for (auto position : positions) {
         if (position >= physical_rows) {
@@ -511,12 +529,12 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
                                     ", reader=", logical_rows);
     }
     metadata->cache_size = direct_cache_size + deletions->size() * sizeof(uint64_t) + metadata_json.size() +
-                           physical_groups.size() * sizeof(RowGroupInfo);
+                           physical_groups.size() * sizeof(ChunkMetadata);
   } else {
     ARROW_ASSIGN_OR_RAISE(auto logical_chunk_rows,
                           api::GetValue<uint64_t>(properties, PROPERTY_READER_LOGICAL_CHUNK_ROWS));
-    ARROW_ASSIGN_OR_RAISE(
-        auto reader, BlockingPaimonDataSplitReader::Open(metadata_json, ToStandardUri(file.path), storage_options));
+    ARROW_ASSIGN_OR_RAISE(auto reader, BlockingPaimonDataSplitReader::Open(metadata_json, ToStandardUri(file.path),
+                                                                           filesystem, read_options));
     ArrowSchema c_schema{};
     ARROW_RETURN_NOT_OK(reader->ExportSchema(&c_schema));
     ARROW_ASSIGN_OR_RAISE(metadata->file_schema, arrow::ImportSchema(&c_schema));
@@ -525,7 +543,7 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
     metadata->payload.split_reader_handle = std::move(reader);
     ARROW_ASSIGN_OR_RAISE(metadata->row_group_infos, MakeLogicalRowGroups(parsed.record_count, logical_chunk_rows));
     metadata->cache_size =
-        sizeof(Metadata) + metadata_json.size() + metadata->row_group_infos.size() * sizeof(RowGroupInfo);
+        sizeof(Metadata) + metadata_json.size() + metadata->row_group_infos.size() * sizeof(ChunkMetadata);
     MetadataPtr result = metadata;
     return result;
   }
@@ -561,15 +579,21 @@ arrow::Result<std::shared_ptr<PaimonFormatReader>> PaimonFormatReader::MetaTrait
 
   std::shared_ptr<FormatReader> direct_file_reader;
   if (metadata->payload.data_format == "parquet") {
-    auto cached =
-        std::get_if<parquet::ParquetFormatReader::MetaTrait::MetadataPtr>(&metadata->payload.direct_file_metadata);
-    if (cached == nullptr) {
+    if (auto cached = std::get_if<parquet::ParquetFormatReader::MetaTrait::MetadataPtr>(
+            &metadata->payload.direct_file_metadata)) {
+      std::shared_ptr<parquet::ParquetFormatReader> parquet_reader;
+      ARROW_ASSIGN_OR_RAISE(parquet_reader, parquet::ParquetFormatReader::MetaTrait::create_from_metadata(
+                                                *cached, file, output_schema, needed_columns, ""));
+      direct_file_reader = std::static_pointer_cast<FormatReader>(std::move(parquet_reader));
+    } else if (auto cached = std::get_if<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>(
+                   &metadata->payload.direct_file_metadata)) {
+      std::shared_ptr<parquet::ParquetRustFormatReader> parquet_reader;
+      ARROW_ASSIGN_OR_RAISE(parquet_reader, parquet::ParquetRustFormatReader::MetaTrait::create_from_metadata(
+                                                *cached, file, output_schema, needed_columns, ""));
+      direct_file_reader = std::static_pointer_cast<FormatReader>(std::move(parquet_reader));
+    } else {
       return arrow::Status::Invalid("Paimon cached metadata does not match data format parquet");
     }
-    std::shared_ptr<parquet::ParquetFormatReader> parquet_reader;
-    ARROW_ASSIGN_OR_RAISE(parquet_reader, parquet::ParquetFormatReader::MetaTrait::create_from_metadata(
-                                              *cached, file, output_schema, needed_columns, ""));
-    direct_file_reader = std::static_pointer_cast<FormatReader>(std::move(parquet_reader));
   } else if (metadata->payload.data_format == "vortex") {
     auto cached =
         std::get_if<vortex::VortexFormatReader::MetaTrait::MetadataPtr>(&metadata->payload.direct_file_metadata);
@@ -625,7 +649,7 @@ arrow::Result<std::unique_ptr<DataSplitStreamCursor>> PaimonFormatReader::make_d
       internal::WrapPaimonRecordBatchReader(std::move(reader), output_schema_), metadata_->payload.record_count);
 }
 
-arrow::Result<std::vector<RowGroupInfo>> PaimonFormatReader::get_row_group_infos() {
+arrow::Result<std::vector<ChunkMetadata>> PaimonFormatReader::get_chunk_metadatas() {
   return metadata_->row_group_infos;
 }
 

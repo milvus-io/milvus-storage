@@ -48,12 +48,49 @@
 #include "milvus-storage/format/column_group_lazy_reader.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/common/macro.h"
+#include "tracing/runtime.h"
 
 namespace milvus_storage::api {
 
+arrow::Result<ChunkInfo> ChunkReader::get_chunk_info(int64_t /*chunk_index*/) const {
+  return arrow::Status::NotImplemented("Chunk info is not supported by this reader");
+}
+
+folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>> ChunkReader::get_chunks_async(
+    const std::vector<int64_t>& chunk_indices, size_t parallelism, folly::CancellationToken cancellation) {
+  FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
+  auto result = get_chunks(chunk_indices, parallelism);
+  FOLLY_ARROW_RETURN_NOT_OK(result.status());
+  FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
+  return folly::makeSemiFuture(std::move(result));
+}
+
+folly::SemiFuture<arrow::Result<std::unique_ptr<ChunkReader>>> Reader::get_chunk_reader_async(
+    int64_t column_group_index,
+    const std::shared_ptr<std::vector<std::string>>& needed_columns,
+    folly::CancellationToken cancellation) const {
+  FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
+  auto result = get_chunk_reader(column_group_index, needed_columns);
+  FOLLY_ARROW_RETURN_NOT_OK(result.status());
+  FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
+  return folly::makeSemiFuture(std::move(result));
+}
+
+folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> Reader::take_async(
+    const std::vector<int64_t>& row_indices,
+    size_t parallelism,
+    const std::shared_ptr<std::vector<std::string>>& needed_columns,
+    folly::CancellationToken cancellation) {
+  FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
+  auto result = take(row_indices, parallelism, needed_columns);
+  FOLLY_ARROW_RETURN_NOT_OK(result.status());
+  FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
+  return folly::makeSemiFuture(std::move(result));
+}
+
 namespace {
 
-bool metadata_cache_enabled(const Properties& properties) {
+bool metadata_cache_enabled(const std::shared_ptr<const Properties>& properties) {
   return GetValueNoError<bool>(properties, PROPERTY_READER_METADATA_CACHE_ENABLE);
 }
 
@@ -73,7 +110,7 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
                           MetadataCache metadata_cache,
                           const std::shared_ptr<arrow::Schema>& schema,
                           const std::vector<std::string>& needed_columns,
-                          const Properties& properties,
+                          std::shared_ptr<const Properties> properties,
                           const std::function<std::string(const std::string&)>& key_retriever,
                           const std::string& predicate = "")
       : column_groups_(column_groups),
@@ -82,7 +119,7 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
         needed_columns_(needed_columns),
         out_field_map_(needed_columns.size()),
         out_schema_(nullptr),
-        properties_(properties),
+        properties_(std::move(properties)),
         key_retriever_callback_(key_retriever),
         predicate_(predicate),
         number_of_chunks_per_cg_(column_groups.size()),
@@ -248,6 +285,11 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
    * @param batch The record batch pointer specified to read.
    */
   arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch>* out_batch) override {
+    return tracing::Run("storage.read", [&] { return read_next(out_batch); }, false, {.operation = "ReadNext"});
+  }
+
+  private:
+  arrow::Status read_next(std::shared_ptr<arrow::RecordBatch>* out_batch) {
     // Load data, retrying if predicate filtering drained all rows in a batch
     // but more chunks remain.
     while (true) {
@@ -353,7 +395,6 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
     return arrow::Status::OK();
   }
 
-  private:
   arrow::Result<int64_t> preload_column_group(const size_t& column_group_index, bool& memory_size_unavailable) {
     assert(column_group_index < column_groups_.size());
     std::pair<int32_t, int32_t> result;
@@ -477,7 +518,7 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
   std::vector<std::string> needed_columns_;
   std::vector<std::pair<std::int32_t, std::int32_t>> out_field_map_;
   std::shared_ptr<arrow::Schema> out_schema_;
-  Properties properties_;
+  std::shared_ptr<const Properties> properties_;
   std::function<std::string(const std::string&)> key_retriever_callback_;
   std::string predicate_;
 
@@ -520,13 +561,13 @@ class ChunkReaderImpl : public ChunkReader {
   ChunkReaderImpl(const std::shared_ptr<arrow::Schema>& schema,
                   const std::shared_ptr<ColumnGroup>& column_group,
                   const std::vector<std::string>& needed_columns,
-                  const Properties& properties,
+                  std::shared_ptr<const Properties> properties,
                   const std::function<std::string(const std::string&)>& key_retriever,
                   MetadataCache metadata_cache);
 
   // open the reader
   arrow::Status open();
-  folly::SemiFuture<arrow::Status> open_async();
+  folly::SemiFuture<arrow::Status> open_async(folly::CancellationToken cancellation);
 
   /**
    * @brief Destructor
@@ -540,20 +581,26 @@ class ChunkReaderImpl : public ChunkReader {
   [[nodiscard]] arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> get_chunks(
       const std::vector<int64_t>& chunk_indices, size_t parallelism) override;
   [[nodiscard]] folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>> get_chunks_async(
-      const std::vector<int64_t>& chunk_indices, size_t parallelism) override;
+      const std::vector<int64_t>& chunk_indices, size_t parallelism, folly::CancellationToken cancellation) override;
   [[nodiscard]] arrow::Result<std::vector<uint64_t>> get_chunk_estimated_size() override;
   [[nodiscard]] arrow::Result<std::vector<std::vector<uint64_t>>> get_chunk_column_estimated_size() override;
   [[nodiscard]] arrow::Result<std::vector<uint64_t>> get_chunk_rows() override;
+  [[nodiscard]] arrow::Result<ChunkInfo> get_chunk_info(int64_t chunk_index) const override;
 
   private:
   [[nodiscard]] arrow::Status validate_needed_columns() const;
   [[nodiscard]] arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> get_chunks_sync(
       const std::vector<int64_t>& chunk_indices, size_t parallelism);
+  [[nodiscard]] folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>>
+  get_chunks_async_impl(const std::vector<int64_t>& chunk_indices,
+                        size_t parallelism,
+                        folly::CancellationToken cancellation,
+                        const tracing::OperationTrace& trace);
 
   std::shared_ptr<arrow::Schema> schema_;
   std::shared_ptr<ColumnGroup> column_group_;  ///< Column group metadata and configuration
   std::vector<std::string> needed_columns_;    ///< Subset of columns to read (empty = all columns)
-  Properties properties_;
+  std::shared_ptr<const Properties> properties_;
   std::function<std::string(const std::string&)> key_retriever_callback_;
   MetadataCache metadata_cache_;
   std::unique_ptr<ColumnGroupReader> chunk_reader_;
@@ -564,13 +611,13 @@ class ChunkReaderImpl : public ChunkReader {
 ChunkReaderImpl::ChunkReaderImpl(const std::shared_ptr<arrow::Schema>& schema,
                                  const std::shared_ptr<ColumnGroup>& column_group,
                                  const std::vector<std::string>& needed_columns,
-                                 const Properties& properties,
+                                 std::shared_ptr<const Properties> properties,
                                  const std::function<std::string(const std::string&)>& key_retriever,
                                  MetadataCache metadata_cache)
     : schema_(schema),
       column_group_(column_group),
       needed_columns_(needed_columns),
-      properties_(properties),
+      properties_(std::move(properties)),
       key_retriever_callback_(key_retriever),
       metadata_cache_(std::move(metadata_cache)) {}
 
@@ -610,7 +657,7 @@ arrow::Status ChunkReaderImpl::open() {
   return arrow::Status::OK();
 }
 
-folly::SemiFuture<arrow::Status> ChunkReaderImpl::open_async() {
+folly::SemiFuture<arrow::Status> ChunkReaderImpl::open_async(folly::CancellationToken cancellation) {
   auto validation_status = validate_needed_columns();
   if (!validation_status.ok()) {
     return folly::makeSemiFuture(validation_status);
@@ -619,7 +666,7 @@ folly::SemiFuture<arrow::Status> ChunkReaderImpl::open_async() {
   // Publish chunk_reader_ only after the column-group reader has completed its
   // file metadata initialization.
   return ColumnGroupReader::create_async(schema_, column_group_, needed_columns_, properties_, key_retriever_callback_,
-                                         "", metadata_cache_)
+                                         "", metadata_cache_, std::move(cancellation))
       .deferValue([this](arrow::Result<std::unique_ptr<ColumnGroupReader>>&& reader_result) -> arrow::Status {
         ARROW_ASSIGN_OR_RAISE(chunk_reader_, std::move(reader_result));
         return arrow::Status::OK();
@@ -636,9 +683,18 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> ChunkReaderImpl::get_chunk(in
   return chunk_reader_->get_chunk(chunk_index);
 }
 
+arrow::Result<ChunkInfo> ChunkReaderImpl::get_chunk_info(int64_t chunk_index) const {
+  const auto total_chunks = total_number_of_chunks();
+  if (chunk_index < 0 || static_cast<size_t>(chunk_index) >= total_chunks) {
+    return arrow::Status::Invalid("Chunk index out of range: ", chunk_index, " out of ", total_chunks);
+  }
+  return chunk_reader_->get_chunk_info(chunk_index);
+}
+
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ChunkReaderImpl::get_chunks(
     const std::vector<int64_t>& chunk_indices, size_t parallelism) {
-  return get_chunks_sync(chunk_indices, parallelism);
+  return tracing::Run("storage.read", [&] { return get_chunks_sync(chunk_indices, parallelism); }, false,
+                      {.operation = "get_chunks"});
 }
 
 arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ChunkReaderImpl::get_chunks_sync(
@@ -697,7 +753,21 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ChunkReaderImpl:
 }
 
 folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>> ChunkReaderImpl::get_chunks_async(
-    const std::vector<int64_t>& chunk_indices, size_t parallelism) {
+    const std::vector<int64_t>& chunk_indices, size_t parallelism, folly::CancellationToken cancellation) {
+  return tracing::RunAsync(
+      "storage.read",
+      [&](const tracing::OperationTrace& trace) {
+        return get_chunks_async_impl(chunk_indices, parallelism, std::move(cancellation), trace);
+      },
+      "get_chunks_async");
+}
+
+folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>>
+ChunkReaderImpl::get_chunks_async_impl(const std::vector<int64_t>& chunk_indices,
+                                       size_t parallelism,
+                                       folly::CancellationToken cancellation,
+                                       const tracing::OperationTrace& trace) {
+  FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
   // Plan on sorted unique chunks; fan-in below restores caller order and duplicates.
   std::vector<int64_t> unique_chunk_indices(chunk_indices.begin(), chunk_indices.end());
   std::sort(unique_chunk_indices.begin(), unique_chunk_indices.end());
@@ -728,7 +798,8 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>
   // task granularity only; it does not select or cap an executor.
   auto all_tasks = ChunkTask::Build(unique_chunk_indices, get_chunk_info);
   SplitAsyncTasks(all_tasks, std::max<size_t>(parallelism, 1), ChunkTask::SplitTraits{get_chunk_info},
-                  GetAsyncTaskSplitStrategy(properties_));
+                  GetAsyncTaskSplitStrategy(properties_),
+                  GetValueNoError<uint64_t>(properties_, PROPERTY_READER_ASYNC_TASK_SPLIT_SIZE_BYTES));
 
   std::vector<folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>>> futures;
   std::vector<std::vector<int64_t>> task_chunk_lists;
@@ -738,44 +809,74 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>
   // Create every backend future before fan-in. parallelism influences task
   // splitting, but this layer does not impose a separate in-flight limit.
   for (auto& task : all_tasks) {
+    task.cancellation = cancellation;
     task_chunk_lists.push_back(task.chunk_indices);
     futures.push_back(chunk_reader_->get_chunks_async(task));
   }
 
   // Associate results with task chunk ids, then rebuild the original request;
-  // asynchronous completion order is intentionally irrelevant.
+  // asynchronous completion order is intentionally irrelevant. Wait for every
+  // child future before reporting cancellation.
   return folly::collectAll(std::move(futures))
-      .deferValue([chunk_indices, task_chunk_lists = std::move(task_chunk_lists)](
-                      auto&& all_results) -> arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> {
-        std::unordered_map<int64_t, std::shared_ptr<arrow::RecordBatch>> all_rbs;
-        for (size_t i = 0; i < all_results.size(); ++i) {
-          auto& tryResult = all_results[i];
-          if (tryResult.hasException()) {
-            return arrow::Status::IOError(tryResult.exception().what().toStdString());
-          }
-          ARROW_ASSIGN_OR_RAISE(auto rbs, std::move(tryResult.value()));
+      .defer(tracing::CompleteAsync(
+          trace,
+          [chunk_indices, task_chunk_lists = std::move(task_chunk_lists), cancellation = std::move(cancellation)](
+              auto&& all_results) -> arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> {
+            auto cancelled = arrow::Status::OK();
+            const folly::exception_wrapper* cancellation_exception = nullptr;
+            // A cancelled child must not hide another child's real error.
+            for (const auto& child : all_results) {
+              if (child.hasException()) {
+                if (child.exception().template is_compatible_with<folly::FutureCancellation>()) {
+                  if (cancellation_exception == nullptr) {
+                    cancellation_exception = &child.exception();
+                  }
+                  continue;
+                }
+                // Preserve the original backend exception and its typed error code.
+                (void)child.value();
+              }
+              const auto& status = child.value().status();
+              if (!status.ok()) {
+                if (!status.IsCancelled()) {
+                  return status;
+                }
+                cancelled = status;
+              }
+            }
+            // Keep the backend exception intact when no real read error supersedes it.
+            if (cancellation_exception != nullptr) {
+              cancellation_exception->throw_exception();
+            }
+            ARROW_RETURN_NOT_OK(cancelled);
+            ARROW_RETURN_IF_CANCELLED(cancellation);
+            std::unordered_map<int64_t, std::shared_ptr<arrow::RecordBatch>> all_rbs;
+            for (size_t i = 0; i < all_results.size(); ++i) {
+              auto& tryResult = all_results[i];
+              auto rbs = std::move(tryResult.value()).ValueOrDie();
 
-          auto& chunk_list = task_chunk_lists[i];
-          if (rbs.size() != chunk_list.size()) {
-            return arrow::Status::Invalid(
-                fmt::format("Async chunk task returned {} batches for {} chunks", rbs.size(), chunk_list.size()));
-          }
-          for (size_t j = 0; j < rbs.size(); ++j) {
-            all_rbs[chunk_list[j]] = std::move(rbs[j]);
-          }
-        }
+              auto& chunk_list = task_chunk_lists[i];
+              if (rbs.size() != chunk_list.size()) {
+                return arrow::Status::Invalid(
+                    fmt::format("Async chunk task returned {} batches for {} chunks", rbs.size(), chunk_list.size()));
+              }
+              for (size_t j = 0; j < rbs.size(); ++j) {
+                all_rbs[chunk_list[j]] = std::move(rbs[j]);
+              }
+            }
 
-        std::vector<std::shared_ptr<arrow::RecordBatch>> result;
-        result.reserve(chunk_indices.size());
-        for (auto idx : chunk_indices) {
-          auto it = all_rbs.find(idx);
-          if (it == all_rbs.end()) {
-            return arrow::Status::Invalid(fmt::format("Missing async chunk result for chunk {}", idx));
-          }
-          result.push_back(it->second);
-        }
-        return result;
-      });
+            std::vector<std::shared_ptr<arrow::RecordBatch>> result;
+            result.reserve(chunk_indices.size());
+            for (auto idx : chunk_indices) {
+              auto it = all_rbs.find(idx);
+              if (it == all_rbs.end()) {
+                return arrow::Status::Invalid(fmt::format("Missing async chunk result for chunk {}", idx));
+              }
+              result.push_back(it->second);
+            }
+            ARROW_RETURN_IF_CANCELLED(cancellation);
+            return result;
+          }));
 }
 
 arrow::Result<std::vector<uint64_t>> ChunkReaderImpl::get_chunk_estimated_size() {
@@ -842,13 +943,13 @@ class ReaderImpl : public Reader {
   ReaderImpl(const std::shared_ptr<ColumnGroups>& cgs,
              const std::shared_ptr<arrow::Schema>& schema,
              const std::shared_ptr<std::vector<std::string>>& needed_columns,
-             const Properties& properties)
+             std::shared_ptr<const Properties> properties)
       : cgs_(cgs),
         schema_(schema),
         needed_columns_(needed_columns),
-        properties_(properties),
+        properties_(std::move(properties)),
         key_retriever_callback_(nullptr),
-        metadata_cache_(metadata_cache_enabled(properties)) {
+        metadata_cache_(metadata_cache_enabled(properties_)) {
     // Validate required parameters
     assert(cgs_);
   }
@@ -929,7 +1030,9 @@ class ReaderImpl : public Reader {
 
   [[nodiscard]] folly::SemiFuture<arrow::Result<std::unique_ptr<ChunkReader>>> get_chunk_reader_async(
       int64_t column_group_index,
-      const std::shared_ptr<std::vector<std::string>>& needed_columns = nullptr) const override {
+      const std::shared_ptr<std::vector<std::string>>& needed_columns = nullptr,
+      folly::CancellationToken cancellation = {}) const override {
+    FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
     if (column_group_index < 0 || static_cast<size_t>(column_group_index) >= cgs_->size()) {
       return folly::makeSemiFuture(arrow::Result<std::unique_ptr<ChunkReader>>(arrow::Status::Invalid(
           fmt::format("Failed to get chunk reader, column group index out of range: {} (size: {})",
@@ -951,10 +1054,11 @@ class ReaderImpl : public Reader {
     auto* chunk_reader_ptr = chunk_reader.get();
     // The continuation owns the ChunkReaderImpl while open_async() initializes
     // it through the temporary raw pointer.
-    return chunk_reader_ptr->open_async().deferValue(
-        [chunk_reader =
-             std::move(chunk_reader)](arrow::Status status) mutable -> arrow::Result<std::unique_ptr<ChunkReader>> {
+    return chunk_reader_ptr->open_async(cancellation)
+        .deferValue([chunk_reader = std::move(chunk_reader),
+                     cancellation](arrow::Status status) mutable -> arrow::Result<std::unique_ptr<ChunkReader>> {
           ARROW_RETURN_NOT_OK(status);
+          ARROW_RETURN_IF_CANCELLED(cancellation);
           return std::move(chunk_reader);
         });
   }
@@ -966,6 +1070,28 @@ class ReaderImpl : public Reader {
       const std::vector<int64_t>& row_indices,
       size_t parallelism = 1,
       const std::shared_ptr<std::vector<std::string>>& needed_columns = nullptr) override {
+    return tracing::Run("storage.read", [&] { return take_impl(row_indices, parallelism, needed_columns); }, false,
+                        {.operation = "take"});
+  }
+
+  [[nodiscard]] folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> take_async(
+      const std::vector<int64_t>& row_indices,
+      size_t parallelism = 1,
+      const std::shared_ptr<std::vector<std::string>>& needed_columns = nullptr,
+      folly::CancellationToken cancellation = {}) override {
+    return tracing::RunAsync(
+        "storage.read",
+        [&](const tracing::OperationTrace& trace) {
+          return take_async_impl(row_indices, parallelism, needed_columns, std::move(cancellation), trace);
+        },
+        "take_async");
+  }
+
+  private:
+  arrow::Result<std::shared_ptr<arrow::Table>> take_impl(
+      const std::vector<int64_t>& row_indices,
+      size_t parallelism,
+      const std::shared_ptr<std::vector<std::string>>& needed_columns) {
     // empty input row indices
     if (row_indices.empty()) {
       if (!schema_) {
@@ -993,10 +1119,13 @@ class ReaderImpl : public Reader {
     return build_take_table(tables, row_indices, resolved_columns, schema_);
   }
 
-  [[nodiscard]] folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> take_async(
+  folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> take_async_impl(
       const std::vector<int64_t>& row_indices,
-      size_t parallelism = 1,
-      const std::shared_ptr<std::vector<std::string>>& needed_columns = nullptr) override {
+      size_t parallelism,
+      const std::shared_ptr<std::vector<std::string>>& needed_columns,
+      folly::CancellationToken cancellation,
+      const tracing::OperationTrace& trace) {
+    FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
     if (row_indices.empty()) {
       if (!schema_) {
         return folly::makeSemiFuture(arrow::Result<std::shared_ptr<arrow::Table>>(
@@ -1021,15 +1150,19 @@ class ReaderImpl : public Reader {
 
     // Fan out file-aware tasks across all required column groups, then combine
     // the reordered per-group tables into the requested logical column order.
-    return take_tables_async(row_indices, needed_column_groups, lazy_readers, parallelism)
-        .deferValue([row_indices, resolved_columns = std::move(resolved_columns), schema = schema_,
-                     lazy_readers](auto&& tables_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
-          ARROW_ASSIGN_OR_RAISE(auto tables, std::move(tables_result));
-          return build_take_table(tables, row_indices, resolved_columns, schema);
-        });
+    return take_tables_async(row_indices, needed_column_groups, lazy_readers, parallelism, cancellation)
+        .defer(tracing::CompleteAsync(trace,
+                                      [row_indices, resolved_columns = std::move(resolved_columns), schema = schema_,
+                                       lazy_readers, cancellation = std::move(cancellation)](
+                                          auto&& tables_result) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+                                        ARROW_ASSIGN_OR_RAISE(auto tables, std::move(tables_result));
+                                        auto result = build_take_table(tables, row_indices, resolved_columns, schema);
+                                        ARROW_RETURN_NOT_OK(result.status());
+                                        ARROW_RETURN_IF_CANCELLED(cancellation);
+                                        return result;
+                                      }));
   }
 
-  private:
   [[nodiscard]] arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> take_tables_sync(
       const std::vector<int64_t>& row_indices,
       std::vector<std::unique_ptr<ColumnGroupLazyReader>>& lazy_readers,
@@ -1038,7 +1171,8 @@ class ReaderImpl : public Reader {
       const std::vector<int64_t>& row_indices,
       const std::vector<std::shared_ptr<ColumnGroup>>& column_groups,
       std::shared_ptr<std::vector<std::unique_ptr<ColumnGroupLazyReader>>> lazy_readers,
-      size_t parallelism);
+      size_t parallelism,
+      folly::CancellationToken cancellation);
 
   [[nodiscard]] arrow::Result<std::shared_ptr<std::vector<std::unique_ptr<ColumnGroupLazyReader>>>> create_lazy_readers(
       const std::vector<std::shared_ptr<ColumnGroup>>& needed_column_groups,
@@ -1070,7 +1204,7 @@ class ReaderImpl : public Reader {
   std::shared_ptr<ColumnGroups> cgs_;                         ///< Dataset column groups with metadata and layout info
   std::shared_ptr<arrow::Schema> schema_;                     ///< Logical Arrow schema defining data structure
   std::shared_ptr<std::vector<std::string>> needed_columns_;  ///< Column projection (nullptr = all columns)
-  Properties properties_;                                     ///< Configuration properties including encryption
+  std::shared_ptr<const Properties> properties_;              ///< Configuration properties including encryption
   std::function<std::string(const std::string&)>
       key_retriever_callback_;  ///< Callback function for retrieving encryption keys
   mutable std::mutex metadata_cache_mutex_;
@@ -1325,70 +1459,99 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::Table>>>> Rea
     const std::vector<int64_t>& row_indices,
     const std::vector<std::shared_ptr<ColumnGroup>>& column_groups,
     std::shared_ptr<std::vector<std::unique_ptr<ColumnGroupLazyReader>>> lazy_readers,
-    size_t parallelism) {
+    size_t parallelism,
+    folly::CancellationToken cancellation) {
   // Build one flat task list across all required column groups and files before fan-out.
   FOLLY_ARROW_ASSIGN_OR_RAISE(auto all_tasks, TakeTask::Build(column_groups, row_indices));
   auto& readers = *lazy_readers;
 
   SplitAsyncTasks(all_tasks, std::max<size_t>(parallelism, 1), TakeTask::SplitTraits{},
-                  GetAsyncTaskSplitStrategy(properties_));
+                  GetAsyncTaskSplitStrategy(properties_),
+                  GetValueNoError<uint64_t>(properties_, PROPERTY_READER_ASYNC_TASK_SPLIT_SIZE_BYTES));
 
-  std::vector<size_t> task_cg_indices;
-  std::vector<std::vector<size_t>> task_positions;
+  struct TaskRange {
+    size_t column_group;
+    size_t first;
+    size_t count;
+  };
+  std::vector<TaskRange> ranges;
   std::vector<folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>>> futures;
-  task_cg_indices.reserve(all_tasks.size());
-  task_positions.reserve(all_tasks.size());
+  ranges.reserve(all_tasks.size());
   futures.reserve(all_tasks.size());
 
-  // Submit the complete cross-column-group task set before waiting, allowing
-  // native async backends to overlap work across both files and column groups.
   for (auto& task : all_tasks) {
-    task_cg_indices.push_back(task.reader_index);
-    task_positions.push_back(std::move(task.original_positions));
-    futures.push_back(readers[task.reader_index]->take_async(task));
+    task.cancellation = cancellation;
+    ranges.push_back({task.reader_index, task.original_position, task.file_offsets.size()});
+    futures.push_back(readers[task.reader_index]->take_async(std::move(task)));
   }
 
-  // Keep the readers alive for every in-flight task. The saved positions remove
-  // both task-splitting order and completion order from the final row order.
+  // collectAll waits for every submitted format future, including after cancellation,
+  // and returns results in submission order even when reads finish out of order.
   return folly::collectAll(std::move(futures))
-      .deferValue([row_indices, lazy_readers, task_cg_indices = std::move(task_cg_indices),
-                   task_positions = std::move(task_positions)](
+      .deferValue([num_rows = row_indices.size(), lazy_readers, ranges = std::move(ranges),
+                   cancellation = std::move(cancellation)](
                       auto&& all_results) -> arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> {
-        std::vector<std::vector<std::shared_ptr<arrow::Table>>> per_cg_tables(lazy_readers->size());
-        std::vector<std::vector<size_t>> per_cg_positions(lazy_readers->size());
-
-        for (size_t i = 0; i < all_results.size(); ++i) {
-          auto& tryResult = all_results[i];
-          if (tryResult.hasException()) {
-            return arrow::Status::IOError(tryResult.exception().what().toStdString());
+        auto cancelled = arrow::Status::OK();
+        const folly::exception_wrapper* cancellation_exception = nullptr;
+        // A cancelled child must not hide another child's real error.
+        for (const auto& child : all_results) {
+          if (child.hasException()) {
+            if (child.exception().template is_compatible_with<folly::FutureCancellation>()) {
+              if (cancellation_exception == nullptr) {
+                cancellation_exception = &child.exception();
+              }
+              continue;
+            }
+            // Preserve the original backend exception and its typed error code.
+            (void)child.value();
           }
-          ARROW_ASSIGN_OR_RAISE(auto table, std::move(tryResult.value()));
-          size_t cg_idx = task_cg_indices[i];
-          per_cg_tables[cg_idx].push_back(std::move(table));
-          per_cg_positions[cg_idx].insert(per_cg_positions[cg_idx].end(), task_positions[i].begin(),
-                                          task_positions[i].end());
+          const auto& status = child.value().status();
+          if (!status.ok()) {
+            if (!status.IsCancelled()) {
+              return status;
+            }
+            cancelled = status;
+          }
+        }
+        // Keep the backend exception intact when no real read error supersedes it.
+        if (cancellation_exception != nullptr) {
+          cancellation_exception->throw_exception();
+        }
+        ARROW_RETURN_NOT_OK(cancelled);
+        ARROW_RETURN_IF_CANCELLED(cancellation);
+        struct GroupResult {
+          std::vector<std::shared_ptr<arrow::Table>> tables;
+          std::vector<int64_t> reorder;
+          int64_t rows = 0;
+        };
+        std::vector<GroupResult> groups(lazy_readers->size());
+        for (size_t i = 0; i < all_results.size(); ++i) {
+          ARROW_ASSIGN_OR_RAISE(auto table, std::move(all_results[i].value()));
+          const auto& range = ranges[i];
+          if (table->num_rows() != static_cast<int64_t>(range.count)) {
+            return arrow::Status::Invalid("Async take returned ", table->num_rows(), " rows for ", range.count,
+                                          " requested positions");
+          }
+          auto& group = groups[range.column_group];
+          if (group.tables.empty()) {
+            group.reorder.resize(num_rows);
+          }
+          auto begin = group.reorder.begin() + range.first;
+          std::iota(begin, begin + range.count, group.rows);
+          group.rows += table->num_rows();
+          group.tables.push_back(std::move(table));
         }
 
         std::vector<std::shared_ptr<arrow::Table>> tables;
-        tables.reserve(lazy_readers->size());
-        for (size_t cg = 0; cg < lazy_readers->size(); ++cg) {
-          if (per_cg_tables[cg].empty()) {
+        for (auto& group : groups) {
+          if (group.tables.empty()) {
             continue;
           }
-          ARROW_ASSIGN_OR_RAISE(auto concatenated, arrow::ConcatenateTables(per_cg_tables[cg]));
-
-          auto& positions = per_cg_positions[cg];
-          if (positions.size() != row_indices.size()) {
-            return arrow::Status::Invalid(fmt::format("Async take returned {} row positions for {} requested rows",
-                                                      positions.size(), row_indices.size()));
-          }
-          std::vector<int64_t> reorder(row_indices.size());
-          for (size_t i = 0; i < positions.size(); ++i) {
-            reorder[positions[i]] = static_cast<int64_t>(i);
-          }
-          ARROW_ASSIGN_OR_RAISE(auto reordered, CopySelectedRows(concatenated, reorder));
+          ARROW_ASSIGN_OR_RAISE(auto concatenated, arrow::ConcatenateTables(group.tables));
+          ARROW_ASSIGN_OR_RAISE(auto reordered, CopySelectedRows(concatenated, group.reorder));
           tables.push_back(std::move(reordered));
         }
+        ARROW_RETURN_IF_CANCELLED(cancellation);
         return tables;
       });
 }
@@ -1398,8 +1561,9 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::Table>>>> Rea
 std::unique_ptr<Reader> Reader::create(const std::shared_ptr<ColumnGroups>& cgs,
                                        const std::shared_ptr<arrow::Schema>& schema,
                                        const std::shared_ptr<std::vector<std::string>>& needed_columns,
-                                       const Properties& properties) {
-  return std::make_unique<ReaderImpl>(cgs, schema, needed_columns, properties);
+                                       std::shared_ptr<const Properties> properties) {
+  assert(properties);
+  return std::make_unique<ReaderImpl>(cgs, schema, needed_columns, std::move(properties));
 }
 
 }  // namespace milvus_storage::api

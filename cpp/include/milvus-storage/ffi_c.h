@@ -19,12 +19,7 @@ extern "C" {
 #ifndef LOON_FFI_C
 #define LOON_FFI_C
 
-// Visibility macro for FFI exports when building Python bindings
-#if defined(__GNUC__) || defined(__clang__)
-#define FFI_EXPORT __attribute__((visibility("default")))
-#else
-#define FFI_EXPORT
-#endif
+#include "milvus-storage/ffi_async_context.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -60,6 +55,11 @@ FFI_EXPORT extern const int loon_errcode_transient_service;
 FFI_EXPORT extern const int loon_errcode_txn_exhausted_retry;
 FFI_EXPORT extern const int loon_errcode_txn_resolution_failed;
 
+FFI_EXPORT extern const int loon_errcode_async_cancelled;
+FFI_EXPORT extern const int loon_errcode_async_deadline;
+FFI_EXPORT extern const int loon_errcode_async_overloaded;
+FFI_EXPORT extern const int loon_errcode_async_busy;
+
 // usage example(caller must free the message string):
 //
 // LoonFFIResult result = SomeFFIFunction(...);
@@ -68,11 +68,6 @@ FFI_EXPORT extern const int loon_errcode_txn_resolution_failed;
 //    ... // handle error, e.g. log result.message
 //    loon_ffi_free_result(&result); // free the message string
 // }
-typedef struct LoonFFIResult {
-  int err_code;
-  char* message;
-} LoonFFIResult;
-
 // check result is success
 FFI_EXPORT int loon_ffi_is_success(LoonFFIResult* result);
 
@@ -104,6 +99,8 @@ FFI_EXPORT extern const char* loon_properties_fs_ssl_ca_cert;
 FFI_EXPORT extern const char* loon_properties_fs_use_iam;
 FFI_EXPORT extern const char* loon_properties_fs_use_virtual_host;
 FFI_EXPORT extern const char* loon_properties_fs_request_timeout_ms;
+FFI_EXPORT extern const char* loon_properties_fs_cred_request_timeout_ms;
+FFI_EXPORT extern const char* loon_properties_fs_cred_request_retry_count;
 FFI_EXPORT extern const char* loon_properties_fs_gcp_native_without_auth;
 FFI_EXPORT extern const char* loon_properties_fs_gcp_credential_json;
 FFI_EXPORT extern const char* loon_properties_fs_use_custom_part_upload;
@@ -116,7 +113,8 @@ FFI_EXPORT extern const char* loon_properties_fs_load_frequency;
 FFI_EXPORT extern const char* loon_properties_fs_tls_min_version;
 FFI_EXPORT extern const char* loon_properties_fs_background_writes;
 FFI_EXPORT extern const char* loon_properties_fs_use_crc32c_checksum;
-FFI_EXPORT extern const char* loon_properties_fs_s3_crt_async_read;
+FFI_EXPORT extern const char* loon_properties_fs_s3_use_crt;
+FFI_EXPORT extern const char* loon_properties_fs_azure_force_flat_namespace;
 FFI_EXPORT extern const char* loon_properties_fs_lance_io_parallelism;
 FFI_EXPORT extern const char* loon_properties_fs_iops_initial_rate;
 FFI_EXPORT extern const char* loon_properties_fs_iops_max_rate;
@@ -146,6 +144,7 @@ FFI_EXPORT extern const char* loon_properties_reader_logical_chunk_rows;
 FFI_EXPORT extern const char* loon_properties_reader_metadata_cache_enable;
 FFI_EXPORT extern const char* loon_properties_reader_parquet_prebuffer_hole_size_limit;
 FFI_EXPORT extern const char* loon_properties_reader_parquet_prebuffer_range_size_limit;
+FFI_EXPORT extern const char* loon_properties_reader_parquet_prebuffer_lazy;
 FFI_EXPORT extern const char* loon_properties_reader_vortex_split_row_indices;
 FFI_EXPORT extern const char* loon_properties_reader_async_task_split_strategy;
 FFI_EXPORT extern const char* loon_properties_reader_exttable_snapshot_id;
@@ -257,6 +256,12 @@ typedef struct LoonLobFileInfo {
   int64_t total_rows;       ///< Total number of rows in the LOB file
   int64_t valid_rows;       ///< Number of valid (non-deleted) rows
   int64_t file_size_bytes;  ///< Size of the LOB file in bytes
+  int64_t total_bytes;      ///< Cumulative Arrow buffer bytes before encoding, or 0 if unavailable
+
+  // Optional key-value metadata
+  const char** property_keys;
+  const char** property_values;
+  uint32_t num_properties;
 } LoonLobFileInfo;
 
 /**
@@ -278,11 +283,11 @@ typedef struct LoonIndexInfo {
   // A dropped index is represented by removing its Index entry from the
   // manifest. Build-task state is intentionally not persisted here: this
   // structure describes only a completed artifact that QueryNode can load.
-  const char* column_name;
+  const char* column_name;  ///< User-visible schema field name, not the physical data column name
   const char* index_name;
   const char* index_type;
   const char* path;  ///< Artifact directory/prefix
-  int64_t field_id;
+  int64_t field_id;  ///< Decimal string matches Milvus internal data columns
   int64_t index_id;
   int64_t build_id;
   int64_t index_version;
@@ -324,6 +329,42 @@ typedef struct LoonManifest {
   // older consumers.
   LoonIndexes indexes;
 } LoonManifest;
+
+/**
+ * @brief Serialize a manifest to an Avro binary buffer for backup/restore only.
+ *
+ * @warning This low-level interface bypasses transaction-safe reads and commits.
+ * Do not use it in normal read/write paths; use the transaction APIs instead.
+ * It performs no filesystem I/O or path normalization. Paths are serialized as-is.
+ *
+ * @param manifest Manifest to serialize, borrowed for this call
+ * @param out_data Output binary buffer (not a C string); release with loon_manifest_free_buffer
+ * @param out_size Output buffer size in bytes
+ * @return FFI result; on failure, supplied outputs are set to NULL and zero
+ */
+FFI_EXPORT LoonFFIResult loon_manifest_serialize(const LoonManifest* manifest, uint8_t** out_data, size_t* out_size);
+
+/**
+ * @brief Deserialize manifest bytes for backup/restore only.
+ *
+ * @warning This low-level interface bypasses transaction-safe reads and commits.
+ * Do not use it in normal read/write paths; use the transaction APIs instead.
+ * It performs no filesystem I/O or path normalization. Paths are returned as stored.
+ * Supports the same Avro and legacy formats as the manifest reader. Delta logs that
+ * LoonManifest cannot represent (non-PRIMARY_KEY type or entry count outside uint32_t)
+ * return loon_errcode_not_support rather than silently losing data.
+ *
+ * @param data Input binary buffer, borrowed only for this call
+ * @param size Input buffer size in bytes (must be nonzero)
+ * @param out_manifest Output manifest owning all nested data; release with loon_manifest_destroy
+ * @return FFI result; on failure, out_manifest is set to NULL when supplied
+ */
+FFI_EXPORT LoonFFIResult loon_manifest_deserialize(const uint8_t* data, size_t size, LoonManifest** out_manifest);
+
+/**
+ * @brief Free a buffer returned by loon_manifest_serialize (NULL is allowed).
+ */
+FFI_EXPORT void loon_manifest_free_buffer(uint8_t* data);
 
 /**
  * @brief Destroys a CManifest and frees all allocated memory
@@ -428,7 +469,7 @@ typedef uintptr_t LoonWriterHandle;
  * @brief Creates a new Writer for a milvus storage dataset
  *
  * When writer.enc.enable is true, writer.enc.key must contain the standard
- * padded Base64 encoding of the binary AES key (16, 24 or 32 bytes), for both
+ * padded Base64 encoding of the binary AES key (C++ backend: 16, 24 or 32 bytes; Rust: 16 or 32 bytes), for both
  * C and native C++ writers. Properties retain this text; the Parquet writer
  * decodes the key when creating encryption properties. Invalid keys fail the
  * write/close operation that creates the Parquet writer. writer.enc.meta is
@@ -447,6 +488,10 @@ FFI_EXPORT LoonFFIResult loon_writer_new(const char* base_path,
 
 /**
  * @brief Writes a record batch to the dataset
+ *
+ * With valid non-null arguments, consumes the ArrowArray, including on import
+ * failure. On success, releases the root before returning; individual columns
+ * may remain retained until flushed or closed. No input buffers are copied.
  * @param handle Writer handle
  * @param array Arrow array representing the record batch to write
  * @return 0 on success, others is error code
@@ -652,7 +697,7 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
  * use to the KMS(key management system) integration.
  *
  * The callback receives key metadata and returns the standard padded Base64
- * encoding of the raw AES key (16, 24 or 32 bytes). Its returned string is
+ * encoding of the raw AES key (C++ backend: 16, 24 or 32 bytes; Rust: 16 or 32 bytes). Its returned string is
  * borrowed and must remain valid until this adapter has copied it; storage
  * does not free it. Null or invalid encoding means no usable key and fails
  * encrypted reads. The adapter decodes before passing the key to the native
@@ -738,6 +783,50 @@ FFI_EXPORT void loon_reader_destroy(LoonReaderHandle reader);
 // ==================== Manifest C Interface ====================
 typedef uintptr_t LoonTransactionHandle;
 
+/** Asynchronous scheduling of existing synchronous manifest operations. Submission errors never invoke the callback.
+ * Accepted operations invoke it exactly once, normally on the supplied executor,
+ * possibly before submission returns. Exceptional enqueue failure runs accepted
+ * work on the completing thread. Inputs are copied. The receiver owns the callback result and
+ * successful transaction. release(NULL)/cancel(NULL) are no-ops; release does not cancel.
+ * manifest_size is the exact file size in bytes, or <= 0 if unknown; ignored for LATEST.
+ * See docs/manifest-async.md for supported configurations and lifetime requirements.
+ */
+typedef void (*LoonTransactionOpenCallback)(uintptr_t user_data,
+                                            LoonFFIResult result,
+                                            LoonTransactionHandle transaction);
+FFI_EXPORT LoonFFIResult loon_transaction_open_async(LoonAsyncContextHandle async_context,
+                                                     const char* base_path,
+                                                     const LoonProperties* properties,
+                                                     int64_t read_version,
+                                                     int64_t manifest_size,
+                                                     int32_t resolve_id,
+                                                     uint32_t retry_limit,
+                                                     LoonTransactionOpenCallback callback,
+                                                     uintptr_t user_data,
+                                                     LoonAsyncHandle* operation);
+/* Fixed int32_t values; outcome and retryability are independent dimensions. */
+#define LOON_COMMIT_NOT_COMMITTED 0
+#define LOON_COMMIT_COMMITTED 1
+#define LOON_COMMIT_UNKNOWN 2
+typedef void (*LoonTransactionCommitCallback)(uintptr_t user_data,
+                                              LoonFFIResult result,
+                                              int32_t commit_outcome,
+                                              int64_t committed_version,
+                                              int64_t manifest_size);
+/** Runs the existing synchronous commit on the caller executor. Errors after
+ * execution begins conservatively report UNKNOWN; backend retries are unchanged.
+ * Cancellation/deadline only prevent execution before it starts.
+ * Accepted commits consume the transaction: only destroy it after the callback.
+ * It must remain alive and unmodified until then. Another submission returns busy.
+ * UNKNOWN must never be automatically replayed based on the error's retryability.
+ * The callback may destroy the transaction immediately. Version and manifest size are -1 unless COMMITTED.
+ */
+FFI_EXPORT LoonFFIResult loon_transaction_commit_async(LoonAsyncContextHandle async_context,
+                                                       LoonTransactionHandle transaction,
+                                                       LoonTransactionCommitCallback callback,
+                                                       uintptr_t user_data,
+                                                       LoonAsyncHandle* operation);
+
 #define LOON_TRANSACTION_RESOLVE_FAIL 0
 #define LOON_TRANSACTION_RESOLVE_OVERWRITE 2
 
@@ -747,17 +836,19 @@ typedef uintptr_t LoonTransactionHandle;
  * @param base_path Base path in the filesystem for the transaction
  * @param properties configuration properties
  * @param read_version Version to read (<0 means fetch greatest version)
+ * @param manifest_size Exact size in bytes of read_version, or <= 0 if unknown; ignored for LATEST
  * @param resolve_id The resolve strategy, see LOON_TRANSACTION_RESOLVE_*
  * @param retry_limit Maximum number of retry attempts on commit conflicts (default: 1)
  * @param out_handle Output transaction handle
  * @return result of FFI
  */
-FFI_EXPORT LoonFFIResult loon_transaction_begin(const char* base_path,
-                                                const LoonProperties* properties,
-                                                int64_t read_version,
-                                                int32_t resolve_id,
-                                                uint32_t retry_limit,
-                                                LoonTransactionHandle* out_handle);
+FFI_EXPORT LoonFFIResult loon_transaction_open(const char* base_path,
+                                               const LoonProperties* properties,
+                                               int64_t read_version,
+                                               int64_t manifest_size,
+                                               int32_t resolve_id,
+                                               uint32_t retry_limit,
+                                               LoonTransactionHandle* out_handle);
 
 /**
  * @brief get the manifest of the transaction
@@ -783,9 +874,12 @@ FFI_EXPORT LoonFFIResult loon_transaction_get_read_version(LoonTransactionHandle
  *
  * @param handle Transaction handle
  * @param out_committed_version Output committed version (valid only if commit succeeds)
+ * @param out_manifest_size Optional output size in bytes (may be NULL); unchanged on failure
  * @return result of FFI
  */
-FFI_EXPORT LoonFFIResult loon_transaction_commit(LoonTransactionHandle handle, int64_t* out_committed_version);
+FFI_EXPORT LoonFFIResult loon_transaction_commit(LoonTransactionHandle handle,
+                                                 int64_t* out_committed_version,
+                                                 int64_t* out_manifest_size);
 
 /**
  * @brief Destroys a Transaction
@@ -799,7 +893,8 @@ FFI_EXPORT void loon_transaction_destroy(LoonTransactionHandle handle);
  *
  * Removes the column from its column group. If the column group becomes
  * empty after removal, the entire column group is removed.
- * Automatically drops all indexes on this column.
+ * For Milvus internal numeric columns, drops indexes whose decimal field_id
+ * matches the removed data column name, regardless of the index column_name.
  * Noop if the column doesn't exist.
  *
  * @param handle Transaction handle
@@ -820,6 +915,10 @@ FFI_EXPORT LoonFFIResult loon_transaction_add_column_group(LoonTransactionHandle
 
 /**
  * @brief Append files to existing column groups in the transaction updates
+ *
+ * Groups with new files invalidate indexes whose decimal field_id matches a
+ * data column name (Milvus internal layout). Index column_name is not used.
+ * Groups without new files leave their indexes unchanged.
  *
  * @param handle Transaction handle
  * @param column_groups LoonColumnGroups structure containing files to append
@@ -865,7 +964,8 @@ FFI_EXPORT LoonFFIResult loon_transaction_update_stat(LoonTransactionHandle hand
  * @brief Record metadata for an index file that has already been written.
  *
  * The transaction stores metadata only; it does not create or write the file
- * identified by index_info->path.
+ * identified by index_info->path. Relative paths are resolved under _index/;
+ * commit rejects newly added/replaced paths that normalize to a leading parent component.
  */
 FFI_EXPORT LoonFFIResult loon_transaction_add_index_info(LoonTransactionHandle handle, const LoonIndexInfo* index_info);
 
@@ -926,13 +1026,22 @@ typedef struct LoonSegmentWriterConfig {
   size_t num_lob_columns;            // number of TEXT columns
 } LoonSegmentWriterConfig;
 
-/// output of SegmentWriter close — contains column groups + LOB file info
-/// caller is responsible for committing these via Transaction
+/// Encoder counters for one TEXT column. A failed write can advance the encoder
+/// before the segment accepts the batch. Check total_entries against rows_written.
+typedef struct LoonTextWriteSummary {
+  int64_t field_id;
+  int64_t total_entries;  // includes nulls
+  int64_t total_bytes;    // UTF-8 body bytes, excluding nulls and reference encoding
+} LoonTextWriteSummary;
+
+/// output of SegmentWriter close — caller commits column groups and LOB files via Transaction
 typedef struct LoonSegmentWriteOutput {
-  LoonColumnGroups* column_groups;  // parquet column group metadata
-  LoonLobFileInfo* lob_files;       // LOB file metadata array (caller must free)
-  size_t num_lob_files;             // number of LOB files
-  int64_t rows_written;             // number of rows written
+  LoonColumnGroups* column_groups;             // parquet column group metadata
+  LoonLobFileInfo* lob_files;                  // LOB file metadata (release with loon_segment_write_output_free)
+  size_t num_lob_files;                        // number of LOB files
+  int64_t rows_written;                        // number of rows written
+  const LoonTextWriteSummary* text_summaries;  // borrowed until loon_segment_writer_destroy
+  size_t num_text_summaries;                   // one entry per configured TEXT field
 } LoonSegmentWriteOutput;
 
 /**
@@ -952,6 +1061,9 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_new(struct ArrowSchema* schema,
 /**
  * @brief Writes a record batch to the segment
  *
+ * Imports top-level columns with independent ownership, without copying buffers.
+ * For a valid handle and non-null array, consumes array on success and failure.
+ *
  * @param handle SegmentWriter handle
  * @param array Arrow array representing the record batch
  * @return result of FFI
@@ -967,12 +1079,13 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_write(LoonSegmentWriterHandle handl
 FFI_EXPORT LoonFFIResult loon_segment_writer_flush(LoonSegmentWriterHandle handle);
 
 /**
- * @brief Closes the writer and returns write output (does NOT commit manifest)
+ * @brief Closes the writer and returns column groups, LOB files, and TEXT summaries.
  *
- * Returns ColumnGroups + LOB file metadata. Caller must commit via Transaction.
+ * Commit the column groups and LOB files via Transaction. Look up TEXT summaries
+ * by field_id and copy them before destroying the writer.
  *
  * @param handle SegmentWriter handle
- * @param out_output Output containing column groups and LOB file info
+ * @param out_output Write output populated on success
  * @return result of FFI
  */
 FFI_EXPORT LoonFFIResult loon_segment_writer_close(LoonSegmentWriterHandle handle, LoonSegmentWriteOutput* out_output);
@@ -1013,6 +1126,7 @@ typedef struct LoonSegmentReaderConfig {
  *
  * @param segment_path Base path where manifest and data files are stored
  * @param version Manifest version to read (-1 = latest)
+ * @param manifest_size Exact size in bytes of that version, or <= 0 if unknown; ignored for latest
  * @param schema Arrow schema with TEXT columns as utf8() type
  * @param needed_columns Column names to read (NULL = all columns)
  * @param num_columns Number of needed columns
@@ -1023,6 +1137,7 @@ typedef struct LoonSegmentReaderConfig {
  */
 FFI_EXPORT LoonFFIResult loon_segment_reader_open(const char* segment_path,
                                                   int64_t version,
+                                                  int64_t manifest_size,
                                                   struct ArrowSchema* schema,
                                                   const char** needed_columns,
                                                   int64_t num_columns,

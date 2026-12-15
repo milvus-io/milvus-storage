@@ -27,7 +27,6 @@
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/ffi_internal/bridge.h"
 #include "milvus-storage/ffi_internal/v2_column_groups_builder.h"
-#include "milvus-storage/format/async_tasks.h"
 #include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/column_group_lazy_reader.h"
 #include "milvus-storage/format/column_group_writer.h"
@@ -46,7 +45,7 @@ class ColumnGroupsWRTest : public ::testing::TestWithParam<std::tuple<std::strin
   void SetUp() override {
     // Create temporary directory for test files
     ASSERT_STATUS_OK(InitTestProperties(properties_));
-    ASSERT_AND_ASSIGN(fs_, GetFileSystem(properties_));
+    ASSERT_AND_ASSIGN(fs_, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
 
     base_path_ = GetTestBasePath("column-group-writer-reader-test");
     ASSERT_STATUS_OK(DeleteTestDir(fs_, base_path_));
@@ -84,7 +83,8 @@ class ColumnGroupsWRTest : public ::testing::TestWithParam<std::tuple<std::strin
     // two files, col0 is [0~25600], col1 always (1024 * 4)B used to fill row groups
     for (int i = 0; i < 2; i++) {
       ARROW_ASSIGN_OR_RAISE(auto policy, CreateSinglePolicy(format, schema));
-      auto writer = Writer::create(base_path_, schema, std::move(policy), properties_);
+      auto writer =
+          Writer::create(base_path_, schema, std::move(policy), std::make_shared<const api::Properties>(properties_));
 
       // Write test data
       for (int j = 0; j < 100; ++j) {
@@ -186,7 +186,8 @@ TEST_P(ColumnGroupsWRTest, TestGetChunksSliced) {
   std::vector<std::string> patterns = {"id|name|value|vector"};
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns[0], format, schema_));
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
 
   // Write test data in parallel
   for (int i = 0; i < total_rows / 1000; ++i) {
@@ -199,7 +200,7 @@ TEST_P(ColumnGroupsWRTest, TestGetChunksSliced) {
   auto cgs = std::move(cgs_result).ValueOrDie();
 
   // Read and verify data
-  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_AND_ASSIGN(auto chunk_reader, reader->get_chunk_reader(0));
 
   std::vector<int64_t> row_indices;
@@ -258,11 +259,13 @@ TEST_P(ColumnGroupsWRTest, TestStartEndIndex) {
   std::tie(file_cg, expected_ids) = generate_test_external_cg(cgsvec, format == LOON_FORMAT_LANCE_TABLE);
 
   // make sure vortex chunk rows is 256
-  ASSERT_AND_ASSIGN(auto origin_chunk_rows, GetValue<uint64_t>(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS));
+  ASSERT_AND_ASSIGN(auto origin_chunk_rows, GetValue<uint64_t>(std::make_shared<const api::Properties>(properties_),
+                                                               PROPERTY_READER_LOGICAL_CHUNK_ROWS));
   EXPECT_EQ(SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "256"), std::nullopt);
 
   // reader
-  ASSERT_AND_ASSIGN(auto chunk_reader, ColumnGroupReader::create(two_cols_schema, file_cg, {"id"}, properties_,
+  ASSERT_AND_ASSIGN(auto chunk_reader, ColumnGroupReader::create(two_cols_schema, file_cg, {"id"},
+                                                                 std::make_shared<const api::Properties>(properties_),
                                                                  nullptr /* key_retriever */));
   auto total_number_of_chunks = chunk_reader->total_number_of_chunks();
   auto total_rows = chunk_reader->total_rows();
@@ -326,12 +329,15 @@ TEST_P(ColumnGroupsWRTest, TestTake) {
   std::tie(file_cg, expected_ids) = generate_test_external_cg(cgsvec, format == LOON_FORMAT_LANCE_TABLE);
 
   // make sure vortex chunk rows is 256
-  ASSERT_AND_ASSIGN(auto origin_chunk_rows, GetValue<uint64_t>(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS));
+  ASSERT_AND_ASSIGN(auto origin_chunk_rows, GetValue<uint64_t>(std::make_shared<const api::Properties>(properties_),
+                                                               PROPERTY_READER_LOGICAL_CHUNK_ROWS));
   EXPECT_EQ(SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "256"), std::nullopt);
 
   // reader
-  ASSERT_AND_ASSIGN(auto take_reader, ColumnGroupLazyReader::create(two_cols_schema, file_cg, properties_, {"id"},
-                                                                    nullptr /* key_retriever */));
+  ASSERT_AND_ASSIGN(
+      auto take_reader,
+      ColumnGroupLazyReader::create(two_cols_schema, file_cg, std::make_shared<const api::Properties>(properties_),
+                                    {"id"}, nullptr /* key_retriever */));
 
   auto do_take = [parallelism = parallelism_](
                      const auto& reader,
@@ -381,12 +387,14 @@ TEST_P(ColumnGroupsWRTest, TestFullProjection) {
   std::vector<std::string> patterns = {"id|name,value|vector"};
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns[0], format, schema_));
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
   ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema_, (*cgs)[0], {"id", "name", "value", "vector"},
-                                                                properties_, nullptr /* key_retriever */));
+                                                                std::make_shared<const api::Properties>(properties_),
+                                                                nullptr /* key_retriever */));
 
   ASSERT_GT(reader->total_number_of_chunks(), 0);
   ASSERT_AND_ASSIGN(auto chunk, reader->get_chunk(0));
@@ -397,7 +405,8 @@ TEST_P(ColumnGroupsWRTest, TestProjection) {
   std::vector<std::string> patterns = {"id|name|value|vector"};
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns[0], format, schema_));
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   ASSERT_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
@@ -412,7 +421,8 @@ TEST_P(ColumnGroupsWRTest, TestProjection) {
                                                              {"name", "id"}};
 
   for (const auto& col_names : valid_projections) {
-    ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema_, (*cgs)[0], col_names, properties_,
+    ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema_, (*cgs)[0], col_names,
+                                                                  std::make_shared<const api::Properties>(properties_),
                                                                   nullptr /* key_retriever */));
 
     ASSERT_GT(reader->total_number_of_chunks(), 0);
@@ -432,7 +442,8 @@ TEST_P(ColumnGroupsWRTest, TestProjection) {
       {"no-exist1", "no-exist2", "no-exist3", "id"},
       {"no-exist1", "no-exist2", "no-exist3", "no-exist4", "id"}};
   for (const auto& col_names : projections_with_invalid_columns) {
-    ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema_, (*cgs)[0], col_names, properties_,
+    ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema_, (*cgs)[0], col_names,
+                                                                  std::make_shared<const api::Properties>(properties_),
                                                                   nullptr /* key_retriever */));
     ASSERT_GT(reader->total_number_of_chunks(), 0);
     ASSERT_AND_ASSIGN(auto chunk, reader->get_chunk(0));
@@ -487,7 +498,8 @@ TEST_P(ColumnGroupsWRTest, TestMultiFileGroupBuildLoonReadsAllRows) {
 
   // Read back through the native packed reader and pin total rows == sum of
   // per-file row counts (regression: file 2+ used to disappear silently).
-  ASSERT_AND_ASSIGN(auto chunk_reader, ColumnGroupReader::create(two_cols_schema, imported[0], {"id"}, properties_,
+  ASSERT_AND_ASSIGN(auto chunk_reader, ColumnGroupReader::create(two_cols_schema, imported[0], {"id"},
+                                                                 std::make_shared<const api::Properties>(properties_),
                                                                  nullptr /* key_retriever */));
   const int64_t expected_total = rows0 + rows1;
   EXPECT_EQ(chunk_reader->total_rows(), static_cast<size_t>(expected_total));
@@ -512,18 +524,22 @@ TEST_P(ColumnGroupsWRTest, TestTakeAsync) {
   std::vector<int64_t> expected_ids;
   std::tie(file_cg, expected_ids) = generate_test_external_cg(cgsvec, format == LOON_FORMAT_LANCE_TABLE);
 
-  ASSERT_AND_ASSIGN(auto origin_chunk_rows, GetValue<uint64_t>(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS));
+  ASSERT_AND_ASSIGN(auto origin_chunk_rows, GetValue<uint64_t>(std::make_shared<const api::Properties>(properties_),
+                                                               PROPERTY_READER_LOGICAL_CHUNK_ROWS));
   EXPECT_EQ(SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "256"), std::nullopt);
 
-  ASSERT_AND_ASSIGN(auto take_reader, ColumnGroupLazyReader::create(two_cols_schema, file_cg, properties_, {"id"},
-                                                                    nullptr /* key_retriever */));
+  auto groups = std::make_shared<ColumnGroups>(ColumnGroups{file_cg});
+  auto columns = std::make_shared<std::vector<std::string>>(std::initializer_list<std::string>{"id"});
+  auto reader = Reader::create(groups, two_cols_schema, columns, std::make_shared<const api::Properties>(properties_));
 
   auto verify_take_result = [](const auto& result_batch, const std::vector<int64_t>& expect_id,
                                const auto& row_indices) {
     ASSERT_EQ(result_batch->num_rows(), row_indices.size());
     ASSERT_EQ(result_batch->num_columns(), 1);
+    ASSERT_EQ(result_batch->schema()->field(0)->name(), "id");
+    ASSERT_EQ(result_batch->column(0)->type_id(), arrow::Type::INT64);
+    auto id_array = std::static_pointer_cast<arrow::Int64Array>(result_batch->column(0));
     for (size_t i = 0; i < row_indices.size(); ++i) {
-      auto id_array = std::static_pointer_cast<arrow::Int64Array>(result_batch->column(0));
       ASSERT_EQ(id_array->Value(i), expect_id[row_indices[i]])
           << "Row " << i << " mismatch. Row index " << row_indices[i] << " expect " << expect_id[row_indices[i]]
           << " but " << id_array->Value(i);
@@ -534,45 +550,59 @@ TEST_P(ColumnGroupsWRTest, TestTakeAsync) {
 
   std::vector<std::vector<int64_t>> test_row_indices = {
       {10, 500, 900},
+      {0, 999, 1000, 17788, 17789, 22788, 22789, 37788, 37789, 63388},
       random_indices,
   };
 
   for (const auto& row_indices : test_row_indices) {
-    ASSERT_AND_ASSIGN(auto tasks, TakeTask::Build({file_cg}, row_indices));
-    ASSERT_GT(tasks.size(), 0);
+    ASSERT_AND_ASSIGN(auto sync_table, reader->take(row_indices, parallelism_));
+    ASSERT_AND_ASSIGN(auto sync_batch, sync_table->CombineChunksToBatch());
+    verify_take_result(sync_batch, expected_ids, row_indices);
 
-    size_t total_rows_in_tasks = 0;
-    for (const auto& task : tasks) {
-      ASSERT_EQ(task.reader_index, 0);
-      ASSERT_GT(task.row_indices.size(), 0);
-      ASSERT_EQ(task.row_indices.size(), task.original_positions.size());
-      total_rows_in_tasks += task.row_indices.size();
-    }
-    ASSERT_EQ(total_rows_in_tasks, row_indices.size());
-
-    std::vector<std::shared_ptr<arrow::Table>> per_task_tables;
-    std::vector<size_t> all_positions;
-    for (const auto& task : tasks) {
-      auto future = take_reader->take_async(task);
-      ASSERT_AND_ASSIGN(auto table, std::move(future).get());
-      ASSERT_EQ(table->num_rows(), task.row_indices.size());
-      per_task_tables.push_back(std::move(table));
-      all_positions.insert(all_positions.end(), task.original_positions.begin(), task.original_positions.end());
-    }
-
-    ASSERT_AND_ASSIGN(auto concatenated, arrow::ConcatenateTables(per_task_tables));
-    std::vector<int64_t> reorder(row_indices.size());
-    for (size_t i = 0; i < all_positions.size(); ++i) {
-      reorder[all_positions[i]] = static_cast<int64_t>(i);
-    }
-    auto indices_array = std::make_shared<arrow::Int64Array>(row_indices.size(), arrow::Buffer::Wrap(reorder));
-    ASSERT_AND_ASSIGN(auto reordered, arrow::compute::Take(concatenated, indices_array));
-    ASSERT_AND_ASSIGN(auto batch, reordered.table()->CombineChunksToBatch());
+    ASSERT_AND_ASSIGN(auto async_table, reader->take_async(row_indices, 4).get());
+    ASSERT_AND_ASSIGN(auto batch, async_table->CombineChunksToBatch());
     verify_take_result(batch, expected_ids, row_indices);
   }
 
   EXPECT_EQ(SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, std::to_string(origin_chunk_rows).c_str()),
             std::nullopt);
+}
+
+TEST_P(ColumnGroupsWRTest, BytesSplitPreservesSlicedChunksAndRequestOrder) {
+  if (format != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Requires projected stored-byte metadata";
+  }
+  std::array<bool, 4> projection = {true, false, false, true};
+  ASSERT_AND_ASSIGN(auto schema, CreateTestSchema(projection));
+  ASSERT_AND_ASSIGN(auto cgsvec, generate_25600_rows_data(format, schema, projection));
+  std::shared_ptr<ColumnGroup> cg;
+  std::vector<int64_t> expected_ids;
+  std::tie(cg, expected_ids) = generate_test_external_cg(cgsvec, false);
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY, "bytes"), std::nullopt);
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_ASYNC_TASK_SPLIT_SIZE_BYTES, "1"), std::nullopt);
+  for (const char* cache : {"true", "false"}) {
+    ASSERT_EQ(SetValue(properties_, PROPERTY_READER_METADATA_CACHE_ENABLE, cache), std::nullopt);
+    auto groups = std::make_shared<ColumnGroups>();
+    groups->push_back(cg);
+    auto reader = Reader::create(groups, schema,
+                                 std::make_shared<std::vector<std::string>>(std::initializer_list<std::string>{"id"}),
+                                 std::make_shared<const api::Properties>(properties_));
+    ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_reader(0));
+    ASSERT_AND_ASSIGN(auto rows, chunks->get_chunk_rows());
+    ASSERT_GT(rows.size(), 1);
+    std::vector<int64_t> indices = {static_cast<int64_t>(rows.size() - 1), 0, 0};
+    ASSERT_AND_ASSIGN(auto result,
+                      chunks->get_chunks_async(indices).via(ThreadPoolHolder::GetThreadPool(2).get()).get());
+    ASSERT_EQ(result.size(), indices.size());
+    for (size_t i = 0; i < indices.size(); ++i) {
+      ASSERT_EQ(result[i]->num_rows(), rows[indices[i]]);
+      int64_t start = std::accumulate(rows.begin(), rows.begin() + indices[i], int64_t(0));
+      auto ids = std::static_pointer_cast<arrow::Int64Array>(result[i]->column(0));
+      for (int64_t j = 0; j < ids->length(); ++j) {
+        EXPECT_EQ(ids->Value(j), expected_ids[start + j]);
+      }
+    }
+  }
 }
 
 TEST_P(ColumnGroupsWRTest, TestGetChunksAsync) {
@@ -581,7 +611,8 @@ TEST_P(ColumnGroupsWRTest, TestGetChunksAsync) {
   std::vector<std::string> patterns = {"id|name|value|vector"};
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns[0], format, schema_));
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   for (int i = 0; i < total_rows / 1000; ++i) {
     ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema_, 0, true, 1000, (i % 24) + 1));
     ASSERT_OK(writer->write(batch));
@@ -591,7 +622,8 @@ TEST_P(ColumnGroupsWRTest, TestGetChunksAsync) {
   auto cgs = std::move(cgs_result).ValueOrDie();
 
   ASSERT_AND_ASSIGN(auto chunk_reader, ColumnGroupReader::create(schema_, (*cgs)[0], {"id", "name", "value", "vector"},
-                                                                 properties_, nullptr /* key_retriever */));
+                                                                 std::make_shared<const api::Properties>(properties_),
+                                                                 nullptr /* key_retriever */));
 
   auto total_chunks = chunk_reader->total_number_of_chunks();
   ASSERT_GT(total_chunks, 0);
@@ -636,7 +668,8 @@ TEST_P(ColumnGroupsWRTest, GetChunksFailWithParallelism) {
   std::vector<std::string> patterns = {"id|name|value|vector"};
   ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns[0], format, schema_));
 
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
   for (int i = 0; i < total_rows / 1000; ++i) {
     ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema_, 0, true, 1000, (i % 24) + 1));
     ASSERT_OK(writer->write(batch));
@@ -646,7 +679,8 @@ TEST_P(ColumnGroupsWRTest, GetChunksFailWithParallelism) {
   auto cgs = std::move(cgs_result).ValueOrDie();
 
   ASSERT_AND_ASSIGN(auto chunk_reader, ColumnGroupReader::create(schema_, (*cgs)[0], {"id", "name", "value", "vector"},
-                                                                 properties_, nullptr /* key_retriever */));
+                                                                 std::make_shared<const api::Properties>(properties_),
+                                                                 nullptr /* key_retriever */));
 
   auto total_chunks = chunk_reader->total_number_of_chunks();
   ASSERT_GT(total_chunks, 0);

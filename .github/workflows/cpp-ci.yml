@@ -24,7 +24,7 @@ jobs:
       - name: Install dependencies
         uses: aminya/setup-cpp@v1
         with:
-          conan: 2.25.1
+          conan: 2.33.0
           cmake: true
 
       # Conan 2.x CMakeDeps doesn't propagate system_libs through shared library targets,
@@ -34,7 +34,7 @@ jobs:
 
       - name: Setup Rust
         id: rust-toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.95.0
 
       - name: Restore rust build cache
         id: rust-cache
@@ -65,7 +65,10 @@ jobs:
       - name: Build
         working-directory: ./cpp
         run: |
-          make build USE_ASAN=True BUILD_TYPE=Release WITH_TALON=True
+          make build USE_ASAN=True BUILD_TYPE=Release
+
+      - name: Verify installed OpenTelemetry consumer
+        run: bash cpp/scripts/test_installed_tracing.sh cpp/build/Release
 
       - name: Save rust build cache
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
@@ -91,6 +94,7 @@ jobs:
           path: |
             cpp/build/Release/test/milvus_test
             cpp/build/Release/test/Test_FFI
+            cpp/build/Release/test/aliyun_credentials/aliyun_credentials_test
             cpp/build/Release/libs/
             cpp/build/Release/libmilvus-storage.so*
             cpp/build/Release/**/*.gcno
@@ -104,7 +108,7 @@ jobs:
       - name: Install dependencies
         uses: aminya/setup-cpp@v1
         with:
-          conan: 2.25.1
+          conan: 2.33.0
           cmake: true
 
       # Conan 2.x CMakeDeps doesn't propagate system_libs through shared library targets,
@@ -114,7 +118,7 @@ jobs:
 
       - name: Setup Rust
         id: rust-toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.95.0
 
       - name: Restore rust build cache
         id: rust-cache
@@ -145,7 +149,7 @@ jobs:
       - name: Build
         working-directory: ./cpp
         run: |
-          make build BUILD_TYPE=Release WITH_TALON=True
+          make build BUILD_TYPE=Release
 
       - name: Save rust build cache
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
@@ -170,8 +174,15 @@ jobs:
           make check-tidy
 
   unittest:
+    name: ${{ matrix.s3_use_crt == 'true' && 'unittest-crt' || 'unittest' }}
     runs-on: ubuntu-22.04
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        s3_use_crt: ['false', 'true']
+    env:
+      TEST_ENV_S3_USE_CRT: ${{ matrix.s3_use_crt }}
     steps:
       - uses: actions/checkout@v4
 
@@ -190,6 +201,7 @@ jobs:
         run: |
           chmod +x ./build/Release/test/milvus_test
           chmod +x ./build/Release/test/Test_FFI
+          chmod +x ./build/Release/test/aliyun_credentials/aliyun_credentials_test
 
       - name: Setup Minio
         run: |
@@ -200,13 +212,28 @@ jobs:
         working-directory: ./cpp
         run: |
           export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$(pwd)/build/Release:$(pwd)/build/Release/libs
+          ./build/Release/test/aliyun_credentials/aliyun_credentials_test
           ./build/Release/test/milvus_test && ./build/Release/test/Test_FFI
           
       - name: Run unittest with minio
         working-directory: ./cpp
         run: |
           export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$(pwd)/build/Release:$(pwd)/build/Release/libs
-          source ./scripts/minio_env.sh && ./build/Release/test/milvus_test
+          source ./scripts/minio_env.sh && ./build/Release/test/milvus_test && ./build/Release/test/Test_FFI
+
+      - name: Setup RustFS
+        run: bash ./cpp/scripts/setup_rustfs.sh
+
+      - name: Run unittest with RustFS
+        working-directory: ./cpp
+        run: |
+          export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$(pwd)/build/Release:$(pwd)/build/Release/libs
+          source ./scripts/rustfs_env.sh
+          ./build/Release/test/milvus_test && ./build/Release/test/Test_FFI
+
+      - name: Show RustFS logs on failure
+        if: failure()
+        run: docker logs rustfs || true
 
       - name: Setup Azurite
         run: |
@@ -218,6 +245,13 @@ jobs:
         run: |
           export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$(pwd)/build/Release:$(pwd)/build/Release/libs
           source ./scripts/azurite_env.sh && ./build/Release/test/milvus_test
+
+      - name: Run native S3 HTTP fixture tests
+        # The fixture suites explicitly cover both runtime modes; run them once.
+        if: matrix.s3_use_crt == 'true'
+        run: |
+          export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:$(pwd)/cpp/build/Release:$(pwd)/cpp/build/Release/libs"
+          python3 cpp/scripts/test_native_s3.py
 
       - name: coverage-report
         working-directory: ./cpp
@@ -232,7 +266,7 @@ jobs:
           files: cpp/coverage/coverage_filtered.info
           token: ${{ secrets.MILVUS_STORAGE_CODECOV_TOKEN }}
           flags: cpp
-          name: storage-ubuntu-22.04-unittests
+          name: storage-ubuntu-22.04-unittests-crt-${{ matrix.s3_use_crt }}
           fail_ci_if_error: true
           disable_safe_directory: true
           verbose: true
@@ -244,7 +278,7 @@ jobs:
           token: ${{ secrets.MILVUS_STORAGE_CODECOV_TOKEN }}
           files: cpp/coverage/coverage_filtered.info
           flags: cpp
-          name: storage-ubuntu-22.04-unittests
+          name: storage-ubuntu-22.04-unittests-crt-${{ matrix.s3_use_crt }}
           fail_ci_if_error: true
           disable_safe_directory: true
           verbose: true
@@ -273,6 +307,10 @@ jobs:
           repository: milvus-io/talon
           ref: ${{ steps.talon_revision.outputs.revision }}
           path: talon
+
+      - name: Prepare patched Monoio
+        working-directory: ./talon
+        run: python3 scripts/prepare_monoio.py
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

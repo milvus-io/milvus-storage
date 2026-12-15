@@ -29,6 +29,7 @@
 #include <aws/core/auth/signer/AWSAuthV4Signer.h>
 #include <aws/core/client/RetryStrategy.h>
 #include <aws/core/http/HttpTypes.h>
+#include <aws/core/utils/DNS.h>
 #include <aws/s3/S3Client.h>
 
 #include "milvus-storage/common/log.h"
@@ -37,7 +38,6 @@
 #include "milvus-storage/filesystem/s3/s3_client.h"
 #include "milvus-storage/filesystem/s3/s3_global.h"
 #include "milvus-storage/filesystem/s3/s3_internal.h"
-#include "milvus-storage/filesystem/util_internal.h"
 
 using ::arrow::Result;
 using ::arrow::Status;
@@ -115,6 +115,13 @@ arrow::Status ClientBuilderBase::PrepareClientConfig(Aws::Client::ClientConfigur
   if (!options_.region.empty()) {
     client_config->region = ToAwsString(options_.region);
   }
+  // Check the effective region, including SDK environment/profile defaults. Otherwise
+  // the SDK drops invalid regions and reports a misleading missing-region error later.
+  if (!client_config->region.empty() && !Aws::Utils::IsValidDnsLabel(client_config->region)) {
+    return Status::Invalid(
+        "Invalid S3 region: expected 1-63 letters, digits or hyphens, "
+        "with no leading or trailing hyphen");
+  }
   if (options_.request_timeout > 0) {
     // Use ceil() to avoid setting it to 0 as that probably means no timeout.
     client_config->requestTimeoutMs = static_cast<long>(ceil(options_.request_timeout * 1000));  // NOLINT runtime/int
@@ -130,15 +137,11 @@ arrow::Status ClientBuilderBase::PrepareClientConfig(Aws::Client::ClientConfigur
   } else if (options_.scheme == "https") {
     client_config->scheme = Aws::Http::Scheme::HTTPS;
     client_config->verifySSL = true;
+    if (!options_.tls_ca_file_path.empty()) {
+      client_config->caFile = ToAwsString(options_.tls_ca_file_path);
+    }
   } else {
     return arrow::Status::Invalid("Invalid S3 connection scheme '", options_.scheme, "'");
-  }
-  if (!arrow::fs::internal::global_options.tls_ca_file_path.empty()) {
-    client_config->caFile = ToAwsString(arrow::fs::internal::global_options.tls_ca_file_path);
-    client_config->verifySSL = false;
-  }
-  if (!arrow::fs::internal::global_options.tls_ca_dir_path.empty()) {
-    client_config->caPath = ToAwsString(arrow::fs::internal::global_options.tls_ca_dir_path);
   }
 
   // Set proxy options if provided
@@ -171,12 +174,14 @@ arrow::Status ClientBuilderBase::PrepareClientConfig(Aws::Client::ClientConfigur
 
   client_config->maxConnections = std::max(client_config->maxConnections, options_.max_connections);
 
-  // Non-AWS S3-compatible APIs (GCP, Aliyun OSS, Tencent COS, Huawei OBS) do
-  // not accept the extra x-amz-checksum-* headers / aws-chunked streaming that
-  // AWS SDK >= 1.11.x sends by default (WHEN_SUPPORTED). Restrict to
-  // WHEN_REQUIRED so the SDK only adds checksums when the API mandates them.
+  // Non-AWS S3-compatible APIs (GCP, Aliyun OSS, Tencent COS, Huawei OBS,
+  // Volcengine TOS) do not accept the extra x-amz-checksum-* headers /
+  // aws-chunked streaming that AWS SDK >= 1.11.x sends by default
+  // (WHEN_SUPPORTED). Restrict to WHEN_REQUIRED so the SDK only adds checksums
+  // when the API mandates them.
   if (options_.cloud_provider == kCloudProviderGCP || options_.cloud_provider == kCloudProviderAliyun ||
-      options_.cloud_provider == kCloudProviderTencent || options_.cloud_provider == kCloudProviderHuawei) {
+      options_.cloud_provider == kCloudProviderTencent || options_.cloud_provider == kCloudProviderHuawei ||
+      options_.cloud_provider == kCloudProviderVolcengine) {
     client_config->checksumConfig.requestChecksumCalculation = Aws::Client::RequestChecksumCalculation::WHEN_REQUIRED;
     client_config->checksumConfig.responseChecksumValidation = Aws::Client::ResponseChecksumValidation::WHEN_REQUIRED;
   }

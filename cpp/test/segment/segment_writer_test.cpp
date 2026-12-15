@@ -20,6 +20,7 @@
 #include <arrow/util/key_value_metadata.h>
 #include <boost/filesystem.hpp>
 
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
@@ -60,14 +61,18 @@ class SegmentWriterTest : public ::testing::Test {
     text_config.inline_threshold = 20;  // small threshold for testing
     text_config.max_lob_file_bytes = 1024 * 1024;
     text_config.flush_threshold_bytes = 64 * 1024;
-    ASSERT_STATUS_OK(InitTestProperties(text_config.properties));
+    api::Properties text_config_properties;
+    ASSERT_STATUS_OK(InitTestProperties(text_config_properties));
+    text_config.properties = std::make_shared<const api::Properties>(std::move(text_config_properties));
 
     config_.lob_columns[101] = text_config;
 
     // properties for ColumnGroupPolicy (single policy - all columns in one group)
-    ASSERT_STATUS_OK(InitTestProperties(config_.properties));
-    config_.properties[PROPERTY_WRITER_POLICY] = LOON_COLUMN_GROUP_POLICY_SINGLE;
-    config_.properties[PROPERTY_WRITER_FORMAT] = LOON_FORMAT_PARQUET;
+    api::Properties config_properties;
+    ASSERT_STATUS_OK(InitTestProperties(config_properties));
+    config_properties[PROPERTY_WRITER_POLICY] = LOON_COLUMN_GROUP_POLICY_SINGLE;
+    config_properties[PROPERTY_WRITER_FORMAT] = LOON_FORMAT_PARQUET;
+    config_.properties = std::make_shared<const api::Properties>(std::move(config_properties));
   }
 
   void TearDown() override {
@@ -173,7 +178,9 @@ TEST_F(SegmentWriterTest, CreateWriterInvalidConfig) {
 
   // missing writer policy
   invalid_config = config_;
-  invalid_config.properties.erase(PROPERTY_WRITER_POLICY);
+  auto invalid_properties = *invalid_config.properties;
+  invalid_properties.erase(PROPERTY_WRITER_POLICY);
+  invalid_config.properties = std::make_shared<const api::Properties>(std::move(invalid_properties));
   auto result5 = SegmentWriter::Create(fs_, schema_, invalid_config);
   ASSERT_FALSE(result5.ok());
 }
@@ -292,11 +299,13 @@ TEST_F(SegmentWriterTest, WriteAndReadFromManifest) {
   {
     SegmentReaderConfig reader_config;
     reader_config.lob_columns = config_.lob_columns;
-    ASSERT_STATUS_OK(InitTestProperties(reader_config.properties));
+    api::Properties reader_config_properties;
+    ASSERT_STATUS_OK(InitTestProperties(reader_config_properties));
+    reader_config.properties = std::make_shared<const api::Properties>(std::move(reader_config_properties));
 
     // open transaction to get manifest
     auto txn_result =
-        api::transaction::Transaction::Open(fs_, config_.segment_path, -1, api::transaction::FailResolver, 1);
+        api::transaction::Transaction::Open(fs_, config_.segment_path, -1, -1, api::transaction::FailResolver, 1);
     ASSERT_TRUE(txn_result.ok()) << txn_result.status().message();
     auto txn = std::move(txn_result).ValueOrDie();
     auto manifest_result = txn->GetManifest();
@@ -405,10 +414,12 @@ TEST_F(SegmentWriterTest, IncrementalWrites) {
   {
     SegmentReaderConfig reader_config;
     reader_config.lob_columns = config_.lob_columns;
-    ASSERT_STATUS_OK(InitTestProperties(reader_config.properties));
+    api::Properties reader_config_properties;
+    ASSERT_STATUS_OK(InitTestProperties(reader_config_properties));
+    reader_config.properties = std::make_shared<const api::Properties>(std::move(reader_config_properties));
 
     auto txn_result =
-        api::transaction::Transaction::Open(fs_, config_.segment_path, version2, api::transaction::FailResolver, 1);
+        api::transaction::Transaction::Open(fs_, config_.segment_path, version2, -1, api::transaction::FailResolver, 1);
     ASSERT_TRUE(txn_result.ok());
     auto txn = std::move(txn_result).ValueOrDie();
     auto manifest_result = txn->GetManifest();
@@ -460,7 +471,15 @@ TEST_F(SegmentWriterTest, WriterAbort) {
 
 // test writing with null values in TEXT column
 TEST_F(SegmentWriterTest, WriteWithNullText) {
-  auto writer_result = SegmentWriter::Create(fs_, schema_, config_);
+  auto summary_field =
+      arrow::field("summary", arrow::utf8(), true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"205"}));
+  ASSERT_AND_ASSIGN(auto schema, schema_->AddField(schema_->num_fields(), summary_field));
+  auto summary_config = config_.lob_columns.at(101);
+  summary_config.field_id = 205;
+  summary_config.lob_base_path = test_dir_ + "/lobs/205";
+  config_.lob_columns[205] = summary_config;
+
+  auto writer_result = SegmentWriter::Create(fs_, schema, config_);
   ASSERT_TRUE(writer_result.ok());
   auto writer = std::move(writer_result).ValueOrDie();
 
@@ -489,14 +508,36 @@ TEST_F(SegmentWriterTest, WriteWithNullText) {
   ASSERT_STATUS_OK(content_builder.Finish(&content_array));
   ASSERT_STATUS_OK(value_builder.Finish(&value_array));
 
-  auto batch = arrow::RecordBatch::Make(schema_, 3, {id_array, content_array, value_array});
+  arrow::StringBuilder summary_builder;
+  ASSERT_STATUS_OK(summary_builder.Append(""));
+  ASSERT_STATUS_OK(summary_builder.AppendNulls(2));
+  ASSERT_AND_ASSIGN(auto summary_array, summary_builder.Finish());
+  auto batch = arrow::RecordBatch::Make(schema, 3, {id_array, content_array, value_array, summary_array});
 
-  // write batch
-  ASSERT_STATUS_OK(writer->Write(batch));
+  ASSERT_STATUS_OK(writer->Write(batch->Slice(0, 2)));
+  ASSERT_STATUS_OK(writer->Write(batch->Slice(2, 1)));
+  ASSERT_AND_ASSIGN(auto output, writer->Close());
 
-  // close
-  auto close_result = writer->Close();
-  ASSERT_TRUE(close_result.ok()) << close_result.status().message();
+  ASSERT_EQ(output.text_summaries.size(), 2);
+  std::map<int64_t, int64_t> bytes_by_field;
+  for (const auto& summary : output.text_summaries) {
+    EXPECT_EQ(summary.total_entries, batch->num_rows()) << "field " << summary.field_id;
+    bytes_by_field.emplace(summary.field_id, summary.total_bytes);
+  }
+  const std::map<int64_t, int64_t> expected_bytes{{101, 5 + 100}, {205, 0}};
+  EXPECT_EQ(bytes_by_field, expected_bytes);
+
+  ASSERT_EQ(output.lob_files.size(), 1);
+  EXPECT_EQ(output.lob_files[0].field_id, 101);
+  EXPECT_EQ(output.lob_files[0].total_bytes, 100 + 2 * sizeof(int32_t));
+}
+
+TEST_F(SegmentWriterTest, BinaryLobHasNoTextSummary) {
+  config_.lob_columns.at(101).data_type = lob_column::LobDataType::kBinary;
+  ASSERT_AND_ASSIGN(auto schema, schema_->SetField(1, schema_->field(1)->WithType(arrow::binary())));
+  ASSERT_AND_ASSIGN(auto writer, SegmentWriter::Create(fs_, schema, config_));
+  ASSERT_AND_ASSIGN(auto output, writer->Close());
+  EXPECT_TRUE(output.text_summaries.empty());
 }
 
 // test schema without TEXT columns
@@ -511,9 +552,11 @@ TEST_F(SegmentWriterTest, SchemaWithoutLobColumns) {
   SegmentWriterConfig no_text_config;
   no_text_config.segment_path = test_dir_ + "/no_text/segments/seg-001";
   boost::filesystem::create_directories(test_dir_ + "/no_text");
-  ASSERT_STATUS_OK(InitTestProperties(no_text_config.properties));
-  no_text_config.properties[PROPERTY_WRITER_POLICY] = LOON_COLUMN_GROUP_POLICY_SINGLE;
-  no_text_config.properties[PROPERTY_WRITER_FORMAT] = LOON_FORMAT_PARQUET;
+  api::Properties no_text_config_properties;
+  ASSERT_STATUS_OK(InitTestProperties(no_text_config_properties));
+  no_text_config_properties[PROPERTY_WRITER_POLICY] = LOON_COLUMN_GROUP_POLICY_SINGLE;
+  no_text_config_properties[PROPERTY_WRITER_FORMAT] = LOON_FORMAT_PARQUET;
+  no_text_config.properties = std::make_shared<const api::Properties>(std::move(no_text_config_properties));
 
   auto writer_result = SegmentWriter::Create(fs_, no_text_schema, no_text_config);
   ASSERT_TRUE(writer_result.ok()) << writer_result.status().message();
@@ -538,10 +581,8 @@ TEST_F(SegmentWriterTest, SchemaWithoutLobColumns) {
   ASSERT_STATUS_OK(writer->Write(batch));
 
   // close
-  auto close_result = writer->Close();
-  ASSERT_TRUE(close_result.ok()) << close_result.status().message();
-
-  auto output = std::move(close_result).ValueOrDie();
+  ASSERT_AND_ASSIGN(auto output, writer->Close());
+  EXPECT_TRUE(output.text_summaries.empty());
   ASSERT_NE(output.column_groups, nullptr);
 
   // commit via Transaction

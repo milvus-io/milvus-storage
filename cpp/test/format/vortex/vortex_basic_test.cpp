@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -62,7 +63,7 @@ class VortexTestBase : public ::testing::Test {
       record_batches_.emplace_back(std::move(rb));
     }
 
-    ASSERT_AND_ASSIGN(file_system_, GetFileSystem(properties_));
+    ASSERT_AND_ASSIGN(file_system_, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
   }
 
   void TearDown() override {
@@ -99,7 +100,8 @@ class VortexTestBase : public ::testing::Test {
 
   arrow::Result<api::ColumnGroupFile> WriteVortexFile(const std::string& file_path) {
     ARROW_ASSIGN_OR_RAISE(auto vx_writer,
-                          vortex::VortexFileWriter::Open(file_system_, schema_, file_path, properties_));
+                          vortex::VortexFileWriter::Open(file_system_, schema_, file_path,
+                                                         std::make_shared<const api::Properties>(properties_)));
     for (const auto& rb : record_batches_) {
       ARROW_RETURN_NOT_OK(vx_writer->Write(rb));
     }
@@ -156,8 +158,6 @@ class FailingRecordBatchReader : public arrow::RecordBatchReader {
 
 struct AsyncScanTestContext {
   ArrowArrayStream stream{};
-  ArrowArray array{};
-  bool expect_array = false;
   std::promise<std::string> completion;
   std::shared_ptr<FileSystemWrapper> fs_holder;
 };
@@ -169,11 +169,6 @@ void AsyncScanTestCallback(void* raw_ctx, ArrowArrayStream* out_stream, const ch
   if (error_msg != nullptr) {
     error = error_msg;
     vortex::vortex_free_error_string(const_cast<char*>(error_msg));
-  } else if (ctx->expect_array && (ctx->array.release == nullptr || ctx->array.length != 1)) {
-    error = "Expected one row exported through ArrowArray";
-  }
-  if (ctx->array.release != nullptr) {
-    ctx->array.release(&ctx->array);
   }
   if (out_stream != nullptr && out_stream->release != nullptr) {
     out_stream->release(out_stream);
@@ -551,7 +546,8 @@ arrow::Result<std::shared_ptr<arrow::Array>> MakeFixedSizeListUInt8ArrayWithChil
 
 TEST_P(VortexBasicTest, TestBasicWrite) {
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
 
   for (const auto& rb : record_batches_) {
     ASSERT_TRUE(vx_writer->Write(rb).ok());
@@ -569,10 +565,11 @@ TEST_P(VortexBasicTest, RowGroupColumnMemorySizesUseFullFileSchema) {
 
   auto projection_schema = arrow::schema({schema_->field(0)});
   auto vx_reader = vortex::VortexFormatReader(
-      file_system_, projection_schema, test_file_name_, properties_, std::vector<std::string>{"id"},
-      cgfile.Get<uint64_t>(api::kPropertyFileSize), cgfile.Get<uint64_t>(api::kPropertyFooterSize));
+      file_system_, projection_schema, test_file_name_, std::make_shared<const api::Properties>(properties_),
+      std::vector<std::string>{"id"}, cgfile.Get<uint64_t>(api::kPropertyFileSize),
+      cgfile.Get<uint64_t>(api::kPropertyFooterSize));
   ASSERT_STATUS_OK(vx_reader.open());
-  ASSERT_AND_ASSIGN(auto row_group_infos, vx_reader.get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto row_group_infos, vx_reader.get_chunk_metadatas());
 
   ASSERT_GT(row_group_infos.size(), 1u);
   for (size_t row_group_index = 0; row_group_index < row_group_infos.size(); ++row_group_index) {
@@ -591,7 +588,7 @@ TEST_P(VortexBasicTest, MemorySizeUnavailableDoesNotBlockOpen) {
   const auto file_size = cgfile.Get<uint64_t>(api::kPropertyFileSize);
   const auto footer_size = cgfile.Get<uint64_t>(api::kPropertyFooterSize);
 
-  auto assert_memory_size_unavailable = [](const std::vector<RowGroupInfo>& row_group_infos) {
+  auto assert_memory_size_unavailable = [](const std::vector<ChunkMetadata>& row_group_infos) {
     ASSERT_FALSE(row_group_infos.empty());
     for (const auto& row_group_info : row_group_infos) {
       EXPECT_FALSE(row_group_info.memory_size_available);
@@ -603,10 +600,11 @@ TEST_P(VortexBasicTest, MemorySizeUnavailableDoesNotBlockOpen) {
     ScopedFiuFault fault(FIUKEY_MEMORY_SIZE_ESTIMATION_FAIL);
     ASSERT_EQ(fault.enable_result(), 0);
 
-    auto reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_, properties_, data_columns(),
+    auto reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
+                                             std::make_shared<const api::Properties>(properties_), data_columns(),
                                              file_size, footer_size);
     ASSERT_STATUS_OK(reader.open());
-    ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_row_group_infos());
+    ASSERT_AND_ASSIGN(auto row_group_infos, reader.get_chunk_metadatas());
     assert_memory_size_unavailable(row_group_infos);
     EXPECT_TRUE(reader.get_rg_column_memsz(0).status().IsNotImplemented());
     ASSERT_AND_ASSIGN(auto chunked_array, reader.blocking_read(0, recordBatchsRows(), kSmallCoalescingWindow));
@@ -618,7 +616,8 @@ TEST_P(VortexBasicTest, MemorySizeUnavailableDoesNotBlockOpen) {
   {
     ScopedFiuFault fault(FIUKEY_MEMORY_SIZE_ESTIMATION_FAIL);
     ASSERT_EQ(fault.enable_result(), 0);
-    ASSERT_AND_ASSIGN(metadata, vortex::VortexFormatReader::MetaTrait::load_metadata(cgfile, properties_, nullptr));
+    ASSERT_AND_ASSIGN(metadata, vortex::VortexFormatReader::MetaTrait::load_metadata(
+                                    cgfile, std::make_shared<const api::Properties>(properties_), nullptr));
   }
   assert_memory_size_unavailable(metadata->row_group_infos);
 
@@ -635,7 +634,8 @@ TEST_P(VortexBasicTest, FlushAllowsSubsequentWrites) {
   ASSERT_AND_ASSIGN(auto first_batch, MakeTestData(0, 1));
   ASSERT_AND_ASSIGN(auto second_batch, MakeTestData(1, 1));
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   ASSERT_STATUS_OK(vx_writer->Write(first_batch));
   ASSERT_STATUS_OK(vx_writer->Flush());
   ASSERT_STATUS_OK(vx_writer->Write(second_batch));
@@ -643,7 +643,8 @@ TEST_P(VortexBasicTest, FlushAllowsSubsequentWrites) {
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
   ASSERT_EQ(first_batch->num_rows() + second_batch->num_rows(), cgfile.end_index);
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_, properties_, data_columns());
+  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_), data_columns());
   ASSERT_STATUS_OK(vx_reader.open());
   ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, cgfile.end_index, kSmallCoalescingWindow));
   ASSERT_AND_ASSIGN(auto rb, ChunkedArrayToRecordBatch(chunked_array));
@@ -653,7 +654,8 @@ TEST_P(VortexBasicTest, FlushAllowsSubsequentWrites) {
 #ifdef BUILD_WITH_FIU
 TEST_P(VortexBasicTest, S3FlushFailureCloseReturnsErrorAndLeavesNoObject) {
   ArrowFileSystemConfig fs_config;
-  ASSERT_STATUS_OK(ArrowFileSystemConfig::create_file_system_config(properties_, fs_config));
+  ASSERT_STATUS_OK(ArrowFileSystemConfig::create_file_system_config(
+      std::make_shared<const api::Properties>(properties_), fs_config));
   const auto is_s3_provider =
       fs_config.cloud_provider == kCloudProviderAWS || fs_config.cloud_provider == kCloudProviderAliyun ||
       fs_config.cloud_provider == kCloudProviderTencent || fs_config.cloud_provider == kCloudProviderHuawei;
@@ -667,7 +669,9 @@ TEST_P(VortexBasicTest, S3FlushFailureCloseReturnsErrorAndLeavesNoObject) {
       GetTestBasePath("vortex-s3-flush-fiu") + "/flush-fail-v" + std::to_string(GetParam()) + ".vx";
   (void)file_system_->DeleteFile(test_path);
 
-  ASSERT_AND_ASSIGN(auto vx_writer, vortex::VortexFileWriter::Open(file_system_, schema_, test_path, properties_));
+  ASSERT_AND_ASSIGN(auto vx_writer,
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_path,
+                                                   std::make_shared<const api::Properties>(properties_)));
   const auto rows_per_batch = record_batches_.front()->num_rows();
   for (int i = 0; i < 10; ++i) {
     ASSERT_AND_ASSIGN(auto rb, MakeTestData(i * rows_per_batch, rows_per_batch));
@@ -701,7 +705,7 @@ TEST_P(VortexBasicTest, CloudFiuWriterErrorsCarryStatusDetails) {
   if (!IsCloudEnv()) {
     GTEST_SKIP() << "Test requires cloud env.";
   }
-  ASSERT_AND_ASSIGN(auto fs_config, GetFileSystemConfig(properties_));
+  ASSERT_AND_ASSIGN(auto fs_config, GetFileSystemConfig(std::make_shared<const api::Properties>(properties_)));
   if (fs_config.cloud_provider == kCloudProviderAzure) {
     GTEST_SKIP() << "Azure does not use S3 FIU fault points.";
   }
@@ -715,7 +719,9 @@ TEST_P(VortexBasicTest, CloudFiuWriterErrorsCarryStatusDetails) {
   ASSERT_EQ(recordBatchsRows(), baseline_cgfile.end_index);
 
   const std::string test_path = base_path + "/writer-close-fault.vx";
-  ASSERT_AND_ASSIGN(auto vx_writer, vortex::VortexFileWriter::Open(file_system_, schema_, test_path, properties_));
+  ASSERT_AND_ASSIGN(auto vx_writer,
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_path,
+                                                   std::make_shared<const api::Properties>(properties_)));
   ASSERT_STATUS_OK(vx_writer->Write(record_batches_.front()));
   ASSERT_STATUS_OK(vx_writer->Flush());
 
@@ -738,7 +744,7 @@ TEST_P(VortexBasicTest, CloudFiuReaderErrorsCarryStatusDetails) {
   if (!IsCloudEnv()) {
     GTEST_SKIP() << "Test requires cloud env.";
   }
-  ASSERT_AND_ASSIGN(auto fs_config, GetFileSystemConfig(properties_));
+  ASSERT_AND_ASSIGN(auto fs_config, GetFileSystemConfig(std::make_shared<const api::Properties>(properties_)));
   if (fs_config.cloud_provider == kCloudProviderAzure) {
     GTEST_SKIP() << "Azure does not use S3 FIU fault points.";
   }
@@ -755,7 +761,8 @@ TEST_P(VortexBasicTest, CloudFiuReaderErrorsCarryStatusDetails) {
   const auto file_size = cgfile.Get<uint64_t>(api::kPropertyFileSize);
   const auto footer_size = cgfile.Get<uint64_t>(api::kPropertyFooterSize);
   {
-    auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_path, properties_, data_columns(),
+    auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_path,
+                                                std::make_shared<const api::Properties>(properties_), data_columns(),
                                                 file_size, footer_size);
     ASSERT_STATUS_OK(vx_reader.open());
     ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, recordBatchsRows(), kSmallCoalescingWindow));
@@ -764,7 +771,8 @@ TEST_P(VortexBasicTest, CloudFiuReaderErrorsCarryStatusDetails) {
   }
 
   auto vx_reader =
-      vortex::VortexFormatReader(file_system_, schema_, test_path, properties_, data_columns(), file_size, footer_size);
+      vortex::VortexFormatReader(file_system_, schema_, test_path, std::make_shared<const api::Properties>(properties_),
+                                 data_columns(), file_size, footer_size);
   ScopedFiuFault fault(FIUKEY_S3FS_READER_READAT_FAIL);
   ASSERT_EQ(0, fault.enable_result());
   auto status = vx_reader.open();
@@ -815,13 +823,15 @@ TEST_P(VortexBasicTest, TestListOfFixedSizeBinary512WriteRead) {
 
   auto rb = arrow::RecordBatch::Make(vector_array_schema, num_rows, {vector_array});
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, vector_array_schema, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, vector_array_schema, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   ASSERT_STATUS_OK(vx_writer->Write(rb));
   ASSERT_STATUS_OK(vx_writer->Flush());
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
   ASSERT_EQ(num_rows, cgfile.end_index);
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, vector_array_schema, test_file_name_, properties_,
+  auto vx_reader = vortex::VortexFormatReader(file_system_, vector_array_schema, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_),
                                               std::vector<std::string>{"vector_array"});
   ASSERT_STATUS_OK(vx_reader.open());
   ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, num_rows, kSmallCoalescingWindow));
@@ -861,13 +871,15 @@ TEST_P(VortexBasicTest, TestSlicedListOfFixedSizeBinaryWriteRead) {
   auto rb = arrow::RecordBatch::Make(vector_array_schema, slice_length, {sliced_vector_array});
 
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, vector_array_schema, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, vector_array_schema, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   ASSERT_STATUS_OK(vx_writer->Write(rb));
   ASSERT_STATUS_OK(vx_writer->Flush());
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
   ASSERT_EQ(slice_length, cgfile.end_index);
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, vector_array_schema, test_file_name_, properties_,
+  auto vx_reader = vortex::VortexFormatReader(file_system_, vector_array_schema, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_),
                                               std::vector<std::string>{"vector_array"});
   ASSERT_STATUS_OK(vx_reader.open());
 
@@ -899,13 +911,15 @@ TEST_P(VortexBasicTest, TestLargeListOfFixedSizeBinaryWriteRead) {
   auto rb = arrow::RecordBatch::Make(vector_schema, num_rows, {vector_array});
 
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, vector_schema, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, vector_schema, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   ASSERT_STATUS_OK(vx_writer->Write(rb));
   ASSERT_STATUS_OK(vx_writer->Flush());
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
   ASSERT_EQ(num_rows, cgfile.end_index);
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, vector_schema, test_file_name_, properties_,
+  auto vx_reader = vortex::VortexFormatReader(file_system_, vector_schema, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_),
                                               std::vector<std::string>{"large_vector_array"});
   ASSERT_STATUS_OK(vx_reader.open());
   ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, num_rows, kSmallCoalescingWindow));
@@ -927,13 +941,15 @@ TEST_P(VortexBasicTest, TestFixedSizeListOfFixedSizeBinaryWriteRead) {
   auto rb = arrow::RecordBatch::Make(vector_schema, num_rows, {vector_array});
 
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, vector_schema, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, vector_schema, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   ASSERT_STATUS_OK(vx_writer->Write(rb));
   ASSERT_STATUS_OK(vx_writer->Flush());
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
   ASSERT_EQ(num_rows, cgfile.end_index);
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, vector_schema, test_file_name_, properties_,
+  auto vx_reader = vortex::VortexFormatReader(file_system_, vector_schema, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_),
                                               std::vector<std::string>{"fixed_vector_array"});
   ASSERT_STATUS_OK(vx_reader.open());
   ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, num_rows, kSmallCoalescingWindow));
@@ -958,13 +974,15 @@ TEST_P(VortexBasicTest, TestSlicedFixedSizeBinaryWriteRead) {
   auto rb = arrow::RecordBatch::Make(vector_schema, slice_length, {sliced_vector_array});
 
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, vector_schema, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, vector_schema, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   ASSERT_STATUS_OK(vx_writer->Write(rb));
   ASSERT_STATUS_OK(vx_writer->Flush());
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
   ASSERT_EQ(slice_length, cgfile.end_index);
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, vector_schema, test_file_name_, properties_,
+  auto vx_reader = vortex::VortexFormatReader(file_system_, vector_schema, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_),
                                               std::vector<std::string>{"embedding"});
   ASSERT_STATUS_OK(vx_reader.open());
 
@@ -982,6 +1000,15 @@ TEST_P(VortexBasicTest, TestSlicedFixedSizeBinaryWriteRead) {
     ASSERT_EQ(slice_length - 1, read_rb->num_rows());
     auto read_array = std::dynamic_pointer_cast<arrow::FixedSizeBinaryArray>(read_rb->column(0));
     AssertFixedSizeBinaryArray(read_array, slice_offset + 1, slice_length - 1, vector_width);
+  }
+
+  for (const auto row : {slice_length - 1, int64_t{0}, int64_t{1}}) {
+    ASSERT_AND_ASSIGN(auto table, vx_reader.take_async({row}).get());
+    ASSERT_AND_ASSIGN(auto batch, table->CombineChunksToBatch());
+    ASSERT_EQ(batch->column(0)->type_id(), arrow::Type::FIXED_SIZE_BINARY);
+    EXPECT_FALSE(batch->schema()->field(0)->HasMetadata());
+    AssertFixedSizeBinaryArray(std::static_pointer_cast<arrow::FixedSizeBinaryArray>(batch->column(0)),
+                               slice_offset + row, 1, vector_width);
   }
 }
 
@@ -1006,15 +1033,16 @@ TEST_P(VortexBasicTest, TestNestedFixedSizeBinaryWriteRead) {
 
   auto rb = arrow::RecordBatch::Make(nested_schema, num_rows, {struct_array, nullable_array, nested_list_array});
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, nested_schema, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, nested_schema, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   ASSERT_STATUS_OK(vx_writer->Write(rb));
   ASSERT_STATUS_OK(vx_writer->Flush());
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
   ASSERT_EQ(num_rows, cgfile.end_index);
 
-  auto vx_reader =
-      vortex::VortexFormatReader(file_system_, nested_schema, test_file_name_, properties_,
-                                 std::vector<std::string>{"entity", "nullable_embedding", "nested_vectors"});
+  auto vx_reader = vortex::VortexFormatReader(
+      file_system_, nested_schema, test_file_name_, std::make_shared<const api::Properties>(properties_),
+      std::vector<std::string>{"entity", "nullable_embedding", "nested_vectors"});
   ASSERT_STATUS_OK(vx_reader.open());
   ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, num_rows, kSmallCoalescingWindow));
   ASSERT_AND_ASSIGN(auto read_rb, ChunkedArrayToRecordBatch(chunked_array));
@@ -1075,7 +1103,8 @@ TEST_P(VortexBasicTest, TestDictionaryOfFixedSizeBinaryWriteFails) {
                                                        arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"100"}))});
   auto rb = arrow::RecordBatch::Make(dictionary_schema, num_rows, {dictionary_array});
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, dictionary_schema, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, dictionary_schema, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
 
   auto status = vx_writer->Write(rb);
   if (status.ok()) {
@@ -1105,7 +1134,8 @@ TEST_P(VortexBasicTest, TestFixedSizeListWidthMismatchReadFails) {
   auto rb = arrow::RecordBatch::Make(write_schema, num_rows, {vector_array});
 
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, write_schema, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, write_schema, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   ASSERT_STATUS_OK(vx_writer->Write(rb));
   ASSERT_STATUS_OK(vx_writer->Flush());
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
@@ -1113,7 +1143,8 @@ TEST_P(VortexBasicTest, TestFixedSizeListWidthMismatchReadFails) {
 
   auto read_schema = arrow::schema({arrow::field("embedding", arrow::fixed_size_binary(read_width), false,
                                                  arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"100"}))});
-  auto vx_reader = vortex::VortexFormatReader(file_system_, read_schema, test_file_name_, properties_,
+  auto vx_reader = vortex::VortexFormatReader(file_system_, read_schema, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_),
                                               std::vector<std::string>{"embedding"});
   ASSERT_STATUS_OK(vx_reader.open());
 
@@ -1134,7 +1165,8 @@ TEST_P(VortexBasicTest, TestFixedSizeListChildNullReadFails) {
   auto rb = arrow::RecordBatch::Make(write_schema, num_rows, {vector_array});
 
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, write_schema, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, write_schema, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   ASSERT_STATUS_OK(vx_writer->Write(rb));
   ASSERT_STATUS_OK(vx_writer->Flush());
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
@@ -1142,7 +1174,8 @@ TEST_P(VortexBasicTest, TestFixedSizeListChildNullReadFails) {
 
   auto read_schema = arrow::schema({arrow::field("embedding", arrow::fixed_size_binary(vector_width), false,
                                                  arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"100"}))});
-  auto vx_reader = vortex::VortexFormatReader(file_system_, read_schema, test_file_name_, properties_,
+  auto vx_reader = vortex::VortexFormatReader(file_system_, read_schema, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_),
                                               std::vector<std::string>{"embedding"});
   ASSERT_STATUS_OK(vx_reader.open());
 
@@ -1154,7 +1187,8 @@ TEST_P(VortexBasicTest, TestFixedSizeListChildNullReadFails) {
 
 TEST_P(VortexBasicTest, TestBasicRead) {
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
 
   for (const auto& rb : record_batches_) {
     ASSERT_TRUE(vx_writer->Write(rb).ok());
@@ -1164,7 +1198,8 @@ TEST_P(VortexBasicTest, TestBasicRead) {
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
   ASSERT_EQ(recordBatchsRows(), cgfile.end_index);
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_, properties_, data_columns());
+  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_), data_columns());
   ASSERT_STATUS_OK(vx_reader.open());
   ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, recordBatchsRows(), kSmallCoalescingWindow));
   ASSERT_AND_ASSIGN(auto rb, ChunkedArrayToRecordBatch(chunked_array));
@@ -1186,7 +1221,8 @@ TEST_P(VortexBasicTest, TestBasicRead) {
 
 TEST_P(VortexBasicTest, TestEmptyWriteRead) {
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
 
   ASSERT_AND_ASSIGN(auto empty_rb, MakeTestData(0, 0));
   ASSERT_TRUE(vx_writer->Write(empty_rb).ok());
@@ -1195,7 +1231,8 @@ TEST_P(VortexBasicTest, TestEmptyWriteRead) {
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
   ASSERT_EQ(0, cgfile.end_index);
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_, properties_, data_columns());
+  auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
+                                              std::make_shared<const api::Properties>(properties_), data_columns());
   ASSERT_STATUS_OK(vx_reader.open());
   ASSERT_EQ(0, vx_reader.rows());
 
@@ -1205,7 +1242,8 @@ TEST_P(VortexBasicTest, TestEmptyWriteRead) {
 
 TEST_P(VortexBasicTest, TestReaderProjection) {
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
 
   for (const auto& rb : record_batches_) {
     ASSERT_TRUE(vx_writer->Write(rb).ok());
@@ -1217,7 +1255,8 @@ TEST_P(VortexBasicTest, TestReaderProjection) {
 
   // all projection
   {
-    auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_, properties_, data_columns());
+    auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
+                                                std::make_shared<const api::Properties>(properties_), data_columns());
     ASSERT_STATUS_OK(vx_reader.open());
     ASSERT_EQ(recordBatchsRows(), vx_reader.rows());
 
@@ -1238,7 +1277,8 @@ TEST_P(VortexBasicTest, TestReaderProjection) {
         schema_->field(0),
     });
 
-    auto vx_reader = vortex::VortexFormatReader(file_system_, projection_schema, test_file_name_, properties_,
+    auto vx_reader = vortex::VortexFormatReader(file_system_, projection_schema, test_file_name_,
+                                                std::make_shared<const api::Properties>(properties_),
                                                 std::vector<std::string>{"value", "name", "id"});
     ASSERT_STATUS_OK(vx_reader.open());
     ASSERT_EQ(recordBatchsRows(), vx_reader.rows());
@@ -1257,7 +1297,8 @@ TEST_P(VortexBasicTest, TestReaderProjection) {
   {
     auto projection_schema = arrow::schema({schema_->field(0)});
 
-    auto vx_reader = vortex::VortexFormatReader(file_system_, projection_schema, test_file_name_, properties_,
+    auto vx_reader = vortex::VortexFormatReader(file_system_, projection_schema, test_file_name_,
+                                                std::make_shared<const api::Properties>(properties_),
                                                 std::vector<std::string>{"id"});
     ASSERT_STATUS_OK(vx_reader.open());
     ASSERT_EQ(recordBatchsRows(), vx_reader.rows());
@@ -1273,8 +1314,9 @@ TEST_P(VortexBasicTest, TestReaderProjection) {
   // empty projection
   {
     auto projection_schema = arrow::schema({});
-    auto vx_reader = vortex::VortexFormatReader(file_system_, projection_schema, test_file_name_, properties_,
-                                                std::vector<std::string>{});
+    auto vx_reader =
+        vortex::VortexFormatReader(file_system_, projection_schema, test_file_name_,
+                                   std::make_shared<const api::Properties>(properties_), std::vector<std::string>{});
     ASSERT_STATUS_OK(vx_reader.open());
     ASSERT_EQ(recordBatchsRows(), vx_reader.rows());
 
@@ -1287,7 +1329,8 @@ TEST_P(VortexBasicTest, TestReaderProjection) {
 
 TEST_P(VortexBasicTest, CachedCreateReaderKeepsProjectionForEmptyPredicateResult) {
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
 
   for (const auto& rb : record_batches_) {
     ASSERT_STATUS_OK(vx_writer->Write(rb));
@@ -1298,8 +1341,8 @@ TEST_P(VortexBasicTest, CachedCreateReaderKeepsProjectionForEmptyPredicateResult
   ASSERT_EQ(recordBatchsRows(), cgfile.end_index);
 
   KeyRetriever key_retriever;
-  ASSERT_AND_ASSIGN(auto metadata,
-                    vortex::VortexFormatReader::MetaTrait::load_metadata(cgfile, properties_, key_retriever));
+  ASSERT_AND_ASSIGN(auto metadata, vortex::VortexFormatReader::MetaTrait::load_metadata(
+                                       cgfile, std::make_shared<const api::Properties>(properties_), key_retriever));
 
   auto id_schema = arrow::schema({schema_->field(0)});
   ASSERT_AND_ASSIGN(auto filtered_reader,
@@ -1321,7 +1364,8 @@ TEST_P(VortexBasicTest, CachedCreateReaderKeepsProjectionForEmptyPredicateResult
 
 TEST_P(VortexBasicTest, TestBasicTake) {
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
 
   for (const auto& rb : record_batches_) {
     ASSERT_TRUE(vx_writer->Write(rb).ok());
@@ -1348,8 +1392,9 @@ TEST_P(VortexBasicTest, TestBasicTake) {
 
   auto projection_schema = arrow::schema({schema_->field(0)});
 
-  auto vx_reader = vortex::VortexFormatReader(file_system_, projection_schema, test_file_name_, properties_,
-                                              std::vector<std::string>{"id"});
+  auto vx_reader =
+      vortex::VortexFormatReader(file_system_, projection_schema, test_file_name_,
+                                 std::make_shared<const api::Properties>(properties_), std::vector<std::string>{"id"});
   ASSERT_STATUS_OK(vx_reader.open());
 
   ASSERT_AND_ASSIGN(auto one_random_row, GenerateSortedUniqueArray(1, recordBatchsRows()));
@@ -1369,125 +1414,89 @@ TEST_P(VortexBasicTest, TestBasicTake) {
   // so we removed the out-of-range index tests.
 }
 
-TEST_P(VortexBasicTest, AsyncPointTakeReusesPreparedScanByDefault) {
-  ASSERT_AND_ASSIGN(auto cgfile, WriteVortexFile(test_file_name_));
-  auto fs_holder = std::make_shared<FileSystemWrapper>(file_system_);
-  ASSERT_AND_ASSIGN(auto vxfile, VortexFile::Open(reinterpret_cast<uint8_t*>(fs_holder.get()), test_file_name_,
-                                                  cgfile.Get<uint64_t>(api::kPropertyFileSize),
-                                                  cgfile.Get<uint64_t>(api::kPropertyFooterSize)));
+TEST_P(VortexBasicTest, PointScanMatchesWindowProjectionAndSchema) {
+  ASSERT_AND_ASSIGN(auto file, WriteVortexFile(test_file_name_));
+  ASSERT_AND_ASSIGN(auto metadata, VortexFormatReader::MetaTrait::load_metadata(
+                                       file, std::make_shared<const api::Properties>(properties_), nullptr));
+  const auto& vxfile = metadata->payload.vxfile;
+  const auto schema = arrow::schema({schema_->field(1)});
+  ASSERT_AND_ASSIGN(auto first, vxfile->GetPointScan(kSmallCoalescingWindow, {"name"}, schema));
+  ASSERT_AND_ASSIGN(auto same, vxfile->GetPointScan(kSmallCoalescingWindow, {"name"}, arrow::schema(schema->fields())));
+  EXPECT_EQ(first, same);
 
-  for (const uint64_t row : {uint64_t{0}, vxfile.RowCount() - 1, uint64_t{42}}) {
-    auto ctx = std::make_unique<AsyncScanTestContext>();
-    ctx->fs_holder = fs_holder;
-    ctx->expect_array = true;
-    auto completion = ctx->completion.get_future();
-    if (row == 0) {
-      ASSERT_AND_ASSIGN(auto scan_builder, vxfile.CreateScanBuilder(kSmallCoalescingWindow));
-      scan_builder.WithIncludeByIndex(&row, 1);
-      const auto handle = std::move(scan_builder).IntoRawHandle();
-      auto* raw_ctx = ctx.release();
-      vortex_scan_collect_async_with_array(handle, &raw_ctx->stream, &raw_ctx->array, AsyncScanTestCallback, raw_ctx);
-    } else {
-      auto* raw_ctx = ctx.release();
-      auto accepted = vxfile.TryTakePreparedAsync(row, &raw_ctx->stream, &raw_ctx->array,
-                                                  reinterpret_cast<uintptr_t>(AsyncScanTestCallback), raw_ctx);
-      if (!accepted.ok() || !accepted.ValueUnsafe()) {
-        ctx.reset(raw_ctx);
-      }
-      ASSERT_STATUS_OK(accepted.status());
-      ASSERT_TRUE(accepted.ValueUnsafe()) << "The previous point take must leave a reusable scan";
-    }
-    ASSERT_EQ(completion.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    const auto error = completion.get();
-    EXPECT_TRUE(error.empty()) << error;
-  }
+  auto window = kSmallCoalescingWindow;
+  window.max_size *= 8;
+  ASSERT_AND_ASSIGN(auto large, vxfile->GetPointScan(window, {"name"}, schema));
+  EXPECT_NE(first, large);
+  window.distance /= 2;
+  ASSERT_AND_ASSIGN(auto closer, vxfile->GetPointScan(window, {"name"}, schema));
+  EXPECT_NE(large, closer);
 
-  vxfile.DisableDirectPointReuse();
-  auto ctx = std::make_unique<AsyncScanTestContext>();
-  auto* raw_ctx = ctx.release();
-  auto accepted = vxfile.TryTakePreparedAsync(0, &raw_ctx->stream, &raw_ctx->array,
-                                              reinterpret_cast<uintptr_t>(AsyncScanTestCallback), raw_ctx);
-  if (!accepted.ok() || !accepted.ValueUnsafe()) {
-    ctx.reset(raw_ctx);
-  }
-  ASSERT_STATUS_OK(accepted.status());
-  EXPECT_FALSE(accepted.ValueUnsafe());
+  ASSERT_AND_ASSIGN(auto inferred, vxfile->GetPointScan(window, {"name"}, nullptr));
+  EXPECT_NE(inferred, closer);
+  EXPECT_EQ(inferred->output_schema->field(0)->type()->id(), arrow::Type::STRING_VIEW);
+  EXPECT_EQ(closer->output_schema->field(0)->type()->id(), arrow::Type::STRING);
+  ASSERT_AND_ASSIGN(auto id, vxfile->GetPointScan(window, {"id"}, nullptr));
+  EXPECT_NE(id, inferred);
+  EXPECT_EQ(id->output_schema->field(0)->name(), "id");
+
+  // A normal point take must use the small window even when a different view was cached last.
+  ASSERT_AND_ASSIGN(auto reader,
+                    VortexFormatReader::MetaTrait::create_from_metadata(metadata, file, nullptr, {"id"}, ""));
+  ASSERT_AND_ASSIGN(auto table, reader->take_async({0}).get());
+  ASSERT_EQ(table->num_rows(), 1);
+  ASSERT_AND_ASSIGN(auto replaced, vxfile->GetPointScan(window, {"id"}, nullptr));
+  EXPECT_NE(replaced, id);
 }
 
-TEST_P(VortexBasicTest, AsyncRepeatedPointTakePreservesRowsAndSchema) {
-  ASSERT_AND_ASSIGN(auto cgfile, WriteVortexFile(test_file_name_));
-  for (const bool with_metadata : {false, true}) {
-    auto field = schema_->field(0)->RemoveMetadata();
-    if (with_metadata) {
-      field = field->WithMetadata(arrow::key_value_metadata({"test"}, {"point-take"}));
-    }
-    const auto read_schema = arrow::schema({field});
-    auto reader = std::make_shared<VortexFormatReader>(file_system_, read_schema, test_file_name_, properties_,
-                                                       std::vector<std::string>{"id"});
-    ASSERT_STATUS_OK(reader->open());
-    for (const int64_t row : {int64_t{0}, recordBatchsRows() - 1, int64_t{42}}) {
-      ASSERT_AND_ASSIGN(auto table, std::move(reader->take_async({row})).get());
-      ASSERT_AND_ASSIGN(auto batch, table->CombineChunksToBatch());
-      ASSERT_EQ(batch->num_rows(), 1);
-      ASSERT_EQ(batch->num_columns(), 1);
-      ASSERT_EQ(batch->schema()->field(0)->name(), "id");
-      EXPECT_FALSE(batch->schema()->field(0)->HasMetadata());
-      const auto values = std::static_pointer_cast<arrow::Int64Array>(batch->column(0));
-      EXPECT_EQ(values->Value(0), row);
-    }
-    EXPECT_FALSE(std::move(reader->take_async({-1})).get().ok());
-    EXPECT_FALSE(std::move(reader->take_async({recordBatchsRows()})).get().ok());
-  }
-}
-
-TEST_P(VortexBasicTest, AsyncPointTakeKeepsSharedMetadataProjectionsIndependent) {
-  ASSERT_AND_ASSIGN(auto cgfile, WriteVortexFile(test_file_name_));
-  ASSERT_AND_ASSIGN(auto metadata, VortexFormatReader::MetaTrait::load_metadata(cgfile, properties_, nullptr));
-  const auto id_schema = arrow::schema({schema_->field(0)->RemoveMetadata()});
-  const auto value_schema = arrow::schema({schema_->field(2)->RemoveMetadata()});
-  ASSERT_AND_ASSIGN(auto id_reader, VortexFormatReader::MetaTrait::create_from_metadata(
-                                        metadata, cgfile, id_schema, std::vector<std::string>{"id"}, ""));
-  ASSERT_AND_ASSIGN(auto value_reader, VortexFormatReader::MetaTrait::create_from_metadata(
-                                           metadata, cgfile, value_schema, std::vector<std::string>{"value"}, ""));
+TEST_P(VortexBasicTest, AsyncPointTakeAcrossSharedReaders) {
+  ASSERT_AND_ASSIGN(auto file, WriteVortexFile(test_file_name_));
+  ASSERT_AND_ASSIGN(auto metadata, VortexFormatReader::MetaTrait::load_metadata(
+                                       file, std::make_shared<const api::Properties>(properties_), nullptr));
+  const auto id_schema = arrow::schema({schema_->field(0)});
+  ASSERT_AND_ASSIGN(auto ids,
+                    VortexFormatReader::MetaTrait::create_from_metadata(metadata, file, id_schema, {"id"}, ""));
+  ASSERT_AND_ASSIGN(auto values,
+                    VortexFormatReader::MetaTrait::create_from_metadata(metadata, file, nullptr, {"value"}, ""));
   for (const int64_t row : {int64_t{0}, recordBatchsRows() - 1, int64_t{42}}) {
-    ASSERT_AND_ASSIGN(auto id_table, std::move(id_reader->take_async({row})).get());
-    ASSERT_AND_ASSIGN(auto id_batch, id_table->CombineChunksToBatch());
-    ASSERT_EQ(id_batch->num_rows(), 1);
-    ASSERT_EQ(id_batch->num_columns(), 1);
-    ASSERT_EQ(id_batch->schema()->field(0)->name(), "id");
-    EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(id_batch->column(0))->Value(0), row);
-
-    ASSERT_AND_ASSIGN(auto value_table, std::move(value_reader->take_async({row})).get());
-    ASSERT_AND_ASSIGN(auto value_batch, value_table->CombineChunksToBatch());
-    ASSERT_EQ(value_batch->num_rows(), 1);
-    ASSERT_EQ(value_batch->num_columns(), 1);
-    ASSERT_EQ(value_batch->schema()->field(0)->name(), "value");
-    EXPECT_DOUBLE_EQ(std::static_pointer_cast<arrow::DoubleArray>(value_batch->column(0))->Value(0), row * 1.5);
+    auto id = ids->take_async({row});
+    const auto next = (row + 1) % recordBatchsRows();
+    auto other_id = ids->take_async({next});
+    auto value = values->take_async({row});
+    ASSERT_AND_ASSIGN(auto table, std::move(id).get());
+    ASSERT_EQ(table->num_rows(), 1);
+    ASSERT_EQ(table->num_columns(), 1);
+    ASSERT_EQ(table->field(0)->name(), "id");
+    EXPECT_FALSE(table->field(0)->HasMetadata());
+    EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(table->column(0)->chunk(0))->Value(0), row);
+    ASSERT_AND_ASSIGN(auto other, std::move(other_id).get());
+    ASSERT_EQ(other->num_rows(), 1);
+    ASSERT_EQ(other->num_columns(), 1);
+    ASSERT_EQ(other->field(0)->name(), "id");
+    EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(other->column(0)->chunk(0))->Value(0), next);
+    ASSERT_AND_ASSIGN(auto projected, std::move(value).get());
+    ASSERT_EQ(projected->num_rows(), 1);
+    ASSERT_EQ(projected->num_columns(), 1);
+    ASSERT_EQ(projected->field(0)->name(), "value");
+    EXPECT_DOUBLE_EQ(std::static_pointer_cast<arrow::DoubleArray>(projected->column(0)->chunk(0))->Value(0), row * 1.5);
   }
-}
+  EXPECT_TRUE(ids->take_async({-1}).get().status().IsInvalid());
+  EXPECT_TRUE(ids->take_async({recordBatchsRows()}).get().status().IsInvalid());
+  ASSERT_AND_ASSIGN(auto sparse, ids->take_async({0, 3, recordBatchsRows() - 1}).get());
+  EXPECT_EQ(sparse->num_rows(), 3);
 
-TEST_P(VortexBasicTest, AsyncRepeatedPointTakePreservesFixedSizeBinary) {
-  const int vector_width = 16;
-  const auto write_schema = arrow::schema({arrow::field("vector", arrow::fixed_size_binary(vector_width), false,
-                                                        arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"100"}))});
-  ASSERT_AND_ASSIGN(auto values, MakeFixedSizeBinaryArray(64, vector_width));
-  ASSERT_AND_ASSIGN(auto writer, VortexFileWriter::Open(file_system_, write_schema, test_file_name_, properties_));
-  ASSERT_STATUS_OK(writer->Write(arrow::RecordBatch::Make(write_schema, 64, {values})));
-  ASSERT_STATUS_OK(writer->Flush());
-  ASSERT_AND_ASSIGN(auto cgfile, writer->Close());
-
-  const auto read_schema = arrow::schema({write_schema->field(0)->RemoveMetadata()});
-  auto reader = std::make_shared<VortexFormatReader>(file_system_, read_schema, test_file_name_, properties_,
-                                                     std::vector<std::string>{"vector"});
-  ASSERT_STATUS_OK(reader->open());
-  for (const int64_t row : {0, 63, 42}) {
-    ASSERT_AND_ASSIGN(auto table, std::move(reader->take_async({row})).get());
-    ASSERT_AND_ASSIGN(auto batch, table->CombineChunksToBatch());
-    ASSERT_EQ(batch->num_columns(), 1);
-    ASSERT_EQ(batch->column(0)->type_id(), arrow::Type::FIXED_SIZE_BINARY);
-    AssertFixedSizeBinaryArray(std::static_pointer_cast<arrow::FixedSizeBinaryArray>(batch->column(0)), row, 1,
-                               vector_width);
+  // Exercise projection changes while a prior lookup still owns its reader.
+  auto pending = ids->take_async({42});
+  for (const auto& columns :
+       std::vector<std::vector<std::string>>{{"name"}, {"id", "name"}, {"name", "id"}, {"value", "id"}, {"id"}}) {
+    ASSERT_AND_ASSIGN(auto reader,
+                      VortexFormatReader::MetaTrait::create_from_metadata(metadata, file, nullptr, columns, ""));
+    ASSERT_AND_ASSIGN(auto result, reader->take_async({1}).get());
+    EXPECT_EQ(result->ColumnNames(), columns);
+    EXPECT_EQ(result->num_rows(), 1);
   }
+  ASSERT_AND_ASSIGN(auto original, std::move(pending).get());
+  EXPECT_TRUE(original->column(0)->Equals(arrow::ChunkedArray(record_batches_[0]->column(0)->Slice(42, 1))));
 }
 
 TEST_P(VortexBasicTest, AsyncScanFailureCompletesCallbackWithError) {
@@ -1526,7 +1535,8 @@ TEST_P(VortexBasicTest, AsyncScanFailureCompletesCallbackWithError) {
 
 TEST_P(VortexBasicTest, FooterSizeMatchesActualFile) {
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
 
   // Zero-row output covers footer-size computation without data rows. Vortex may still emit
   // schema and layout segments before the footer.
@@ -1562,19 +1572,26 @@ TEST_P(VortexBasicTest, FooterSizeMatchesActualFile) {
   ASSERT_AND_ASSIGN(auto footer_range, vxfile.FooterByteRange(vx_file_size));
   ASSERT_EQ(footer_range.size(), 2u);
   ASSERT_LE(footer_range[0], vx_file_size);
-  ASSERT_LE(footer_range[1], vx_file_size - footer_range[0]);
-
+  ASSERT_EQ(footer_range[1], vx_file_size - footer_range[0]);
   ASSERT_GT(footer_range[1], eof_size);
-  const auto actual_footer_body_size = footer_range[1] - eof_size;
 
-  EXPECT_EQ(vx_footer_size, actual_footer_body_size)
-      << "cached footer_size should match the actual Vortex footer body; normal open adds EOF_SIZE";
+  auto tail_start = footer_range[0];
+  if (vxfile.RootLayoutEncoding() == "milvus.v2_zoned_row_group") {
+    ASSERT_AND_ASSIGN(auto zone_map_segment_ids, vxfile.ZoneMapSegmentIds());
+    for (const auto segment_id : zone_map_segment_ids) {
+      ASSERT_AND_ASSIGN(auto range, vxfile.SegmentBytes(segment_id));
+      tail_start = std::min(tail_start, range[0]);
+    }
+  }
+  EXPECT_EQ(vx_footer_size, vx_file_size - tail_start - eof_size)
+      << "cached footer_size should cover the Vortex tail read excluding EOF_SIZE";
 }
 
 TEST_P(VortexBasicTest, FooterSizeNotMatch) {
   // Write a vortex file
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_, properties_));
+                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                                                   std::make_shared<const api::Properties>(properties_)));
   for (const auto& rb : record_batches_) {
     ASSERT_TRUE(vx_writer->Write(rb).ok());
   }
@@ -1591,7 +1608,8 @@ TEST_P(VortexBasicTest, FooterSizeNotMatch) {
                                                     vx_file_size2, footer_size));
     ASSERT_EQ(vxfile.RowCount(), static_cast<uint64_t>(recordBatchsRows()));
 
-    auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_, properties_, data_columns(),
+    auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
+                                                std::make_shared<const api::Properties>(properties_), data_columns(),
                                                 vx_file_size2, footer_size);
     ASSERT_STATUS_OK(vx_reader.open());
     ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, recordBatchsRows(), kSmallCoalescingWindow));

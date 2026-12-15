@@ -3,16 +3,28 @@
 
 #include "vortex/vortex_bridge.h"
 
+#include <atomic>
+#include <cassert>
 #include <optional>
 #include <string>
 #include <string_view>
 
+#include <arrow/c/bridge.h>
 #include <arrow/record_batch.h>
+#include <arrow/type.h>
 
 #include "runtime/bridge_util.h"
 
 namespace milvus_storage::vortex {
 namespace {
+
+static void remove_metadata_from_schema(ArrowSchema* schema) {
+  assert(schema != nullptr);
+  for (int64_t i = 0; i < schema->n_children; ++i) {
+    remove_metadata_from_schema(schema->children[i]);
+  }
+  schema->metadata = nullptr;
+}
 
 class VortexErrorTranslatingReader final : public arrow::RecordBatchReader {
   public:
@@ -35,6 +47,17 @@ class VortexErrorTranslatingReader final : public arrow::RecordBatchReader {
 }  // namespace
 
 namespace internal {
+arrow::Result<ArrowSchema> ExportVortexSchema(const std::shared_ptr<arrow::Schema>& schema) {
+  ArrowSchema c_arrow_schema;
+
+  ARROW_RETURN_NOT_OK(arrow::ExportSchema(*schema, &c_arrow_schema));
+  // Rust compares nested field metadata that Vortex does not persist. Arrow's
+  // private_data still owns the exported metadata after we clear the pointers.
+  remove_metadata_from_schema(&c_arrow_schema);
+
+  return c_arrow_schema;
+}
+
 std::shared_ptr<arrow::RecordBatchReader> WrapVortexRecordBatchReader(std::shared_ptr<arrow::RecordBatchReader> inner) {
   return std::make_shared<VortexErrorTranslatingReader>(std::move(inner));
 }
@@ -192,11 +215,15 @@ arrow::Result<Scalar> cast(Scalar scalar, DType dtype) {
 
 }  // namespace scalar
 
-arrow::Result<VortexWriter> VortexWriter::Open(
-    uint8_t* fs_rawptr, const std::string& path, bool enable_stats, uint32_t format_version, uint64_t row_group_size) {
+arrow::Result<VortexWriter> VortexWriter::Open(uint8_t* fs_rawptr,
+                                               const std::string& path,
+                                               bool enable_stats,
+                                               uint32_t format_version,
+                                               uint64_t row_group_size,
+                                               bool enable_zstd) {
   return CatchRustResult<VortexWriter>([&]() {
     return VortexWriter(ffi::open_writer(fs_rawptr, rust::Str(path.data(), path.length()), enable_stats, format_version,
-                                         row_group_size));
+                                         row_group_size, enable_zstd));
   });
 }
 
@@ -218,17 +245,16 @@ arrow::Result<VortexFile> VortexFile::Open(uint8_t* fs_rawptr,
                                            uint64_t file_size,
                                            uint64_t footer_size) {
   return CatchRustResult<VortexFile>([&]() {
-    return VortexFile(ffi::open_file(fs_rawptr, rust::Str(path.data(), path.length()), file_size, footer_size));
+    return VortexFile(ffi::open_file(fs_rawptr, rust::Str(path.data(), path.length()), file_size, footer_size,
+                                     /*cache_initial_read=*/true));
   });
 }
 
-arrow::Result<std::unique_ptr<VortexFile>> VortexFile::OpenUnique(uint8_t* fs_rawptr,
-                                                                  const std::string& path,
-                                                                  uint64_t file_size,
-                                                                  uint64_t footer_size) {
+arrow::Result<std::unique_ptr<VortexFile>> VortexFile::OpenUnique(
+    uint8_t* fs_rawptr, const std::string& path, uint64_t file_size, uint64_t footer_size, bool cache_initial_read) {
   return CatchRustResult<std::unique_ptr<VortexFile>>([&]() {
-    return std::unique_ptr<VortexFile>(
-        new VortexFile(ffi::open_file(fs_rawptr, rust::Str(path.data(), path.length()), file_size, footer_size)));
+    return std::unique_ptr<VortexFile>(new VortexFile(
+        ffi::open_file(fs_rawptr, rust::Str(path.data(), path.length()), file_size, footer_size, cache_initial_read)));
   });
 }
 
@@ -244,14 +270,55 @@ arrow::Result<std::unique_ptr<VortexFile>> VortexFile::FromRawHandle(uintptr_t h
 
 uint64_t VortexFile::RowCount() const { return impl_->row_count(); }
 
-void VortexFile::DisableDirectPointReuse() const { impl_->disable_direct_point_reuse(); }
+arrow::Result<std::shared_ptr<const VortexFile::PointScan>> VortexFile::GetPointScan(
+    ffi::CoalescingWindow window,
+    const std::vector<std::string>& columns,
+    const std::shared_ptr<arrow::Schema>& read_schema) const {
+  // A point projection is bound to the segment source of its coalescing view.
+  const auto matches = [&](const std::shared_ptr<const PointScan>& cached) {
+    return cached && cached->window.distance == window.distance && cached->window.max_size == window.max_size &&
+           cached->columns == columns &&
+           (cached->read_schema == read_schema ||
+            (cached->read_schema && read_schema && cached->read_schema->Equals(*read_schema, /*check_metadata=*/true)));
+  };
+  auto cached = std::atomic_load(&point_scan_);
+  if (matches(cached)) {
+    return cached;
+  }
 
-arrow::Result<bool> VortexFile::TryTakePreparedAsync(
-    uint64_t row, ArrowArrayStream* out_stream, ArrowArray* out_array, uintptr_t callback, void* ctx) const {
-  return CatchRustResult<bool>([&]() {
-    return impl_->try_take_prepared_async(row, reinterpret_cast<uintptr_t>(out_stream),
-                                          reinterpret_cast<uintptr_t>(out_array), callback,
-                                          reinterpret_cast<uintptr_t>(ctx));
+  rust::Vec<rust::String> projection;
+  for (const auto& column : columns) {
+    projection.emplace_back(column);
+  }
+  ArrowSchema input{};
+  ArrowCDataReleaseGuard input_guard(&input);
+  if (read_schema) {
+    ARROW_ASSIGN_OR_RAISE(input, internal::ExportVortexSchema(read_schema));
+  }
+  ArrowSchema output{};
+  ArrowCDataReleaseGuard output_guard(&output);
+  ARROW_ASSIGN_OR_RAISE(auto impl, CatchRustResult<rust::Box<ffi::VortexPointScan>>([&] {
+                          return impl_->point_scan(window, std::move(projection),
+                                                   read_schema ? reinterpret_cast<uint8_t*>(&input) : nullptr,
+                                                   reinterpret_cast<uint8_t*>(&output));
+                        }));
+  // Import the exact schema Rust will use, including stripped metadata and logical types.
+  ARROW_ASSIGN_OR_RAISE(auto output_schema, arrow::ImportSchema(&output));
+  auto scan = std::make_shared<const PointScan>(
+      PointScan{window, columns, read_schema, std::move(output_schema), std::move(impl)});
+  // Let concurrent misses for the same key share one optimized projection.
+  if (!std::atomic_compare_exchange_strong(&point_scan_, &cached, scan) && matches(cached)) {
+    return cached;
+  }
+  return scan;
+}
+
+arrow::Status VortexFile::ReadRowGroupZoneMapsAsync(ArrowArrayStream& stream,
+                                                    VortexAsyncCallback callback,
+                                                    void* context) const {
+  return CatchRustStatus("Failed to read Vortex ZoneMap", [&]() {
+    impl_->read_row_group_zone_maps_async(reinterpret_cast<uint8_t*>(&stream), reinterpret_cast<size_t>(callback),
+                                          reinterpret_cast<size_t>(context));
   });
 }
 

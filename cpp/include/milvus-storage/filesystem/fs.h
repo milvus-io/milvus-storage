@@ -30,9 +30,11 @@
 #include <fmt/format.h>
 
 #include "milvus-storage/common/config.h"
+#include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/common/lrucache.h"
 #include "milvus-storage/filesystem/observable.h"
+#include "milvus-storage/filesystem/talon/talon_file_system.h"
 #include "milvus-storage/filesystem/upload_conditional.h"
 #include "milvus-storage/filesystem/upload_sizable.h"
 #include "milvus-storage/properties.h"
@@ -45,6 +47,7 @@ inline constexpr const char* kCloudProviderAliyun = "aliyun";
 inline constexpr const char* kCloudProviderTencent = "tencent";
 inline constexpr const char* kCloudProviderHuawei = "huawei";
 inline constexpr const char* kCloudProviderAzure = "azure";
+inline constexpr const char* kCloudProviderVolcengine = "volcengine";
 
 inline constexpr const char* kAzureFileSystemName = "abfs";
 
@@ -59,6 +62,12 @@ class FileSystemProxy : public arrow::fs::SubTreeFileSystem,
       : arrow::fs::SubTreeFileSystem(base_path, std::move(base_fs)) {}
 
   std::string type_name() const override { return base_fs()->type_name(); }
+
+  using arrow::fs::SubTreeFileSystem::OpenInputFile;
+  using arrow::fs::SubTreeFileSystem::OpenOutputStream;
+  // Arrow 17 SubTreeFileSystem does not forward async batch stat to base_fs().
+  // Forward it here to preserve native I/O and translate subtree paths.
+  arrow::Future<arrow::fs::FileInfoVector> GetFileInfoAsync(const std::vector<std::string>& paths) override;
 
   // Override OpenOutputStream to add fault injection point
   arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenOutputStream(
@@ -88,12 +97,13 @@ class FileSystemProxy : public arrow::fs::SubTreeFileSystem,
     return conditional->OpenConditionalOutputStream(full_path, std::move(metadata));
   }
 
-  std::shared_ptr<FilesystemMetrics> GetMetrics() const override {
+  arrow::Result<std::unordered_map<std::string, std::shared_ptr<FilesystemMetrics>>> GetMetricsSources()
+      const override {
     auto observable = std::dynamic_pointer_cast<Observable>(base_fs());
     if (!observable) {
-      return nullptr;
+      return std::unordered_map<std::string, std::shared_ptr<FilesystemMetrics>>{};
     }
-    return observable->GetMetrics();
+    return observable->GetMetricsSources();
   }
 
   arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenOutputStreamWithUploadSize(
@@ -176,6 +186,8 @@ struct ArrowFileSystemConfig {
   // Supports absolute and relative paths, A relative path
   // is relative to the working directory of the current process.
   std::string root_path = "files";
+  // Does not prefix object keys. Empty uses root_path.
+  std::string local_durability_root;
   std::string storage_type = "local";
   std::string cloud_provider = kCloudProviderAWS;
   std::string iam_endpoint = "";   // Deprecated
@@ -183,19 +195,64 @@ struct ArrowFileSystemConfig {
   std::string region = "";
   bool use_ssl = false;
   std::string ssl_ca_cert = "";
+  // With a credential Broker, select its own IAM identity instead of a target
+  // identity. Without one, authenticate with this process's cloud identity
+  // (instance role, VM service account, workload/managed identity). Native GCP
+  // gcp_target_service_account selects impersonation with or without use_iam.
   bool use_iam = false;
   bool use_virtual_host = false;
   int64_t request_timeout_ms = 3000;
+  // Native Broker clients use the timeout per request and the retry count on initial fetches.
+  // Both fields apply to explicit AWS STS AssumeRole (fs.role_arn). Talon uses the timeout and its own retries.
+  // The SDK controls timeouts and retries on these paths.
+  // AWS
+  // - Web Identity (IRSA), the AWS CRT provider calls STS.
+  // - EC2 instance profile, the AWS SDK queries IMDS.
+  // - AssumeRole source credentials, the AWS SDK's default chain obtains signing credentials.
+  // GCP
+  // - Application Default Credentials (including VM identity), the Google Cloud SDK fetches tokens.
+  // - Service account impersonation, the Google Cloud SDK calls IAM Credentials.
+  // Azure
+  // - Workload Identity, Azure Identity exchanges the federated token.
+  // - Managed Identity, Azure Identity calls the managed identity endpoint.
+  // - Service principal (client secret), Azure Identity uses EnvironmentCredential.
+  int64_t cred_request_timeout_ms = DEFAULT_CREDENTIAL_REQUEST_TIMEOUT_MS;
+  int32_t cred_request_retry_count = DEFAULT_CREDENTIAL_REQUEST_RETRY_COUNT;
   bool gcp_native_without_auth = false;  // Deprecated
   std::string gcp_credential_json = "";  // Deprecated
   bool use_custom_part_upload = true;    // Deprecated
   uint32_t max_connections = 100;
+  uint32_t crt_queue_sizes = 125;
 
   // Work on S3FileSystem, not worked on azurefs
   // To align with the old logical, set to `int64_t`(should be `uint64_t`)
   int64_t multi_part_upload_size = DEFAULT_MULTIPART_UPLOAD_PART_SIZE;
 
-  // AssumeRole credentials
+  // Temporary credentials can come from this HTTP(S) broker or from native
+  // cloud APIs, such as AWS STS AssumeRole or GCP Service Account Impersonation.
+  // With an empty endpoint, S3 uses native AssumeRole when role_arn is set,
+  // otherwise IAM when use_iam=true, or explicit AK/SK. Azure broker identity
+  // fields still require an endpoint; incomplete broker settings are rejected.
+  // With an endpoint and use_iam=true, AWS, Aliyun, Tencent, GCP and Azure use
+  // the Broker's own IAM identity. Talon uses the endpoint independently.
+  // Native filesystem support:
+  //
+  // Cloud              | Native role/identity delegation   | credential_endpoint
+  // -------------------+-----------------------------------+---------------------------
+  // S3 / S3-compatible | AssumeRole / OIDC role chains [1] | STS credentials [2]
+  // Azure              | No target-role delegation [3]     | SAS
+  // GCP                | Service Account Impersonation     | OAuth2 access token
+  //
+  // [1] Native role_arn supports AWS, Aliyun OSS, Tencent COS and Volcengine TOS.
+  // [2] IAM and target-role Broker requests use csp=aws/ali/tc for
+  //     AWS/Aliyun/Tencent respectively.
+  // [3] Azure supports native workload/managed identity authentication, which
+  //     is separate from target-role delegation.
+  // GCP's native path uses use_iam + gcp_target_service_account, not role_arn.
+
+  // AssumeRole credentials for supported S3 / S3-compatible providers.
+  // The target role is used by native STS and the shared STS broker flow. external_id
+  // is forwarded where supported; session_name applies only to native requests.
   std::string role_arn = "";
   std::string session_name = "";
   std::string external_id = "";
@@ -204,10 +261,26 @@ struct ArrowFileSystemConfig {
   // Target service account email to impersonate (e.g., "sa@project.iam.gserviceaccount.com")
   std::string gcp_target_service_account = "";
 
+  // HTTP(S) credential Broker endpoint for S3 credentials, Azure SAS tokens,
+  // GCP access tokens, and Talon request credentials. use_iam selects the
+  // Broker's own identity; otherwise the supplied target identity is used.
+  // True indicates supported Broker authentication for that cloud and mode.
+  //
+  // Cloud provider | IAM Broker API | Non-IAM Broker API (native) | Non-IAM Broker API (Talon)
+  // ---------------+----------------+-----------------------------+---------------------------
+  // aws            | True           | True                        | True
+  // aliyun         | True           | True                        | True
+  // tencent        | True           | True                        | True
+  // huawei         | False          | False                       | False
+  // volcengine     | False          | False                       | False
+  // gcp            | True           | True                        | True
+  // azure          | True           | True                        | True
+  // The Talon column describes worker-side exchange support.
+  std::string credential_endpoint = "";
+
   // Azure broker-backed temporary SAS authentication.
   std::string azure_client_id = "";
   std::string azure_tenant_id = "";
-  std::string azure_credential_endpoint = "";
 
   // Lifetime requested for cross-tenant temporary credentials, in seconds.
   // Shared across providers that mint short-lived tokens:
@@ -219,6 +292,7 @@ struct ArrowFileSystemConfig {
   //     if outside [900, 3600] (the `iam.allowServiceAccountCredentialLifetimeExtension`
   //     org-policy escape hatch is not plumbed through).
   //   - Azure credential broker: requested SAS lifetime.
+  //   - AWS credential broker: requested STS lifetime in [900, 3600].
   // Long-lived readers refresh credentials ahead of expiry; one-shot readers
   // request credentials with this lifetime when they start.
   // Ignored by providers that don't mint temporary credentials (plain AKSK,
@@ -239,9 +313,14 @@ struct ArrowFileSystemConfig {
   // Tencent COS, GCS S3-compat) will silently ignore the checksum header.
   bool use_crc32c_checksum = false;
 
-  // Whether S3 OpenInputFile should use the AWS CRT-backed async reader when
-  // WITH_CRT is enabled. Ignored by non-S3 filesystems and non-CRT builds.
-  bool s3_crt_async_read = true;
+  // Whether S3 reads and supported uploads use AWS CRT.
+  // Ignored by non-S3 filesystems. GCP uploads always use the SDK path.
+  bool s3_use_crt = true;
+
+  // Azure only. Treat the storage account as a flat namespace account (Hierarchical
+  // Namespace disabled) without checking. The DFS endpoint is never called and only the
+  // Blob API is used. Set it only for storage accounts without Hierarchical Namespace.
+  bool azure_force_flat_namespace = false;
 
   // Shared Lance scheduler capacity for local and remote reader fragment I/O.
   // Zero selects Lance's default of 64; it does not disable scheduler sharing.
@@ -251,9 +330,16 @@ struct ArrowFileSystemConfig {
   uint32_t iops_initial_rate = 2000;
   uint32_t iops_max_rate = 5000;
 
-  // Whether remote filesystem reads should use Talon block routing.
-  bool talon_enabled = false;
+  // Remote read routing: disabled, full, or small_reads.
+  TalonMode talon_mode = TalonMode::Disabled;
+  // Immutable read policy. Data boundaries disable Talon on individual files;
+  // unrestricted files ignore that transition. Ignored when Talon is disabled.
+  bool talon_open_only = false;
+  // Inclusive limit in bytes for small_reads, applied before EOF clamping.
+  uint32_t talon_small_read_threshold = 512U * 1024U;
   std::string talon_coordinator = "";
+  // Optional request namespace. Empty selects Talon's default namespace.
+  std::string talon_namespace = "";
   uint32_t talon_block_size = 256U * 1024U * 1024U;
   // Maximum idle TCP connections per peer in each Talon pool; does not cap active connections.
   uint32_t talon_max_idle_per_addr = 256;
@@ -262,17 +348,36 @@ struct ArrowFileSystemConfig {
   // Empty for default filesystem
   std::string alias = "";
 
-  static arrow::Status create_file_system_config(const milvus_storage::api::Properties& properties_map,
-                                                 ArrowFileSystemConfig& result);
+  static arrow::Status create_file_system_config(
+      const std::shared_ptr<const milvus_storage::api::Properties>& properties_map, ArrowFileSystemConfig& result);
 
   /**
-   * @brief Return whether Azure credential broker authentication was requested.
+   * @brief Return whether an Azure Broker endpoint was supplied.
    *
-   * For Azure, any broker-specific property enables this mode so incomplete
-   * configurations are rejected during validation instead of silently falling
-   * back to another Azure authentication mechanism.
+   * A non-empty endpoint selects the Broker in either credential mode.
+   * Set include_iam to false to select target-identity configurations only.
    */
-  [[nodiscard]] bool IsAzureCredentialBrokerEnabled() const;
+  [[nodiscard]] bool IsAzureCredentialBrokerEnabled(bool include_iam = true) const;
+
+  /**
+   * @brief Return whether credential broker authentication was requested for S3.
+   *
+   * A non-empty credential_endpoint selects the broker for AWS, Aliyun and
+   * Tencent: use_iam chooses the broker's own identity, otherwise a target role.
+   * Required settings are validated separately; an empty endpoint keeps native
+   * role/IAM/AKSK selection. Set include_iam to false to select target roles only.
+   */
+  [[nodiscard]] bool IsAwsCredentialBrokerEnabled(bool include_iam = true) const;
+
+  /**
+   * @brief Return whether a GCP Broker endpoint was supplied.
+   *
+   * With use_iam=true, the Broker uses its own IAM identity. With use_iam=false,
+   * it uses gcp_target_service_account. Set include_iam to false to match only
+   * the target service account mode. create_file_system_config validates the
+   * endpoint and the required parameters.
+   */
+  [[nodiscard]] bool IsGcpCredentialBrokerEnabled(bool include_iam = true) const;
 
   /**
    * @brief Get the cache key for this filesystem configuration
@@ -287,7 +392,9 @@ struct ArrowFileSystemConfig {
   [[nodiscard]] std::string ToString() const;
 };
 
-arrow::Result<ArrowFileSystemPtr> CreateArrowFileSystem(const ArrowFileSystemConfig& config);
+using FileSystemPtr = std::shared_ptr<FileSystemProxy>;
+
+arrow::Result<FileSystemPtr> CreateArrowFileSystem(const ArrowFileSystemConfig& config);
 
 class FileSystemProducer {
   public:
@@ -321,7 +428,8 @@ class FilesystemCache {
    * @param path Optional path to determine filesystem (empty = default filesystem)
    * @return Result containing the cached or newly created filesystem
    */
-  [[nodiscard]] arrow::Result<ArrowFileSystemPtr> get(const api::Properties& properties, const std::string& path = "");
+  [[nodiscard]] arrow::Result<FileSystemPtr> get(const std::shared_ptr<const api::Properties>& properties,
+                                                 const std::string& path = "");
 
   /**
    * @brief Resolve filesystem config from properties and URI path
@@ -330,8 +438,16 @@ class FilesystemCache {
    * Otherwise returns default fs.* config.
    * Does NOT create a filesystem or touch the cache.
    */
-  [[nodiscard]] static arrow::Result<ArrowFileSystemConfig> resolve_config(const api::Properties& properties,
-                                                                           const std::string& path = "");
+  [[nodiscard]] static arrow::Result<ArrowFileSystemConfig> resolve_config(
+      const std::shared_ptr<const api::Properties>& properties, const std::string& path = "");
+
+  /**
+   * @brief Evict the filesystem selected by the same properties/path as get().
+   * A cache miss succeeds without creating a filesystem. Existing holders remain
+   * valid; subsequent get() calls create a new instance with fresh metadata.
+   */
+  [[nodiscard]] arrow::Status evict(const std::shared_ptr<const api::Properties>& properties,
+                                    const std::string& path = "");
 
   /**
    * @brief Get the size of cached filesystems
@@ -345,7 +461,7 @@ class FilesystemCache {
    * for the display key composition. The display key is not the internal cache
    * key accepted by remove().
    */
-  [[nodiscard]] std::vector<std::pair<std::string, ArrowFileSystemPtr>> list() const;
+  [[nodiscard]] std::vector<std::pair<std::string, FileSystemPtr>> list() const;
 
   /**
    * @brief Remove a cached filesystem by key
@@ -369,7 +485,7 @@ class FilesystemCache {
   private:
   struct CacheEntry {
     std::string display_key;
-    ArrowFileSystemPtr filesystem;
+    FileSystemPtr filesystem;
   };
 
   /**

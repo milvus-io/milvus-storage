@@ -7,22 +7,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(WITH_UT "Build the testing tree." OFF)
+option(WITH_TOOLS "Build command-line fixture tools." OFF)
 option(WITH_ASAN "Build with address sanitizer." OFF)
 option(WITH_BENCHMARK "Build with micro benchmark." ON)
 option(WITH_JNI "Build with JNI library." OFF)
 option(WITH_PYTHON_BINDING "Build for Python bindings with hidden symbols." OFF)
 option(WITH_FIU "Build with fault injection support (libfiu)." OFF)
-option(WITH_CRT "Build with AWS S3 CRT support." OFF)
-option(WITH_TALON "Build with Talon filesystem support." OFF)
 option(ARROW_WITH_JEMALLOC "Build with jemalloc." OFF)
-
-if (WITH_CRT)
-  add_compile_definitions(WITH_CRT)
-endif()
-
-if (WITH_TALON)
-  add_compile_definitions(WITH_TALON)
-endif()
 
 include(GNUInstallDirs)
 
@@ -45,10 +36,24 @@ find_package(Azure REQUIRED CONFIG)
 find_package(Protobuf REQUIRED CONFIG)
 find_package(nlohmann_json REQUIRED CONFIG)
 find_package(opentelemetry-cpp REQUIRED)
+# The Conan component omits the STL ABI definition used by its own SDK.
+if(NOT STORAGE_OTEL_STL_VERSION MATCHES "^20(14|17|20|23)$")
+  message(FATAL_ERROR "Set STORAGE_OTEL_STL_VERSION to the STL ABI of the selected OpenTelemetry SDK (normally set by Conan)")
+endif()
+if(STORAGE_OTEL_STL_VERSION GREATER_EQUAL 2023)
+  set(CMAKE_CXX_STANDARD 23)
+endif()
+target_compile_definitions(opentelemetry-cpp::opentelemetry_common INTERFACE
+    OPENTELEMETRY_STL_VERSION=${STORAGE_OTEL_STL_VERSION})
+target_compile_features(opentelemetry-cpp::opentelemetry_common INTERFACE cxx_std_${CMAKE_CXX_STANDARD})
 find_package(google-cloud-cpp REQUIRED)
+find_package(OpenSSL REQUIRED)
 find_package(CURL REQUIRED)
 find_package(AWSSDK REQUIRED CONFIG)
-find_package(milvus-common REQUIRED)
+find_package(aws-c-io REQUIRED CONFIG)
+find_package(aws-c-http REQUIRED CONFIG)
+find_package(aws-c-s3 REQUIRED CONFIG)
+include(cmake/libmilvus-common.cmake)
 find_package(libavrocpp QUIET)
 if(NOT libavrocpp_FOUND)
   find_package(avro-cpp REQUIRED)
@@ -62,21 +67,18 @@ else()
   set(AVRO_TARGET avro-cpp::avrocpp_s)
 endif()
 
+# Configure the SDK header overlay before dependent targets and subdirectories.
+include(ExtendS3CrtClient.cmake)
+
 # Rust bridge for Vortex and Lance formats (always built)
 set(RUST_BRIDGE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/src/format/bridge/rust)
-set(CORROSION_FEATURES "")
-if (WITH_CRT)
-  list(APPEND CORROSION_FEATURES s3-crt-async)
-endif()
-if (WITH_TALON)
-  list(APPEND CORROSION_FEATURES talon)
-endif()
+set(CORROSION_FEATURES talon)
 add_subdirectory(${RUST_BRIDGE_PATH})
 
 list(APPEND LINK_LIBS prsbridge)
 list(APPEND INCLUDE_PATHS ${RUST_BRIDGE_PATH}/include/)
 
-list(APPEND LINK_LIBS milvus-common::milvus-common)
+list(APPEND LINK_LIBS milvus-common)
 message(STATUS "milvus-common found; enabling Vortex cache translator")
 
 if(NOT CURL_INCLUDE_DIRS)
@@ -93,9 +95,6 @@ file(GLOB_RECURSE ALL_SRC_FILES
 )
 list(FILTER ALL_SRC_FILES EXCLUDE REGEX ".*/src/format/bridge/.*\\.(cpp|cc)$")
 list(FILTER ALL_SRC_FILES EXCLUDE REGEX ".*/src/jni/.*\\.cpp$")
-if (NOT WITH_TALON)
-  list(FILTER ALL_SRC_FILES EXCLUDE REGEX ".*/src/filesystem/talon/.*\\.cpp$")
-endif()
 
 add_library(milvus-storage SHARED ${ALL_SRC_FILES})
 
@@ -105,26 +104,22 @@ list(APPEND LINK_LIBS
   protobuf::protobuf
   nlohmann_json::nlohmann_json
   AWS::aws-sdk-cpp-identity-management
+  AWS::aws-c-io
+  AWS::aws-c-http
+  AWS::aws-c-s3
+  AWS::aws-sdk-cpp-s3-crt
   google-cloud-cpp::storage
   ${AVRO_TARGET}
   Folly::folly
   fmt::fmt
   azure-sdk-for-cpp::azure-sdk-for-cpp
   glog::glog
+  OpenSSL::Crypto
   CURL::libcurl
   prometheus-cpp::core
+  opentelemetry-cpp::opentelemetry_common
   opentelemetry-cpp::opentelemetry_proto
 )
-
-if (WITH_CRT)
-  list(APPEND LINK_LIBS AWS::aws-sdk-cpp-s3-crt)
-endif()
-
-# folly depends on libaio for Linux AIO; Conan 2.x CMakeDeps doesn't
-# propagate this system library automatically.
-if(NOT APPLE)
-  list(APPEND LINK_LIBS aio)
-endif()
 
 list(APPEND INCLUDE_PATHS ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(CURL_INCLUDE_DIRS)
@@ -158,14 +153,20 @@ if (WITH_FIU)
   add_definitions(-DBUILD_WITH_FIU)
   list(APPEND LINK_LIBS fiu)
   list(APPEND INCLUDE_PATHS ${FIU_SOURCE_DIR})
-  
+
   message(STATUS "Fault injection enabled with libfiu")
 endif()
 
 
 target_link_libraries(milvus-storage PUBLIC ${LINK_LIBS})
+if(NOT APPLE)
+  # The Conan Folly shared library leaves its AIO symbols unresolved. Keep
+  # libaio as a runtime dependency even for callers that only use the C API.
+  target_link_libraries(milvus-storage PRIVATE "-Wl,--push-state,--no-as-needed" aio "-Wl,--pop-state")
+endif()
 target_include_directories(milvus-storage PUBLIC ${INCLUDE_PATHS})
 target_compile_options(milvus-storage PRIVATE -fPIC)
+target_compile_definitions(milvus-storage PRIVATE MILVUS_STORAGE_VERSION="${PROJECT_VERSION}")
 
 # On macOS, folly's static archive dead-strips IOThreadPoolExecutor.cpp,
 # losing the FLAGS_folly_iothreadpoolexecutor_max_read_at_once definition.
@@ -195,8 +196,9 @@ if (WITH_JNI AND NOT APPLE)
   )
 endif()
 
-# Python bindings: hide all symbols except FFI symbols
-if (WITH_PYTHON_BINDING)
+# The fixture tool links the C++ API from this library; keep those symbols
+# available in test builds while preserving the release Python ABI boundary.
+if (WITH_PYTHON_BINDING AND NOT WITH_TOOLS)
   target_compile_options(milvus-storage PRIVATE -fvisibility=hidden)
   if (APPLE)
     # macOS: use -exported_symbols_list to export only FFI symbols
@@ -220,6 +222,9 @@ if (WITH_UT)
 
   add_definitions(-DBUILD_GTEST)
   add_subdirectory(test)
+endif()
+
+if (WITH_UT OR WITH_TOOLS)
   add_subdirectory(tools)
 endif()
 
@@ -272,7 +277,9 @@ if (WITH_JNI)
       -Wl,-z,lazy
     )
 
-    set(JAVA_DIR ${CMAKE_SOURCE_DIR}/../java/)
+    # java/ beside cpp/. CMAKE_SOURCE_DIR is the top-level project's source
+    # directory, which is not cpp/ when this project is added as a subproject.
+    set(JAVA_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../java/)
     add_custom_command(TARGET milvus-storage-jni POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:milvus-storage-jni> ${JAVA_DIR}
       COMMAND ${CMAKE_COMMAND}
@@ -293,6 +300,9 @@ if (WITH_ASAN)
 endif()
 
 function(add_pkg_config module)
+  set(pc_install_dir "${CMAKE_INSTALL_FULL_LIBDIR}/pkgconfig")
+  file(RELATIVE_PATH STORAGE_PC_PREFIX "${pc_install_dir}" "${CMAKE_INSTALL_PREFIX}")
+  file(RELATIVE_PATH STORAGE_PC_INCLUDEDIR "${pc_install_dir}" "${CMAKE_INSTALL_FULL_INCLUDEDIR}")
   configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/src/${module}.pc.in
     ${CMAKE_CURRENT_BINARY_DIR}/${module}.pc
@@ -306,12 +316,16 @@ endfunction()
 
 add_pkg_config(libstorage)
 
+configure_file(cmake/StorageTracingFeatures.cmake.in StorageTracingFeatures.cmake @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/StorageTracingFeatures.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/storage")
+
 install(TARGETS milvus-storage
-    DESTINATION ${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/milvus-storage"
-        DESTINATION "${CMAKE_INSTALL_PREFIX}/include")
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 

@@ -27,6 +27,11 @@
 #include <azure/core/internal/client_options.hpp>
 #include <azure/core/internal/http/pipeline.hpp>
 #include <azure/core/io/body_stream.hpp>
+#include <azure/storage/blobs/blob_client.hpp>
+#include <azure/storage/common/storage_exception.hpp>
+#include <azure/storage/files/datalake/datalake_file_client.hpp>
+#include <functional>
+#include <future>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
@@ -56,11 +61,16 @@ static std::string SuccessResponse(const std::string& account, const std::string
 
 class MockTransport final : public Azure::Core::Http::HttpTransport {
   public:
+  explicit MockTransport(bool repeat_last_response = false, std::function<void()> on_send = {})
+      : repeat_last_response_(repeat_last_response), on_send_(std::move(on_send)) {}
+
   struct RequestRecord {
     std::string method;
     std::string url;
     Azure::Core::CaseInsensitiveMap headers;
     std::string body;
+    Azure::DateTime deadline;
+    TimePoint sent_at;
   };
 
   void Enqueue(Azure::Core::Http::HttpStatusCode status, std::string body) {
@@ -70,6 +80,9 @@ class MockTransport final : public Azure::Core::Http::HttpTransport {
 
   std::unique_ptr<Azure::Core::Http::RawResponse> Send(Azure::Core::Http::Request& request,
                                                        const Azure::Core::Context& context) override {
+    if (on_send_)
+      on_send_();
+    const auto sent_at = std::chrono::system_clock::now();
     auto* stream = request.GetBodyStream();
     std::string body;
     if (stream != nullptr) {
@@ -80,12 +93,14 @@ class MockTransport final : public Azure::Core::Http::HttpTransport {
 
     std::lock_guard<std::mutex> lock(mutex_);
     requests_.push_back(RequestRecord{request.GetMethod().ToString(), request.GetUrl().GetAbsoluteUrl(),
-                                      request.GetHeaders(), std::move(body)});
+                                      request.GetHeaders(), std::move(body), context.GetDeadline(), sent_at});
     if (responses_.empty()) {
       throw Azure::Core::Http::TransportException("no queued response");
     }
-    auto [status, response_body] = std::move(responses_.front());
-    responses_.pop_front();
+    auto [status, response_body] = responses_.front();
+    if (!repeat_last_response_ || responses_.size() > 1) {
+      responses_.pop_front();
+    }
     auto response = std::make_unique<Azure::Core::Http::RawResponse>(1, 1, status, "mock");
     // Match CurlTransport: the response payload remains in BodyStream when
     // HttpTransport::Send is called directly.
@@ -100,6 +115,8 @@ class MockTransport final : public Azure::Core::Http::HttpTransport {
   }
 
   private:
+  const bool repeat_last_response_;
+  const std::function<void()> on_send_;
   mutable std::mutex mutex_;
   std::deque<std::pair<Azure::Core::Http::HttpStatusCode, std::string>> responses_;
   std::deque<std::vector<uint8_t>> streamed_response_bodies_;
@@ -144,52 +161,67 @@ static std::unique_ptr<Azure::Core::Http::RawResponse> SendRequest(
     Azure::Core::Http::Policies::HttpPolicy& policy,
     bool* called,
     std::map<std::string, std::string>* query,
+    const Azure::Core::Context& context = {},
     const std::string& url = "https://account.blob.core.windows.net/container/file") {
   std::vector<std::unique_ptr<Azure::Core::Http::Policies::HttpPolicy>> next_policies;
   // NextHttpPolicy stores the current policy index and dispatches index + 1.
   next_policies.emplace_back(policy.Clone());
   next_policies.emplace_back(std::make_unique<CapturePolicy>(called, query));
   Azure::Core::Http::Request request(Azure::Core::Http::HttpMethod::Get, Azure::Core::Url(url));
-  return policy.Send(request, Azure::Core::Http::Policies::NextHttpPolicy(0, next_policies), Azure::Core::Context());
+  return policy.Send(request, Azure::Core::Http::Policies::NextHttpPolicy(0, next_policies), context);
 }
 
 TEST(AzureSasTokenPolicyTest, SendsBrokerContractAndNormalizesToken) {
-  const auto now = std::chrono::system_clock::from_time_t(1785146400);
-  auto transport = std::make_shared<MockTransport>();
-  transport->Enqueue(
-      Azure::Core::Http::HttpStatusCode::Ok,
-      SuccessResponse("account", "?sv=2026-01-01&sig=encoded%2Bsignature%3D", now + std::chrono::hours(1)));
-  AzureSasTokenPolicy policy(MakeConfig(), transport, [now] { return now; });
+  for (const bool use_iam : {false, true}) {
+    SCOPED_TRACE(use_iam);
+    const auto now = std::chrono::system_clock::from_time_t(1785146400);
+    auto transport = std::make_shared<MockTransport>();
+    transport->Enqueue(
+        Azure::Core::Http::HttpStatusCode::Ok,
+        SuccessResponse("account", "?sv=2026-01-01&sig=encoded%2Bsignature%3D", now + std::chrono::hours(1)));
+    auto config = MakeConfig();
+    config.use_iam = use_iam;
+    AzureSasTokenPolicy policy(config, transport, [now] { return now; });
 
-  bool called = false;
-  std::map<std::string, std::string> query;
-  auto response = SendRequest(policy, &called, &query);
-  EXPECT_EQ(response->GetStatusCode(), Azure::Core::Http::HttpStatusCode::Ok);
-  EXPECT_TRUE(called);
-  EXPECT_EQ(query.at("sv"), "2026-01-01");
-  EXPECT_EQ(query.at("sig"), "encoded%2Bsignature%3D");
+    bool called = false;
+    std::map<std::string, std::string> query;
+    auto response = SendRequest(policy, &called, &query);
+    EXPECT_EQ(response->GetStatusCode(), Azure::Core::Http::HttpStatusCode::Ok);
+    EXPECT_TRUE(called);
+    EXPECT_EQ(query.at("sv"), "2026-01-01");
+    EXPECT_EQ(query.at("sig"), "encoded%2Bsignature%3D");
 
-  const auto requests = transport->Requests();
-  ASSERT_EQ(requests.size(), 1u);
-  EXPECT_EQ(requests[0].method, "POST");
-  EXPECT_EQ(requests[0].url, "http://credential-broker/v1/credentials/assume-role");
-  EXPECT_EQ(requests[0].headers.at("Content-Type"), "application/json");
+    const auto requests = transport->Requests();
+    ASSERT_EQ(requests.size(), 1u);
+    EXPECT_EQ(requests[0].method, "POST");
+    EXPECT_EQ(requests[0].url, "http://credential-broker/v1/credentials/assume-role");
+    EXPECT_EQ(requests[0].headers.at("Content-Type"), "application/json");
 
-  const auto body = nlohmann::json::parse(requests[0].body);
-  EXPECT_EQ(body["csp"].get<std::string>(), "azure");
-  EXPECT_EQ(body["region"].get<std::string>(), "westus3");
-  EXPECT_EQ(body["bucket"].get<std::string>(), "container");
-  EXPECT_EQ(body["durationSeconds"].get<int32_t>(), 3600);
-  EXPECT_EQ(body["azureClientId"].get<std::string>(), "client-id");
-  EXPECT_EQ(body["azureTenantId"].get<std::string>(), "tenant-id");
-  EXPECT_EQ(body["azureAccountName"].get<std::string>(), "account");
+    const auto body = nlohmann::json::parse(requests[0].body);
+    EXPECT_EQ(body["csp"].get<std::string>(), "azure");
+    EXPECT_EQ(body["region"].get<std::string>(), "westus3");
+    EXPECT_EQ(body["bucket"].get<std::string>(), "container");
+    EXPECT_EQ(body["durationSeconds"].get<int32_t>(), 3600);
+    if (use_iam) {
+      EXPECT_EQ(body.at("credentialType"), "iam");
+      EXPECT_FALSE(body.contains("azureClientId"));
+      EXPECT_FALSE(body.contains("azureTenantId"));
+    } else {
+      EXPECT_FALSE(body.contains("credentialType"));
+      EXPECT_EQ(body.at("azureClientId"), "client-id");
+      EXPECT_EQ(body.at("azureTenantId"), "tenant-id");
+    }
+    EXPECT_EQ(SendRequest(policy, &called, &query)->GetStatusCode(), Azure::Core::Http::HttpStatusCode::Ok);
+    EXPECT_EQ(transport->Requests().size(), 1u);
+    EXPECT_EQ(body["azureAccountName"].get<std::string>(), "account");
+  }
 }
 
-TEST(AzureSasTokenPolicyTest, PerOperationPolicyKeepsSasAcrossSdkRetries) {
+TEST(AzureSasTokenPolicyTest, PerRetryPolicyReusesValidSasAcrossSdkRetries) {
   const auto now = std::chrono::system_clock::from_time_t(1785146400);
   auto broker_transport = std::make_shared<MockTransport>();
   broker_transport->Enqueue(Azure::Core::Http::HttpStatusCode::Ok,
-                            SuccessResponse("account", "sv=1&sig=retry", now + std::chrono::seconds(30)));
+                            SuccessResponse("account", "sv=1&sig=retry", now + std::chrono::seconds(120)));
   AzureSasTokenPolicy policy(MakeConfig(), broker_transport, [now] { return now; });
 
   auto storage_transport = std::make_shared<MockTransport>();
@@ -197,7 +229,7 @@ TEST(AzureSasTokenPolicyTest, PerOperationPolicyKeepsSasAcrossSdkRetries) {
   storage_transport->Enqueue(Azure::Core::Http::HttpStatusCode::Ok, "");
 
   Azure::Core::_internal::ClientOptions options;
-  options.PerOperationPolicies.emplace_back(policy.Clone());
+  options.PerRetryPolicies.emplace_back(policy.Clone());
   options.Retry.MaxRetries = 1;
   options.Retry.RetryDelay = std::chrono::milliseconds(0);
   options.Retry.MaxRetryDelay = std::chrono::milliseconds(0);
@@ -321,7 +353,7 @@ TEST(AzureSasTokenPolicyTest, RejectsInvalidBrokerResponsesWithoutCachedToken) {
   };
 
   for (const auto& [response, expected_error] : invalid_responses) {
-    auto transport = std::make_shared<MockTransport>();
+    auto transport = std::make_shared<MockTransport>(true);
     transport->Enqueue(Azure::Core::Http::HttpStatusCode::Ok, response);
     AzureSasTokenPolicy policy(MakeConfig(), transport, [now] { return now; });
     bool called = false;
@@ -334,9 +366,76 @@ TEST(AzureSasTokenPolicyTest, RejectsInvalidBrokerResponsesWithoutCachedToken) {
   }
 }
 
-TEST(AzureSasTokenPolicyTest, ConcurrentInitialRequestsOnlyFetchOnce) {
+TEST(AzureSasTokenPolicyTest, InitialFetchRetriesWithPerAttemptTimeoutAndCachesToken) {
   const auto now = std::chrono::system_clock::from_time_t(1785146400);
   auto transport = std::make_shared<MockTransport>();
+  transport->Enqueue(Azure::Core::Http::HttpStatusCode::InternalServerError, "unavailable");
+  transport->Enqueue(Azure::Core::Http::HttpStatusCode::Ok, "{invalid-json}");
+  transport->Enqueue(Azure::Core::Http::HttpStatusCode::Ok, R"({"success":false})");
+  transport->Enqueue(Azure::Core::Http::HttpStatusCode::Ok,
+                     SuccessResponse("account", "sv=1&sig=recovered", now + std::chrono::hours(1)));
+  const auto config = MakeConfig();
+  AzureSasTokenPolicy policy(config, transport, [now] { return now; });
+
+  bool called = false;
+  std::map<std::string, std::string> query;
+  auto response = SendRequest(policy, &called, &query);
+  ASSERT_EQ(response->GetStatusCode(), Azure::Core::Http::HttpStatusCode::Ok);
+  EXPECT_TRUE(called);
+  EXPECT_EQ(query.at("sig"), "recovered");
+
+  auto clone = policy.Clone();
+  called = false;
+  auto cached = SendRequest(*clone, &called, &query);
+  EXPECT_EQ(cached->GetStatusCode(), Azure::Core::Http::HttpStatusCode::Ok);
+  EXPECT_TRUE(called);
+  EXPECT_EQ(query.at("sig"), "recovered");
+
+  const auto requests = transport->Requests();
+  ASSERT_EQ(requests.size(), 4u);
+  for (const auto& request : requests) {
+    const auto remaining = static_cast<TimePoint>(request.deadline) - request.sent_at;
+    // Allow scheduling overhead, but every attempt must get a fresh timeout.
+    EXPECT_GE(remaining, std::chrono::milliseconds(config.request_timeout_ms - 100));
+    EXPECT_LE(remaining, std::chrono::milliseconds(config.request_timeout_ms));
+    EXPECT_EQ(request.body, requests.front().body);
+  }
+}
+
+TEST(AzureSasTokenPolicyTest, RetriesTimedOutInitialRequestsUpToLimit) {
+  class TimeoutTransport final : public Azure::Core::Http::HttpTransport {
+ public:
+    int attempts = 0;
+
+    std::unique_ptr<Azure::Core::Http::RawResponse> Send(Azure::Core::Http::Request&,
+                                                         const Azure::Core::Context& context) override {
+      ++attempts;
+      std::this_thread::sleep_until(static_cast<TimePoint>(context.GetDeadline()) + std::chrono::milliseconds(1));
+      throw Azure::Core::Http::TransportException("broker connection timed out");
+    }
+  };
+
+  for (const int32_t retry_count : {0, 1, 3}) {
+    SCOPED_TRACE(retry_count);
+    auto transport = std::make_shared<TimeoutTransport>();
+    auto config = MakeConfig();
+    config.request_timeout_ms = 20;
+    config.initial_retry_count = retry_count;
+    AzureSasTokenPolicy policy(config, transport);
+    bool called = false;
+    std::map<std::string, std::string> query;
+    auto response = SendRequest(policy, &called, &query);
+    EXPECT_EQ(response->GetStatusCode(), Azure::Core::Http::HttpStatusCode::Unauthorized);
+    EXPECT_NE(response->GetReasonPhrase().find("broker connection timed out"), std::string::npos);
+    EXPECT_EQ(transport->attempts, retry_count + 1);
+    EXPECT_FALSE(called);
+  }
+}
+
+TEST(AzureSasTokenPolicyTest, ConcurrentInitialRequestsShareFetchRetries) {
+  const auto now = std::chrono::system_clock::from_time_t(1785146400);
+  auto transport = std::make_shared<MockTransport>();
+  transport->Enqueue(Azure::Core::Http::HttpStatusCode::ServiceUnavailable, "unavailable");
   transport->Enqueue(Azure::Core::Http::HttpStatusCode::Ok,
                      SuccessResponse("account", "sv=1&sig=shared", now + std::chrono::hours(1)));
   AzureSasTokenPolicy policy(MakeConfig(), transport, [now] { return now; });
@@ -362,6 +461,75 @@ TEST(AzureSasTokenPolicyTest, ConcurrentInitialRequestsOnlyFetchOnce) {
     EXPECT_EQ(called[i], 1);
     EXPECT_EQ(queries[i].at("sig"), "shared");
   }
+  EXPECT_EQ(transport->Requests().size(), 2u);
+}
+
+TEST(AzureSasTokenPolicyTest, DataDeadlineWhileWaitingForCacheDoesNotStartFetch) {
+  std::promise<void> broker_started;
+  std::promise<TimePoint> release_broker_at;
+  auto started = broker_started.get_future();
+  auto release_at = release_broker_at.get_future();
+  auto transport = std::make_shared<MockTransport>(true, [&] {
+    if (release_at.valid()) {
+      broker_started.set_value();
+      std::this_thread::sleep_until(release_at.get());
+    }
+  });
+  transport->Enqueue(Azure::Core::Http::HttpStatusCode::ServiceUnavailable, "unavailable");
+  auto config = MakeConfig();
+  config.initial_retry_count = 0;
+  AzureSasTokenPolicy policy(config, transport);
+
+  auto first = std::async(std::launch::async, [&] {
+    bool called = false;
+    std::map<std::string, std::string> query;
+    return SendRequest(policy, &called, &query)->GetStatusCode();
+  });
+  started.wait();
+  const auto deadline = std::chrono::system_clock::now() + std::chrono::milliseconds(300);
+  const auto queued_context = Azure::Core::Context().WithDeadline(deadline);
+  release_broker_at.set_value(deadline + std::chrono::milliseconds(20));
+
+  bool called = false;
+  std::map<std::string, std::string> query;
+  EXPECT_THROW(SendRequest(policy, &called, &query, queued_context), Azure::Core::OperationCancelledException);
+  EXPECT_EQ(first.get(), Azure::Core::Http::HttpStatusCode::Unauthorized);
+  EXPECT_FALSE(called);
+  EXPECT_EQ(transport->Requests().size(), 1u);
+}
+
+TEST(AzureSasTokenPolicyTest, CancelledDataContextDoesNotRetryBrokerFetch) {
+  auto transport = std::make_shared<MockTransport>();
+  transport->Enqueue(Azure::Core::Http::HttpStatusCode::ServiceUnavailable, "unavailable");
+  Azure::Core::Context context;
+  int clock_calls = 0;
+  AzureSasTokenPolicy policy(MakeConfig(), transport, [&] {
+    // Cancel after the first attempt fails, as the retry prepares to fetch.
+    if (++clock_calls == 2) {
+      context.Cancel();
+    }
+    return std::chrono::system_clock::now();
+  });
+
+  bool called = false;
+  std::map<std::string, std::string> query;
+  EXPECT_THROW(SendRequest(policy, &called, &query, context), Azure::Core::OperationCancelledException);
+  EXPECT_FALSE(called);
+  EXPECT_EQ(transport->Requests().size(), 1u);
+}
+
+TEST(AzureSasTokenPolicyTest, CancelledDataContextDoesNotUseFetchedToken) {
+  const auto now = std::chrono::system_clock::from_time_t(1785146400);
+  Azure::Core::Context context;
+  auto transport = std::make_shared<MockTransport>(false, [&] { context.Cancel(); });
+  transport->Enqueue(Azure::Core::Http::HttpStatusCode::Ok,
+                     SuccessResponse("account", "sv=1&sig=fetched", now + std::chrono::hours(1)));
+  AzureSasTokenPolicy policy(MakeConfig(), transport, [now] { return now; });
+
+  bool called = false;
+  std::map<std::string, std::string> query;
+  EXPECT_THROW(SendRequest(policy, &called, &query, context), Azure::Core::OperationCancelledException);
+  EXPECT_FALSE(called);
   EXPECT_EQ(transport->Requests().size(), 1u);
 }
 
@@ -375,7 +543,7 @@ TEST(AzureSasTokenPolicyTest, AppendsSasWithoutReplacingOperationQuery) {
   bool called = false;
   std::map<std::string, std::string> query;
   auto response =
-      SendRequest(policy, &called, &query, "https://account.blob.core.windows.net/container/file?comp=metadata");
+      SendRequest(policy, &called, &query, {}, "https://account.blob.core.windows.net/container/file?comp=metadata");
   EXPECT_EQ(response->GetStatusCode(), Azure::Core::Http::HttpStatusCode::Ok);
   EXPECT_TRUE(called);
   EXPECT_EQ(query.at("comp"), "metadata");
@@ -385,17 +553,127 @@ TEST(AzureSasTokenPolicyTest, AppendsSasWithoutReplacingOperationQuery) {
 
 TEST(AzureSasTokenPolicyTest, InitialFetchFailureDoesNotSendAnonymousRequest) {
   const auto now = std::chrono::system_clock::from_time_t(1785146400);
-  auto transport = std::make_shared<MockTransport>();
+  auto transport = std::make_shared<MockTransport>(true);
   transport->Enqueue(Azure::Core::Http::HttpStatusCode::InternalServerError, "secret response body");
-  AzureSasTokenPolicy policy(MakeConfig(), transport, [now] { return now; });
+  auto config = MakeConfig();
+  config.request_timeout_ms = 20;
+  AzureSasTokenPolicy policy(config, transport, [now] { return now; });
 
   bool called = false;
   std::map<std::string, std::string> query;
+  const auto started = std::chrono::steady_clock::now();
   auto response = SendRequest(policy, &called, &query);
+  const auto elapsed = std::chrono::steady_clock::now() - started;
   EXPECT_EQ(response->GetStatusCode(), Azure::Core::Http::HttpStatusCode::Unauthorized);
   EXPECT_NE(response->GetReasonPhrase().find("status_code=500"), std::string::npos);
   EXPECT_EQ(response->GetReasonPhrase().find("secret response body"), std::string::npos);
   EXPECT_FALSE(called);
+  EXPECT_GE(elapsed, std::chrono::milliseconds(700));
+  EXPECT_LT(elapsed, std::chrono::seconds(2));
+  const auto requests = transport->Requests();
+  ASSERT_EQ(requests.size(), 4u);
+  EXPECT_GT(requests.back().deadline, requests.front().deadline);
+}
+
+TEST(AzureSasTokenPolicyTest, RenewsSasWhenItExpiresBetweenStorageAttempts) {
+  auto now = std::make_shared<TimePoint>(std::chrono::system_clock::from_time_t(1785146400));
+  auto broker = std::make_shared<MockTransport>();
+  broker->Enqueue(Azure::Core::Http::HttpStatusCode::Ok,
+                  SuccessResponse("account", "sv=1&skoid=old-owner&sig=old", *now + std::chrono::seconds(120)));
+  broker->Enqueue(Azure::Core::Http::HttpStatusCode::Ok,
+                  SuccessResponse("account", "sv=2&sig=new", *now + std::chrono::hours(1)));
+  AzureSasTokenPolicy policy(MakeConfig(), broker, [now] { return *now; });
+
+  unsigned attempts = 0;
+  auto storage = std::make_shared<MockTransport>(false, [&] {
+    // Model a slow failed request/backoff consuming the original lease.
+    if (++attempts == 1)
+      *now += std::chrono::seconds(121);
+  });
+  storage->Enqueue(Azure::Core::Http::HttpStatusCode::ServiceUnavailable, "");
+  storage->Enqueue(Azure::Core::Http::HttpStatusCode::Ok, "");
+  Azure::Core::_internal::ClientOptions options;
+  options.PerRetryPolicies.emplace_back(policy.Clone());
+  options.Retry.MaxRetries = 1;
+  options.Retry.RetryDelay = std::chrono::milliseconds(0);
+  options.Retry.MaxRetryDelay = std::chrono::milliseconds(0);
+  options.Transport.Transport = storage;
+  Azure::Core::Http::_internal::HttpPipeline pipeline(options, "test", "1.0.0", {}, {});
+
+  Azure::Core::Http::Request request(
+      Azure::Core::Http::HttpMethod::Get,
+      Azure::Core::Url("https://account.blob.core.windows.net/container/file?comp=metadata"));
+  auto response = pipeline.Send(request, Azure::Core::Context());
+  ASSERT_EQ(response->GetStatusCode(), Azure::Core::Http::HttpStatusCode::Ok);
+  const auto requests = storage->Requests();
+  ASSERT_EQ(requests.size(), 2);
+  const auto first = Azure::Core::Url(requests[0].url).GetQueryParameters();
+  const auto second = Azure::Core::Url(requests[1].url).GetQueryParameters();
+  EXPECT_EQ(first.at("sig"), "old");
+  EXPECT_EQ(second.at("sig"), "new");
+  EXPECT_EQ(second.at("sv"), "2");
+  EXPECT_EQ(second.at("comp"), "metadata");
+  // Azure restores operation parameters before retry. Fields belonging only
+  // to the old SAS must not contaminate the replacement credential.
+  EXPECT_FALSE(second.contains("skoid"));
+  EXPECT_EQ(broker->Requests().size(), 2);
+}
+
+TEST(AzureSasTokenPolicyTest, BlobAndDataLakeClientsRefreshPerAttempt) {
+  for (const bool data_lake : {false, true}) {
+    for (const int scenario : {0, 1}) {  // valid lease, expired lease
+      SCOPED_TRACE(data_lake);
+      SCOPED_TRACE(scenario);
+      auto now = std::make_shared<TimePoint>(std::chrono::system_clock::from_time_t(1785146400));
+      auto broker = std::make_shared<MockTransport>();
+      broker->Enqueue(Azure::Core::Http::HttpStatusCode::Ok,
+                      SuccessResponse("account", "sv=1&skoid=old-owner&sig=old", *now + std::chrono::seconds(120)));
+      broker->Enqueue(Azure::Core::Http::HttpStatusCode::Ok,
+                      SuccessResponse("account", "sv=2&sig=new", *now + std::chrono::hours(1)));
+      AzureSasTokenPolicy policy(MakeConfig(), broker, [now] { return *now; });
+      unsigned attempts = 0;
+      auto storage = std::make_shared<MockTransport>(false, [&] {
+        if (++attempts == 1 && scenario != 0)
+          *now += std::chrono::seconds(121);
+      });
+      storage->Enqueue(Azure::Core::Http::HttpStatusCode::ServiceUnavailable, "");
+      // Stop after a real SDK retry without depending on success-body parsing.
+      storage->Enqueue(Azure::Core::Http::HttpStatusCode::NotFound, "");
+      auto configure = [&](auto& options) {
+        options.PerRetryPolicies.emplace_back(policy.Clone());
+        options.Retry.MaxRetries = 1;
+        options.Retry.RetryDelay = std::chrono::milliseconds(0);
+        options.Retry.MaxRetryDelay = std::chrono::milliseconds(0);
+        options.Transport.Transport = storage;
+      };
+      try {
+        if (data_lake) {
+          Azure::Storage::Files::DataLake::DataLakeClientOptions options;
+          configure(options);
+          Azure::Storage::Files::DataLake::DataLakeFileClient client(
+              "https://account.dfs.core.windows.net/container/file", options);
+          client.GetProperties();
+        } else {
+          Azure::Storage::Blobs::BlobClientOptions options;
+          configure(options);
+          Azure::Storage::Blobs::BlobClient client("https://account.blob.core.windows.net/container/file", options);
+          client.GetProperties();
+        }
+        FAIL() << "Expected the injected final response";
+      } catch (const Azure::Storage::StorageException& error) {
+        EXPECT_EQ(error.StatusCode, Azure::Core::Http::HttpStatusCode::NotFound);
+      }
+      const auto requests = storage->Requests();
+      ASSERT_EQ(requests.size(), 2);
+      EXPECT_EQ(broker->Requests().size(), scenario == 0 ? 1 : 2);
+      EXPECT_EQ(Azure::Core::Url(requests[0].url).GetQueryParameters().at("sig"), "old");
+      {
+        const auto retried = Azure::Core::Url(requests[1].url).GetQueryParameters();
+        EXPECT_EQ(retried.at("sig"), scenario == 0 ? "old" : "new");
+        EXPECT_EQ(retried.contains("skoid"), scenario == 0);
+      }
+    }
+  }
 }
 
 }  // namespace milvus_storage::fs

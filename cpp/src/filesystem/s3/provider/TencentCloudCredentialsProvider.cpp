@@ -29,7 +29,8 @@ namespace milvus_storage {
 static const char STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG[] = "TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider";
 static const int STS_CREDENTIAL_PROVIDER_EXPIRATION_GRACE_PERIOD = 180 * 1000;  // tencent cloud support 180s.
 
-TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider::TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider()
+TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider::TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider(
+    const STSRequestOptions& sts_options)
     : m_initialized(false) {
   m_region = Aws::Environment::GetEnv("TKE_REGION");
   m_roleArn = Aws::Environment::GetEnv("TKE_ROLE_ARN");
@@ -89,6 +90,7 @@ TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider::TencentCloudSTSAssumeRo
 
   Aws::Client::ClientConfiguration config(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
   config.scheme = Aws::Http::Scheme::HTTPS;
+  ApplySTSTimeouts(config, sts_options);
   config.region = m_region;
 
   Aws::Vector<Aws::String> retryableErrors;
@@ -96,7 +98,7 @@ TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider::TencentCloudSTSAssumeRo
   retryableErrors.emplace_back("InvalidIdentityToken");
 
   config.retryStrategy = Aws::MakeShared<Aws::Client::SpecifiedRetryableErrorsRetryStrategy>(
-      STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, retryableErrors, 3 /*maxRetries*/);
+      STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, retryableErrors, sts_options.retry_count);
 
   m_client = Aws::MakeUnique<TencentCloudSTSCredentialsClient>(STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, config);
   m_initialized = true;
@@ -112,6 +114,9 @@ Aws::Auth::AWSCredentials TencentCloudSTSAssumeRoleWebIdentityCredentialsProvide
   }
   RefreshIfExpired();
   Aws::Utils::Threading::ReaderLockGuard guard(m_reloadLock);
+  if (m_credentials.IsExpired()) {
+    return {};
+  }
   return m_credentials;
 }
 
@@ -135,10 +140,15 @@ void TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider::Reload() {
                                                                                 m_roleArn, m_sessionName};
 
   auto result = m_client->GetAssumeRoleWithWebIdentityCredentials(request);
+  if (result.creds.IsExpiredOrEmpty()) {
+    LOG_STORAGE_WARNING_ << fmt::format("[{}] STS refresh failed; retaining cached credentials until expiration.",
+                                        STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG);
+    return;
+  }
+  m_credentials = std::move(result.creds);
   LOG_STORAGE_DEBUG_ << fmt::format("[{}] Successfully retrieved credentials, expiration_count_diff_ms: {}",
                                     STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG,
-                                    (result.creds.GetExpiration() - Aws::Utils::DateTime::Now()).count());
-  m_credentials = result.creds;
+                                    (m_credentials.GetExpiration() - Aws::Utils::DateTime::Now()).count());
 }
 
 bool TencentCloudSTSAssumeRoleWebIdentityCredentialsProvider::ExpiresSoon() const {

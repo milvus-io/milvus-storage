@@ -9,7 +9,11 @@ inputs:
   conan-version:
     description: Conan version used to build the native library
     required: false
-    default: '2.25.1'
+    default: '2.33.0'
+  with-tools:
+    description: Build loon for external-table fixtures
+    required: false
+    default: 'False'
 
 runs:
   using: composite
@@ -50,7 +54,7 @@ runs:
 
     - name: Setup Rust
       id: rust-toolchain
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@1.95.0
 
     - name: Restore Rust build cache
       id: rust-cache
@@ -64,7 +68,12 @@ runs:
     - name: Build C++ library for Python
       shell: bash
       working-directory: ./cpp
-      run: make python-lib
+      run: WITH_TOOLS=${{ inputs.with-tools }} make python-lib
+
+    - name: Verify external table fixture tool is available
+      if: ${{ inputs.with-tools == 'True' }}
+      shell: bash
+      run: test -x cpp/build/Release/tools/loon
 
     - name: Save Conan packages
       if: github.ref == 'refs/heads/main' && steps.conan-cache.outputs.cache-hit != 'true'

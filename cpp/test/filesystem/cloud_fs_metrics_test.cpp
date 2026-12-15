@@ -38,7 +38,8 @@ class CloudFsMetricsTest : public ::testing::Test {
     }
     api::Properties properties;
     ASSERT_STATUS_OK(InitTestProperties(properties));
-    ASSERT_AND_ASSIGN(arrowfs_, GetFileSystem(properties));
+    properties_ = std::make_shared<const api::Properties>(properties);
+    ASSERT_AND_ASSIGN(arrowfs_, GetFileSystem(properties_));
 
     base_path_ = GetTestBasePath("cloud-fs-metrics");
     ASSERT_STATUS_OK(CreateTestDir(arrowfs_, base_path_));
@@ -60,6 +61,7 @@ class CloudFsMetricsTest : public ::testing::Test {
 
   protected:
   ArrowFileSystemPtr arrowfs_;
+  std::shared_ptr<const api::Properties> properties_;
   std::string base_path_;
 };
 
@@ -67,7 +69,7 @@ TEST_F(CloudFsMetricsTest, TestMetricsAfterFileOperations) {
   // Get initial metrics
   auto observable = std::dynamic_pointer_cast<Observable>(arrowfs_);
   ASSERT_NE(observable, nullptr);
-  auto metrics = observable->GetMetrics();
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
   ASSERT_NE(metrics, nullptr);
 
   metrics->Reset();
@@ -96,7 +98,7 @@ TEST_F(CloudFsMetricsTest, TestMetricsAfterFileOperations) {
   ASSERT_STATUS_OK(close_status);
 
   // Get metrics after operations
-  metrics = observable->GetMetrics();
+  ASSERT_AND_ASSIGN(metrics, observable->GetMetrics(kOriginMetricsSource));
   ASSERT_NE(metrics, nullptr);
   EXPECT_EQ(1, metrics->GetMultiPartUploadCreated());
   EXPECT_EQ(1, metrics->GetMultiPartUploadFinished());
@@ -122,7 +124,7 @@ TEST_F(CloudFsMetricsTest, TestMetricsAfterFileOperations) {
   EXPECT_EQ(test_data, std::string(reinterpret_cast<char*>(buffer.data()), test_data.size()));
 
   // Get metrics after operations
-  metrics = observable->GetMetrics();
+  ASSERT_AND_ASSIGN(metrics, observable->GetMetrics(kOriginMetricsSource));
   ASSERT_NE(metrics, nullptr);
 
   EXPECT_EQ(1, metrics->GetReadCount());
@@ -135,7 +137,7 @@ TEST_F(CloudFsMetricsTest, TestMetricsAfterFileOperations) {
 TEST_F(CloudFsMetricsTest, TestBatchingBelowUploadSize) {
   auto observable = std::dynamic_pointer_cast<Observable>(arrowfs_);
   ASSERT_NE(observable, nullptr);
-  auto metrics = observable->GetMetrics();
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
   ASSERT_NE(metrics, nullptr);
   metrics->Reset();
 
@@ -156,15 +158,14 @@ TEST_F(CloudFsMetricsTest, TestBatchingBelowUploadSize) {
   }
   ASSERT_STATUS_OK(output_stream->Close());
 
-  metrics = observable->GetMetrics();
+  ASSERT_AND_ASSIGN(metrics, observable->GetMetrics(kOriginMetricsSource));
   ASSERT_NE(metrics, nullptr);
-  // S3 uses PutObject for data < part_size (no multipart), so Created/Finished = 0.
-  // Azure always goes through CreateEmptyBlockBlob + StageBlock + CommitBlockList,
-  // so Created/Finished = 1.
-  auto provider = GetEnvVar(ENV_VAR_CLOUD_PROVIDER);
-  bool is_azure = provider.ok() && provider.ValueOrDie() == "azure";
-  EXPECT_EQ(is_azure ? 1 : 0, metrics->GetMultiPartUploadCreated());
-  EXPECT_EQ(is_azure ? 1 : 0, metrics->GetMultiPartUploadFinished());
+  // SDK S3 uses PutObject below part_size; CRT streams and Azure use multipart.
+  ASSERT_AND_ASSIGN(const auto config, GetFileSystemConfig(properties_));
+  bool uses_multipart = config.cloud_provider == kCloudProviderAzure;
+  uses_multipart |= config.s3_use_crt && config.cloud_provider != kCloudProviderGCP;
+  EXPECT_EQ(uses_multipart ? 1 : 0, metrics->GetMultiPartUploadCreated());
+  EXPECT_EQ(uses_multipart ? 1 : 0, metrics->GetMultiPartUploadFinished());
   // 9 x 1MB = 9MB < 10MB upload_size, all buffered and flushed as 1 upload
   EXPECT_EQ(1, metrics->GetWriteCount());
   EXPECT_EQ(static_cast<int64_t>(num_chunks) * chunk_size, metrics->GetWriteBytes());
@@ -180,7 +181,7 @@ TEST_F(CloudFsMetricsTest, TestBatchingBelowUploadSize) {
 TEST_F(CloudFsMetricsTest, TestReadMetrics) {
   auto observable = std::dynamic_pointer_cast<Observable>(arrowfs_);
   ASSERT_NE(observable, nullptr);
-  auto metrics = observable->GetMetrics();
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
   ASSERT_NE(metrics, nullptr);
 
   // Write a test file first
@@ -201,7 +202,7 @@ TEST_F(CloudFsMetricsTest, TestReadMetrics) {
   EXPECT_EQ(read_buf->size(), static_cast<int64_t>(test_data.size()));
   EXPECT_EQ(read_buf->ToString(), test_data);
 
-  metrics = observable->GetMetrics();
+  ASSERT_AND_ASSIGN(metrics, observable->GetMetrics(kOriginMetricsSource));
   ASSERT_NE(metrics, nullptr);
   EXPECT_EQ(1, metrics->GetReadCount());
   EXPECT_EQ(static_cast<int64_t>(test_data.size()), metrics->GetReadBytes());
@@ -210,7 +211,7 @@ TEST_F(CloudFsMetricsTest, TestReadMetrics) {
 TEST_F(CloudFsMetricsTest, TestOpenInputDoesNotIncrementReadMetrics) {
   auto observable = std::dynamic_pointer_cast<Observable>(arrowfs_);
   ASSERT_NE(observable, nullptr);
-  auto metrics = observable->GetMetrics();
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
   ASSERT_NE(metrics, nullptr);
 
   std::string test_file_name = GenerateTestFileName();
@@ -234,7 +235,7 @@ TEST_F(CloudFsMetricsTest, TestOpenInputDoesNotIncrementReadMetrics) {
 TEST_F(CloudFsMetricsTest, TestReadMetricsCountSuccessfulReads) {
   auto observable = std::dynamic_pointer_cast<Observable>(arrowfs_);
   ASSERT_NE(observable, nullptr);
-  auto metrics = observable->GetMetrics();
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
   ASSERT_NE(metrics, nullptr);
 
   std::string test_file_name = GenerateTestFileName();
@@ -281,7 +282,7 @@ TEST_F(CloudFsMetricsTest, TestReadMetricsCountSuccessfulReads) {
 TEST_F(CloudFsMetricsTest, TestReadMetricsCountSuccessfulAsyncReads) {
   auto observable = std::dynamic_pointer_cast<Observable>(arrowfs_);
   ASSERT_NE(observable, nullptr);
-  auto metrics = observable->GetMetrics();
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
   ASSERT_NE(metrics, nullptr);
 
   std::string test_file_name = GenerateTestFileName();

@@ -5,35 +5,45 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::{Display, Formatter};
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use lru::LruCache;
+use tokio::sync::OnceCell;
+
+use arrow::array::ArrayData;
+use arrow::compute::nullif;
+use arrow::ffi::FFI_ArrowArray;
 use arrow_array::cast::AsArray;
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{
-    Array, ArrayRef as ArrowArrayRef, FixedSizeBinaryArray, FixedSizeListArray, RecordBatch,
-    RecordBatchReader, StructArray, UInt8Array, make_array,
+    Array, ArrayRef as ArrowArrayRef, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray,
+    RecordBatch, RecordBatchReader, StructArray, UInt8Array, UInt64Array, make_array,
 };
-use arrow::array::ArrayData;
-use arrow::ffi::FFI_ArrowArray;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 
-use vortex::array::ArrayRef;
-use vortex::array::VortexSessionExecute;
 use vortex::array::arrow::{ArrowSessionExt, FromArrowArray};
+use vortex::array::{
+    ArrayRef, Canonical, ExecutionCtx, IntoArray, MaskFuture, VortexSessionExecute,
+};
 use vortex::buffer::Buffer;
 use vortex::dtype::arrow::FromArrowType;
 use vortex::dtype::{DType as RustDType, DecimalDType, FieldName, Nullability, PType as RustPType};
-use vortex::error::VortexError;
+use vortex::encodings::zstd::Zstd;
+use vortex::error::{VortexError, VortexResult};
 use vortex::expr::Expression;
 use vortex::expr::stats::Stat;
 use vortex::file::{OpenOptionsSessionExt, SegmentSpec, Writer};
 use vortex::io::runtime::BlockingRuntime;
+use vortex::layout::layouts::chunked::Chunked;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::layout::scan::scan_builder::ScanBuilder;
-use vortex::layout::{LayoutChildType, LayoutRef};
+use vortex::layout::{LayoutChildType, LayoutReaderRef, LayoutRef};
 use vortex::scan::selection::Selection;
+use vortex_btrblocks::{ArrayAndStats, CascadingCompressor, CompressorContext, Scheme};
+use vortex_compressor::estimate::{CompressionEstimate, EstimateVerdict};
 
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteStrategyBuilder;
@@ -70,6 +80,7 @@ fn footer_start_from_segments(segments: &[SegmentSpec]) -> Result<u64, VortexErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::Float64Array;
     use vortex::buffer::Alignment;
 
     #[test]
@@ -81,6 +92,48 @@ mod tests {
         }];
 
         assert!(footer_start_from_segments(&segments).is_err());
+    }
+
+    #[test]
+    fn zone_map_float_bounds_require_known_zero_nan_count() -> Result<()> {
+        let bounds: ArrowArrayRef = Arc::new(Float64Array::from(vec![5.0, 5.0, 5.0]));
+        let null_counts: ArrowArrayRef = Arc::new(UInt64Array::from(vec![0, 1, 0]));
+        let nan_counts: ArrowArrayRef = Arc::new(UInt64Array::from(vec![Some(0), Some(1), None]));
+        for (counts, expected_nulls) in [
+            (Some(nan_counts), [false, true, true]),
+            (None, [true, true, true]),
+        ] {
+            let mut fields = vec![
+                (Stat::Min.name(), bounds.clone()),
+                (Stat::Max.name(), bounds.clone()),
+                (Stat::NullCount.name(), null_counts.clone()),
+            ];
+            if let Some(counts) = counts {
+                fields.push((Stat::NaNCount.name(), counts));
+            }
+            let (fields, arrays): (Vec<_>, _) = fields
+                .into_iter()
+                .map(|(name, array)| (Field::new(name, array.data_type().clone(), true), array))
+                .unzip();
+            let column_stats: ArrowArrayRef =
+                Arc::new(StructArray::try_new(fields.into(), arrays, None)?);
+            let zones = StructArray::try_from(vec![("value", column_stats)])?;
+            let batch = zone_map_statistics_batch(&zones)?;
+            let zone = batch.column(0).as_struct();
+            for stat in [Stat::Min, Stat::Max] {
+                let bound = zone.column_by_name(stat.name()).unwrap();
+                for (index, is_null) in expected_nulls.into_iter().enumerate() {
+                    assert_eq!(bound.is_null(index), is_null);
+                }
+            }
+            assert_eq!(
+                zone.column_by_name(Stat::NullCount.name())
+                    .unwrap()
+                    .to_data(),
+                null_counts.to_data(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -938,6 +991,48 @@ pub const VORTEX_NON_STATS: &[Stat] = &[Stat::UncompressedSizeInBytes];
 const VORTEX_FORMAT_V1: u32 = 1;
 const VORTEX_FORMAT_V2: u32 = 2;
 
+/// Per-value Zstd level 3 compression scheme for UTF-8 columns.
+///
+/// Keeps each value in its own Zstd frame (`values_per_frame = 1`, no dict) so
+/// sparse row takes decompress only the requested rows instead of an entire
+/// 8192-value frame. This is purely a writer selection policy; it emits the
+/// standard Vortex Zstd encoding and requires no custom decoder.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct StringZstdScheme;
+
+impl Scheme for StringZstdScheme {
+    fn scheme_name(&self) -> &'static str {
+        "milvus.string.zstd"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        canonical.dtype().is_utf8()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        // Registered as the sole UTF-8 scheme when Zstd is enabled. Always run a
+        // single ZSTD pass directly without sampling; CascadingCompressor still
+        // keeps the uncompressed input if compression would expand it.
+        CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let compacted = data.array_as_varbinview().into_owned().compact_buffers()?;
+        Ok(Zstd::from_var_bin_view_without_dict(&compacted, 3, 1, exec_ctx)?.into_array())
+    }
+}
+
 pub(crate) struct VortexWriter {
     pub fswrapper_ptr: *mut u8,
     pub path: String,
@@ -946,6 +1041,7 @@ pub(crate) struct VortexWriter {
     pub enable_stats: bool,
     pub format_version: u32,
     pub row_group_max_size: u64,
+    pub enable_zstd: bool,
 }
 
 pub(crate) unsafe fn open_writer(
@@ -954,6 +1050,7 @@ pub(crate) unsafe fn open_writer(
     enable_stats: bool,
     format_version: u32,
     row_group_max_size: u64,
+    enable_zstd: bool,
 ) -> Result<Box<VortexWriter>, Box<dyn std::error::Error>> {
     if format_version == VORTEX_FORMAT_V2 && row_group_max_size == 0 {
         return Err("format_version=V2 requires row_group_max_size > 0".into());
@@ -966,6 +1063,7 @@ pub(crate) unsafe fn open_writer(
         enable_stats,
         format_version,
         row_group_max_size,
+        enable_zstd,
     }))
 }
 
@@ -1012,8 +1110,10 @@ impl VortexWriter {
                     self.row_group_max_size,
                     self.enable_stats,
                     Arc::<[Stat]>::from(stats_options.clone()),
+                    self.enable_zstd,
                 )
             } else {
+                // Preserve the original V1 layout strategy.
                 WriteStrategyBuilder::default()
                     .with_inline_array_node(true)
                     .build()
@@ -1072,7 +1172,18 @@ impl VortexWriter {
                 )));
             }
 
-            let tail_size = file_size - footer_start;
+            // The Milvus V2 writer places the ZoneMap segments before the footer.
+            // Include them in the tail read hint so the initial read caches them.
+            let mut tail_start = footer_start;
+            let root = footer.layout();
+            if root.encoding_id().as_ref() == LAYOUT_ID {
+                let mut zones = Vec::new();
+                collect_layout_segment_ids(&root.child(1)?, &mut zones)?;
+                for segment_id in zones {
+                    tail_start = tail_start.min(footer.segment_map()[segment_id].offset);
+                }
+            }
+            let tail_size = file_size - tail_start;
             let eof_size = vortex::file::EOF_SIZE as u64;
             if tail_size < eof_size {
                 return Err(Box::new(vortex::error::vortex_err!(
@@ -1095,19 +1206,58 @@ impl VortexWriter {
     }
 }
 
-// Keep at most one prepared point-Take plan per file; each execution supplies its row.
-struct PreparedPointOutput {
-    data_type: DataType,
-    original_schema: SchemaRef,
-    conversion_plan: Option<Arc<VortexSchemaConversion>>,
-    array_compatible: bool,
+// Limit retained readers across all point projections on a file. Each reader
+// owns the segment source of the coalescing window that created it.
+const POINT_READER_CAPACITY: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+const POINT_PROJECTION_CAPACITY: usize = 4;
+type PointReaderCache =
+    tokio::sync::Mutex<LruCache<(CoalescingWindowKey, usize), Arc<OnceCell<LayoutReaderRef>>>>;
+
+struct PointCache {
+    projections: HashMap<Expression, Arc<OnceCell<Expression>>>,
+    readers: Arc<PointReaderCache>,
 }
 
-struct PreparedPointTake {
+pub(crate) struct VortexPointScan(Arc<PointScan>);
+
+struct PointScan {
+    file: vortex::file::VortexFile,
     window: CoalescingWindowKey,
-    projection: Option<Expression>,
-    scan: Arc<vortex::layout::scan::repeated_scan::RepeatedScan<ArrayRef>>,
-    output: Arc<PreparedPointOutput>,
+    groups: Option<LayoutRef>,
+    readers: Arc<PointReaderCache>,
+    projection: Expression,
+    optimized: Arc<OnceCell<Expression>>,
+    data_type: DataType,
+    schema: Schema,
+    conversion: Option<VortexSchemaConversion>,
+}
+
+impl PointScan {
+    // V2 stores physical row groups in an outer chunked layout. Read the
+    // offsets already in the footer, without instantiating untouched children.
+    fn locate(&self, row: u64) -> Result<(usize, u64)> {
+        anyhow::ensure!(
+            row < self.file.row_count(),
+            "point row out of bounds: {row}"
+        );
+        let Some(groups) = &self.groups else {
+            return Ok((0, row));
+        };
+        let (mut index, mut end, mut start) = (0, groups.nchildren(), 0);
+        while index + 1 < end {
+            let mid = index + (end - index) / 2;
+            let LayoutChildType::Chunk((_, offset)) = groups.child_type(mid) else {
+                anyhow::bail!("expected a Vortex row group at index {mid}");
+            };
+            if row < offset {
+                end = mid;
+            } else {
+                index = mid;
+                start = offset;
+            }
+        }
+        Ok((index, row - start))
+    }
 }
 
 pub(crate) struct VortexFile {
@@ -1117,9 +1267,7 @@ pub(crate) struct VortexFile {
     file_size: u64,
     default_window: CoalescingWindowKey,
     views_by_window: Mutex<HashMap<CoalescingWindowKey, vortex::file::VortexFile>>,
-    prepared_point: Arc<Mutex<Option<PreparedPointTake>>>,
-    natural_split_count: usize,
-    direct_point_allowed: std::sync::atomic::AtomicBool,
+    point_cache: Mutex<Option<Box<PointCache>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1157,6 +1305,48 @@ pub(crate) fn vortex_eof_size() -> u64 {
     vortex::file::EOF_SIZE as u64
 }
 
+fn zone_map_statistics_batch(zones: &StructArray) -> Result<RecordBatch> {
+    let mut columns = zones.columns().to_vec();
+    for column in &mut columns {
+        let zone = column.as_struct();
+        let bounds = [Stat::Min, Stat::Max].map(|stat| zone.fields().find(stat.name()));
+        if !bounds
+            .iter()
+            .flatten()
+            .any(|(_, field)| field.data_type().is_floating())
+        {
+            continue;
+        }
+
+        // Vortex excludes NaNs from its bounds. Its comparisons use a total order.
+        let nan_counts = zone
+            .column_by_name(Stat::NaNCount.name())
+            .and_then(|counts| counts.as_any().downcast_ref::<UInt64Array>());
+        let mask: BooleanArray = (0..zone.len())
+            .map(|row| {
+                nan_counts.is_none_or(|counts| counts.is_null(row) || counts.value(row) != 0)
+            })
+            .collect();
+        if mask.true_count() == 0 {
+            continue;
+        }
+        let mut stats = zone.columns().to_vec();
+        for (index, _) in bounds.into_iter().flatten() {
+            stats[index] = nullif(stats[index].as_ref(), &mask)?;
+        }
+        *column = Arc::new(StructArray::try_new(
+            zone.fields().clone(),
+            stats,
+            zone.nulls().cloned(),
+        )?);
+    }
+    Ok(RecordBatch::from(StructArray::try_new(
+        zones.fields().clone(),
+        columns,
+        zones.nulls().cloned(),
+    )?))
+}
+
 impl VortexFile {
     fn open(
         &self,
@@ -1171,6 +1361,8 @@ impl VortexFile {
         )
         .map_err(VortexError::from)?;
 
+        // Other coalescing views already have the parsed footer and only read data.
+        read_source.start_data_reads();
         let footer = self.inner.footer().clone();
         let file = VORTEX_RT.block_on(async move {
             VORTEX_SESSION
@@ -1207,18 +1399,90 @@ impl VortexFile {
         self.inner.row_count()
     }
 
+    /// # Safety
+    /// A non-null input must be a live Arrow schema. The caller owns the output
+    /// and releases either schema if its release callback is still set.
+    pub(crate) unsafe fn point_scan(
+        &self,
+        window: ffi::CoalescingWindow,
+        columns: Vec<String>,
+        in_schema: *mut u8,
+        out_schema: *mut u8,
+    ) -> Result<Box<VortexPointScan>> {
+        let key = CoalescingWindowKey::from_ffi(&window);
+        let file = self.open_with_coalescing_window(window)?;
+        let root_layout = file.footer().layout();
+        // For unfiltered points the optional V2 ZoneMap wrapper delegates
+        // directly to its data child. V1 and single-group files use the root reader.
+        let data = if root_layout.encoding_id().as_ref() == LAYOUT_ID {
+            root_layout.child(0)?
+        } else {
+            Arc::clone(root_layout)
+        };
+        let groups = data.is::<Chunked>().then_some(data);
+        let projection = if columns.is_empty() {
+            vortex::expr::root()
+        } else {
+            select(columns, root()).inner
+        };
+        let schema = if in_schema.is_null() {
+            let dtype = projection.return_dtype(file.dtype())?;
+            VORTEX_SESSION.arrow().to_arrow_schema(&dtype)?
+        } else {
+            let input = unsafe { FFI_ArrowSchema::from_raw(in_schema.cast()) };
+            Schema::try_from(&input)?
+        };
+        let conversion = convert_schema_for_vortex(&schema)?;
+        let physical = conversion.as_ref().map_or(&schema, |plan| &plan.schema);
+        let data_type = DataType::Struct(physical.fields().clone());
+        let output = FFI_ArrowSchema::try_from(&schema)?;
+        // Vortex keys its partition cache by expression identity. Reuse the same
+        // optimized expression across projections with different output schemas.
+        // Retire readers with their expressions when the set fills.
+        let (readers, optimized) = {
+            let mut cache = self
+                .point_cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Vortex point cache poisoned"))?;
+            if cache.as_ref().is_some_and(|c| {
+                c.projections.len() == POINT_PROJECTION_CAPACITY
+                    && !c.projections.contains_key(&projection)
+            }) {
+                *cache = None;
+            }
+            let cache = cache.get_or_insert_with(|| {
+                Box::new(PointCache {
+                    projections: HashMap::new(),
+                    readers: Arc::new(tokio::sync::Mutex::new(LruCache::new(
+                        POINT_READER_CAPACITY,
+                    ))),
+                })
+            });
+            let optimized = cache.projections.entry(projection.clone()).or_default();
+            (Arc::clone(&cache.readers), Arc::clone(optimized))
+        };
+        unsafe { std::ptr::write(out_schema.cast(), output) };
+        Ok(Box::new(VortexPointScan(Arc::new(PointScan {
+            file,
+            window: key,
+            groups,
+            readers,
+            projection,
+            optimized,
+            data_type,
+            schema,
+            conversion,
+        }))))
+    }
+
     pub(crate) fn scan_builder(
         &self,
         window: crate::vortex_ffi::CoalescingWindow,
     ) -> Result<Box<VortexScanBuilder>> {
-        let point_window = CoalescingWindowKey::from_ffi(&window);
         let file = self.open_with_coalescing_window(window)?;
+        let num_natural_splits = file.splits().map_err(VortexError::from)?.len();
         Ok(Box::new(VortexScanBuilder {
             inner: file.scan()?,
-            point_cache: Some(Arc::clone(&self.prepared_point)),
-            point_window,
-            projection_key: None,
-            point_row: None,
             filter: None,
             output_schema: None,
             original_schema: None,
@@ -1226,7 +1490,7 @@ impl VortexFile {
             row_range: None,
             row_ranges: None,
             split_row_indices_override: None,
-            num_natural_splits: self.natural_split_count,
+            num_natural_splits,
         }))
     }
 
@@ -1246,10 +1510,6 @@ impl VortexFile {
 
         Ok(Box::new(VortexScanBuilder {
             inner: self.inner.scan()?,
-            point_cache: None,
-            point_window: self.default_window,
-            projection_key: None,
-            point_row: None,
             filter: None,
             output_schema: Some(converted_schema),
             original_schema: Some(original_schema),
@@ -1321,6 +1581,64 @@ impl VortexFile {
         Ok(root.child(1)?.row_count())
     }
 
+    pub(crate) unsafe fn read_row_group_zone_maps_async(
+        &self,
+        out_stream: *mut u8,
+        callback: usize,
+        context: usize,
+    ) -> Result<()> {
+        use futures::FutureExt;
+
+        let callback: VortexAsyncCallback = unsafe { std::mem::transmute(callback) };
+        let inner = self.inner.clone();
+        let out_stream = out_stream as usize;
+
+        crate::TOKIO_RT.spawn(async move {
+            let read = async move {
+                let session = inner.session();
+                let zones = crate::vortex_layout_strategy_v2::read_row_group_zone_maps(
+                    inner.footer().layout(),
+                    inner.segment_source(),
+                    session,
+                )
+                .await?;
+                let batch = if let Some(zones) = zones {
+                    let mut ctx = session.create_execution_ctx();
+                    let target = session.arrow().to_arrow_field("", zones.dtype())?;
+                    let array = session
+                        .arrow()
+                        .execute_arrow(zones, Some(&target), &mut ctx)?;
+                    zone_map_statistics_batch(array.as_struct())?
+                } else {
+                    RecordBatch::new_empty(Arc::new(Schema::empty()))
+                };
+                let reader = VecBatchReader {
+                    schema: batch.schema(),
+                    batches: vec![batch].into_iter(),
+                };
+                Ok::<_, anyhow::Error>(FFI_ArrowArrayStream::new(Box::new(reader)))
+            };
+            match std::panic::AssertUnwindSafe(read).catch_unwind().await {
+                Ok(Ok(stream)) => {
+                    let out_stream = out_stream as *mut FFI_ArrowArrayStream;
+                    unsafe { std::ptr::write(out_stream, stream) };
+                    unsafe { callback(context as *mut c_void, out_stream, std::ptr::null()) };
+                }
+                Ok(Err(error)) => callback_error(
+                    callback,
+                    context as *mut c_void,
+                    format!("Failed to read Vortex ZoneMap: {error:#}"),
+                ),
+                Err(_) => callback_error(
+                    callback,
+                    context as *mut c_void,
+                    "vortex async ZoneMap read panicked",
+                ),
+            }
+        });
+        Ok(())
+    }
+
     pub(crate) fn row_group_zone_map_data_before_zones(&self) -> Result<bool> {
         let root = self.inner.footer().layout();
         if root.encoding_id().as_ref() != LAYOUT_ID {
@@ -1360,7 +1678,7 @@ impl VortexFile {
         sorted_u64_segment_ids(segment_ids)
     }
 
-    /// Returns [offset, length] for the full footer/tail region.
+    /// Returns [offset, length] for the physical footer and EOF marker.
     pub(crate) fn footer_byte_range(&self, file_size: u64) -> Result<Vec<u64>> {
         let footer = self.inner.footer();
         let footer_start = footer_start_from_segments(footer.segment_map())?;
@@ -1593,6 +1911,7 @@ async fn open_file_impl(
     path: String,
     file_size: u64,
     footer_size: u64,
+    cache_initial_read: bool,
 ) -> Result<Box<VortexFile>> {
     let default_window = default_ffi_coalescing_window();
     let read_source = ObjectStoreReadSourceCpp::new(
@@ -1603,33 +1922,35 @@ async fn open_file_impl(
         VORTEX_RT.handle(),
     )
     .map_err(VortexError::from)?;
-    let mut open_options = VORTEX_SESSION.open_options();
+    let mut open_options = VORTEX_SESSION
+        .open_options()
+        .with_initial_read_cache(cache_initial_read);
     if file_size > 0 {
         // Use pre-known file size to skip the S3 HEAD request that size() would trigger.
         open_options = open_options.with_file_size(file_size);
     }
     if footer_size > 0 {
-        // Use cached footer size as initial read size to read entire footer in one IO.
+        // The tail read hint can cover both the footer and the ZoneMap segments.
         // Add EOF_SIZE for the EOF marker (version + postscript length + magic) that follows the footer.
         open_options =
             open_options.with_initial_read_size(footer_size as usize + vortex::file::EOF_SIZE);
     }
+    let read_source = Arc::new(read_source);
     let file = open_options
-        .open(Arc::new(read_source))
+        .open(read_source.clone())
         .await
         .map_err(VortexError::from)?;
 
-    let natural_split_count = file.splits().map_err(VortexError::from)?.len();
+    read_source.start_data_reads();
+
     Ok(Box::new(VortexFile {
-        prepared_point: Arc::new(Mutex::new(None)),
-        direct_point_allowed: std::sync::atomic::AtomicBool::new(true),
-        natural_split_count,
         inner: file,
         fswrapper: crate::filesystem_c::ThreadSafePtr::new(fswrapper_addr as *mut c_void),
         path,
         file_size,
         default_window: CoalescingWindowKey::from_ffi(&default_window),
         views_by_window: Mutex::new(HashMap::new()),
+        point_cache: Mutex::new(None),
     }))
 }
 
@@ -1638,12 +1959,14 @@ pub(crate) unsafe fn open_file(
     path: &str,
     file_size: u64,
     footer_size: u64,
+    cache_initial_read: bool,
 ) -> Result<Box<VortexFile>> {
     VORTEX_RT.block_on(open_file_impl(
         fswrapper_ptr as usize,
         path.to_string(),
         file_size,
         footer_size,
+        cache_initial_read,
     ))
 }
 
@@ -1675,6 +1998,7 @@ pub unsafe extern "C" fn vortex_open_file_async(
     path_len: usize,
     file_size: u64,
     footer_size: u64,
+    cache_initial_read: bool,
     callback: VortexOpenAsyncCallback,
     ctx: *mut c_void,
 ) {
@@ -1706,6 +2030,7 @@ pub unsafe extern "C" fn vortex_open_file_async(
             path,
             file_size,
             footer_size,
+            cache_initial_read,
         ))
         .catch_unwind()
         .await
@@ -1726,10 +2051,6 @@ pub unsafe extern "C" fn vortex_open_file_async(
 
 pub(crate) struct VortexScanBuilder {
     inner: ScanBuilder<ArrayRef>,
-    point_cache: Option<Arc<Mutex<Option<PreparedPointTake>>>>,
-    point_window: CoalescingWindowKey,
-    projection_key: Option<Expression>,
-    point_row: Option<u64>,
     filter: Option<Expression>,
     output_schema: Option<SchemaRef>, // Converted schema for Vortex (FixedSizeList<u8>)
     original_schema: Option<SchemaRef>, // Original schema from user (may contain FixedSizeBinary)
@@ -1745,7 +2066,6 @@ pub(crate) struct VortexScanBuilder {
 
 impl VortexScanBuilder {
     pub(crate) fn with_filter(&mut self, filter: Box<Expr>) {
-        self.point_cache = None;
         self.filter = Some(match self.filter.take() {
             Some(existing) => vortex::expr::and(existing, filter.inner),
             None => filter.inner,
@@ -1753,7 +2073,6 @@ impl VortexScanBuilder {
     }
 
     pub(crate) fn with_filter_ref(&mut self, filter: &Expr) {
-        self.point_cache = None;
         self.filter = Some(match self.filter.take() {
             Some(existing) => vortex::expr::and(existing, filter.inner.clone()),
             None => filter.inner.clone(),
@@ -1761,19 +2080,16 @@ impl VortexScanBuilder {
     }
 
     pub(crate) fn with_projection(&mut self, filter: Box<Expr>) {
-        self.projection_key = Some(filter.inner.clone());
         take_mut::take(&mut self.inner, |inner| inner.with_projection(filter.inner));
     }
 
     pub(crate) fn with_projection_ref(&mut self, filter: &Expr) {
-        self.projection_key = Some(filter.inner.clone());
         take_mut::take(&mut self.inner, |inner| {
             inner.with_projection(filter.inner.clone())
         });
     }
 
     pub(crate) fn with_row_indices_projection(&mut self, field_name: &str) {
-        self.point_cache = None;
         take_mut::take(&mut self.inner, |inner| {
             inner.with_projection(vortex::expr::pack(
                 [(FieldName::from(field_name), row_idx())],
@@ -1783,7 +2099,6 @@ impl VortexScanBuilder {
     }
 
     pub(crate) fn with_split_row_indices(&mut self, split_row_indices: bool) {
-        self.point_cache = None;
         self.split_row_indices_override = Some(split_row_indices);
         take_mut::take(&mut self.inner, |inner| {
             inner.with_split_row_indices(split_row_indices)
@@ -1791,13 +2106,11 @@ impl VortexScanBuilder {
     }
 
     pub(crate) fn with_row_range(&mut self, row_range_start: u64, row_range_end: u64) {
-        self.point_cache = None;
         self.row_range = Some(row_range_start..row_range_end);
         self.row_ranges = None;
     }
 
     pub(crate) fn with_row_ranges(&mut self, starts: &[u64], ends: &[u64]) {
-        self.point_cache = None;
         assert_eq!(starts.len(), ends.len());
         self.row_range = None;
         self.row_ranges = Some(
@@ -1817,11 +2130,6 @@ impl VortexScanBuilder {
     }
 
     pub(crate) fn with_include_by_index(&mut self, include_by_index: &[u64]) {
-        self.point_row = if include_by_index.len() == 1 {
-            Some(include_by_index[0])
-        } else {
-            None
-        };
         self.row_range = None;
         self.row_ranges = None;
         let selection = Selection::IncludeByIndex(Buffer::copy_from(include_by_index));
@@ -1848,7 +2156,6 @@ impl VortexScanBuilder {
     }
 
     pub(crate) fn with_limit(&mut self, limit: u64) {
-        self.point_cache = None;
         take_mut::take(&mut self.inner, |inner| inner.with_limit(limit));
     }
 
@@ -1989,10 +2296,6 @@ pub(crate) unsafe fn scan_builder_into_stream(
         row_ranges,
         split_row_indices_override: _,
         num_natural_splits: _,
-        point_cache: _,
-        point_window: _,
-        projection_key: _,
-        point_row: _,
     } = *builder;
     if let Some(filter) = filter {
         inner = inner.with_filter(filter);
@@ -2095,20 +2398,105 @@ pub unsafe extern "C" fn vortex_free_error_string(ptr: *mut std::ffi::c_char) {
     }
 }
 
+/// # Safety
+/// The point scan is borrowed during submission. The array and context must be
+/// valid until the callback, which is called once with a null stream.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn vortex_take_point_async(
+    point: &VortexPointScan,
+    row: u64,
+    out_array: *mut FFI_ArrowArray,
+    callback: VortexAsyncCallback,
+    ctx: *mut c_void,
+) {
+    use futures::FutureExt;
+
+    let point = Arc::clone(&point.0);
+    let out_array = out_array as usize;
+    let ctx = ctx as usize;
+    crate::TOKIO_RT.spawn(async move {
+        let mut active = None;
+        let read = async {
+            let (index, local) = point.locate(row)?;
+            let projection = point
+                .optimized
+                .get_or_try_init(|| async {
+                    point.projection.optimize_recursive(point.file.dtype())
+                })
+                .await?;
+            let key = (point.window, index);
+            // A request pins its cell through I/O, even if another request evicts it.
+            // Release the cache lock before creating a reader or running the projection.
+            let cell = {
+                let mut readers = point.readers.lock().await;
+                Arc::clone(readers.get_or_insert(key, || Arc::new(OnceCell::new())))
+            };
+            let reader = cell
+                .get_or_try_init(|| async {
+                    match &point.groups {
+                        Some(groups) => groups.child(index)?.new_reader(
+                            "point".into(),
+                            point.file.segment_source(),
+                            point.file.session(),
+                            &Default::default(),
+                        ),
+                        None => point.file.layout_reader(),
+                    }
+                })
+                .await?;
+            active = Some((key, Arc::clone(&cell)));
+            let array = reader
+                .projection_evaluation(&(local..local + 1), projection, MaskFuture::new_true(1))?
+                .await?;
+            anyhow::ensure!(array.len() == 1, "expected one Vortex row");
+            let batch = array_to_record_batch(
+                array,
+                &point.data_type,
+                &point.schema,
+                point.conversion.as_ref(),
+            )?;
+            Ok::<_, anyhow::Error>(FFI_ArrowArray::new(&StructArray::from(batch).to_data()))
+        };
+        let result = std::panic::AssertUnwindSafe(read).catch_unwind().await;
+        // A dictionary reader can retain a failed future. A late error must
+        // not remove a new reader inserted for the same group after eviction.
+        if !matches!(result, Ok(Ok(_)))
+            && let Some((key, cell)) = active
+        {
+            let mut readers = point.readers.lock().await;
+            if readers
+                .peek(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &cell))
+            {
+                readers.pop(&key);
+            }
+        }
+        match result {
+            Ok(Ok(array)) => {
+                unsafe { std::ptr::write(out_array as *mut FFI_ArrowArray, array) };
+                unsafe { callback(ctx as *mut c_void, std::ptr::null_mut(), std::ptr::null()) };
+            }
+            Ok(Err(error)) => callback_error(callback, ctx as *mut c_void, format!("{error:#}")),
+            Err(_) => callback_error(
+                callback,
+                ctx as *mut c_void,
+                "vortex async point take panicked",
+            ),
+        }
+    });
+}
+
 /// Asynchronously collect all RecordBatches from a VortexScanBuilder and invoke
 /// callback exactly once when the scan completes.
 ///
 /// # Safety
 /// * handle must have been produced by scan_builder_into_raw_handle.
 /// * out_stream must point to writable FFI_ArrowArrayStream storage.
-/// * out_array must be null or point to writable FFI_ArrowArray storage.
-/// * Both outputs must be initialized as released and remain valid until callback completes.
 /// * callback must remain valid until invoked.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vortex_scan_collect_async_with_array(
+pub unsafe extern "C" fn vortex_scan_collect_async(
     handle: usize,
     out_stream: *mut FFI_ArrowArrayStream,
-    out_array: *mut FFI_ArrowArray,
     callback: VortexAsyncCallback,
     ctx: *mut c_void,
 ) {
@@ -2123,10 +2511,6 @@ pub unsafe extern "C" fn vortex_scan_collect_async_with_array(
         row_ranges,
         split_row_indices_override: _,
         num_natural_splits: _,
-        point_cache,
-        point_window,
-        projection_key,
-        point_row,
     } = *builder;
 
     if let Some(filter) = filter {
@@ -2155,17 +2539,11 @@ pub unsafe extern "C" fn vortex_scan_collect_async_with_array(
             },
         };
 
-    let plan = plan.map(Arc::new);
     let data_type = DataType::Struct(vortex_schema.fields().clone());
     let empty_selection = matches!(row_ranges.as_ref(), Some(ranges) if ranges.is_empty())
         || matches!(row_range.as_ref(), Some(range) if range.start == range.end);
 
-    enum Collected {
-        Stream(FFI_ArrowArrayStream),
-        Array(FFI_ArrowArray),
-    }
     let send_stream = out_stream as usize;
-    let send_array = out_array as usize;
     let send_ctx = ctx as usize;
 
     crate::TOKIO_RT.spawn(async move {
@@ -2174,53 +2552,8 @@ pub unsafe extern "C" fn vortex_scan_collect_async_with_array(
         let collect_result = std::panic::AssertUnwindSafe(async move {
             let mut batches: Vec<RecordBatch> = Vec::new();
             if !empty_selection {
-                let use_point = point_cache.is_some()
-                    && point_row.is_some()
-                    && row_ranges.is_none()
-                    && row_range.is_none();
-                let scan = if use_point {
-                    let cache = point_cache.as_ref().unwrap();
-                    let hit = {
-                        let guard = cache.lock().unwrap();
-                        guard
-                            .as_ref()
-                            .filter(|p| {
-                                p.window == point_window
-                                    && p.projection == projection_key
-                                    && p.output.data_type == data_type
-                                    && p.output.original_schema.as_ref() == original_schema.as_ref()
-                                    && p.output.array_compatible == (send_array != 0)
-                            })
-                            .map(|p| Arc::clone(&p.scan))
-                    };
-                    if let Some(scan) = hit {
-                        scan
-                    } else {
-                        // The immutable plan covers the file; the invocation supplies its own range.
-                        let scan = Arc::new(inner.with_selection(Selection::All).prepare()?);
-                        let mut guard = cache.lock().unwrap();
-                        *guard = Some(PreparedPointTake {
-                            window: point_window,
-                            projection: projection_key,
-                            scan: Arc::clone(&scan),
-                            output: Arc::new(PreparedPointOutput {
-                                data_type: data_type.clone(),
-                                original_schema: Arc::clone(&original_schema),
-                                conversion_plan: plan.clone(),
-                                array_compatible: send_array != 0,
-                            }),
-                        });
-                        scan
-                    }
-                } else {
-                    Arc::new(inner.prepare()?)
-                };
-                let row_range = if use_point {
-                    point_row.map(|row| row..row + 1)
-                } else {
-                    row_range
-                };
                 if let Some(row_ranges) = row_ranges {
+                    let scan = inner.prepare()?;
                     for row_range in row_ranges {
                         let stream = scan.execute_array_stream(Some(row_range))?;
                         futures::pin_mut!(stream);
@@ -2230,11 +2563,12 @@ pub unsafe extern "C" fn vortex_scan_collect_async_with_array(
                                 array,
                                 &data_type,
                                 original_schema.as_ref(),
-                                plan.as_deref(),
+                                plan.as_ref(),
                             )?);
                         }
                     }
                 } else {
+                    let scan = inner.prepare()?;
                     let stream = scan.execute_array_stream(row_range)?;
                     futures::pin_mut!(stream);
                     while let Some(item) = stream.next().await {
@@ -2243,37 +2577,26 @@ pub unsafe extern "C" fn vortex_scan_collect_async_with_array(
                             array,
                             &data_type,
                             original_schema.as_ref(),
-                            plan.as_deref(),
+                            plan.as_ref(),
                         )?);
                     }
                 }
             }
 
-            if send_array != 0 && batches.len() == 1 {
-                let array = StructArray::from(batches.pop().expect("single batch checked"));
-                return Ok::<Collected, anyhow::Error>(Collected::Array(FFI_ArrowArray::new(
-                    &array.to_data(),
-                )));
-            }
             let reader: Box<dyn RecordBatchReader + Send> = Box::new(VecBatchReader {
                 schema: original_schema,
                 batches: batches.into_iter(),
             });
-            Ok::<Collected, anyhow::Error>(Collected::Stream(FFI_ArrowArrayStream::new(reader)))
+            Ok::<FFI_ArrowArrayStream, anyhow::Error>(FFI_ArrowArrayStream::new(reader))
         })
         .catch_unwind()
         .await;
 
         match collect_result {
-            Ok(Ok(result)) => {
+            Ok(Ok(stream)) => {
                 let out_stream = send_stream as *mut FFI_ArrowArrayStream;
                 let ctx = send_ctx as *mut c_void;
-                match result {
-                    Collected::Stream(stream) => unsafe { std::ptr::write(out_stream, stream) },
-                    Collected::Array(array) => unsafe {
-                        std::ptr::write(send_array as *mut FFI_ArrowArray, array)
-                    },
-                }
+                unsafe { std::ptr::write(out_stream, stream) };
                 unsafe { callback(ctx, out_stream, std::ptr::null()) };
             }
             Ok(Err(error)) => callback_error(callback, send_ctx as *mut c_void, error),
@@ -2308,139 +2631,5 @@ pub fn row_group_zone_map_pruning_stats_ffi() -> crate::vortex_ffi::RowGroupZone
     crate::vortex_ffi::RowGroupZoneMapPruningStats {
         prune_eval_count,
         pruned_row_group_count,
-    }
-}
-
-/// Keep the existing C ABI for stream-only callers.
-///
-/// # Safety
-/// The handle, output storage, and callback must satisfy vortex_scan_collect_async_with_array.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vortex_scan_collect_async(
-    handle: usize,
-    out_stream: *mut FFI_ArrowArrayStream,
-    callback: VortexAsyncCallback,
-    ctx: *mut c_void,
-) {
-    unsafe {
-        vortex_scan_collect_async_with_array(
-            handle,
-            out_stream,
-            std::ptr::null_mut(),
-            callback,
-            ctx,
-        )
-    };
-}
-
-impl VortexFile {
-    // Metadata-based readers can have different immutable read configurations on one file.
-    pub(crate) fn disable_direct_point_reuse(&self) {
-        self.direct_point_allowed
-            .store(false, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Called only by a dedicated FormatReader with an unchanged read configuration.
-    /// False/error means no callback was invoked and the caller still owns its context.
-    ///
-    /// # Safety
-    /// callback must encode a valid VortexAsyncCallback function pointer. Output pointers must
-    /// satisfy vortex_scan_collect_async_with_array and remain valid with ctx until completion.
-    pub(crate) unsafe fn try_take_prepared_async(
-        &self,
-        row: u64,
-        out_stream: usize,
-        out_array: usize,
-        callback: usize,
-        ctx: usize,
-    ) -> Result<bool> {
-        if !self
-            .direct_point_allowed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Ok(false);
-        }
-        if row >= self.row_count() {
-            return Err(anyhow::anyhow!("point row out of bounds"));
-        }
-        let cached = {
-            let guard = self
-                .prepared_point
-                .lock()
-                .map_err(|_| anyhow::anyhow!("point cache poisoned"))?;
-            // Shared metadata may disable reuse while this call is waiting for the cache lock.
-            if !self
-                .direct_point_allowed
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                return Ok(false);
-            }
-            guard
-                .as_ref()
-                .map(|p| (Arc::clone(&p.scan), Arc::clone(&p.output)))
-        };
-        let Some((scan, output)) = cached else {
-            return Ok(false);
-        };
-        let callback: VortexAsyncCallback = unsafe { std::mem::transmute(callback) };
-        enum Collected {
-            Stream(FFI_ArrowArrayStream),
-            Array(FFI_ArrowArray),
-        }
-        crate::TOKIO_RT.spawn(async move {
-            use futures::{FutureExt, StreamExt};
-            let result = std::panic::AssertUnwindSafe(async move {
-                let mut batches = Vec::new();
-                let stream = scan.execute_array_stream(Some(row..row + 1))?;
-                futures::pin_mut!(stream);
-                while let Some(array) = stream.next().await {
-                    batches.push(array_to_record_batch(
-                        array?,
-                        &output.data_type,
-                        output.original_schema.as_ref(),
-                        output.conversion_plan.as_deref(),
-                    )?);
-                }
-                if out_array != 0 && output.array_compatible && batches.len() == 1 {
-                    let array = StructArray::from(batches.pop().expect("single batch checked"));
-                    return Ok::<Collected, anyhow::Error>(Collected::Array(FFI_ArrowArray::new(
-                        &array.to_data(),
-                    )));
-                }
-                let reader: Box<dyn RecordBatchReader + Send> = Box::new(VecBatchReader {
-                    schema: Arc::clone(&output.original_schema),
-                    batches: batches.into_iter(),
-                });
-                Ok(Collected::Stream(FFI_ArrowArrayStream::new(reader)))
-            })
-            .catch_unwind()
-            .await;
-            match result {
-                Ok(Ok(value)) => {
-                    match value {
-                        Collected::Stream(stream) => unsafe {
-                            std::ptr::write(out_stream as *mut FFI_ArrowArrayStream, stream)
-                        },
-                        Collected::Array(array) => unsafe {
-                            std::ptr::write(out_array as *mut FFI_ArrowArray, array)
-                        },
-                    }
-                    unsafe {
-                        callback(
-                            ctx as *mut c_void,
-                            out_stream as *mut FFI_ArrowArrayStream,
-                            std::ptr::null(),
-                        )
-                    };
-                }
-                Ok(Err(error)) => callback_error(callback, ctx as *mut c_void, error),
-                Err(_) => callback_error(
-                    callback,
-                    ctx as *mut c_void,
-                    "vortex direct point scan panicked",
-                ),
-            }
-        });
-        Ok(true)
     }
 }

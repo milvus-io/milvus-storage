@@ -8,7 +8,7 @@
 //! credential-free adapter options. Writes and deletes use Lance's native mutation stores and
 //! reject dynamic credential modes that cannot preserve the caller's identity safely.
 //!
-//! Every local or remote reader joins the `ScanScheduler` keyed by `milvus_fs_cache_key`. A
+//! V2 readers share a `ScanScheduler` keyed by `milvus_fs_cache_key`. A
 //! configured parallelism of zero becomes Lance's default of 64; it does not disable sharing.
 //! While a scheduler is active, the first reader's ObjectStore, AIMD settings, and parallelism
 //! remain authoritative. Later readers for the same filesystem reuse them until the last strong
@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use cxx::SharedPtr;
@@ -30,7 +31,6 @@ use lance_io::object_store::{
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use url::Url;
 
-use crate::TOKIO_RT;
 use crate::filesystem_object_store::{FFIPathMapper, FilesystemObjectStore};
 use crate::lance_ffi::FileSystemWrapper;
 
@@ -92,6 +92,7 @@ pub(crate) fn native_mutation_store_params(
 pub(crate) struct FFIReadOptions {
     fs_cache_key: String,
     pub(crate) is_local: bool,
+    pub(crate) disable_talon_by_default: Arc<AtomicBool>,
     root_path: Option<PathBuf>,
     pub(crate) io_parallelism: usize,
     pub(crate) aimd_options: HashMap<String, String>,
@@ -222,6 +223,7 @@ impl FFIReadOptions {
         Ok(Self {
             fs_cache_key,
             is_local,
+            disable_talon_by_default: Arc::new(AtomicBool::new(false)),
             root_path,
             io_parallelism,
             aimd_options: HashMap::from([
@@ -264,6 +266,7 @@ impl FFIReadOptions {
 pub(crate) struct FFIObjectStoreProvider {
     filesystem: SharedPtr<FileSystemWrapper>,
     mapper: FFIPathMapper,
+    disable_talon_by_default: Arc<AtomicBool>,
     fs_cache_key: String,
     block_size: usize,
     io_parallelism: usize,
@@ -279,6 +282,7 @@ impl FFIObjectStoreProvider {
         Ok(Self {
             filesystem,
             mapper: options.path_mapper(dataset_url)?,
+            disable_talon_by_default: options.disable_talon_by_default.clone(),
             fs_cache_key: options.fs_cache_key.clone(),
             block_size: if options.is_local {
                 4 * 1024
@@ -341,6 +345,7 @@ impl ObjectStoreProvider for FFIObjectStoreProvider {
         let inner = Arc::new(FilesystemObjectStore::new(
             self.filesystem.clone(),
             self.mapper.clone(),
+            self.disable_talon_by_default.clone(),
         )) as Arc<dyn object_store::ObjectStore>;
         let throttle_config = AimdThrottleConfig::from_storage_options(Some(&self.aimd_options))?;
         let inner = if throttle_config.is_disabled() {
@@ -393,6 +398,8 @@ static LANCE_IO_SCHEDULERS: LazyLock<Mutex<HashMap<String, Weak<ScanScheduler>>>
 
 /// Returns the single active ScanScheduler for a filesystem.
 ///
+/// The caller must run inside TOKIO_RT; scheduler tasks use the current runtime.
+///
 /// The registry lock covers lookup, construction, and insertion so concurrent opens
 /// cannot create competing schedulers for the same filesystem. Only weak references are
 /// retained, allowing a later open to create a fresh scheduler after the domain is idle.
@@ -421,12 +428,10 @@ pub(crate) fn shared_scan_scheduler(
     schedulers.retain(|_, scheduler| scheduler.strong_count() != 0);
     // Construct while holding the registry lock so concurrent first opens
     // cannot select different stores for the same filesystem identity.
-    let scheduler = TOKIO_RT.block_on(async {
-        ScanScheduler::new(
-            object_store.clone(),
-            SchedulerConfig::max_bandwidth(object_store),
-        )
-    });
+    let scheduler = ScanScheduler::new(
+        object_store.clone(),
+        SchedulerConfig::max_bandwidth(object_store),
+    );
     schedulers.insert(fs_cache_key, Arc::downgrade(&scheduler));
     Ok(scheduler)
 }
@@ -434,6 +439,7 @@ pub(crate) fn shared_scan_scheduler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TOKIO_RT;
     use object_store::memory::InMemory;
 
     #[test]
@@ -620,8 +626,12 @@ mod tests {
         ));
         let key = "fs:scheduler-reuse".to_string();
 
-        let first = shared_scan_scheduler(key.clone(), &object_store).unwrap();
-        let second = shared_scan_scheduler(key.clone(), &object_store).unwrap();
+        let first = TOKIO_RT
+            .block_on(async { shared_scan_scheduler(key.clone(), &object_store) })
+            .unwrap();
+        let second = TOKIO_RT
+            .block_on(async { shared_scan_scheduler(key.clone(), &object_store) })
+            .unwrap();
         assert!(Arc::ptr_eq(&first, &second));
 
         let later_object_store = Arc::new(ObjectStore::new(
@@ -635,7 +645,9 @@ mod tests {
             3,
             None,
         ));
-        let later_value = shared_scan_scheduler(key.clone(), &later_object_store).unwrap();
+        let later_value = TOKIO_RT
+            .block_on(async { shared_scan_scheduler(key.clone(), &later_object_store) })
+            .unwrap();
         assert!(Arc::ptr_eq(&first, &later_value));
 
         let scheduler = Arc::downgrade(&first);
@@ -644,7 +656,9 @@ mod tests {
         drop(later_value);
         assert!(scheduler.upgrade().is_none());
 
-        let replacement = shared_scan_scheduler(key, &object_store).unwrap();
+        let replacement = TOKIO_RT
+            .block_on(async { shared_scan_scheduler(key, &object_store) })
+            .unwrap();
         assert!(!Weak::ptr_eq(&scheduler, &Arc::downgrade(&replacement)));
     }
 
@@ -670,7 +684,9 @@ mod tests {
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    shared_scan_scheduler(key, &object_store).unwrap()
+                    TOKIO_RT
+                        .block_on(async { shared_scan_scheduler(key, &object_store) })
+                        .unwrap()
                 })
             })
             .collect::<Vec<_>>();

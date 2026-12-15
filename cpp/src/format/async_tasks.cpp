@@ -14,8 +14,10 @@
 
 #include "milvus-storage/format/async_tasks.h"
 
+#include <algorithm>
 #include <array>
 #include <concepts>
+#include <limits>
 #include <map>
 #include <queue>
 #include <string>
@@ -41,6 +43,7 @@ ChunkTask ChunkTask::SplitTraits::split(ChunkTask& left) const {
 
   ChunkTask right;
   right.file_index = left.file_index;
+  right.cancellation = left.cancellation;
   right.chunk_indices.assign(left.chunk_indices.begin() + mid, left.chunk_indices.end());
   right.range_start = mid_info.row_offset_in_file;
   right.range_end = left.range_end;
@@ -48,6 +51,44 @@ ChunkTask ChunkTask::SplitTraits::split(ChunkTask& left) const {
   left.chunk_indices.resize(mid);
   left.range_end = mid_info.row_offset_in_file;
   return right;
+}
+
+bool ChunkTask::SplitTraits::split_by_bytes(std::vector<ChunkTask>& tasks, uint64_t target_bytes) const {
+  if (target_bytes == 0) {
+    return false;
+  }
+  for (const auto& task : tasks) {
+    for (auto index : task.chunk_indices) {
+      if (!get_chunk_info_(index).read_size.has_value()) {
+        return false;
+      }
+    }
+  }
+
+  std::vector<ChunkTask> result;
+  for (const auto& task : tasks) {
+    uint64_t bytes = 0;
+    ChunkTask current{
+        .file_index = task.file_index, .range_start = task.range_start, .cancellation = task.cancellation};
+    for (auto index : task.chunk_indices) {
+      const auto& info = get_chunk_info_(index);
+      const auto size = *info.read_size;
+      if (!current.chunk_indices.empty() && (bytes >= target_bytes || size > target_bytes - bytes)) {
+        result.push_back(std::move(current));
+        current = ChunkTask{
+            .file_index = task.file_index, .range_start = info.row_offset_in_file, .cancellation = task.cancellation};
+        bytes = 0;
+      }
+      current.chunk_indices.push_back(index);
+      current.range_end = info.row_offset_in_file + info.number_of_rows;
+      bytes += size;
+    }
+    if (!current.chunk_indices.empty()) {
+      result.push_back(std::move(current));
+    }
+  }
+  tasks = std::move(result);
+  return true;
 }
 
 std::vector<ChunkTask> ChunkTask::Build(const std::vector<int64_t>& chunk_indices,
@@ -94,26 +135,26 @@ std::vector<ChunkTask> ChunkTask::Build(const std::vector<int64_t>& chunk_indice
   return tasks;
 }
 
-size_t TakeTask::SplitTraits::size(const TakeTask& task) const { return task.row_indices.size(); }
+size_t TakeTask::SplitTraits::size(const TakeTask& task) const { return task.file_offsets.size(); }
 
 bool TakeTask::SplitTraits::can_split(const TakeTask& task) const { return size(task) > 1; }
 
 TakeTask TakeTask::SplitTraits::split(TakeTask& left) const {
-  size_t mid = left.row_indices.size() / 2;
-  // Positions must be split with rows so fan-in can still restore input order.
+  size_t mid = left.file_offsets.size() / 2;
   TakeTask right{
       left.reader_index,
       left.file_index,
-      {left.row_indices.begin() + mid, left.row_indices.end()},
-      {left.original_positions.begin() + mid, left.original_positions.end()},
+      {left.file_offsets.begin() + mid, left.file_offsets.end()},
+      left.original_position + mid,
+      left.cancellation,
   };
-  left.row_indices.resize(mid);
-  left.original_positions.resize(mid);
+  left.file_offsets.resize(mid);
   return right;
 }
 
 arrow::Result<std::vector<TakeTask>> TakeTask::Build(const std::vector<std::shared_ptr<ColumnGroup>>& column_groups,
-                                                     const std::vector<int64_t>& row_indices) {
+                                                     const std::vector<int64_t>& row_indices,
+                                                     size_t rows_per_batch) {
   for (size_t i = 0; i < row_indices.size(); ++i) {
     if (row_indices[i] < 0) {
       return arrow::Status::Invalid(fmt::format("Row index is less than 0, [row_index={}]", row_indices[i]));
@@ -134,45 +175,50 @@ arrow::Result<std::vector<TakeTask>> TakeTask::Build(const std::vector<std::shar
     }
 
     const auto& files = column_groups[reader_index]->files;
-    std::map<uint32_t, std::vector<std::pair<int64_t, size_t>>> file_groups;
-    // Resolve each column-group logical row against manifest-visible file lengths.
-    // Keep the logical value in the task; execution converts it to file-local.
-    for (size_t pos = 0; pos < row_indices.size(); ++pos) {
-      int64_t row_index_remain = row_indices[pos];
-      bool found_file = false;
-      for (uint32_t file_index = 0; file_index < files.size(); ++file_index) {
-        if (files[file_index].start_index < 0 || files[file_index].end_index < 0) {
-          return arrow::Status::Invalid(
-              fmt::format("Invalid start/end index in [file_index={}, path={}]", file_index, files[file_index].path));
-        }
-
-        int64_t num_of_rows_in_file = files[file_index].end_index - files[file_index].start_index;
-        if (row_index_remain < num_of_rows_in_file) {
-          file_groups[file_index].push_back({row_indices[pos], pos});
-          found_file = true;
-          break;
-        }
-
-        row_index_remain -= num_of_rows_in_file;
-      }
-      if (!found_file) {
+    size_t pos = 0;
+    int64_t logical_end = 0;
+    for (size_t file_index = 0; file_index < files.size() && pos < row_indices.size(); ++file_index) {
+      const auto& file = files[file_index];
+      if (file.start_index < 0 || file.end_index < file.start_index) {
         return arrow::Status::Invalid(
-            fmt::format("Row index is greater than the maximum range, [row_index={}]", row_indices[pos]));
+            fmt::format("Invalid start/end index in [file_index={}, path={}]", file_index, file.path));
+      }
+      const int64_t length = file.end_index - file.start_index;
+      if (length > std::numeric_limits<int64_t>::max() - logical_end) {
+        return arrow::Status::Invalid("Column group logical row range overflows at file ", file_index);
+      }
+      const int64_t logical_start = logical_end;
+      logical_end += length;
+      const size_t first = pos;
+      while (pos < row_indices.size() && row_indices[pos] < logical_end) {
+        ++pos;
+      }
+      if (pos == first) {
+        continue;
+      }
+
+      if (file_index > std::numeric_limits<uint32_t>::max()) {
+        return arrow::Status::Invalid("TakeTask file index out of range: ", file_index);
+      }
+      for (size_t begin = first; begin < pos;) {
+        size_t count = pos - begin;
+        if (rows_per_batch != 0) {
+          count = std::min(count, rows_per_batch - begin % rows_per_batch);
+        }
+        auto& task = all_tasks.emplace_back();
+        task.reader_index = reader_index;
+        task.file_index = static_cast<uint32_t>(file_index);
+        task.file_offsets.reserve(count);
+        for (size_t i = begin; i < begin + count; ++i) {
+          task.file_offsets.push_back(file.start_index + (row_indices[i] - logical_start));
+        }
+        task.original_position = begin;
+        begin += count;
       }
     }
-
-    all_tasks.reserve(all_tasks.size() + file_groups.size());
-    for (auto& [file_index, rows_and_positions] : file_groups) {
-      TakeTask task;
-      task.reader_index = reader_index;
-      task.file_index = file_index;
-      task.row_indices.reserve(rows_and_positions.size());
-      task.original_positions.reserve(rows_and_positions.size());
-      for (auto& [row, pos] : rows_and_positions) {
-        task.row_indices.push_back(row);
-        task.original_positions.push_back(pos);
-      }
-      all_tasks.push_back(std::move(task));
+    if (pos < row_indices.size()) {
+      return arrow::Status::Invalid(
+          fmt::format("Row index is greater than the maximum range, [row_index={}]", row_indices[pos]));
     }
   }
   return all_tasks;
@@ -286,8 +332,19 @@ template <typename Task, typename Traits>
 void SplitAsyncTasks(std::vector<Task>& tasks,
                      size_t target_count,
                      const Traits& traits,
-                     AsyncTaskSplitStrategy strategy) {
+                     AsyncTaskSplitStrategy strategy,
+                     uint64_t target_bytes) {
   static_assert(AsyncTaskSplitTraits<Traits, Task>);
+
+  if (strategy == AsyncTaskSplitStrategy::kSplitByBytes) {
+    if constexpr (requires { traits.split_by_bytes(tasks, target_bytes); }) {
+      if (traits.split_by_bytes(tasks, target_bytes)) {
+        return;
+      }
+    }
+    SplitToParallelismPolicy<Task, Traits>::split(tasks, target_count, traits);
+    return;
+  }
 
   using SplitFn = void (*)(std::vector<Task>&, size_t, const Traits&);
   static constexpr std::array<SplitFn, 3> kSplitFns = {
@@ -303,10 +360,13 @@ void SplitAsyncTasks(std::vector<Task>& tasks,
   kSplitFns[index](tasks, target_count, traits);
 }
 
-AsyncTaskSplitStrategy GetAsyncTaskSplitStrategy(const Properties& properties) {
+AsyncTaskSplitStrategy GetAsyncTaskSplitStrategy(const std::shared_ptr<const Properties>& properties) {
   auto strategy = GetValueNoError<std::string>(properties, PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY);
   if (strategy == "none") {
     return AsyncTaskSplitStrategy::kNoSplit;
+  }
+  if (strategy == "bytes") {
+    return AsyncTaskSplitStrategy::kSplitByBytes;
   }
   if (strategy == "all") {
     return AsyncTaskSplitStrategy::kSplitAll;
@@ -318,11 +378,13 @@ AsyncTaskSplitStrategy GetAsyncTaskSplitStrategy(const Properties& properties) {
 template void SplitAsyncTasks<ChunkTask, ChunkTask::SplitTraits>(std::vector<ChunkTask>& tasks,
                                                                  size_t target_count,
                                                                  const ChunkTask::SplitTraits& traits,
-                                                                 AsyncTaskSplitStrategy strategy);
+                                                                 AsyncTaskSplitStrategy strategy,
+                                                                 uint64_t target_bytes);
 
 template void SplitAsyncTasks<TakeTask, TakeTask::SplitTraits>(std::vector<TakeTask>& tasks,
                                                                size_t target_count,
                                                                const TakeTask::SplitTraits& traits,
-                                                               AsyncTaskSplitStrategy strategy);
+                                                               AsyncTaskSplitStrategy strategy,
+                                                               uint64_t target_bytes);
 
 }  // namespace milvus_storage::api

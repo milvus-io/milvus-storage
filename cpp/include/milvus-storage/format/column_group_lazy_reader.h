@@ -43,15 +43,14 @@ class ColumnGroupLazyReader {
 
   // Async execution of a pre-planned TakeTask (single file).
   // Asynchronously prepares the target file reader, then submits async I/O.
-  // task.row_indices are column-group logical indices and are converted to
-  // file-local offsets before the format reader is invoked.
+  // The task owns the physical offsets used by the format reader.
   // Formats without a native async implementation may still complete inline.
-  virtual folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> take_async(const TakeTask& task) = 0;
+  virtual folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> take_async(TakeTask&& task) = 0;
 
   static arrow::Result<std::unique_ptr<ColumnGroupLazyReader>> create(
       const std::shared_ptr<arrow::Schema>& schema,
       const std::shared_ptr<milvus_storage::api::ColumnGroup>& column_group,
-      const milvus_storage::api::Properties& properties,
+      const std::shared_ptr<const milvus_storage::api::Properties>& properties,
       const std::vector<std::string>& needed_columns,
       const std::function<std::string(const std::string&)>& key_retriever,
       const milvus_storage::MetadataCache& cache = milvus_storage::MetadataCache());

@@ -15,6 +15,10 @@
 #include <gtest/gtest.h>
 
 #include <arrow/api.h>
+#include <arrow/ipc/writer.h>
+#include <arrow/util/base64.h>
+#include <folly/json/json.h>
+#include <parquet/arrow/writer.h>
 
 #include "milvus-storage/format/format.h"
 #include "milvus-storage/format/format_reader.h"
@@ -57,7 +61,7 @@ class IcebergIntegrationTest : public ::testing::Test {
     // Clear the filesystem cache to pick up the new root
     FilesystemCache::getInstance().clean();
 
-    ASSERT_AND_ASSIGN(fs_, GetFileSystem(properties_));
+    ASSERT_AND_ASSIGN(fs_, GetFileSystem(std::make_shared<const api::Properties>(properties_)));
 
     // Use an absolute temp path within /tmp for the test table
     abs_table_dir_ = "/tmp/iceberg-integration-test/test_table";
@@ -74,7 +78,9 @@ class IcebergIntegrationTest : public ::testing::Test {
   }
 
   arrow::Result<std::vector<IcebergFileInfo>> PlanTableFiles(const IcebergTestTableInfo& table_info) {
-    ARROW_ASSIGN_OR_RAISE(auto config, FilesystemCache::resolve_config(properties_, table_info.metadata_location));
+    ARROW_ASSIGN_OR_RAISE(auto config,
+                          FilesystemCache::resolve_config(std::make_shared<const api::Properties>(properties_),
+                                                          table_info.metadata_location));
     return PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_, ToReaderOptions(config));
   }
 
@@ -103,10 +109,11 @@ TEST_F(IcebergIntegrationTest, ExploreAndReadBasic) {
 
   std::vector<std::string> columns = {"id", "name", "value"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, cg_file, properties_, columns, nullptr));
+                    FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, cg_file,
+                                         std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   // 4. Read all row groups
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   ASSERT_GE(rg_infos.size(), 1);
 
   int64_t total_rows = 0;
@@ -146,7 +153,8 @@ TEST_F(IcebergIntegrationTest, ExploreThroughFormatUsesFilesystemPlanner) {
   api::SetValue(properties_, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, std::to_string(table_info.snapshot_id).c_str());
 
   ASSERT_AND_ASSIGN(auto* format, Format::get(LOON_FORMAT_ICEBERG_TABLE));
-  ASSERT_AND_ASSIGN(auto files, format->explore(table_info.metadata_location, properties_));
+  ASSERT_AND_ASSIGN(
+      auto files, format->explore(table_info.metadata_location, std::make_shared<const api::Properties>(properties_)));
 
   ASSERT_EQ(files.size(), 1);
   EXPECT_EQ(files.front().end_index, static_cast<int64_t>(num_rows));
@@ -154,10 +162,11 @@ TEST_F(IcebergIntegrationTest, ExploreThroughFormatUsesFilesystemPlanner) {
 
 TEST_F(IcebergIntegrationTest, PlanningUpdatesBoundFilesystemMetrics) {
   ASSERT_AND_ASSIGN(auto table_info, CreateTestTable(abs_table_dir_, 50, false, {}));
-  ASSERT_AND_ASSIGN(auto config, FilesystemCache::resolve_config(properties_, table_info.metadata_location));
+  ASSERT_AND_ASSIGN(auto config, FilesystemCache::resolve_config(std::make_shared<const api::Properties>(properties_),
+                                                                 table_info.metadata_location));
   auto observable = std::dynamic_pointer_cast<Observable>(fs_);
   ASSERT_NE(observable, nullptr);
-  auto metrics = observable->GetMetrics();
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
   ASSERT_NE(metrics, nullptr);
   metrics->Reset();
 
@@ -191,10 +200,11 @@ TEST_F(IcebergIntegrationTest, ExploreAndReadWithPositionalDeletes) {
 
   std::vector<std::string> columns = {"id", "name", "value"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, cg_file, properties_, columns, nullptr));
+                    FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, cg_file,
+                                         std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   // 4. Read and count rows — should be num_rows - deleted_positions.size()
-  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto rg_infos, reader->get_chunk_metadatas());
   int64_t total_rows = 0;
   std::vector<int64_t> all_ids;
 
@@ -246,7 +256,8 @@ TEST_F(IcebergIntegrationTest, TakeWithPositionalDeletes) {
 
   std::vector<std::string> columns = {"id", "value"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, cg_file, properties_, columns, nullptr));
+                    FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, cg_file,
+                                         std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   // Logical doc IDs (post-delete indices)
   std::vector<int64_t> take_positions = {0, 5, 9, 18};
@@ -283,7 +294,8 @@ TEST_F(IcebergIntegrationTest, ColumnProjection) {
   // Read only "name" column
   std::vector<std::string> columns = {"name"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, cg_file, properties_, columns, nullptr));
+                    FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, cg_file,
+                                         std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(0));
   ASSERT_EQ(batch->num_columns(), 1);
@@ -308,7 +320,8 @@ TEST_F(IcebergIntegrationTest, CloneReaderSharesDeletes) {
 
   std::vector<std::string> columns = {"id"};
   ASSERT_AND_ASSIGN(auto reader,
-                    FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, cg_file, properties_, columns, nullptr));
+                    FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, cg_file,
+                                         std::make_shared<const api::Properties>(properties_), columns, nullptr));
 
   ASSERT_AND_ASSIGN(auto cloned, reader->clone_reader());
 
@@ -317,6 +330,77 @@ TEST_F(IcebergIntegrationTest, CloneReaderSharesDeletes) {
   ASSERT_AND_ASSIGN(auto batch2, cloned->get_chunk(0));
   ASSERT_EQ(batch1->num_rows(), 8);
   ASSERT_EQ(batch2->num_rows(), 8);
+}
+
+TEST_F(IcebergIntegrationTest, ExploreAndReadPositionalDeletesWithUtf8ViewFilePath) {
+  const uint64_t num_rows = 6;
+  const std::vector<int64_t> deleted_positions = {1, 4};
+
+  ASSERT_AND_ASSIGN(auto table_info, CreateTestTable(abs_table_dir_, num_rows, true, deleted_positions));
+  ASSERT_AND_ASSIGN(auto initial_plan, PlanTableFiles(table_info));
+  ASSERT_EQ(initial_plan.size(), 1u);
+  ASSERT_FALSE(initial_plan[0].delete_metadata_json.empty());
+
+  // Locate the positional delete file generated by CreateTestTable and rewrite it
+  // with an ARROW:schema hint encoding `file_path` as Utf8View (as emitted by Iceberg-Rust/DataFusion).
+  const std::string del_json(initial_plan[0].delete_metadata_json.begin(), initial_plan[0].delete_metadata_json.end());
+  auto parsed = folly::parseJson(del_json);
+  ASSERT_TRUE(parsed.isArray());
+  ASSERT_EQ(parsed.size(), 1u);
+  const std::string del_path = parsed[0]["path"].asString();
+  const std::string data_path = initial_plan[0].data_file_path;
+
+  auto del_schema =
+      arrow::schema({arrow::field("file_path", arrow::utf8(), false), arrow::field("pos", arrow::int64(), false)});
+  auto view_schema =
+      arrow::schema({arrow::field("file_path", arrow::utf8_view(), false), arrow::field("pos", arrow::int64(), false)});
+  arrow::StringBuilder path_b;
+  arrow::Int64Builder pos_b;
+  for (int64_t pos : deleted_positions) {
+    ASSERT_STATUS_OK(path_b.Append(data_path));
+    ASSERT_STATUS_OK(pos_b.Append(pos));
+  }
+  ASSERT_AND_ASSIGN(auto path_arr, path_b.Finish());
+  ASSERT_AND_ASSIGN(auto pos_arr, pos_b.Finish());
+  auto del_batch =
+      arrow::RecordBatch::Make(del_schema, static_cast<int64_t>(deleted_positions.size()), {path_arr, pos_arr});
+
+  ASSERT_AND_ASSIGN(auto serialized_view_schema, arrow::ipc::SerializeSchema(*view_schema));
+  const std::string encoded_view_schema = arrow::util::base64_encode(
+      std::string_view(reinterpret_cast<const char*>(serialized_view_schema->data()), serialized_view_schema->size()));
+  ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(del_path));
+  ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*del_schema, arrow::default_memory_pool(), sink,
+                                                                    ::parquet::default_writer_properties()));
+  ASSERT_STATUS_OK(writer->WriteRecordBatch(*del_batch));
+  ASSERT_STATUS_OK(writer->AddKeyValueMetadata(arrow::key_value_metadata({"ARROW:schema"}, {encoded_view_schema})));
+  ASSERT_STATUS_OK(writer->Close());
+  ASSERT_STATUS_OK(sink->Close());
+
+  // Run explore() through the Format planner and assert the planned live-row count
+  // exercises Rust's `count_positional_deletes` on the Utf8View delete file.
+  api::SetValue(properties_, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, std::to_string(table_info.snapshot_id).c_str());
+  ASSERT_AND_ASSIGN(auto* format, Format::get(LOON_FORMAT_ICEBERG_TABLE));
+  ASSERT_AND_ASSIGN(auto explored_files, format->explore(table_info.metadata_location,
+                                                         std::make_shared<const api::Properties>(properties_)));
+  ASSERT_EQ(explored_files.size(), 1u);
+  EXPECT_EQ(explored_files.front().end_index, static_cast<int64_t>(num_rows - deleted_positions.size()));
+
+  for (const std::string backend : {"cpp", "rust"}) {
+    SCOPED_TRACE(backend);
+    auto props = std::make_shared<api::Properties>(properties_);
+    ASSERT_EQ(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, backend.c_str()), std::nullopt);
+    ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, explored_files.front(),
+                                                        props, {"id"}, nullptr));
+    ASSERT_AND_ASSIGN(auto chunks, reader->get_chunks({0}));
+    std::vector<int64_t> surviving_ids;
+    for (const auto& b : chunks) {
+      auto col = std::static_pointer_cast<arrow::Int64Array>(b->column(0));
+      for (int64_t i = 0; i < col->length(); ++i) {
+        surviving_ids.push_back(col->Value(i));
+      }
+    }
+    EXPECT_EQ(surviving_ids, (std::vector<int64_t>{0, 2, 3, 5}));
+  }
 }
 
 }  // namespace

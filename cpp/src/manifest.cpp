@@ -200,9 +200,17 @@ struct codec_traits<milvus_storage::api::LobFileInfo> {
     avro::encode(e, lob_file.total_rows);
     avro::encode(e, lob_file.valid_rows);
     avro::encode(e, lob_file.file_size_bytes);
+    avro::encode(e, lob_file.total_bytes);
+    avro::encode(e, lob_file.properties);
   }
 
   static void decode(Decoder& d, milvus_storage::api::LobFileInfo& lob_file) {
+    decodeLegacy(d, lob_file);
+    avro::decode(d, lob_file.total_bytes);
+    avro::decode(d, lob_file.properties);
+  }
+
+  static void decodeLegacy(Decoder& d, milvus_storage::api::LobFileInfo& lob_file) {
     avro::decode(d, lob_file.path);
     avro::decode(d, lob_file.field_id);
     avro::decode(d, lob_file.total_rows);
@@ -297,7 +305,9 @@ static const char* const MANIFEST_SCHEMA_JSON = R"({
         {"name": "field_id", "type": "long"},
         {"name": "total_rows", "type": "long"},
         {"name": "valid_rows", "type": "long"},
-        {"name": "file_size_bytes", "type": "long"}
+        {"name": "file_size_bytes", "type": "long"},
+        {"name": "total_bytes", "type": "long", "default": 0},
+        {"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
       ]
     }}, "default": []}
   ]
@@ -506,10 +516,14 @@ void Manifest::deserializeLegacy(std::istream& input_stream) {
     indexes_.clear();
   }
 
+  lob_files_.clear();
   if (version >= 5) {
-    avro::decode(*decoder, lob_files_);
-  } else {
-    lob_files_.clear();
+    // Raw MILV files use the original five-field LOB record without a schema.
+    for (size_t n = decoder->arrayStart(); n != 0; n = decoder->arrayNext()) {
+      for (size_t i = 0; i < n; ++i) {
+        avro::codec_traits<LobFileInfo>::decodeLegacy(*decoder, lob_files_.emplace_back());
+      }
+    }
   }
 }
 
@@ -623,7 +637,8 @@ static std::string MakeCacheKey(const milvus_storage::ArrowFileSystemPtr& fs, co
 }
 
 arrow::Result<std::shared_ptr<Manifest>> Manifest::ReadFrom(const milvus_storage::ArrowFileSystemPtr& fs,
-                                                            const std::string& path) {
+                                                            const std::string& path,
+                                                            const int64_t manifest_size) {
   std::string cache_key = MakeCacheKey(fs, path);
 
   auto& cache = getCache();
@@ -633,8 +648,18 @@ arrow::Result<std::shared_ptr<Manifest>> Manifest::ReadFrom(const milvus_storage
   }
 
   // Read file into string (single allocation, avro needs std::istream)
-  ARROW_ASSIGN_OR_RAISE(auto input_file, fs->OpenInputFile(path));
-  ARROW_ASSIGN_OR_RAISE(auto file_size, input_file->GetSize());
+  std::shared_ptr<arrow::io::RandomAccessFile> input_file;
+  int64_t file_size = manifest_size;
+  if (manifest_size > 0) {
+    // Pass the known size through to the filesystem so opening an immutable manifest needs no HEAD.
+    arrow::fs::FileInfo info(path, arrow::fs::FileType::File);
+    info.set_size(manifest_size);
+    ARROW_ASSIGN_OR_RAISE(input_file, fs->OpenInputFile(info));
+  } else {
+    // Fallback to filesystem query for size if not provided
+    ARROW_ASSIGN_OR_RAISE(input_file, fs->OpenInputFile(path));
+    ARROW_ASSIGN_OR_RAISE(file_size, input_file->GetSize());
+  }
   std::string data(file_size, '\0');
   ARROW_ASSIGN_OR_RAISE(auto bytes_read, input_file->Read(file_size, data.data()));
   if (bytes_read != file_size) {
@@ -668,7 +693,8 @@ static bool IsConditionalWriteConflict(const arrow::Status& status) {
 
 arrow::Status Manifest::WriteTo(const milvus_storage::ArrowFileSystemPtr& fs,
                                 const std::string& path,
-                                const Manifest& manifest) {
+                                const Manifest& manifest,
+                                int64_t* out_manifest_size) {
   std::string base_path = milvus_storage::base_path_for_manifest(path);
 
   // Convert to relative paths and serialize
@@ -699,6 +725,9 @@ arrow::Status Manifest::WriteTo(const milvus_storage::ArrowFileSystemPtr& fs,
         }
         return close_status;
       }
+      if (out_manifest_size) {
+        *out_manifest_size = static_cast<int64_t>(data.size());
+      }
       return arrow::Status::OK();
     }
     if (IsConditionalWriteConflict(res.status())) {
@@ -719,7 +748,11 @@ arrow::Status Manifest::WriteTo(const milvus_storage::ArrowFileSystemPtr& fs,
 
   ARROW_ASSIGN_OR_RAISE(auto output_stream, fs->OpenOutputStream(path));
   ARROW_RETURN_NOT_OK(output_stream->Write(data.data(), data.size()));
-  return output_stream->Close();
+  ARROW_RETURN_NOT_OK(output_stream->Close());
+  if (out_manifest_size) {
+    *out_manifest_size = static_cast<int64_t>(data.size());
+  }
+  return arrow::Status::OK();
 }
 
 }  // namespace milvus_storage::api

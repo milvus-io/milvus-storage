@@ -4,18 +4,18 @@ use std::ffi::{CString, c_void};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::marker::PhantomData;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "io-trace")]
 use std::time::Instant;
 
 use async_compat::Compat;
 use futures::FutureExt;
-#[cfg(feature = "s3-crt-async")]
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 
 use vortex::array::buffer::BufferHandle;
-#[cfg(feature = "s3-crt-async")]
 use vortex::buffer::Alignment;
 use vortex::buffer::{ByteBuffer, ByteBufferMut};
 use vortex::error::{VortexError, VortexResult, vortex_err};
@@ -232,7 +232,6 @@ pub struct LoonFileInfoList {
     pub count: u32,
 }
 
-#[cfg(feature = "s3-crt-async")]
 pub type LoonFileSystemReadAsyncCallback =
     unsafe extern "C" fn(*mut std::ffi::c_void, LoonFFIResult, u64);
 
@@ -259,6 +258,16 @@ unsafe extern "C" {
         out_handle: *mut *mut std::ffi::c_void,
     ) -> LoonFFIResult;
 
+    pub(crate) fn loon_filesystem_reader_get_size(
+        reader: *mut c_void,
+        out_size: *mut u64,
+    ) -> LoonFFIResult;
+    pub(crate) fn loon_filesystem_reader_get_size_async(
+        reader: *mut c_void,
+        callback: unsafe extern "C" fn(*mut c_void, LoonFFIResult, u64),
+        user_data: *mut c_void,
+    ) -> LoonFFIResult;
+
     unsafe fn loon_filesystem_writer_write(
         writer: *mut std::ffi::c_void,
         data: *const u8,
@@ -266,6 +275,7 @@ unsafe extern "C" {
     ) -> LoonFFIResult;
     unsafe fn loon_filesystem_writer_flush(writer: *mut std::ffi::c_void) -> LoonFFIResult;
     unsafe fn loon_filesystem_writer_close(writer: *mut std::ffi::c_void) -> LoonFFIResult;
+    unsafe fn loon_filesystem_writer_abort(writer: *mut std::ffi::c_void) -> LoonFFIResult;
     unsafe fn loon_filesystem_writer_destroy(writer: *mut std::ffi::c_void);
 
     // C-ABI: pass path as pointer + len, avoid Rust String across FFI
@@ -315,8 +325,8 @@ unsafe extern "C" {
     pub unsafe fn loon_filesystem_reader_destroy(reader: *mut std::ffi::c_void);
 }
 
-#[cfg(feature = "s3-crt-async")]
 unsafe extern "C" {
+    pub(crate) fn loon_filesystem_reader_control_talon(reader: *mut c_void, enable: bool) -> bool;
     unsafe fn loon_filesystem_reader_supports_async(
         reader: *mut std::ffi::c_void,
         out_supported: *mut bool,
@@ -327,12 +337,13 @@ unsafe extern "C" {
         offset: u64,
         nbytes: u64,
         out_data: *mut u8,
+        should_exact_read: bool,
         callback: LoonFileSystemReadAsyncCallback,
         user_data: *mut std::ffi::c_void,
     ) -> LoonFFIResult;
 }
 
-const LOON_FFI_ERRCODE_MARKER: &str = "__LOON_FFI_ERRCODE__=";
+pub(crate) const LOON_FFI_ERRCODE_MARKER: &str = "__LOON_FFI_ERRCODE__=";
 
 #[derive(Debug)]
 pub struct LoonFFIError {
@@ -383,7 +394,6 @@ pub fn check_loon_ffi_result(
     Ok(())
 }
 
-#[cfg(feature = "s3-crt-async")]
 pub fn reader_supports_async(reader: *mut c_void) -> Result<bool, LoonFFIError> {
     let mut supported = false;
     let mut result =
@@ -392,15 +402,8 @@ pub fn reader_supports_async(reader: *mut c_void) -> Result<bool, LoonFFIError> 
     Ok(supported)
 }
 
-#[cfg(not(feature = "s3-crt-async"))]
-pub fn reader_supports_async(_reader: *mut c_void) -> Result<bool, LoonFFIError> {
-    Ok(false)
-}
-
-#[cfg(feature = "s3-crt-async")]
 type AsyncReadResult = Result<ByteBuffer, VortexError>;
 
-#[cfg(feature = "s3-crt-async")]
 struct AsyncReadCallbackState {
     sender: Option<oneshot::Sender<AsyncReadResult>>,
     buffer: ByteBufferMut,
@@ -409,7 +412,6 @@ struct AsyncReadCallbackState {
     trace_start: IoTraceStart,
 }
 
-#[cfg(feature = "s3-crt-async")]
 unsafe extern "C" fn async_read_callback(
     user_data: *mut c_void,
     mut result: LoonFFIResult,
@@ -453,12 +455,12 @@ unsafe extern "C" fn async_read_callback(
     }
 }
 
-#[cfg(feature = "s3-crt-async")]
 async fn read_async_via_ffi(
     reader: Arc<ReaderHandle>,
     start: u64,
     len: u64,
     alignment: Alignment,
+    is_footer_read: bool,
 ) -> VortexResult<ByteBuffer> {
     if len == 0 {
         return Ok(ByteBufferMut::with_capacity_aligned(0, alignment).freeze());
@@ -484,6 +486,7 @@ async fn read_async_via_ffi(
                 start,
                 len,
                 out_data,
+                is_footer_read,
                 async_read_callback,
                 state_ptr.cast::<c_void>(),
             )
@@ -540,6 +543,100 @@ impl<T> Clone for ThreadSafePtr<T> {
         Self {
             ptr: self.ptr,
             _marker: PhantomData,
+        }
+    }
+}
+
+pub(crate) struct FilesystemWriter {
+    handle: Option<ThreadSafePtr<c_void>>,
+    close_error: Option<Arc<LoonFFIError>>,
+    bytes_written: AtomicU64,
+}
+
+impl FilesystemWriter {
+    pub(crate) fn open(
+        fs: &cxx::SharedPtr<crate::lance_ffi::FileSystemWrapper>,
+        path: &str,
+    ) -> io::Result<Self> {
+        let mut writer = std::ptr::null_mut();
+        let mut status = unsafe {
+            loon_filesystem_open_writer(
+                fs.as_mut_ptr().cast(),
+                path.as_ptr(),
+                path.len().try_into().map_err(io::Error::other)?,
+                std::ptr::null(),
+                0,
+                false,
+                &mut writer,
+            )
+        };
+        check_loon_ffi_result(&mut status, "open filesystem writer").map_err(io::Error::other)?;
+        Ok(Self {
+            handle: Some(ThreadSafePtr::new(writer)),
+            close_error: None,
+            bytes_written: AtomicU64::new(0),
+        })
+    }
+
+    fn ptr(&self) -> io::Result<*mut c_void> {
+        self.handle
+            .as_ref()
+            .map(ThreadSafePtr::as_ptr)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "filesystem writer is closed"))
+    }
+
+    fn abort_and_destroy(handle: *mut c_void) {
+        let mut abort_status = unsafe { loon_filesystem_writer_abort(handle) };
+        unsafe { loon_ffi_free_result(&mut abort_status) };
+        unsafe { loon_filesystem_writer_destroy(handle) };
+    }
+
+    pub(crate) fn bytes_written(&self) -> u64 {
+        self.bytes_written.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn close(&mut self) -> io::Result<()> {
+        if let Some(handle) = self.handle.take() {
+            let mut status = unsafe { loon_filesystem_writer_close(handle.as_ptr()) };
+            self.close_error = check_loon_ffi_result(&mut status, "close filesystem writer")
+                .err()
+                .map(Arc::new);
+            if self.close_error.is_some() {
+                Self::abort_and_destroy(handle.as_ptr());
+            } else {
+                unsafe { loon_filesystem_writer_destroy(handle.as_ptr()) };
+            }
+        }
+        match &self.close_error {
+            Some(error) => Err(io::Error::other(error.clone())),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Write for FilesystemWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut status =
+            unsafe { loon_filesystem_writer_write(self.ptr()?, buf.as_ptr(), buf.len() as u64) };
+        check_loon_ffi_result(&mut status, "write filesystem stream").map_err(io::Error::other)?;
+        self.bytes_written
+            .fetch_add(buf.len() as u64, Ordering::Relaxed);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut status = unsafe { loon_filesystem_writer_flush(self.ptr()?) };
+        check_loon_ffi_result(&mut status, "flush filesystem writer").map_err(io::Error::other)
+    }
+}
+
+impl Drop for FilesystemWriter {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            Self::abort_and_destroy(handle.as_ptr());
         }
     }
 }
@@ -807,7 +904,6 @@ fn vortex_read_source_uri(path: &str) -> Arc<str> {
 /// is only closed/destroyed after all concurrent read tasks are done.
 pub struct ReaderHandle {
     pub ptr: *mut c_void,
-    #[cfg_attr(not(feature = "s3-crt-async"), allow(dead_code))]
     pub supports_async: bool,
 }
 
@@ -835,6 +931,7 @@ impl Drop for ReaderHandle {
 }
 
 pub struct ObjectStoreReadSourceCpp {
+    data_read_supports_async: OnceLock<bool>,
     inner: ThreadSafePtr<std::ffi::c_void>,
     reader: Arc<ReaderHandle>,
     path: String,
@@ -882,6 +979,7 @@ impl ObjectStoreReadSourceCpp {
         };
 
         Ok(Self {
+            data_read_supports_async: OnceLock::new(),
             inner: ThreadSafePtr::new(fs_rawptr),
             reader: Arc::new(ReaderHandle {
                 ptr: reader_raw,
@@ -892,6 +990,12 @@ impl ObjectStoreReadSourceCpp {
             coalesce_config: Some(coalesce_config),
             handle,
         })
+    }
+
+    pub(crate) fn start_data_reads(&self) {
+        self.data_read_supports_async.get_or_init(|| unsafe {
+            loon_filesystem_reader_control_talon(self.reader.as_ptr(), false)
+        });
     }
 }
 
@@ -915,11 +1019,11 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
         let inner = self.inner.clone();
         let path = self.path.clone();
         let handle = self.handle.clone();
-        Compat::new(async move {
+        Compat::new(crate::storage_tracing::instrument(async move {
             // Pass path as bytes to FFI (no allocation across FFI boundaries)
             let path_bytes = path.into_bytes();
             // Return Result from blocking task to propagate errors cleanly
-            let task = handle.spawn_blocking(move || unsafe {
+            let task = handle.spawn_blocking(crate::storage_tracing::bind(move || unsafe {
                 let mut out_size: u64 = 0;
                 let mut result = loon_filesystem_get_file_info(
                     inner.as_ptr(),
@@ -934,10 +1038,10 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
 
                 Ok::<u64, std::io::Error>(out_size)
-            });
+            }));
             let size: u64 = Compat::new(task).await.map_err(|e| vortex_err!("{}", e))?;
             Ok(size)
-        })
+        }))
         .boxed()
     }
 
@@ -949,41 +1053,48 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
         let reader = self.reader.clone();
         let handle = self.handle.clone();
+        // Vortex reads only the footer during open. The segment source retains
+        // this reader and starts issuing data reads after open returns.
+        let data_read_supports_async = self.data_read_supports_async.get().copied();
+        let is_footer_read = data_read_supports_async.is_none();
+        let supports_async = data_read_supports_async.unwrap_or(reader.supports_async);
 
-        async move {
+        crate::storage_tracing::instrument(async move {
             let len = u64::try_from(length)
                 .map_err(|_| vortex_err!("read length does not fit in u64"))?;
 
-            #[cfg(feature = "s3-crt-async")]
-            if reader.supports_async {
-                let buffer = read_async_via_ffi(reader, offset, len, alignment).await?;
+            if supports_async {
+                let buffer =
+                    read_async_via_ffi(reader, offset, len, alignment, is_footer_read).await?;
                 return Ok(BufferHandle::new_host(buffer));
             }
 
             // Offload sync FFI to the blocking pool and reuse the pre-opened reader handle.
-            let blocking = handle.spawn_blocking(move || -> VortexResult<ByteBuffer> {
-                let trace_start = record_io_start();
-                let mut buffer = ByteBufferMut::with_capacity_aligned(length, alignment);
-                let out_data = buffer.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+            let blocking = handle.spawn_blocking(crate::storage_tracing::bind(
+                move || -> VortexResult<ByteBuffer> {
+                    let trace_start = record_io_start();
+                    let mut buffer = ByteBufferMut::with_capacity_aligned(length, alignment);
+                    let out_data = buffer.spare_capacity_mut().as_mut_ptr().cast::<u8>();
 
-                let mut result = unsafe {
-                    loon_filesystem_reader_readat(reader.as_ptr(), offset, len, out_data)
-                };
+                    let mut result = unsafe {
+                        loon_filesystem_reader_readat(reader.as_ptr(), offset, len, out_data)
+                    };
 
-                check_loon_ffi_result(
-                    &mut result,
-                    "Failed to readat from ObjectStoreReadSourceCpp",
-                )
-                .map_err(into_vortex_error)?;
-                record_io_end(trace_start, offset, len);
+                    check_loon_ffi_result(
+                        &mut result,
+                        "Failed to readat from ObjectStoreReadSourceCpp",
+                    )
+                    .map_err(into_vortex_error)?;
+                    record_io_end(trace_start, offset, len);
 
-                unsafe { buffer.set_len(length) };
-                Ok(buffer.freeze())
-            });
+                    unsafe { buffer.set_len(length) };
+                    Ok(buffer.freeze())
+                },
+            ));
 
             let buffer: ByteBuffer = Compat::new(blocking).await?;
             Ok(BufferHandle::new_host(buffer))
-        }
+        })
         .boxed()
     }
 }

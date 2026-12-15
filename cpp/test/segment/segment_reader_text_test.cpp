@@ -60,16 +60,22 @@ class SegmentReaderTextTest : public ::testing::Test {
     text_config.inline_threshold = 20;
     text_config.max_lob_file_bytes = 1024 * 1024;
     text_config.flush_threshold_bytes = 64 * 1024;
-    ASSERT_STATUS_OK(InitTestProperties(text_config.properties));
+    api::Properties text_config_properties;
+    ASSERT_STATUS_OK(InitTestProperties(text_config_properties));
+    text_config.properties = std::make_shared<const api::Properties>(std::move(text_config_properties));
 
     writer_config_.lob_columns[101] = text_config;
-    ASSERT_STATUS_OK(InitTestProperties(writer_config_.properties));
-    writer_config_.properties[PROPERTY_WRITER_POLICY] = LOON_COLUMN_GROUP_POLICY_SINGLE;
-    writer_config_.properties[PROPERTY_WRITER_FORMAT] = LOON_FORMAT_PARQUET;
+    api::Properties writer_config_properties;
+    ASSERT_STATUS_OK(InitTestProperties(writer_config_properties));
+    writer_config_properties[PROPERTY_WRITER_POLICY] = LOON_COLUMN_GROUP_POLICY_SINGLE;
+    writer_config_properties[PROPERTY_WRITER_FORMAT] = LOON_FORMAT_PARQUET;
+    writer_config_.properties = std::make_shared<const api::Properties>(std::move(writer_config_properties));
 
     // configure reader
     reader_config_.lob_columns = writer_config_.lob_columns;
-    ASSERT_STATUS_OK(InitTestProperties(reader_config_.properties));
+    api::Properties reader_config_properties;
+    ASSERT_STATUS_OK(InitTestProperties(reader_config_properties));
+    reader_config_.properties = std::make_shared<const api::Properties>(std::move(reader_config_properties));
   }
 
   void TearDown() override { boost::filesystem::remove_all(test_dir_); }
@@ -155,7 +161,7 @@ class SegmentReaderTextTest : public ::testing::Test {
   // helper: open transaction and get manifest
   std::shared_ptr<api::Manifest> OpenManifest(const std::string& segment_path, int64_t version) {
     auto txn_result =
-        api::transaction::Transaction::Open(fs_, segment_path, version, api::transaction::FailResolver, 1);
+        api::transaction::Transaction::Open(fs_, segment_path, version, -1, api::transaction::FailResolver, 1);
     EXPECT_TRUE(txn_result.ok()) << txn_result.status().message();
     auto txn = std::move(txn_result).ValueOrDie();
     auto manifest_result = txn->GetManifest();
@@ -637,8 +643,8 @@ TEST_F(SegmentReaderTextTest, CreateFromColumnGroups) {
   int64_t version = WriteTestData(num_rows);
 
   // open transaction to get column groups
-  auto txn_result =
-      api::transaction::Transaction::Open(fs_, writer_config_.segment_path, version, api::transaction::FailResolver, 1);
+  auto txn_result = api::transaction::Transaction::Open(fs_, writer_config_.segment_path, version, -1,
+                                                        api::transaction::FailResolver, 1);
   ASSERT_TRUE(txn_result.ok()) << txn_result.status().message();
   auto txn = std::move(txn_result).ValueOrDie();
 
@@ -670,8 +676,8 @@ TEST_F(SegmentReaderTextTest, CreateWithColumnSelection) {
   int64_t num_rows = 20;
   int64_t version = WriteTestData(num_rows);
 
-  auto txn_result =
-      api::transaction::Transaction::Open(fs_, writer_config_.segment_path, version, api::transaction::FailResolver, 1);
+  auto txn_result = api::transaction::Transaction::Open(fs_, writer_config_.segment_path, version, -1,
+                                                        api::transaction::FailResolver, 1);
   ASSERT_TRUE(txn_result.ok());
   auto txn = std::move(txn_result).ValueOrDie();
   auto manifest_result = txn->GetManifest();
@@ -705,8 +711,8 @@ TEST_F(SegmentReaderTextTest, CreateWithColumnSelection) {
 TEST_F(SegmentReaderTextTest, CreateWithNullFs) {
   int64_t version = WriteTestData(10);
 
-  auto txn_result =
-      api::transaction::Transaction::Open(fs_, writer_config_.segment_path, version, api::transaction::FailResolver, 1);
+  auto txn_result = api::transaction::Transaction::Open(fs_, writer_config_.segment_path, version, -1,
+                                                        api::transaction::FailResolver, 1);
   ASSERT_TRUE(txn_result.ok());
   auto txn = std::move(txn_result).ValueOrDie();
   auto manifest_result = txn->GetManifest();
@@ -721,8 +727,8 @@ TEST_F(SegmentReaderTextTest, CreateWithNullFs) {
 TEST_F(SegmentReaderTextTest, CreateWithNullSchema) {
   int64_t version = WriteTestData(10);
 
-  auto txn_result =
-      api::transaction::Transaction::Open(fs_, writer_config_.segment_path, version, api::transaction::FailResolver, 1);
+  auto txn_result = api::transaction::Transaction::Open(fs_, writer_config_.segment_path, version, -1,
+                                                        api::transaction::FailResolver, 1);
   ASSERT_TRUE(txn_result.ok());
   auto txn = std::move(txn_result).ValueOrDie();
   auto manifest_result = txn->GetManifest();
@@ -938,7 +944,9 @@ TEST_F(SegmentReaderTextTest, GetStreamWithoutLobColumns) {
   // open reader with only non-LOB columns
   std::vector<std::string> columns = {"id", "value"};
   SegmentReaderConfig config_no_lob;
-  ASSERT_STATUS_OK(InitTestProperties(config_no_lob.properties));
+  api::Properties config_no_lob_properties;
+  ASSERT_STATUS_OK(InitTestProperties(config_no_lob_properties));
+  config_no_lob.properties = std::make_shared<const api::Properties>(std::move(config_no_lob_properties));
   // no lob_columns configured
 
   auto manifest = OpenManifest(writer_config_.segment_path, version);

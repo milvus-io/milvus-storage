@@ -17,6 +17,7 @@
 #include "milvus-storage/common/log.h"
 
 #include <aws/core/client/ClientConfiguration.h>
+#include <aws/core/client/DefaultRetryStrategy.h>
 #include <aws/core/utils/DateTime.h>
 #include <aws/core/utils/UUID.h>
 
@@ -29,7 +30,8 @@ static const int kRefreshGraceMs = 180 * 1000;
 
 AliyunOIDCAssumeRoleChainProvider::AliyunOIDCAssumeRoleChainProvider(const Aws::String& target_role_arn,
                                                                      const Aws::String& target_session_name,
-                                                                     const Aws::String& target_external_id)
+                                                                     const Aws::String& target_external_id,
+                                                                     const STSRequestOptions& sts_options)
     : m_targetRoleArn(target_role_arn),
       m_targetSessionName(target_session_name),
       m_targetExternalId(target_external_id) {
@@ -43,10 +45,12 @@ AliyunOIDCAssumeRoleChainProvider::AliyunOIDCAssumeRoleChainProvider(const Aws::
   // s3_filesystem_producer.cpp pre-flights ALIBABA_CLOUD_OIDC_TOKEN_FILE and
   // ALIBABA_CLOUD_OIDC_PROVIDER_ARN before constructing this provider, so we
   // do not re-validate here.
-  m_innerOidc = Aws::MakeUnique<AliyunSTSAssumeRoleWebIdentityCredentialsProvider>(kLogTag);
+  m_innerOidc = Aws::MakeUnique<AliyunSTSAssumeRoleWebIdentityCredentialsProvider>(kLogTag, sts_options);
 
   Aws::Client::ClientConfiguration cfg(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
   cfg.scheme = Aws::Http::Scheme::HTTPS;
+  ApplySTSTimeouts(cfg, sts_options);
+  cfg.retryStrategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>(kLogTag, sts_options.retry_count);
   m_stsClient = Aws::MakeUnique<AliyunRAMSTSClient>(kLogTag, cfg);
 
   LOG_STORAGE_INFO_ << fmt::format(
@@ -57,6 +61,9 @@ AliyunOIDCAssumeRoleChainProvider::AliyunOIDCAssumeRoleChainProvider(const Aws::
 Aws::Auth::AWSCredentials AliyunOIDCAssumeRoleChainProvider::GetAWSCredentials() {
   RefreshIfExpired();
   Aws::Utils::Threading::ReaderLockGuard guard(m_reloadLock);
+  if (m_credentials.IsExpired()) {
+    return {};
+  }
   return m_credentials;
 }
 
@@ -83,7 +90,7 @@ void AliyunOIDCAssumeRoleChainProvider::Reload() {
 
   // Step 1: inner provider self-refreshes on call.
   Aws::Auth::AWSCredentials inner = m_innerOidc->GetAWSCredentials();
-  if (inner.IsEmpty()) {
+  if (inner.IsExpiredOrEmpty()) {
     LOG_STORAGE_ERROR_ << fmt::format(
         "[{}] Inner OIDC step returned empty credentials; cannot chain to "
         "target_role_arn={}",
@@ -107,14 +114,14 @@ void AliyunOIDCAssumeRoleChainProvider::Reload() {
                                    !req.externalId.empty());
 
   auto res = m_stsClient->GetAssumeRoleCredentials(req);
-  if (res.creds.IsEmpty()) {
+  if (res.creds.IsExpiredOrEmpty()) {
     LOG_STORAGE_ERROR_ << fmt::format(
-        "[{}] Cross-account AssumeRole returned empty credentials; target_role_arn={} "
+        "[{}] Cross-account AssumeRole returned invalid or expired credentials; target_role_arn={} "
         "— check the target role's trust policy lists the OIDC step-1 role as Principal",
         kLogTag, m_targetRoleArn);
     return;
   }
-  m_credentials = res.creds;
+  m_credentials = std::move(res.creds);
   LOG_STORAGE_INFO_ << fmt::format("[{}] OIDC chain succeeded; target_role_arn={} expires={}", kLogTag, m_targetRoleArn,
                                    m_credentials.GetExpiration().ToGmtString(Aws::Utils::DateFormat::ISO_8601));
 }

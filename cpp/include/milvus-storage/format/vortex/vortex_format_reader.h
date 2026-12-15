@@ -47,22 +47,24 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
       std::shared_ptr<VortexFile> vxfile;
       uint64_t logical_chunk_rows = 0;
       std::shared_ptr<const std::vector<uint64_t>> column_memory_weights;
-      api::Properties properties;
+      std::shared_ptr<const api::Properties> properties;
     };
 
     using Metadata = FormatReaderMetadata<Payload>;
     using MetadataPtr = std::shared_ptr<const Metadata>;
 
-    static std::string cache_key(const api::ColumnGroupFile& file);
+    static std::string cache_key(const api::ColumnGroupFile& file,
+                                 const std::shared_ptr<const api::Properties>& properties = nullptr);
 
     static arrow::Result<MetadataPtr> load_metadata(const api::ColumnGroupFile& file,
-                                                    const api::Properties& properties,
+                                                    const std::shared_ptr<const api::Properties>& properties,
                                                     const KeyRetriever& key_retriever);
 
     // Open on the shared Tokio runtime and return immutable metadata for cache reuse.
-    static folly::SemiFuture<arrow::Result<MetadataPtr>> load_metadata_async(const api::ColumnGroupFile& file,
-                                                                             const api::Properties& properties,
-                                                                             const KeyRetriever& key_retriever);
+    static folly::SemiFuture<arrow::Result<MetadataPtr>> load_metadata_async(
+        const api::ColumnGroupFile& file,
+        const std::shared_ptr<const api::Properties>& properties,
+        const KeyRetriever& key_retriever);
 
     static arrow::Result<std::shared_ptr<VortexFormatReader>> create_from_metadata(
         MetadataPtr metadata,
@@ -87,7 +89,7 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
   VortexFormatReader(const std::shared_ptr<arrow::fs::FileSystem>& fs,
                      const std::shared_ptr<arrow::Schema>& schema,
                      const std::string& path,
-                     const milvus_storage::api::Properties& properties,
+                     const std::shared_ptr<const milvus_storage::api::Properties>& properties,
                      const std::vector<std::string>& needed_columns,
                      uint64_t file_size = 0,
                      uint64_t footer_size = 0);
@@ -99,7 +101,7 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
   [[nodiscard]] folly::SemiFuture<arrow::Status> open_async() override;
 
   // get the row group infos
-  [[nodiscard]] arrow::Result<std::vector<RowGroupInfo>> get_row_group_infos() override;
+  [[nodiscard]] arrow::Result<std::vector<ChunkMetadata>> get_chunk_metadatas() override;
 
   [[nodiscard]] arrow::Result<std::vector<uint64_t>> get_rg_column_memsz(int64_t row_group_index) const override;
 
@@ -161,6 +163,9 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
 
   [[nodiscard]] arrow::Result<std::shared_ptr<arrow::Schema>> output_schema() const;
 
+  [[nodiscard]] arrow::Status load_statistics();
+  [[nodiscard]] folly::SemiFuture<arrow::Status> load_statistics_async();
+
   VortexFormatReader(MetaTrait::MetadataPtr metadata,
                      uint64_t file_size,
                      uint64_t footer_size,
@@ -176,16 +181,16 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
   std::vector<std::string> proj_cols_;
   std::string path_;
   std::shared_ptr<arrow::Schema> read_schema_;
-  milvus_storage::api::Properties properties_;
+  std::shared_ptr<const milvus_storage::api::Properties> properties_;
   uint64_t file_size_ = 0;    ///< Pre-known file size to skip S3 HEAD requests
-  uint64_t footer_size_ = 0;  ///< Pre-known footer size for single-IO footer read
+  uint64_t footer_size_ = 0;  ///< Tail read size before EOF, including V2 ZoneMaps when known
   std::optional<bool> split_row_indices_;
 
   std::shared_ptr<arrow::Schema> file_schema_;  // always derived from file in open()
 
   uint64_t logical_chunk_rows_ = 0;
   std::shared_ptr<const std::vector<uint64_t>> column_memory_weights_;
-  std::vector<RowGroupInfo> row_group_infos_;
+  std::vector<ChunkMetadata> row_group_infos_;
   std::shared_ptr<VortexFile> vxfile_;
   std::unique_ptr<expr::Expr> parsed_predicate_;
 };

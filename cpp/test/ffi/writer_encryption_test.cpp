@@ -35,6 +35,7 @@
 namespace {
 struct WriterResources {
   LoonProperties props{};
+  LoonProperties read_props{};
   ArrowSchema schema{};
   ArrowArray array{};
   LoonWriterHandle writer = 0;
@@ -47,6 +48,7 @@ struct WriterResources {
     if (schema.release)
       schema.release(&schema);
     loon_properties_free(&props);
+    loon_properties_free(&read_props);
   }
 };
 
@@ -80,8 +82,14 @@ void AssertSuccess(LoonFFIResult result) {
 }
 }  // namespace
 
-TEST(FFIWriterEncryption, Base64KeyWritesParquetReadableWithOriginalBinaryKey) {
+class FFIParquetWriterBackend : public ::testing::TestWithParam<const char*> {};
+INSTANTIATE_TEST_SUITE_P(Backend, FFIParquetWriterBackend, ::testing::Values("", "cpp", "rust"));
+
+TEST_P(FFIParquetWriterBackend, Base64KeyWritesParquetReadableWithOriginalBinaryKey) {
+  const std::string backend = GetParam();
   for (size_t key_size : {16, 24, 32}) {
+    if (backend == "rust" && key_size == 24)
+      continue;
     std::vector<size_t> nul_offsets{0, key_size / 2, key_size - 1};
     if (key_size == 32) {
       nul_offsets.push_back(24);
@@ -98,9 +106,13 @@ TEST(FFIWriterEncryption, Base64KeyWritesParquetReadableWithOriginalBinaryKey) {
       const auto root = dir->path().ToString();
       WriterResources r;
       const char* names[] = {"fs.storage_type",   "fs.root_path",   "writer.policy",   "writer.format",
-                             "writer.enc.enable", "writer.enc.key", "writer.enc.meta", "reader.metadata_cache.enable"};
-      const char* values[] = {"local", root.c_str(), "single", "parquet", "true", encoded.c_str(), "key-id", "false"};
-      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(names, values, 8, &r.props)));
+                             "writer.enc.enable", "writer.enc.key", "writer.enc.meta", "reader.metadata_cache.enable",
+                             "parquet.backend"};
+      const char* values[] = {"local",         root.c_str(), "single", "parquet",      "true",
+                              encoded.c_str(), "key-id",     "false",  backend.c_str()};
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(names, values, backend.empty() ? 8 : 9, &r.props)));
+
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(names, values, 8, &r.read_props)));
 
       const auto schema = arrow::schema({arrow::field("id", arrow::int64(), false)});
       arrow::Int64Builder builder;
@@ -136,7 +148,8 @@ TEST(FFIWriterEncryption, Base64KeyWritesParquetReadableWithOriginalBinaryKey) {
       // while the independent Parquet reader above receives raw key bytes.
       ReaderResources rr;
       ASSERT_TRUE(arrow::ExportSchema(*schema, &rr.schema).ok());
-      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_reader_new(r.groups, &rr.schema, nullptr, 0, &r.props, &rr.reader)));
+      ASSERT_NO_FATAL_FAILURE(
+          AssertSuccess(loon_reader_new(r.groups, &rr.schema, nullptr, 0, &r.read_props, &rr.reader)));
       callback_key = encoded;
       callback_calls = 0;
       loon_reader_set_keyretriever(rr.reader, RetrieveEncodedKey);
@@ -160,7 +173,7 @@ TEST(FFIWriterEncryption, Base64KeyWritesParquetReadableWithOriginalBinaryKey) {
           ReaderResources invalid_reader;
           ASSERT_TRUE(arrow::ExportSchema(*schema, &invalid_reader.schema).ok());
           ASSERT_NO_FATAL_FAILURE(AssertSuccess(
-              loon_reader_new(r.groups, &invalid_reader.schema, nullptr, 0, &r.props, &invalid_reader.reader)));
+              loon_reader_new(r.groups, &invalid_reader.schema, nullptr, 0, &r.read_props, &invalid_reader.reader)));
           callback_key = invalid_keys[i];
           callback_calls = 0;
           loon_reader_set_keyretriever(invalid_reader.reader, RetrieveEncodedKey);

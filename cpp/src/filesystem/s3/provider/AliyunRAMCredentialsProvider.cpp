@@ -52,14 +52,16 @@ static const int kImdsV2TtlSecs = 21600;
 
 namespace {
 
-std::shared_ptr<Aws::Http::HttpClient> MakeImdsHttpClient() {
+std::shared_ptr<Aws::Http::HttpClient> MakeImdsHttpClient(const long request_timeout_ms) {
   Aws::Client::ClientConfiguration cfg(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
   cfg.scheme = Aws::Http::Scheme::HTTP;
   // IMDS answers in milliseconds on a healthy VM; a multi-second stall means
   // the service is unreachable (e.g. not an ECS). Short caps keep a broken
   // refresh from blocking callers holding the credentials lock.
   cfg.connectTimeoutMs = 2000;
-  cfg.requestTimeoutMs = 5000;
+  cfg.requestTimeoutMs = request_timeout_ms;
+  // The IMDS calls run under the reload lock as well; bound each whole request.
+  cfg.httpRequestTimeoutMs = request_timeout_ms;
   cfg.retryStrategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>(kLogTag, 0 /*maxRetries*/);
   return Aws::Http::CreateHttpClient(cfg);
 }
@@ -105,8 +107,8 @@ struct ImdsCreds {
   std::string security_token;
 };
 
-bool FetchImdsCreds(ImdsCreds& out) {
-  auto http = MakeImdsHttpClient();
+bool FetchImdsCreds(const long request_timeout_ms, ImdsCreds& out) {
+  auto http = MakeImdsHttpClient(request_timeout_ms);
   if (!http)
     return false;
 
@@ -136,18 +138,32 @@ bool FetchImdsCreds(ImdsCreds& out) {
   }
 
   Aws::Utils::Json::JsonValue json(ReadBody(creds_resp).c_str());
-  if (!json.WasParseSuccessful()) {
-    LOG_STORAGE_ERROR_ << fmt::format("[{}] IMDS credentials JSON parse failed: {}", kLogTag, json.GetErrorMessage());
+  if (!json.WasParseSuccessful() || !json.View().IsObject()) {
+    LOG_STORAGE_ERROR_ << fmt::format("[{}] IMDS credentials JSON parse failed", kLogTag);
     return false;
   }
-  auto view = json.View();
-  if (!view.KeyExists("AccessKeyId") || !view.KeyExists("AccessKeySecret") || !view.KeyExists("SecurityToken")) {
-    LOG_STORAGE_ERROR_ << fmt::format("[{}] IMDS credentials response missing expected fields", kLogTag);
+  auto fields = json.View().GetAllObjects();
+  if (fields.count("Code") && (!fields.at("Code").IsString() || fields.at("Code").AsString() != "Success")) {
+    LOG_STORAGE_ERROR_ << fmt::format("[{}] IMDS credentials response reported non-Success Code", kLogTag);
     return false;
   }
-  out.access_key_id = view.GetString("AccessKeyId");
-  out.access_key_secret = view.GetString("AccessKeySecret");
-  out.security_token = view.GetString("SecurityToken");
+  for (const char* name : {"AccessKeyId", "AccessKeySecret", "SecurityToken", "Expiration"}) {
+    if (!fields.count(name) || !fields.at(name).IsString() ||
+        Aws::Utils::StringUtils::Trim(fields.at(name).AsString().c_str()).empty()) {
+      LOG_STORAGE_ERROR_ << fmt::format("[{}] IMDS credentials response missing or invalid '{}'", kLogTag, name);
+      return false;
+    }
+  }
+  const Aws::Utils::DateTime expiration(
+      Aws::Utils::StringUtils::Trim(fields.at("Expiration").AsString().c_str()).c_str(),
+      Aws::Utils::DateFormat::ISO_8601);
+  if (!expiration.WasParseSuccessful() || expiration <= Aws::Utils::DateTime::Now()) {
+    LOG_STORAGE_ERROR_ << fmt::format("[{}] IMDS credentials response has invalid or expired 'Expiration'", kLogTag);
+    return false;
+  }
+  out.access_key_id = fields.at("AccessKeyId").AsString();
+  out.access_key_secret = fields.at("AccessKeySecret").AsString();
+  out.security_token = fields.at("SecurityToken").AsString();
   return true;
 }
 
@@ -155,14 +171,20 @@ bool FetchImdsCreds(ImdsCreds& out) {
 
 AliyunRAMCredentialsProvider::AliyunRAMCredentialsProvider(const Aws::String& role_arn,
                                                            const Aws::String& role_session_name,
-                                                           const Aws::String& external_id)
-    : m_roleArn(role_arn), m_roleSessionName(role_session_name), m_externalId(external_id) {
+                                                           const Aws::String& external_id,
+                                                           const STSRequestOptions& sts_options)
+    : m_roleArn(role_arn),
+      m_roleSessionName(role_session_name),
+      m_externalId(external_id),
+      m_imdsRequestTimeoutMs(sts_options.timeout_ms) {
   if (m_roleSessionName.empty()) {
     m_roleSessionName = Aws::Utils::UUID::RandomUUID();
   }
 
   Aws::Client::ClientConfiguration cfg(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
   cfg.scheme = Aws::Http::Scheme::HTTPS;
+  ApplySTSTimeouts(cfg, sts_options);
+  cfg.retryStrategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>(kLogTag, sts_options.retry_count);
   m_stsClient = Aws::MakeUnique<AliyunRAMSTSClient>(kLogTag, cfg);
 
   LOG_STORAGE_INFO_ << fmt::format("[{}] Created RAM provider for role_arn={} session={} external_id_set={}", kLogTag,
@@ -172,6 +194,9 @@ AliyunRAMCredentialsProvider::AliyunRAMCredentialsProvider(const Aws::String& ro
 Aws::Auth::AWSCredentials AliyunRAMCredentialsProvider::GetAWSCredentials() {
   RefreshIfExpired();
   Aws::Utils::Threading::ReaderLockGuard guard(m_reloadLock);
+  if (m_credentials.IsExpired()) {
+    return {};
+  }
   return m_credentials;
 }
 
@@ -197,7 +222,7 @@ void AliyunRAMCredentialsProvider::Reload() {
   LOG_STORAGE_INFO_ << fmt::format("[{}] Credentials missing or expiring; refreshing via IMDS → AssumeRole.", kLogTag);
 
   ImdsCreds imds;
-  if (!FetchImdsCreds(imds)) {
+  if (!FetchImdsCreds(m_imdsRequestTimeoutMs, imds)) {
     LOG_STORAGE_ERROR_ << fmt::format("[{}] Failed to fetch ECS IMDS credentials", kLogTag);
     return;
   }
@@ -213,11 +238,11 @@ void AliyunRAMCredentialsProvider::Reload() {
                                    !req.externalId.empty());
 
   auto res = m_stsClient->GetAssumeRoleCredentials(req);
-  if (res.creds.IsEmpty()) {
-    LOG_STORAGE_ERROR_ << fmt::format("[{}] AssumeRole returned empty credentials", kLogTag);
+  if (res.creds.IsExpiredOrEmpty()) {
+    LOG_STORAGE_ERROR_ << fmt::format("[{}] AssumeRole returned invalid or expired credentials", kLogTag);
     return;
   }
-  m_credentials = res.creds;
+  m_credentials = std::move(res.creds);
   LOG_STORAGE_INFO_ << fmt::format("[{}] AssumeRole succeeded; expires={}", kLogTag,
                                    m_credentials.GetExpiration().ToGmtString(Aws::Utils::DateFormat::ISO_8601));
 }

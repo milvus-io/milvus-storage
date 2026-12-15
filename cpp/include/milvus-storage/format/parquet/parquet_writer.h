@@ -15,6 +15,9 @@
 #pragma once
 
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include <arrow/filesystem/filesystem.h>
 #include <arrow/table.h>
@@ -22,20 +25,21 @@
 #include <arrow/util/key_value_metadata.h>
 #include <parquet/arrow/writer.h>
 
+#include "milvus-storage/column_groups.h"
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/format/format_writer.h"
 #include "milvus-storage/properties.h"
-#include "milvus-storage/column_groups.h"
 
 namespace milvus_storage::parquet {
 
 class ParquetFileWriter : public FormatWriter {
   public:
-  static arrow::Result<std::unique_ptr<ParquetFileWriter>> Make(std::shared_ptr<arrow::fs::FileSystem> fs,
-                                                                std::shared_ptr<arrow::Schema> schema,
-                                                                const std::string& file_path,
-                                                                const api::Properties& properties);
+  static arrow::Result<std::unique_ptr<ParquetFileWriter>> Make(
+      std::shared_ptr<arrow::fs::FileSystem> fs,
+      std::shared_ptr<arrow::Schema> schema,
+      const std::string& file_path,
+      const std::shared_ptr<const api::Properties>& properties);
 
   static arrow::Result<std::unique_ptr<ParquetFileWriter>> Make(
       std::shared_ptr<arrow::Schema> schema,
@@ -60,6 +64,8 @@ class ParquetFileWriter : public FormatWriter {
   arrow::Status Write(const std::shared_ptr<arrow::RecordBatch> record) override;
 
   arrow::Status Flush() override;
+
+  size_t GetRetainedBufferSize() const override;
 
   arrow::Result<api::ColumnGroupFile> Close() override;
 
@@ -93,4 +99,5 @@ class ParquetFileWriter : public FormatWriter {
 
   int64_t written_rows_ = 0;
 };
+
 }  // namespace milvus_storage::parquet

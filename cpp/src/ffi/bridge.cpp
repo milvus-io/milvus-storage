@@ -15,6 +15,7 @@
 #include "milvus-storage/ffi_internal/bridge.h"
 
 #include <memory>
+#include <new>
 #include <optional>
 #include <vector>
 #include <cstring>
@@ -176,17 +177,91 @@ arrow::Status column_groups_import(const LoonColumnGroups* ccgs, ColumnGroups* o
   return arrow::Status::OK();
 }
 
+static char* copy_string(const std::string& value) {
+  auto* result = new char[value.size() + 1];
+  std::memcpy(result, value.c_str(), value.size() + 1);
+  return result;
+}
+
+arrow::Status lob_file_import(const LoonLobFileInfo& in_file, LobFileInfo* out_file) {
+  if (in_file.num_properties > 0 && (!in_file.property_keys || !in_file.property_values)) {
+    return arrow::Status::Invalid("LOB file property arrays are null");
+  }
+  LobFileInfo file(in_file.path ? in_file.path : "", in_file.field_id, in_file.total_rows, in_file.valid_rows,
+                   in_file.file_size_bytes, in_file.total_bytes);
+  for (uint32_t i = 0; i < in_file.num_properties; ++i) {
+    if (!in_file.property_keys[i] || !in_file.property_values[i]) {
+      return arrow::Status::Invalid("LOB file property key or value is null");
+    }
+    file.properties[in_file.property_keys[i]] = in_file.property_values[i];
+  }
+  *out_file = std::move(file);
+  return arrow::Status::OK();
+}
+
+arrow::Status lob_files_export(const std::vector<LobFileInfo>& lob_files, LoonLobFileInfo** out_files) {
+  *out_files = nullptr;
+  if (lob_files.empty()) {
+    return arrow::Status::OK();
+  }
+
+  try {
+    // Zero-initialize output so destruction also handles partially copied files.
+    *out_files = new LoonLobFileInfo[lob_files.size()]{};
+    for (size_t i = 0; i < lob_files.size(); ++i) {
+      const auto& file = lob_files[i];
+      auto& out = (*out_files)[i];
+      out.path = copy_string(file.path);
+      out.field_id = file.field_id;
+      out.total_rows = file.total_rows;
+      out.valid_rows = file.valid_rows;
+      out.file_size_bytes = file.file_size_bytes;
+      out.total_bytes = file.total_bytes;
+
+      out.num_properties = static_cast<uint32_t>(file.properties.size());
+      if (!file.properties.empty()) {
+        out.property_keys = new const char* [file.properties.size()] {};
+        out.property_values = new const char* [file.properties.size()] {};
+        size_t property_index = 0;
+        for (const auto& [key, value] : file.properties) {
+          out.property_keys[property_index] = copy_string(key);
+          out.property_values[property_index] = copy_string(value);
+          ++property_index;
+        }
+      }
+    }
+    return arrow::Status::OK();
+  } catch (const std::bad_alloc& e) {
+    lob_files_destroy(*out_files, lob_files.size());
+    *out_files = nullptr;
+    return arrow::Status::OutOfMemory("Failed to export LOB file metadata: ", e.what());
+  }
+}
+
+void lob_files_destroy(LoonLobFileInfo* files, size_t num_files) {
+  if (!files) {
+    return;
+  }
+  for (size_t i = 0; i < num_files; ++i) {
+    const auto& file = files[i];
+    delete[] file.path;
+    for (const auto properties : {file.property_keys, file.property_values}) {
+      if (properties) {
+        for (uint32_t j = 0; j < file.num_properties; ++j) {
+          delete[] properties[j];
+        }
+        delete[] properties;
+      }
+    }
+  }
+  delete[] files;
+}
+
 arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifest>& manifest,
                               LoonManifest** out_cmanifest) {
   assert(manifest != nullptr && out_cmanifest != nullptr);
 
   try {
-    const auto copy_string = [](const std::string& value) {
-      auto* result = new char[value.size() + 1];
-      std::memcpy(result, value.c_str(), value.size() + 1);
-      return result;
-    };
-
     // Value-initialize to ensure all pointers are nullptr
     *out_cmanifest = new LoonManifest{};
     (*out_cmanifest)->column_groups.column_group_array = nullptr;
@@ -275,23 +350,13 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
 
     // Export LOB files
     const auto& lob_files = manifest->lobFiles();
-    if (!lob_files.empty()) {
-      size_t num_lob_files = lob_files.size();
-      (*out_cmanifest)->lob_files.files = new LoonLobFileInfo[num_lob_files]{};
-      (*out_cmanifest)->lob_files.num_files = static_cast<uint32_t>(num_lob_files);
-
-      for (size_t i = 0; i < num_lob_files; i++) {
-        const auto& lob_file = lob_files[i];
-        auto& out_lob = (*out_cmanifest)->lob_files.files[i];
-
-        out_lob.path = copy_string(lob_file.path);
-
-        out_lob.field_id = lob_file.field_id;
-        out_lob.total_rows = lob_file.total_rows;
-        out_lob.valid_rows = lob_file.valid_rows;
-        out_lob.file_size_bytes = lob_file.file_size_bytes;
-      }
+    const auto lob_status = lob_files_export(lob_files, &(*out_cmanifest)->lob_files.files);
+    if (!lob_status.ok()) {
+      loon_manifest_destroy(*out_cmanifest);
+      *out_cmanifest = nullptr;
+      return lob_status;
     }
+    (*out_cmanifest)->lob_files.num_files = static_cast<uint32_t>(lob_files.size());
 
     // Export indexes.
     const auto& indexes = manifest->indexes();
@@ -454,7 +519,9 @@ arrow::Status manifest_import(const LoonManifest* cmanifest,
     if (!in_lob.path) {
       return arrow::Status::Invalid("LOB file path is null");
     }
-    lob_files.emplace_back(in_lob.path, in_lob.field_id, in_lob.total_rows, in_lob.valid_rows, in_lob.file_size_bytes);
+    LobFileInfo lob_file;
+    ARROW_RETURN_NOT_OK(lob_file_import(in_lob, &lob_file));
+    lob_files.push_back(std::move(lob_file));
   }
 
   // Create Manifest
@@ -538,9 +605,10 @@ std::string manifest_debug_string(const LoonManifest* cmanifest) {
   result += fmt::format("  LobFiles(num_files={}):\n", cmanifest->lob_files.num_files);
   for (uint32_t i = 0; i < cmanifest->lob_files.num_files; ++i) {
     const auto& lob_file = cmanifest->lob_files.files[i];
-    result += fmt::format("    LobFile[{}]: path={}, field_id={}, total_rows={}, valid_rows={}, file_size_bytes={}\n",
-                          i, lob_file.path ? lob_file.path : "(null)", lob_file.field_id, lob_file.total_rows,
-                          lob_file.valid_rows, lob_file.file_size_bytes);
+    result += fmt::format(
+        "    LobFile[{}]: path={}, field_id={}, total_rows={}, valid_rows={}, file_size_bytes={}, total_bytes={}\n", i,
+        lob_file.path ? lob_file.path : "(null)", lob_file.field_id, lob_file.total_rows, lob_file.valid_rows,
+        lob_file.file_size_bytes, lob_file.total_bytes);
   }
 
   result += fmt::format("  Indexes(num_indexes={}):\n", cmanifest->indexes.num_indexes);

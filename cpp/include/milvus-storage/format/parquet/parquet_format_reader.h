@@ -21,12 +21,12 @@
 #include <vector>
 
 #include <arrow/filesystem/filesystem.h>
+#include <parquet/arrow/reader.h>
 #include <parquet/arrow/schema.h>
 #include <parquet/type_fwd.h>
-#include <parquet/arrow/reader.h>
 
-#include "milvus-storage/properties.h"
 #include "milvus-storage/format/format_reader.h"
+#include "milvus-storage/properties.h"
 
 namespace milvus_storage::parquet {
 
@@ -36,21 +36,22 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
     struct Payload {
       std::shared_ptr<arrow::fs::FileSystem> fs;
       std::shared_ptr<::parquet::FileMetaData> parquet_metadata;
-      api::Properties properties;
+      std::shared_ptr<const api::Properties> properties;
       milvus_storage::KeyRetriever key_retriever;
     };
 
     using Metadata = FormatReaderMetadata<Payload>;
     using MetadataPtr = std::shared_ptr<const Metadata>;
 
-    static std::string cache_key(const api::ColumnGroupFile& file);
+    static std::string cache_key(const api::ColumnGroupFile& file,
+                                 const std::shared_ptr<const api::Properties>& properties = nullptr);
     static arrow::Result<MetadataPtr> load_metadata(const api::ColumnGroupFile& file,
-                                                    const api::Properties& properties,
+                                                    const std::shared_ptr<const api::Properties>& properties,
                                                     const milvus_storage::KeyRetriever& key_retriever);
     // Defer footer/schema loading and return immutable metadata suitable for the cache.
     static folly::SemiFuture<arrow::Result<MetadataPtr>> load_metadata_async(
         const api::ColumnGroupFile& file,
-        const api::Properties& properties,
+        const std::shared_ptr<const api::Properties>& properties,
         const milvus_storage::KeyRetriever& key_retriever);
     static arrow::Result<std::shared_ptr<ParquetFormatReader>> create_from_metadata(
         MetadataPtr metadata,
@@ -74,11 +75,14 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
 
   ParquetFormatReader(const std::shared_ptr<arrow::fs::FileSystem>& fs,
                       const std::string& path,
-                      const milvus_storage::api::Properties& properties,
+                      const std::shared_ptr<const milvus_storage::api::Properties>& properties,
                       const std::vector<std::string>& needed_columns,
                       const std::function<std::string(const std::string&)>& key_retriever,
                       uint64_t file_size = 0,
-                      uint64_t footer_size = 0);
+                      uint64_t footer_size = 0,
+                      bool disable_talon_before_open = false);
+
+  ~ParquetFormatReader() override = default;
 
   // open the file
   [[nodiscard]] arrow::Status open() override;
@@ -86,7 +90,7 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
   [[nodiscard]] folly::SemiFuture<arrow::Status> open_async() override;
 
   // get the row group infos
-  [[nodiscard]] arrow::Result<std::vector<RowGroupInfo>> get_row_group_infos() override;
+  [[nodiscard]] arrow::Result<std::vector<ChunkMetadata>> get_chunk_metadatas() override;
 
   [[nodiscard]] arrow::Result<std::vector<uint64_t>> get_rg_column_memsz(int64_t row_group_index) const override;
 
@@ -131,6 +135,10 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
   // returned as Status.
   [[nodiscard]] arrow::Status finish_open(std::shared_ptr<::parquet::arrow::FileReader> file_reader);
 
+  [[nodiscard]] arrow::Status load_statistics(::parquet::arrow::FileReader& reader,
+                                              const arrow::Schema& schema,
+                                              std::vector<ChunkMetadata>& chunks) const;
+
   // Resolve top-level column names to Parquet leaf indices and commit the
   // projection. An empty list selects every leaf column.
   [[nodiscard]] arrow::Status set_needed_columns(const std::vector<std::string>& needed_columns);
@@ -140,16 +148,17 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
   std::string path_;
   std::shared_ptr<arrow::fs::FileSystem> fs_;
   std::shared_ptr<arrow::Schema> schema_;
-  milvus_storage::api::Properties properties_;
+  std::shared_ptr<const milvus_storage::api::Properties> properties_;
   std::vector<std::string> needed_columns_;
   std::function<std::string(const std::string&)> key_retriever_;
   uint64_t file_size_ = 0;    ///< Pre-known file size to skip S3 HEAD requests
   uint64_t footer_size_ = 0;  ///< Pre-known footer size for single-IO footer read
+  bool disable_talon_before_open_ = false;
 
   // init after open()/open_async()
   // Parquet ReadRowGroup expects leaf-column indices, not top-level Arrow field indices.
   std::vector<int> projected_leaf_column_indices_;
-  std::vector<RowGroupInfo> row_group_infos_;
+  std::vector<ChunkMetadata> row_group_infos_;
   std::shared_ptr<::parquet::arrow::FileReader> file_reader_;
 };  // ParquetFormatReader
 

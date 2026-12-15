@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -20,7 +21,10 @@
 
 #include <arrow/api.h>
 #include <arrow/io/file.h>
+#include <arrow/c/bridge.h>
+#include <arrow/filesystem/localfs.h>
 #include <arrow/util/io_util.h>
+#include <arrow/util/uri.h>
 #include <fmt/format.h>
 #include <folly/json.h>
 #include <parquet/arrow/writer.h>
@@ -28,14 +32,18 @@
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/filesystem/talon/talon_file_system_producer.h"
 #include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/format.h"
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/format/paimon/paimon_common.h"
 #include "milvus-storage/format/paimon/paimon_format_reader.h"
+#include "milvus-storage/manifest.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/reader.h"
 #include "paimon/paimon_bridge.h"
+#include "runtime/bridge_util.h"
+#include "milvus-storage/ffi_c.h"
 #include "test_env.h"
 
 namespace milvus_storage::test {
@@ -65,11 +73,31 @@ class PaimonIntegrationTest : public ::testing::Test {
       return arrow::Status::Invalid(*error);
     }
     ARROW_ASSIGN_OR_RAISE(auto* format, Format::get(LOON_FORMAT_PAIMON_TABLE));
-    return format->explore(table_dir_, properties_);
+    return format->explore(table_dir_, std::make_shared<const api::Properties>(properties_));
   }
 
   api::Properties properties_;
   std::string table_dir_;
+};
+
+// As in the Iceberg bridge tests, route cloud-style URIs through a supplied
+// local filesystem. Any native cloud-provider fallback would fail these reads.
+class PaimonTestFileSystem final : public FileSystemProxy {
+  public:
+  PaimonTestFileSystem() : FileSystemProxy("/", std::make_shared<arrow::fs::LocalFileSystem>()) {}
+
+  arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(const std::string& path) override {
+    ++opens;
+    ARROW_RETURN_NOT_OK(failure);
+    return FileSystemProxy::OpenInputFile(path);
+  }
+
+  arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(const arrow::fs::FileInfo& info) override {
+    return OpenInputFile(info.path());
+  }
+
+  std::atomic<int64_t> opens{0};
+  arrow::Status failure;
 };
 
 class FailingRecordBatchReader : public arrow::RecordBatchReader {
@@ -104,7 +132,7 @@ std::string LocalFilePath(std::string path) {
 }
 
 int64_t ReadAllRows(const std::shared_ptr<FormatReader>& reader) {
-  auto infos = reader->get_row_group_infos().ValueOrDie();
+  auto infos = reader->get_chunk_metadatas().ValueOrDie();
   int64_t rows = 0;
   for (size_t index = 0; index < infos.size(); ++index) {
     rows += reader->get_chunk(static_cast<int>(index)).ValueOrDie()->num_rows();
@@ -131,6 +159,7 @@ arrow::Status RewriteParquetWithRowGroups(const std::string& path, int32_t rows_
 }
 
 TEST_F(PaimonIntegrationTest, AutoUsesDirectFileForAppendParquet) {
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
   constexpr uint64_t kRows = 12;
   ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, kRows, "append").status());
 
@@ -141,9 +170,18 @@ TEST_F(PaimonIntegrationTest, AutoUsesDirectFileForAppendParquet) {
     EXPECT_GT(file.Get<uint64_t>(api::kPropertyFileSize), 0);
   }
 
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id", "name"}, nullptr));
+  ASSERT_AND_ASSIGN(auto reader,
+                    FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                         std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
   EXPECT_EQ(ReadAllRows(reader), files.front().end_index);
+  ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_metadatas());
+  ASSERT_FALSE(chunks.empty());
+  ASSERT_NE(chunks[0].column_statistics, nullptr);
+  EXPECT_TRUE(chunks[0].column_statistics->contains("name"));
+  const auto& id_statistics = chunks[0].column_statistics->at("id");
+  ASSERT_NE(id_statistics.min, nullptr);
+  EXPECT_TRUE(id_statistics.min->Equals(arrow::Int64Scalar(0)));
+  EXPECT_EQ(id_statistics.null_count, 0);
 }
 
 TEST_F(PaimonIntegrationTest, ReadsWithoutMetadataCache) {
@@ -160,7 +198,8 @@ TEST_F(PaimonIntegrationTest, ReadsWithoutMetadataCache) {
   ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_METADATA_CACHE_ENABLE, "false"), std::nullopt);
 
   ASSERT_AND_ASSIGN(auto reader,
-                    api::ColumnGroupReader::create(schema, column_group, {"id", "name"}, properties_, nullptr));
+                    api::ColumnGroupReader::create(schema, column_group, {"id", "name"},
+                                                   std::make_shared<const api::Properties>(properties_), nullptr));
   EXPECT_EQ(reader->total_rows(), static_cast<int64_t>(kRows));
   std::vector<int64_t> chunk_indices(reader->total_number_of_chunks());
   std::iota(chunk_indices.begin(), chunk_indices.end(), 0);
@@ -168,6 +207,30 @@ TEST_F(PaimonIntegrationTest, ReadsWithoutMetadataCache) {
   EXPECT_EQ(std::accumulate(batches.begin(), batches.end(), int64_t{0},
                             [](int64_t rows, const auto& batch) { return rows + batch->num_rows(); }),
             static_cast<int64_t>(kRows));
+}
+
+TEST_F(PaimonIntegrationTest, RejectsBlobTablesAtExploreAndDataSplitOpen) {
+  ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 1, "append").status());
+  ASSERT_AND_ASSIGN(auto files, Explore("data-split"));
+  ASSERT_EQ(files.size(), 1);
+
+  const auto schema_path = table_dir_ + "/schema/schema-0";
+  std::ifstream input(schema_path);
+  auto schema = folly::parseJson(std::string(std::istreambuf_iterator<char>(input), {}));
+  input.close();
+  schema["fields"][1]["type"] = "BLOB";
+  schema["options"]["blob-descriptor-field"] = "name";
+  std::ofstream(schema_path) << folly::toJson(schema);
+
+  for (const auto* mode : {"auto", "direct-file", "data-split"}) {
+    auto result = Explore(mode);
+    EXPECT_TRUE(result.status().IsNotImplemented()) << mode << ": " << result.status();
+  }
+  // Reopening an existing descriptor must use the same table-level guard,
+  // even when the requested projection does not include the BLOB column.
+  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                     std::make_shared<const api::Properties>(properties_), {"id"}, nullptr);
+  EXPECT_TRUE(reader.status().IsNotImplemented()) << reader.status();
 }
 
 TEST_F(PaimonIntegrationTest, DeletionVectorReadsBypassDisabledMetadataCache) {
@@ -183,11 +246,13 @@ TEST_F(PaimonIntegrationTest, DeletionVectorReadsBypassDisabledMetadataCache) {
   auto schema = arrow::schema({arrow::field("id", arrow::int64()), arrow::field("name", arrow::utf8())});
   ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_METADATA_CACHE_ENABLE, "false"), std::nullopt);
 
-  const auto key = paimon::PaimonFormatReader::MetaTrait::cache_key(files.front());
+  const auto props = std::make_shared<const api::Properties>(properties_);
+  const auto key = paimon::PaimonFormatReader::MetaTrait::cache_key(files.front(), props);
   const std::vector<int64_t> expected_ids = {0, 2, 3, 4, 6, 7, 8};
   MetadataCache cache;
   for (int round = 0; round < 2; ++round) {
-    ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema, column_group, {"id", "name"}, properties_,
+    ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema, column_group, {"id", "name"},
+                                                                  std::make_shared<const api::Properties>(properties_),
                                                                   nullptr, "", cache));
     ASSERT_EQ(reader->total_rows(), static_cast<int64_t>(expected_ids.size()));
     std::vector<int64_t> chunk_indices(reader->total_number_of_chunks());
@@ -208,8 +273,9 @@ TEST_F(PaimonIntegrationTest, DeletionVectorReadsBypassDisabledMetadataCache) {
   }
 
   ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
-  ASSERT_AND_ASSIGN(auto cached_reader, api::ColumnGroupReader::create(schema, column_group, {"id", "name"},
-                                                                       properties_, nullptr, "", cache));
+  ASSERT_AND_ASSIGN(auto cached_reader, api::ColumnGroupReader::create(
+                                            schema, column_group, {"id", "name"},
+                                            std::make_shared<const api::Properties>(properties_), nullptr, "", cache));
   ASSERT_EQ(cached_reader->total_rows(), static_cast<int64_t>(expected_ids.size()));
   EXPECT_TRUE(cache.get<paimon::PaimonFormatReader>()->get(key).has_value());
 }
@@ -225,8 +291,9 @@ TEST_F(PaimonIntegrationTest, AutoUsesDirectFileForAppendVortex) {
   const auto descriptor = folly::parseJson(files.front().Get<std::string>(api::kPropertyMetadata));
   EXPECT_EQ(descriptor["data_format"].asString(), "vortex");
 
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id", "name"}, nullptr));
+  ASSERT_AND_ASSIGN(
+      auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                        std::make_shared<const api::Properties>(properties_), {"id", "name"}, nullptr));
   EXPECT_EQ(ReadAllRows(reader), static_cast<int64_t>(kRows));
 
   ASSERT_AND_ASSIGN(auto taken, reader->take({0, 4, 16}));
@@ -259,8 +326,9 @@ TEST_F(PaimonIntegrationTest, VortexDeletionVectorUsesDirectFile) {
   EXPECT_EQ(ReadPath(files.front()), "direct-file");
   EXPECT_EQ(files.front().end_index, 7);
 
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id"}, nullptr));
+  ASSERT_AND_ASSIGN(auto reader,
+                    FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                         std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
   ASSERT_AND_ASSIGN(auto taken, reader->take({0, 1, 4, 6}));
   ASSERT_EQ(taken->num_rows(), 4);
   const std::vector<int64_t> expected = {0, 2, 6, 8};
@@ -289,7 +357,7 @@ TEST_F(PaimonIntegrationTest, ScanOptionsAreValidatedForLatestAndPinnedSnapshots
   auto latest_schema =
       folly::parseJson(std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()));
   latest_schema["id"] = 1;
-  latest_schema["options"]["scan.watermark"] = "5";
+  latest_schema["options"]["incremental-between"] = "1,2";
   std::ofstream output(fmt::format("{}/schema/schema-1", table_dir_));
   ASSERT_TRUE(output.is_open());
   output << folly::toJson(latest_schema);
@@ -299,14 +367,14 @@ TEST_F(PaimonIntegrationTest, ScanOptionsAreValidatedForLatestAndPinnedSnapshots
   auto files = Explore("auto");
   ASSERT_FALSE(files.ok());
   EXPECT_TRUE(files.status().IsNotImplemented()) << files.status().ToString();
-  EXPECT_NE(files.status().ToString().find("scan.watermark"), std::string::npos);
+  EXPECT_NE(files.status().ToString().find("incremental-between"), std::string::npos);
 
   ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, std::to_string(snapshot_id).c_str()),
             std::nullopt);
   files = Explore("auto");
   ASSERT_FALSE(files.ok());
   EXPECT_TRUE(files.status().IsNotImplemented()) << files.status().ToString();
-  EXPECT_NE(files.status().ToString().find("scan.watermark"), std::string::npos);
+  EXPECT_NE(files.status().ToString().find("incremental-between"), std::string::npos);
 }
 
 TEST_F(PaimonIntegrationTest, ExplicitDataSplitReadsAppendTable) {
@@ -317,9 +385,10 @@ TEST_F(PaimonIntegrationTest, ExplicitDataSplitReadsAppendTable) {
   ASSERT_EQ(files.size(), 1);
   EXPECT_EQ(ReadPath(files.front()), "data-split");
   ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_METADATA_CACHE_ENABLE, "false"), std::nullopt);
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id"}, nullptr));
-  ASSERT_AND_ASSIGN(auto row_groups, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto reader,
+                    FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                         std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
+  ASSERT_AND_ASSIGN(auto row_groups, reader->get_chunk_metadatas());
   ASSERT_FALSE(row_groups.empty());
   EXPECT_FALSE(row_groups.front().memory_size_available);
   auto column_sizes = reader->get_rg_column_memsz(0);
@@ -333,26 +402,30 @@ TEST_F(PaimonIntegrationTest, ExplicitDataSplitReadsAppendTable) {
   column_group->files = files;
   auto schema = arrow::schema({arrow::field("id", arrow::int64())});
   MetadataCache cache;
+  const auto props = std::make_shared<const api::Properties>(properties_);
   ASSERT_AND_ASSIGN(auto column_group_reader,
-                    api::ColumnGroupReader::create(schema, column_group, {"id"}, properties_, nullptr, "", cache));
+                    api::ColumnGroupReader::create(schema, column_group, {"id"}, props, nullptr, "", cache));
   EXPECT_EQ(column_group_reader->total_rows(), static_cast<int64_t>(kRows));
   EXPECT_FALSE(cache.get<paimon::PaimonFormatReader>()
-                   ->get(paimon::PaimonFormatReader::MetaTrait::cache_key(files.front()))
+                   ->get(paimon::PaimonFormatReader::MetaTrait::cache_key(files.front(), props))
                    .has_value());
 }
 
 TEST_F(PaimonIntegrationTest, ExplicitDataSplitAppliesDeletionVector) {
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
   ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 10, "deletion-vector", {1, 5, 9}).status());
 
   ASSERT_AND_ASSIGN(auto files, Explore("data-split"));
   ASSERT_EQ(files.size(), 1);
   ASSERT_EQ(ReadPath(files.front()), "data-split");
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id"}, nullptr));
+  ASSERT_AND_ASSIGN(auto reader,
+                    FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                         std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
 
   std::vector<int64_t> ids;
-  ASSERT_AND_ASSIGN(auto groups, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto groups, reader->get_chunk_metadatas());
   for (size_t group = 0; group < groups.size(); ++group) {
+    EXPECT_EQ(groups[group].column_statistics, nullptr);
     ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(static_cast<int>(group)));
     auto values = std::dynamic_pointer_cast<arrow::Int64Array>(batch->column(0));
     ASSERT_NE(values, nullptr);
@@ -379,7 +452,8 @@ TEST_F(PaimonIntegrationTest, MalformedMetadataTypesFailClosed) {
   auto descriptor = folly::parseJson(files.front().Get<std::string>(api::kPropertyMetadata));
   descriptor["record_count"] = "ten";
   files.front().Set(api::kPropertyMetadata, folly::toJson(descriptor));
-  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_, {"id"}, nullptr);
+  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                     std::make_shared<const api::Properties>(properties_), {"id"}, nullptr);
   ASSERT_FALSE(reader.ok());
   EXPECT_TRUE(reader.status().IsInvalid());
   EXPECT_NE(reader.status().ToString().find("field types"), std::string::npos);
@@ -393,7 +467,8 @@ TEST_F(PaimonIntegrationTest, MalformedDeletionMetadataTypesFailClosed) {
   auto descriptor = folly::parseJson(files.front().Get<std::string>(api::kPropertyMetadata));
   descriptor["deletion_file"]["offset"] = "zero";
   files.front().Set(api::kPropertyMetadata, folly::toJson(descriptor));
-  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_, {"id"}, nullptr);
+  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                     std::make_shared<const api::Properties>(properties_), {"id"}, nullptr);
   ASSERT_FALSE(reader.ok());
   EXPECT_TRUE(reader.status().IsInvalid());
   EXPECT_NE(reader.status().ToString().find("deletion_file has invalid field types"), std::string::npos);
@@ -426,7 +501,8 @@ TEST_F(PaimonIntegrationTest, JavaBitmap64DeletionVectorFailsClosedAsNotImplemen
   descriptor["deletion_file"]["length"] = static_cast<int64_t>(sizeof(kJavaBitmap64));
   files.front().Set(api::kPropertyMetadata, folly::toJson(descriptor));
 
-  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_, {"id"}, nullptr);
+  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                     std::make_shared<const api::Properties>(properties_), {"id"}, nullptr);
   ASSERT_FALSE(reader.ok());
   EXPECT_TRUE(reader.status().IsNotImplemented()) << reader.status().ToString();
   const auto message = reader.status().ToString();
@@ -435,6 +511,7 @@ TEST_F(PaimonIntegrationTest, JavaBitmap64DeletionVectorFailsClosedAsNotImplemen
 }
 
 TEST_F(PaimonIntegrationTest, AutoUsesDirectFileAndAppliesDeletionVector) {
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
   constexpr uint64_t kRows = 10;
   ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, kRows, "deletion-vector", {1, 5, 9}).status());
 
@@ -443,9 +520,17 @@ TEST_F(PaimonIntegrationTest, AutoUsesDirectFileAndAppliesDeletionVector) {
   ASSERT_EQ(ReadPath(files.front()), "direct-file");
   ASSERT_EQ(files.front().end_index, 7);
 
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id", "name"}, nullptr));
+  ASSERT_AND_ASSIGN(
+      auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                        std::make_shared<const api::Properties>(properties_), {"id", "name"}, nullptr));
   EXPECT_EQ(ReadAllRows(reader), 7);
+  ASSERT_AND_ASSIGN(auto chunks, reader->get_chunk_metadatas());
+  ASSERT_EQ(chunks.size(), 1);
+  ASSERT_NE(chunks[0].column_statistics, nullptr);
+  const auto& id_statistics = chunks[0].column_statistics->at("id");
+  ASSERT_NE(id_statistics.max, nullptr);
+  EXPECT_TRUE(id_statistics.max->Equals(arrow::Int64Scalar(9)));
+  EXPECT_EQ(id_statistics.null_count, 0);
 
   ASSERT_AND_ASSIGN(auto taken, reader->take({0, 1, 4, 6}));
   ASSERT_EQ(taken->num_rows(), 4);
@@ -477,7 +562,8 @@ TEST_F(PaimonIntegrationTest, AutoUsesDirectFileAndAppliesDeletionVector) {
   auto descriptor = folly::parseJson(tampered.Get<std::string>(api::kPropertyMetadata));
   descriptor["deletion_file"]["cardinality"] = 99;
   tampered.Set(api::kPropertyMetadata, folly::toJson(descriptor));
-  auto invalid = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, tampered, properties_, {"id"}, nullptr);
+  auto invalid = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, tampered,
+                                      std::make_shared<const api::Properties>(properties_), {"id"}, nullptr);
   ASSERT_FALSE(invalid.ok());
   EXPECT_TRUE(invalid.status().IsInvalid()) << invalid.status().ToString();
 }
@@ -504,7 +590,8 @@ TEST_F(PaimonIntegrationTest, CorruptDeletionVectorCrcFailsAsInvalid) {
   ASSERT_TRUE(stream.good());
   stream.close();
 
-  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_, {"id"}, nullptr);
+  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                     std::make_shared<const api::Properties>(properties_), {"id"}, nullptr);
   ASSERT_FALSE(reader.ok());
   EXPECT_TRUE(reader.status().IsInvalid()) << reader.status().ToString();
   EXPECT_NE(reader.status().ToString().find("CRC mismatch"), std::string::npos);
@@ -519,7 +606,8 @@ TEST_F(PaimonIntegrationTest, MissingDeletionVectorFileRemainsIOError) {
   descriptor["deletion_file"]["path"] = fmt::format("file://{}/missing.dv", table_dir_);
   files.front().Set(api::kPropertyMetadata, folly::toJson(descriptor));
 
-  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_, {"id"}, nullptr);
+  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                     std::make_shared<const api::Properties>(properties_), {"id"}, nullptr);
   ASSERT_FALSE(reader.ok());
   EXPECT_TRUE(reader.status().IsIOError()) << reader.status().ToString();
   EXPECT_EQ(arrow::internal::ErrnoFromStatus(reader.status()), ENOENT);
@@ -539,7 +627,9 @@ TEST_F(PaimonIntegrationTest, DirectFileFragmentRangeUsesPostDeletionLogicalRows
   column_group->format = LOON_FORMAT_PAIMON_TABLE;
   column_group->files = {std::move(fragment)};
   auto schema = arrow::schema({arrow::field("id", arrow::int64())});
-  ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema, column_group, {"id"}, properties_, nullptr));
+  ASSERT_AND_ASSIGN(auto reader,
+                    api::ColumnGroupReader::create(schema, column_group, {"id"},
+                                                   std::make_shared<const api::Properties>(properties_), nullptr));
   ASSERT_EQ(reader->total_rows(), 4);
 
   std::vector<int64_t> chunk_indices(reader->total_number_of_chunks());
@@ -569,8 +659,9 @@ TEST_F(PaimonIntegrationTest, IgnoredPredicatePreservesDirectFileFragmentRange) 
   column_group->format = LOON_FORMAT_PAIMON_TABLE;
   column_group->files = {std::move(fragment)};
   auto schema = arrow::schema({arrow::field("id", arrow::int64())});
-  ASSERT_AND_ASSIGN(auto reader,
-                    api::ColumnGroupReader::create(schema, column_group, {"id"}, properties_, nullptr, "id >= 0"));
+  ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema, column_group, {"id"},
+                                                                std::make_shared<const api::Properties>(properties_),
+                                                                nullptr, "id >= 0"));
 
   ASSERT_EQ(reader->total_number_of_chunks(), 1);
   ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(0));
@@ -597,10 +688,11 @@ TEST_F(PaimonIntegrationTest, AutoUsesDataSplitForMergeOnRead) {
   ASSERT_EQ(files.size(), 1);
   ASSERT_EQ(ReadPath(files.front()), "data-split");
 
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id", "name"}, nullptr));
+  ASSERT_AND_ASSIGN(
+      auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                        std::make_shared<const api::Properties>(properties_), {"id", "name"}, nullptr));
   int64_t rows = 0;
-  ASSERT_AND_ASSIGN(auto groups, reader->get_row_group_infos());
+  ASSERT_AND_ASSIGN(auto groups, reader->get_chunk_metadatas());
   for (size_t group = 0; group < groups.size(); ++group) {
     ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(static_cast<int>(group)));
     auto ids = std::dynamic_pointer_cast<arrow::Int64Array>(batch->column(0));
@@ -623,8 +715,9 @@ TEST_F(PaimonIntegrationTest, DataSplitSupportsRangeAndCloneReads) {
   ASSERT_AND_ASSIGN(auto files, Explore("auto"));
   ASSERT_EQ(files.size(), 1);
 
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id"}, nullptr));
+  ASSERT_AND_ASSIGN(auto reader,
+                    FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                         std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
   ASSERT_AND_ASSIGN(auto range, reader->read_with_range(3, 9));
   ASSERT_AND_ASSIGN(auto range_table, arrow::Table::FromRecordBatchReader(range.get()));
   EXPECT_EQ(range_table->num_rows(), 6);
@@ -647,8 +740,9 @@ TEST_F(PaimonIntegrationTest, DataSplitLogicalChunkSpansPaimonBatches) {
   ASSERT_EQ(files.size(), 1);
   ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "8192"), std::nullopt);
 
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id"}, nullptr));
+  ASSERT_AND_ASSIGN(auto reader,
+                    FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                         std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
   ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(0));
   ASSERT_EQ(batch->num_rows(), 8192);
   auto ids = std::dynamic_pointer_cast<arrow::Int64Array>(batch->column(0));
@@ -664,8 +758,9 @@ TEST_F(PaimonIntegrationTest, DataSplitReadsNonContiguousChunks) {
   ASSERT_EQ(files.size(), 1);
   ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "512"), std::nullopt);
 
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id"}, nullptr));
+  ASSERT_AND_ASSIGN(auto reader,
+                    FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                         std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
   const std::vector<int> chunks = {0, 2, 4, 6};
   ASSERT_AND_ASSIGN(auto batches, reader->get_chunks(chunks));
   ASSERT_EQ(batches.size(), chunks.size());
@@ -685,8 +780,9 @@ TEST_F(PaimonIntegrationTest, DataSplitSupportsForwardAndBackwardChunkReads) {
   ASSERT_EQ(files.size(), 1);
   ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "512"), std::nullopt);
 
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id"}, nullptr));
+  ASSERT_AND_ASSIGN(auto reader,
+                    FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                         std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
   for (auto chunk : {1, 2, 3, 1, 2}) {
     ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(chunk));
     const auto& ids = static_cast<const arrow::Int64Array&>(*batch->column(0));
@@ -702,8 +798,9 @@ TEST_F(PaimonIntegrationTest, DataSplitTakeCompactsSparseBatches) {
   ASSERT_AND_ASSIGN(auto files, Explore("auto"));
   ASSERT_EQ(files.size(), 1);
 
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id"}, nullptr));
+  ASSERT_AND_ASSIGN(auto reader,
+                    FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                         std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
   ASSERT_AND_ASSIGN(auto taken, reader->take({0, 2048, 4095}));
   ASSERT_EQ(taken->num_rows(), 3);
 
@@ -749,7 +846,8 @@ TEST_F(PaimonIntegrationTest, ProjectsReadSchemaParentForDirectFileAndDataSplit)
     auto read_schema = arrow::schema({arrow::field("id", arrow::int64()), arrow::field("name", arrow::utf8()),
                                       arrow::field("value", arrow::float64())});
     ASSERT_AND_ASSIGN(auto reader, FormatReader::create(read_schema, LOON_FORMAT_PAIMON_TABLE, files.front(),
-                                                        properties_, {"name", "id"}, nullptr));
+                                                        std::make_shared<const api::Properties>(properties_),
+                                                        {"name", "id"}, nullptr));
     ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(0));
     EXPECT_EQ(batch->schema()->field_names(), (std::vector<std::string>{"name", "id"}));
     ASSERT_GT(batch->num_rows(), 0);
@@ -778,8 +876,9 @@ TEST_F(PaimonIntegrationTest, DataSplitHonorsReadSchemaForTakeAndRange) {
   ASSERT_EQ(files.size(), 1);
 
   auto read_schema = arrow::schema({arrow::field("id", arrow::int64(), false)});
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(read_schema, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id"}, nullptr));
+  ASSERT_AND_ASSIGN(auto reader,
+                    FormatReader::create(read_schema, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                         std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
 
   ASSERT_AND_ASSIGN(auto taken, reader->take({0, 8, 16}));
   EXPECT_TRUE(taken->schema()->Equals(*read_schema));
@@ -791,8 +890,9 @@ TEST_F(PaimonIntegrationTest, DataSplitHonorsReadSchemaForTakeAndRange) {
   EXPECT_EQ(range_table->num_rows(), 6);
 
   auto incompatible_schema = arrow::schema({arrow::field("id", arrow::int32())});
-  ASSERT_AND_ASSIGN(auto incompatible_reader, FormatReader::create(incompatible_schema, LOON_FORMAT_PAIMON_TABLE,
-                                                                   files.front(), properties_, {"id"}, nullptr));
+  ASSERT_AND_ASSIGN(auto incompatible_reader,
+                    FormatReader::create(incompatible_schema, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                         std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
   auto incompatible = incompatible_reader->take({0});
   ASSERT_FALSE(incompatible.ok());
   EXPECT_TRUE(incompatible.status().IsInvalid()) << incompatible.status().ToString();
@@ -810,7 +910,8 @@ TEST_F(PaimonIntegrationTest, AsyncDataSplitChunksSpanSourceBatches) {
   column_groups->push_back(std::make_shared<api::ColumnGroup>(
       api::ColumnGroup{.columns = {"id"}, .format = LOON_FORMAT_PAIMON_TABLE, .files = {files.front()}}));
   auto schema = arrow::schema({arrow::field("id", arrow::int64())});
-  auto reader = api::Reader::create(column_groups, schema, nullptr, properties_);
+  auto reader =
+      api::Reader::create(column_groups, schema, nullptr, std::make_shared<const api::Properties>(properties_));
   ASSERT_AND_ASSIGN(auto chunk_reader, reader->get_chunk_reader(0));
 
   const std::vector<int64_t> chunks = {0, 1};
@@ -834,7 +935,8 @@ TEST_F(PaimonIntegrationTest, MalformedDataSplitDescriptorFailsAsInvalid) {
   auto descriptor = folly::parseJson(files.front().Get<std::string>(api::kPropertyMetadata));
   descriptor["read_path"] = "data-split";
   files.front().Set(api::kPropertyMetadata, folly::toJson(descriptor));
-  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_, {"id"}, nullptr);
+  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                     std::make_shared<const api::Properties>(properties_), {"id"}, nullptr);
   ASSERT_FALSE(reader.ok());
   EXPECT_TRUE(reader.status().IsInvalid()) << reader.status().ToString();
 }
@@ -847,7 +949,8 @@ TEST_F(PaimonIntegrationTest, ZeroRowDataSplitDescriptorFailsAsInvalid) {
   auto descriptor = folly::parseJson(files.front().Get<std::string>(api::kPropertyMetadata));
   descriptor["record_count"] = 0;
   files.front().Set(api::kPropertyMetadata, folly::toJson(descriptor));
-  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_, {"id"}, nullptr);
+  auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                     std::make_shared<const api::Properties>(properties_), {"id"}, nullptr);
   ASSERT_FALSE(reader.ok());
   EXPECT_TRUE(reader.status().IsInvalid()) << reader.status().ToString();
   EXPECT_NE(reader.status().ToString().find("zero record_count"), std::string::npos);
@@ -871,7 +974,9 @@ TEST_F(PaimonIntegrationTest, FullyDeletedTrailingRowGroupIsNotExposedAsChunk) {
   column_group->format = LOON_FORMAT_PAIMON_TABLE;
   column_group->files = files;
   auto schema = arrow::schema({arrow::field("id", arrow::int64())});
-  ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema, column_group, {"id"}, properties_, nullptr));
+  ASSERT_AND_ASSIGN(auto reader,
+                    api::ColumnGroupReader::create(schema, column_group, {"id"},
+                                                   std::make_shared<const api::Properties>(properties_), nullptr));
   ASSERT_EQ(reader->total_number_of_chunks(), 2);
 
   ASSERT_AND_ASSIGN(auto batches, reader->get_chunks({0, 1}, 1));
@@ -892,9 +997,268 @@ TEST_F(PaimonIntegrationTest, MissingTableFailsAndWriterIsReadOnly) {
 
   ASSERT_AND_ASSIGN(auto* format, Format::get(LOON_FORMAT_PAIMON_TABLE));
   auto writer = format->create_writer(nullptr, arrow::schema({arrow::field("id", arrow::int64())}), "unused", "unused",
-                                      properties_);
+                                      std::make_shared<const api::Properties>(properties_));
   ASSERT_FALSE(writer.ok());
   EXPECT_TRUE(writer.status().IsNotImplemented());
+}
+
+TEST_F(PaimonIntegrationTest, PlanningRejectsInvalidFilesystemOptions) {
+  auto filesystem = std::make_shared<PaimonTestFileSystem>();
+  const paimon::StorageOptions options{{"milvus_fs_is_local", "false"}, {"milvus_fs_bucket", "bucket"}};
+  auto before = filesystem->opens.load();
+  auto wrong_bucket = paimon::PlanFiles("s3://other" + table_dir_, -1, "auto", filesystem, options);
+  EXPECT_TRUE(wrong_bucket.status().IsInvalid()) << wrong_bucket.status().ToString();
+  EXPECT_EQ(filesystem->opens.load(), before);
+  auto secret_options = options;
+  secret_options["s3.secret-key"] = "must-not-be-logged";
+  auto rejected = paimon::PlanFiles("s3://bucket" + table_dir_, -1, "auto", filesystem, secret_options);
+  EXPECT_TRUE(rejected.status().IsInvalid());
+  EXPECT_EQ(rejected.status().ToString().find("must-not-be-logged"), std::string::npos);
+  EXPECT_EQ(filesystem->opens.load(), before);
+}
+
+TEST_F(PaimonIntegrationTest, EscapedPathsSurvivePlanningAndReads) {
+  const auto table_path = table_dir_ + "/p=a%2Fb%25c%3Dd%252Fe/中文 空格";
+  ASSERT_STATUS_OK(paimon::CreateTestTable(table_path, 12, "deletion-vector", {1, 5, 9}).status());
+  auto filesystem = std::make_shared<PaimonTestFileSystem>();
+  for (const auto& prefix :
+       {"file://", "s3://bucket", "oss://bucket", "gs://bucket", "abfss://bucket@account.dfs.core.windows.net"}) {
+    SCOPED_TRACE(prefix);
+    const paimon::StorageOptions options =
+        std::string(prefix) == "file://"
+            ? paimon::StorageOptions{{"milvus_fs_is_local", "true"}, {"milvus_fs_root_path", "/"}}
+            : paimon::StorageOptions{{"milvus_fs_is_local", "false"}, {"milvus_fs_bucket", "bucket"}};
+    const auto location = std::string(prefix) + table_path;
+    ASSERT_AND_ASSIGN(auto files, paimon::PlanFiles(location, -1, "direct-file", filesystem, options));
+    ASSERT_EQ(files.size(), 1);
+    auto descriptor = folly::parseJson(files.front().metadata_json);
+    EXPECT_EQ(descriptor["record_count"].asInt(), 9);
+    const auto& deletion = descriptor["deletion_file"];
+    auto before = filesystem->opens.load();
+    ASSERT_AND_ASSIGN(auto positions, paimon::ReadDeletionVector(deletion["path"].asString(), files.front().path,
+                                                                 deletion["offset"].asInt(), deletion["length"].asInt(),
+                                                                 3, filesystem, options));
+    EXPECT_EQ(positions, (std::vector<uint64_t>{1, 5, 9}));
+    EXPECT_GT(filesystem->opens.load(), before);
+
+    ASSERT_AND_ASSIGN(files, paimon::PlanFiles(location, -1, "data-split", filesystem, options));
+    ASSERT_EQ(files.size(), 1);
+    ASSERT_AND_ASSIGN(auto reader, paimon::BlockingPaimonDataSplitReader::Open(files.front().metadata_json, location,
+                                                                               filesystem, options));
+    ASSERT_AND_ASSIGN(auto stream, reader->OpenStream({"id"}));
+    ASSERT_AND_ASSIGN(auto batches, arrow::ImportRecordBatchReader(&stream));
+    ASSERT_AND_ASSIGN(auto table, arrow::Table::FromRecordBatchReader(batches.get()));
+    EXPECT_EQ(table->num_rows(), 9);
+  }
+}
+
+TEST_F(PaimonIntegrationTest, DeletionVectorCannotChangeDataFileBinding) {
+  ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 12, "deletion-vector", {1, 5, 9}).status());
+  auto filesystem = std::make_shared<PaimonTestFileSystem>();
+  const paimon::StorageOptions options{{"milvus_fs_is_local", "false"}, {"milvus_fs_bucket", "bucket"}};
+  ASSERT_AND_ASSIGN(auto files, paimon::PlanFiles("s3://bucket" + table_dir_, -1, "direct-file", filesystem, options));
+  ASSERT_EQ(files.size(), 1);
+  const auto descriptor = folly::parseJson(files.front().metadata_json);
+  const auto& deletion = descriptor["deletion_file"];
+  const auto path = deletion["path"].asString();
+  ASSERT_EQ(path.rfind("s3://bucket/", 0), 0);
+  const auto key = path.substr(std::string("s3://bucket").size());
+  // These URIs address the same local fixture if the binding is not checked.
+  for (const auto& prefix : {"gs://bucket", "oss://bucket", "s3://other", "file://"}) {
+    SCOPED_TRACE(prefix);
+    const auto before = filesystem->opens.load();
+    const auto result =
+        paimon::ReadDeletionVector(std::string(prefix) + key, files.front().path, deletion["offset"].asInt(),
+                                   deletion["length"].asInt(), 3, filesystem, options);
+    EXPECT_TRUE(result.status().IsInvalid()) << result.status().ToString();
+    EXPECT_EQ(filesystem->opens.load(), before);
+  }
+  ASSERT_AND_ASSIGN(auto positions,
+                    paimon::ReadDeletionVector("s3a://bucket" + key, files.front().path, deletion["offset"].asInt(),
+                                               deletion["length"].asInt(), 3, filesystem, options));
+  EXPECT_EQ(positions, (std::vector<uint64_t>{1, 5, 9}));
+}
+
+TEST_F(PaimonIntegrationTest, EscapedPathsSurviveFormatExploreAndReads) {
+  ASSERT_AND_ASSIGN(auto* format, Format::get(LOON_FORMAT_PAIMON_TABLE));
+  for (const auto& data_format : {"parquet", "vortex"}) {
+    const auto path = table_dir_ + "/p=a%2Fb%25c%3Dd%252Fe/中文 空格/" + data_format;
+    ASSERT_STATUS_OK(paimon::CreateTestTable(path, 12, "deletion-vector", {1, 5, 9}, data_format).status());
+    ASSERT_AND_ASSIGN(auto uri, arrow::util::UriFromAbsolutePath(path));
+    for (const auto& location : {path, uri}) {
+      for (const auto& mode : {"direct-file", "data-split"}) {
+        SCOPED_TRACE(location + ": " + mode);
+        ASSERT_EQ(api::SetValue(properties_, PROPERTY_PAIMON_SCAN_MODE, mode), std::nullopt);
+        ASSERT_AND_ASSIGN(auto files, format->explore(location, std::make_shared<const api::Properties>(properties_)));
+        ASSERT_EQ(files.size(), 1);
+        EXPECT_EQ(ReadPath(files.front()), mode);
+        ASSERT_AND_ASSIGN(auto reader,
+                          format->create_reader(nullptr, files.front(),
+                                                std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
+        ASSERT_AND_ASSIGN(auto stream, reader->read_with_range(0, 9));
+        ASSERT_AND_ASSIGN(auto table, arrow::Table::FromRecordBatchReader(stream.get()));
+        const std::vector<int64_t> expected{0, 2, 3, 4, 6, 7, 8, 10, 11};
+        ASSERT_EQ(table->num_rows(), expected.size());
+        for (int64_t row = 0; row < table->num_rows(); ++row) {
+          ASSERT_AND_ASSIGN(auto value, table->column(0)->GetScalar(row));
+          EXPECT_TRUE(value->Equals(arrow::Int64Scalar(expected[row])));
+        }
+        ASSERT_AND_ASSIGN(auto taken, reader->take({1, 8}));
+        ASSERT_EQ(taken->num_rows(), 2);
+        ASSERT_AND_ASSIGN(auto first, taken->column(0)->GetScalar(0));
+        ASSERT_AND_ASSIGN(auto last, taken->column(0)->GetScalar(1));
+        EXPECT_TRUE(first->Equals(arrow::Int64Scalar(2)));
+        EXPECT_TRUE(last->Equals(arrow::Int64Scalar(11)));
+      }
+    }
+  }
+}
+
+TEST_F(PaimonIntegrationTest, CloudManifestPathsSurviveDirectFileReaderResolution) {
+  const auto path = table_dir_ + "/p=a%2Fb%25c%3Dd%252Fe/中文 空格";
+  ASSERT_STATUS_OK(paimon::CreateTestTable(path, 12, "append").status());
+  auto filesystem = std::make_shared<PaimonTestFileSystem>();
+  const paimon::StorageOptions options{{"milvus_fs_is_local", "false"}, {"milvus_fs_bucket", "bucket"}};
+  // Exercise the same URI conversion/cache resolution as explore -> reader,
+  // routing the resulting extfs entry to local fixture files.
+  properties_["extfs.test.storage_type"] = std::string("local");
+  properties_["extfs.test.root_path"] = std::string("/");
+  properties_["extfs.test.bucket_name"] = std::string("bucket");
+  int manifest_id = 0;
+  for (const auto& prefix :
+       {"s3://bucket", "oss://bucket", "gs://bucket", "abfss://bucket@account.dfs.core.windows.net"}) {
+    SCOPED_TRACE(prefix);
+    auto before = filesystem->opens.load();
+    ASSERT_AND_ASSIGN(auto files,
+                      paimon::PlanFiles(std::string(prefix) + path, -1, "direct-file", filesystem, options));
+    ASSERT_EQ(files.size(), 1);
+    EXPECT_GT(filesystem->opens.load(), before);
+    EXPECT_EQ(folly::parseJson(files.front().metadata_json)["record_count"].asInt(), 12);
+    for (const auto& address : {"endpoint", ""}) {
+      SCOPED_TRACE(address);
+      properties_["extfs.test.address"] = std::string(address);
+      api::ColumnGroupFile file{paimon::ToMilvusUri(files.front().path, address), 0, 12, {}};
+      file.Set(api::kPropertyMetadata, files.front().metadata_json);
+      if (std::string(address).empty()) {
+        EXPECT_NE(file.path.find(":///bucket/"), std::string::npos);
+      }
+      auto group = std::make_shared<api::ColumnGroup>();
+      group->columns = {"id"};
+      group->format = LOON_FORMAT_PAIMON_TABLE;
+      group->files = {file};
+      const auto manifest_path = table_dir_ + "/manifest-" + std::to_string(manifest_id++) + ".avro";
+      ASSERT_STATUS_OK(api::Manifest::WriteTo(filesystem, manifest_path, api::Manifest({group})));
+      api::Manifest::CleanCache();
+      ASSERT_AND_ASSIGN(auto manifest, api::Manifest::ReadFrom(filesystem, manifest_path));
+      const auto& restored = manifest->columnGroups().front()->files.front();
+      EXPECT_EQ(restored.path, file.path);
+      EXPECT_EQ(restored.properties, file.properties);
+      ASSERT_AND_ASSIGN(auto reader,
+                        FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, restored,
+                                             std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
+      ASSERT_AND_ASSIGN(auto taken, reader->take({0, 11}));
+      ASSERT_EQ(taken->num_rows(), 2);
+      ASSERT_AND_ASSIGN(auto last, taken->column(0)->GetScalar(1));
+      EXPECT_TRUE(last->Equals(arrow::Int64Scalar(11)));
+    }
+  }
+}
+
+TEST_F(PaimonIntegrationTest, DataSplitStreamRetainsSuppliedFilesystem) {
+  ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 17, "mor").status());
+  auto filesystem = std::make_shared<PaimonTestFileSystem>();
+  std::weak_ptr<PaimonTestFileSystem> lease = filesystem;
+  const paimon::StorageOptions options{{"milvus_fs_is_local", "false"}, {"milvus_fs_bucket", "bucket"}};
+  auto location = "oss://bucket" + table_dir_;
+  ASSERT_AND_ASSIGN(auto files, paimon::PlanFiles(location, -1, "auto", filesystem, options));
+  ASSERT_EQ(files.size(), 1);
+  ASSERT_AND_ASSIGN(auto reader, paimon::BlockingPaimonDataSplitReader::Open(files.front().metadata_json, location,
+                                                                             filesystem, options));
+  ASSERT_AND_ASSIGN(auto stream, reader->OpenStream({"id"}));
+  filesystem.reset();
+  reader.reset();
+  EXPECT_FALSE(lease.expired());
+  ASSERT_AND_ASSIGN(auto batches, arrow::ImportRecordBatchReader(&stream));
+  ASSERT_AND_ASSIGN(auto table, arrow::Table::FromRecordBatchReader(batches.get()));
+  EXPECT_EQ(table->num_rows(), 17);
+  EXPECT_EQ(table->num_columns(), 1);
+}
+
+TEST_F(PaimonIntegrationTest, DataSplitStreamDisablesTalonAfterTableMetadataOpen) {
+  const std::string bucket = "bucket";
+  const auto local_table = table_dir_ + "/" + bucket + "/table";
+  ASSERT_STATUS_OK(paimon::CreateTestTable(local_table, 17, "mor").status());
+
+  auto raw_origin = std::make_shared<FileSystemProxy>(table_dir_, std::make_shared<arrow::fs::LocalFileSystem>());
+  const paimon::StorageOptions options{{"milvus_fs_is_local", "false"}, {"milvus_fs_bucket", bucket}};
+  const auto location = "oss://" + bucket + "/table";
+  ArrowFileSystemConfig config;
+  config.storage_type = "remote";
+  config.cloud_provider = kCloudProviderAWS;
+  config.bucket_name = bucket;
+  config.talon_mode = TalonMode::Full;
+  config.talon_coordinator = "127.0.0.1:0";
+  ASSERT_AND_ASSIGN(auto talon, TalonFileSystemProducer(config, raw_origin).Make());
+  auto filesystem = std::make_shared<FileSystemProxy>(bucket, std::move(talon));
+  ASSERT_AND_ASSIGN(auto files, paimon::PlanFiles(location, -1, "auto", filesystem, options));
+  ASSERT_EQ(files.size(), 1);
+
+  ASSERT_STATUS_OK(paimon::CreateTestTable(local_table + "-dv", 10, "deletion-vector", {1, 5, 9}).status());
+  ASSERT_AND_ASSIGN(auto direct_files, paimon::PlanFiles(location + "-dv", -1, "direct-file", filesystem, options));
+  ASSERT_EQ(direct_files.size(), 1);
+  const auto deletion = folly::parseJson(direct_files.front().metadata_json)["deletion_file"];
+
+  for (const bool talon_open_only : {false, true}) {
+    SCOPED_TRACE(talon_open_only);
+    config.talon_open_only = talon_open_only;
+    ASSERT_AND_ASSIGN(auto read_talon, TalonFileSystemProducer(config, raw_origin).Make());
+    auto read_fs = std::make_shared<FileSystemProxy>(bucket, std::move(read_talon));
+    ASSERT_AND_ASSIGN(auto metrics, read_fs->GetMetrics(kTalonMetricsSource));
+    ASSERT_NE(metrics, nullptr);
+    const auto before_open = metrics->GetReadCount();
+    ASSERT_AND_ASSIGN(auto reader, paimon::BlockingPaimonDataSplitReader::Open(files.front().metadata_json, location,
+                                                                               read_fs, options));
+    const auto after_open = metrics->GetReadCount();
+    ASSERT_GT(after_open, before_open);
+    ASSERT_AND_ASSIGN(auto stream, reader->OpenStream({"id"}));
+    ASSERT_AND_ASSIGN(auto batches, arrow::ImportRecordBatchReader(&stream));
+    ASSERT_AND_ASSIGN(auto table, arrow::Table::FromRecordBatchReader(batches.get()));
+    EXPECT_EQ(table->num_rows(), 17);
+    EXPECT_EQ(table->num_columns(), 1);
+    EXPECT_EQ(metrics->GetReadCount() == after_open, talon_open_only);
+
+    // Deletion vectors are data even when fetched while loading file metadata.
+    const auto before_deletes = metrics->GetReadCount();
+    ASSERT_AND_ASSIGN(auto positions, paimon::ReadDeletionVector(deletion["path"].asString(), direct_files.front().path,
+                                                                 deletion["offset"].asInt(), deletion["length"].asInt(),
+                                                                 deletion["cardinality"].asInt(), read_fs, options));
+    EXPECT_EQ(positions, (std::vector<uint64_t>{1, 5, 9}));
+    EXPECT_EQ(metrics->GetReadCount() == before_deletes, talon_open_only);
+  }
+}
+
+TEST_F(PaimonIntegrationTest, PlanningPreservesFilesystemStatusDetails) {
+  ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 12, "append").status());
+  auto filesystem = std::make_shared<PaimonTestFileSystem>();
+  const paimon::StorageOptions options{{"milvus_fs_is_local", "true"}, {"milvus_fs_root_path", "/"}};
+  filesystem->failure = MakeExtendError(ExtendStatusCode::StorageTransientThrottling, "injected", "injected");
+  auto result = paimon::PlanFiles(table_dir_, -1, "auto", filesystem, options);
+  auto detail = ExtendStatusDetail::UnwrapStatus(result.status());
+  ASSERT_NE(detail, nullptr) << result.status().ToString();
+  EXPECT_EQ(detail->code(), ExtendStatusCode::StorageTransientThrottling);
+  filesystem->failure =
+      arrow::Status::IOError("injected permission error").WithDetail(arrow::internal::StatusDetailFromErrno(EACCES));
+  result = paimon::PlanFiles(table_dir_, -1, "auto", filesystem, options);
+  EXPECT_EQ(arrow::internal::ErrnoFromStatus(result.status()), EACCES) << result.status().ToString();
+}
+
+TEST(PaimonBridgeErrorClassification, StreamReaderPreservesFilesystemStatus) {
+  auto message = std::string(kFFIErrorCodeMarker) + std::to_string(LOON_PERMISSION_DENIED) + "; permission denied";
+  auto inner = std::make_shared<FailingRecordBatchReader>(arrow::Status::IOError(message));
+  auto reader = paimon::internal::WrapPaimonRecordBatchReader(inner, arrow::schema({}));
+  std::shared_ptr<arrow::RecordBatch> batch;
+  EXPECT_EQ(arrow::internal::ErrnoFromStatus(reader->ReadNext(&batch)), EACCES);
+  EXPECT_EQ(arrow::internal::ErrnoFromStatus(reader->Close()), EACCES);
 }
 
 TEST(PaimonBridgeErrorClassification, MarkersMapToArrowStatuses) {
@@ -953,8 +1317,9 @@ TEST_F(PaimonIntegrationTest, DataSplitMissingObjectPreservesErrno) {
 
   ASSERT_AND_ASSIGN(auto files, Explore("data-split"));
   ASSERT_EQ(files.size(), 1);
-  ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(), properties_,
-                                                      {"id"}, nullptr));
+  ASSERT_AND_ASSIGN(auto reader,
+                    FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
+                                         std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));
 
   // Delete before opening the stream so the assertion is independent of
   // paimon-rust's eager/lazy open behavior and POSIX unlink semantics.
@@ -1016,10 +1381,46 @@ TEST_F(PaimonIntegrationTest, VortexWithoutMemoryStatisticsReturnsNotImplemented
   column_group->files = files;
   auto schema = arrow::schema({arrow::field("id", arrow::int64()), arrow::field("name", arrow::utf8())});
   ASSERT_AND_ASSIGN(auto reader,
-                    api::ColumnGroupReader::create(schema, column_group, {"id", "name"}, properties_, nullptr));
+                    api::ColumnGroupReader::create(schema, column_group, {"id", "name"},
+                                                   std::make_shared<const api::Properties>(properties_), nullptr));
   ASSERT_GT(reader->total_number_of_chunks(), 0);
   auto estimate = reader->get_chunk_estimated_size(0);
   EXPECT_TRUE(estimate.status().IsNotImplemented()) << estimate.status().ToString();
+}
+
+TEST_F(PaimonIntegrationTest, RustParquetBackendReadsDirectParquetAndIsolatesCache) {
+  ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 12, "deletion-vector", {2, 7}).status());
+  ASSERT_AND_ASSIGN(auto files, Explore("auto"));
+  ASSERT_EQ(files.size(), 1u);
+  ASSERT_EQ(ReadPath(files.front()), "direct-file");
+
+  auto cpp_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto rust_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+
+  using Trait = paimon::PaimonFormatReader::MetaTrait;
+  EXPECT_EQ(Trait::cache_key(files.front()), Trait::cache_key(files.front(), cpp_props));
+  EXPECT_NE(Trait::cache_key(files.front(), cpp_props), Trait::cache_key(files.front(), rust_props));
+
+  ASSERT_AND_ASSIGN(auto cpp_meta, Trait::load_metadata(files.front(), cpp_props, nullptr));
+  ASSERT_AND_ASSIGN(auto rust_meta, Trait::load_metadata(files.front(), rust_props, nullptr));
+  EXPECT_TRUE(std::holds_alternative<parquet::ParquetFormatReader::MetaTrait::MetadataPtr>(
+      cpp_meta->payload.direct_file_metadata));
+  EXPECT_TRUE(std::holds_alternative<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>(
+      rust_meta->payload.direct_file_metadata));
+  ASSERT_AND_ASSIGN(auto cpp_reader, Trait::create_from_metadata(cpp_meta, files.front(), nullptr, {"id"}, ""));
+  ASSERT_AND_ASSIGN(auto rust_reader, Trait::create_from_metadata(rust_meta, files.front(), nullptr, {"id"}, ""));
+
+  ASSERT_AND_ASSIGN(auto cpp_chunk, cpp_reader->get_chunk(0));
+  ASSERT_AND_ASSIGN(auto rust_chunk, rust_reader->get_chunk(0));
+  EXPECT_EQ(rust_chunk->num_rows(), 10);
+  EXPECT_TRUE(rust_chunk->Equals(*cpp_chunk));
+
+  ASSERT_AND_ASSIGN(auto cloned, rust_reader->clone_reader());
+  ASSERT_AND_ASSIGN(auto cloned_take, cloned->take({0, 5, 9}));
+  ASSERT_AND_ASSIGN(auto cpp_take, cpp_reader->take({0, 5, 9}));
+  EXPECT_TRUE(cloned_take->Equals(*cpp_take));
 }
 
 }  // namespace

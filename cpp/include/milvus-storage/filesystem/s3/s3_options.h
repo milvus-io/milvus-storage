@@ -103,6 +103,12 @@ struct S3Options {
   /// S3 connection transport, default "https"
   std::string scheme = "https";
 
+  /// Minimum TLS version for CRT HTTPS connections. Empty uses the CRT default.
+  std::string tls_min_version;
+
+  /// CA file for this filesystem's HTTPS connections. Empty uses the SDK default.
+  std::string tls_ca_file_path;
+
   /// ARN of role to assume
   std::string role_arn;
   /// Optional identifier for an assumed role session.
@@ -163,8 +169,12 @@ struct S3Options {
   /// delay between retries.
   std::shared_ptr<S3RetryStrategy> retry_strategy = nullptr;
 
-  /// \brief Maximum number of connections to the S3 server
+  /// \brief Connection pool sizing for the regular S3 SDK.
   uint32_t max_connections = 100;
+
+  /// \brief Converted to the CRT throughput target as value * 0.4 Gbps.
+  /// The CRT derives its default active connection limit from that target.
+  uint32_t crt_queue_sizes = 125;
 
   /// Multipart upload part size
   int64_t multi_part_upload_size = DEFAULT_MULTIPART_UPLOAD_PART_SIZE;
@@ -175,10 +185,13 @@ struct S3Options {
   /// Whether to use CRC32C checksum for S3 uploads.
   bool use_crc32c_checksum = false;
 
-  /// Whether OpenInputFile should use AWS CRT-backed async range reads when available.
-  bool use_crt_async_reads = true;
+  /// Whether reads and supported uploads should use AWS CRT.
+  bool use_crt = true;
 
   S3Options();
+
+  /// Resolve the CA file once for both the SDK and CRT clients.
+  arrow::Status ConfigureTlsCaFile(const std::string& path);
 
   /// Configure with the default AWS credentials provider chain.
   void ConfigureDefaultCredentials();

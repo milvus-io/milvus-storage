@@ -17,7 +17,7 @@ The async surface covers random reads:
 - `Reader::get_chunk_reader_async()`
 - `Reader::take_async()`
 - `ColumnGroupReader::create_async()` and `get_chunks_async(ChunkTask)`
-- `ColumnGroupLazyReader::take_async(TakeTask)`
+- `ColumnGroupLazyReader::take_async(TakeTask&&)`
 - `FormatReader` async-shaped methods
 
 The following paths remain synchronous:
@@ -155,7 +155,7 @@ ReaderImpl::take_async()
       |
   folly::collectAll()
       |
-  group by CG -> reorder by original_positions
+  group by CG -> reorder by task input range
       |
   build final table
 ```
@@ -223,7 +223,7 @@ one with `.get()`:
 - `ReaderImpl::take()` always calls `take_tables_sync()` and visits the required
   column groups serially. Within each column group,
   `ColumnGroupLazyReader::take()` reads directly for `parallelism <= 1` or uses
-  `ThreadPoolHolder` and `split_row_indices()` for `parallelism > 1`.
+  `ThreadPoolHolder` to read batches of planned file offsets for `parallelism > 1`.
 - For non-empty input, `ChunkReaderImpl::get_chunks_async()` and
   `ReaderImpl::take_async()` use the centralized task path even when
   `parallelism == 1`. Empty-input and validation failures can return a ready
@@ -282,10 +282,10 @@ ReaderImpl::take_async(row_indices, parallelism, needed_columns)
   -> create one ColumnGroupLazyReader per required column group
   -> TakeTask::Build(column_groups, row_indices)
   -> SplitAsyncTasks(...)
-  -> ColumnGroupLazyReader::take_async(task) for every task
+  -> ColumnGroupLazyReader::take_async(std::move(task)) for every task
   -> folly::collectAll(...)
   -> concatenate results per column group
-  -> reorder each column group by original_positions
+  -> reorder each column group by task input range
   -> align projected columns and build the final table
 ```
 
@@ -342,8 +342,8 @@ tasks therefore remain continuous file ranges.
 struct TakeTask {
   size_t reader_index;
   uint32_t file_index;
-  std::vector<int64_t> row_indices;
-  std::vector<size_t> original_positions;
+  std::vector<int64_t> file_offsets;
+  size_t original_position;
 
   class SplitTraits;
 
@@ -351,9 +351,9 @@ struct TakeTask {
 };
 ```
 
-`reader_index` identifies the selected column-group lazy reader. `row_indices`
-remain global logical row indices until the task is executed. `original_positions`
-records each row's position in the input array.
+`reader_index` identifies the selected column-group lazy reader. `file_offsets` holds physical row offsets
+in the selected file. `original_position` identifies the first requested row in this task.
+Each following offset corresponds to the next position in the request.
 
 `TakeTask::Build()` performs planning in this order:
 
@@ -365,8 +365,8 @@ records each row's position in the input array.
 This means take planning first separates column groups, then files, and only then
 splits rows inside a file task.
 
-`TakeTask::SplitTraits` bisects `row_indices` by item count and splits
-`original_positions` at the same boundary. Both halves retain the same
+`TakeTask::SplitTraits` bisects `file_offsets` by item count. The right half starts
+at the original input position plus the number of rows in the left half. Both halves retain the same
 `reader_index` and `file_index`.
 
 A take task guarantees same-file membership, not contiguous I/O. Sparse rows can
@@ -418,18 +418,16 @@ The task-based async column-group interfaces execute tasks but do not plan them:
 
 ```cpp
 ColumnGroupReader::get_chunks_async(const ChunkTask& task)
-ColumnGroupLazyReader::take_async(const TakeTask& task)
+ColumnGroupLazyReader::take_async(TakeTask&& task)
 ```
 
-This boundary is specific to the async task path. The legacy synchronous
-`ColumnGroupReader::get_chunks()` and `ColumnGroupLazyReader::take()` methods
-still split their own inputs and schedule work through `ThreadPoolHolder` when
-the passed `parallelism` is greater than 1. A preconfigured singleton can then
+This boundary is specific to the async task path. The synchronous chunk reader splits its own input.
+The synchronous take reader uses the same file-offset planner and groups its tasks
+into row batches. Both methods use `ThreadPoolHolder` when `parallelism` is greater than 1. A preconfigured singleton can then
 determine the actual pool size.
 
-For each task, the implementation opens an independent format reader, validates
-that the task belongs to the expected file, converts any global row positions to
-file-local positions, and calls the corresponding `FormatReader` async method.
+Each task opens an independent format reader for its file index and calls the corresponding
+`FormatReader` async method.
 
 This independent-reader model avoids concurrent mutation of a shared
 `FormatReader`. The async task path does not currently call `clone_reader()`.
@@ -488,7 +486,8 @@ behavior is:
 
 | Format | Cache-disabled factory/open | Range/take |
 |---|---|---|
-| Parquet | Deferred `PlainFormat` factory; `open_async()` defers blocking `open()` to the consumed Folly context | Native async Arrow generator path |
+| Parquet (`cpp`, default) | Deferred `PlainFormat` factory; `open_async()` uses native Arrow async open on caller executor | Native async Arrow generator path on caller Folly executor (`FollyArrowExecutor`) |
+| Parquet (`rust`) | Deferred `PlainFormat` factory; `open_async()` lazily submits native Tokio open | Native async Rust/Tokio prebuffered scan and collection path |
 | Vortex | Deferred `PlainFormat` factory; `open_async()` submits the native file open to Tokio | Native async Rust/Tokio scan and collection path |
 | Lance | Synchronous `Format` fallback | Synchronous compatibility default |
 | Iceberg | Synchronous `Format` fallback | Synchronous compatibility default |
@@ -514,7 +513,11 @@ path instead runs when the Folly chain is consumed.
 
 ## Parquet Execution Model
 
-Parquet defers generator startup until its `SemiFuture` is consumed:
+Parquet supports two selectable V3 backends via `parquet.backend` (`"cpp"` default, `"rust"` opt-in). Both preserve lazy `SemiFuture` startup and cache-key isolation, but they use distinct async execution models.
+
+### C++ Backend (`parquet.backend=cpp`, default)
+
+The C++ Parquet backend defers generator startup until its `SemiFuture` is consumed:
 
 ```text
 ParquetFormatReader::{read_with_range_async,take_async}
@@ -548,6 +551,8 @@ Storage never chooses the Folly executor:
   nested deferred executors through `collectAll()`.
 - If the consumer calls `.get()` directly, Folly's wait executor drives the
   deferred work on the waiting thread.
+- `folly::InlineExecutor` is rejected on the C++ backend because re-entrant
+  inline Arrow generator callbacks can deadlock or starve progress.
 
 Therefore, `parallelism=N` alone does not create N Folly worker threads. Under the
 default policy it asks the splitter to reach N task units when possible; the final
@@ -556,12 +561,58 @@ task count already exceeds N. CPU parallelism requires a multi-thread executor
 supplied by the caller. Consuming the async future directly with `.get()` does not
 provide that multi-thread executor.
 
-Parquet enables Arrow pre-buffering. For CRT-backed S3 files, network I/O is driven
-by CRT async requests; the Folly adapter is used for Arrow generator work such as
-decode/materialization, not for the CRT network event loop. Other filesystems use
-their own Arrow/file implementation behavior.
+The C++ backend enables Arrow pre-buffering. For CRT-backed S3 files, network I/O
+is driven by CRT async requests; the Folly adapter is used for Arrow generator work
+such as decode/materialization, not for the CRT network event loop. Other
+filesystems use their own Arrow/file implementation behavior.
 
-The async generator path does not use `arrow::internal::GetCpuThreadPool()`.
+The C++ async generator path does not use `arrow::internal::GetCpuThreadPool()`.
+
+### Rust Backend (`parquet.backend=rust`)
+
+When `parquet.backend=rust` is configured, `ParquetFormatReader` delegates async
+open and row-group reads to the Rust bridge (`RustReaderBridge`), using the same
+process-wide Tokio runtime (`TOKIO_RT`) shared with Vortex:
+
+```text
+ParquetFormatReader::{open_async,read_with_range_async,take_async}
+  -> folly::makeSemiFuture().deferValue(...)   (preserves lazy startup)
+  -> RustReaderBridge::{OpenAsync,ReadRowGroupsAsync}
+  -> TOKIO_RT.spawn(AssertUnwindSafe(async open / prebuffered read).catch_unwind())
+  -> C callback imports Arrow stream / reader handle and fulfills Folly Promise
+```
+
+Key differences from the C++ backend:
+
+- **Tokio-driven execution**: Footer open, byte-range coalescing, and Arrow batch
+  decoding run on `TOKIO_RT` rather than on the caller's Folly executor. Attaching
+  `.via(&executor)` schedules downstream Folly continuations on the caller
+  executor, and `folly::InlineExecutor` is supported because Tokio owns the async
+  read task.
+- **Physical I/O**: `FilesystemParquetReader` inspects filesystem capabilities. For
+  CRT/native-async readers it calls `loon_filesystem_reader_read_at_async` and
+  `loon_filesystem_reader_get_size_async` without blocking Tokio worker threads;
+  otherwise it offloads synchronous `ReadAt`/`GetSize` to Tokio's blocking pool
+  (sized by `ConfigureStorageRuntime(cpu_threads, io_threads)`).
+- **Pre-buffering and batch boundaries**: `PrebufferedReader` plans coalesced
+  column-chunk byte spans across all requested row groups (honoring
+  `hole_size_limit` and `range_size_limit`). With `lazy == false`, all planned
+  spans are fetched concurrently up front; with `lazy == true` (default), spans
+  are fetched on demand per row group with all missing spans for that call
+  issued concurrently, while retaining cross-row-group coalesced buffers for
+  subsequent row groups. Decoding sets `batch_size = usize::MAX` so each row
+  group decodes into a single `RecordBatch` for
+  `ColumnGroupReaderImpl::read_chunks_from_files()`.
+- **Talon `open_only`**: Regular Parquet files route footer reads through Talon
+  during open and disable Talon on the reader handle immediately after footer
+  parsing (or immediately upon `OpenWithMetadata` cache hits). Iceberg positional
+  delete files pass `disable_talon_before_open = true` so both footer and data
+  bypass Talon.
+- **Encryption scope**: The Rust backend supports `AES_GCM_V1` with 16-byte and
+  32-byte keys (including binary keys with embedded NUL bytes) across encrypted
+  and signed plaintext footers, plus `plaintext_files_allowed`. Historical
+  `AES-192` (24-byte) and `AES_GCM_CTR_V1` files are rejected explicitly without
+  leaking key material and remain supported by the default C++ backend.
 
 ## Vortex Execution Model
 
@@ -654,12 +705,22 @@ file open to the shared Tokio runtime, and immutable metadata is snapshotted aft
 that open succeeds. On a cache hit, `create_from_metadata()` reuses the cached
 `VortexFile` and does not submit another Tokio open.
 
-Parquet cache hits also bypass `open_async()`, but synchronous
-`create_from_metadata()` constructs a new Arrow `FileReader`. When no key
-retriever is configured, cached Parquet footer metadata is reused. When a key
-retriever is configured, footer metadata is intentionally not cached, so reader
-construction may perform footer I/O again even if the underlying file is
-plaintext.
+Parquet cache hits also bypass `open_async()`, and synchronous
+`create_from_metadata()` constructs a new backend reader matching the cached
+entry:
+
+- Metadata cache keys include an explicit backend suffix (`;backend=cpp` for
+  omitted or `"cpp"`, `;backend=rust` for `"rust"`) in `ParquetFormatReader` and
+  Parquet-backed external tables (`IcebergFormatReader`, `DeltaLakeFormatReader`,
+  `PaimonFormatReader`). Default and explicit `"cpp"` share one entry, while
+  `"rust"` caches its own `RustParquetMetadataHandle` (`Arc<ArrowReaderMetadata>`)
+  independently of Arrow C++'s `::parquet::FileMetaData`.
+- When no key retriever is configured, cached footer metadata is reused with zero
+  footer I/O (C++ constructs a `::parquet::arrow::FileReader` from cached
+  `FileMetaData`; Rust calls `RustReaderBridge::OpenWithMetadata(...)` and
+  immediately disables Talon for `open_only`).
+- When a key retriever is configured, footer metadata is intentionally not cached
+  on either backend, so reader construction re-opens and re-verifies the footer.
 
 Consequently, `Reader::get_chunk_reader_async()` has cache- and format-dependent
 behavior. Cold/no-cache Vortex opens natively on Tokio; cold/no-cache Parquet
@@ -693,7 +754,7 @@ the original request.
 
 Take planning groups rows by column group and file, and splitting appends new tasks
 to the task list. Completion order therefore cannot be used as output order.
-`original_positions` is carried with every task and split. After `collectAll()`,
+Each task carries its first input position and the offsets for its rows. After `collectAll()`,
 each column group's tables are concatenated and reordered with
 `CopySelectedRows()` before columns are combined into the final table.
 
@@ -751,11 +812,14 @@ Relevant tests include:
   propagation, and deferred reader creation from cached metadata
 - `cpp/test/format/parquet/folly_arrow_executor_test.cpp`: Folly-to-Arrow executor
   routing, `TransferAlways`, and direct `.get()` behavior
-- `cpp/test/format/format_reader_test.cpp`: Parquet/Vortex async open behavior,
-  deferred `PlainFormat` creation, async metadata loading, Parquet executor
-  routing, and synchronous creation of the Vortex large-window cached view
+- `cpp/test/format/format_reader_test.cpp`: Parquet (C++ & Rust)/Vortex async open
+  behavior, deferred `PlainFormat` creation, async metadata loading, C++ Parquet
+  executor routing, Rust Parquet Tokio sync/async/projection/encryption/Talon
+  `open_only` coverage, and synchronous creation of the Vortex large-window cached
+  view
 - `cpp/test/format/format_reader_cache_test.cpp`: deferred cache loading,
-  same-key singleflight, sync/async interaction, lifetime, and failure retry
+  same-key singleflight, sync/async interaction, cross-backend (`cpp` vs `rust`)
+  cache isolation, lifetime, and failure retry
 - `cpp/test/format/vortex/vortex_basic_test.cpp`: Tokio scan panic propagated
   through the async callback
 - `cpp/test/format/vortex/vortex_v2_test.cpp`: async row-index validation before

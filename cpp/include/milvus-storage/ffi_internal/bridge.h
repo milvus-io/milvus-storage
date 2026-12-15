@@ -25,6 +25,7 @@ namespace milvus_storage {
 namespace api {
 class Manifest;
 struct ColumnGroup;
+struct LobFileInfo;
 }  // namespace api
 
 // Main functions for exporting/importing Manifest (includes column groups, delta logs, and stats)
@@ -34,6 +35,12 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
 
 arrow::Status manifest_import(const LoonManifest* cmanifest,
                               std::shared_ptr<milvus_storage::api::Manifest>* out_manifest);
+
+arrow::Status lob_file_import(const LoonLobFileInfo& in_file, api::LobFileInfo* out_file);
+
+// Exported arrays and their properties are owned by the library.
+arrow::Status lob_files_export(const std::vector<api::LobFileInfo>& lob_files, LoonLobFileInfo** out_files);
+void lob_files_destroy(LoonLobFileInfo* files, size_t num_files);
 
 // Get debug string representation of manifest
 std::string manifest_debug_string(const LoonManifest* cmanifest);

@@ -14,7 +14,8 @@ static const char STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG[] =
     "MilvusStorage-HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider";
 static const int STS_CREDENTIAL_PROVIDER_EXPIRATION_GRACE_PERIOD = 180 * 1000;  // huawei cloud support 180s.
 
-HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider::HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider()
+HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider::HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider(
+    const STSRequestOptions& sts_options)
     : m_initialized(false) {
   m_region = Aws::Environment::GetEnv("HUAWEICLOUD_SDK_REGION");
   m_roleArn = Aws::Environment::GetEnv("HUAWEICLOUD_SDK_PROJECT_ID");
@@ -74,6 +75,7 @@ HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider::HuaweiCloudSTSAssumeRole
 
   Aws::Client::ClientConfiguration config(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
   config.scheme = Aws::Http::Scheme::HTTPS;
+  ApplySTSTimeouts(config, sts_options);
   config.region = m_region;
 
   Aws::Vector<Aws::String> retryableErrors;
@@ -81,7 +83,7 @@ HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider::HuaweiCloudSTSAssumeRole
   retryableErrors.emplace_back("InvalidIdentityToken");
 
   config.retryStrategy = Aws::MakeShared<Aws::Client::SpecifiedRetryableErrorsRetryStrategy>(
-      STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, retryableErrors, 3 /*maxRetries*/);
+      STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, retryableErrors, sts_options.retry_count);
 
   m_client = Aws::MakeUnique<HuaweiCloudSTSCredentialsClient>(STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, config);
   m_initialized = true;
@@ -146,25 +148,12 @@ void HuaweiCloudSTSAssumeRoleWebIdentityCredentialsProvider::Reload() {
 
   const auto& creds = result.creds;
 
-  if (!result.success) {
+  if (!result.success || creds.IsExpiredOrEmpty()) {
     ++m_stsFailureCount;
     bool hasExisting = !m_credentials.IsEmpty() && !m_credentials.IsExpired();
     LOG_STORAGE_WARNING_ << fmt::format(
-        "[{}] STS call failed. has_valid_cached={}, retaining existing credentials. "
+        "[{}] STS call failed or expired before publication. has_valid_cached={}, retaining existing credentials. "
         "sts_success={}, sts_failure={}",
-        STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, hasExisting, m_stsSuccessCount.load(), m_stsFailureCount.load());
-    m_lastReloadFailed = true;
-    m_lastFailedReloadTime = std::chrono::steady_clock::now();
-    return;
-  }
-
-  if (creds.GetAWSAccessKeyId().empty() || creds.GetAWSSecretKey().empty() || creds.GetSessionToken().empty()) {
-    ++m_stsFailureCount;
-    bool hasExisting = !m_credentials.IsEmpty() && !m_credentials.IsExpired();
-    LOG_STORAGE_WARNING_ << fmt::format(
-        "[{}] STS returned incomplete credentials (missing ak/sk/token). "
-        "has_valid_cached={}, retaining existing credentials. sts_success={}, "
-        "sts_failure={}",
         STS_ASSUME_ROLE_WEB_IDENTITY_LOG_TAG, hasExisting, m_stsSuccessCount.load(), m_stsFailureCount.load());
     m_lastReloadFailed = true;
     m_lastFailedReloadTime = std::chrono::steady_clock::now();

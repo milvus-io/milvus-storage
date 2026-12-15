@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <memory>
 #include <gtest/gtest.h>
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/ffi_filesystem_c.h"
 #include "milvus-storage/properties.h"
 
 namespace milvus_storage::test {
@@ -110,7 +112,8 @@ TEST_F(ExternalFilesystemTest, ExternalFsRejectInvalidFormat) {
     props["extfs.prod"] = std::string("value");
 
     // With lazy evaluation, provide a path with scheme to trigger extraction
-    auto fs_result = milvus_storage::FilesystemCache::getInstance().get(props, "s3://test.com/bucket/key");
+    auto fs_result = milvus_storage::FilesystemCache::getInstance().get(std::make_shared<const api::Properties>(props),
+                                                                        "s3://test.com/bucket/key");
     EXPECT_FALSE(fs_result.ok());
     EXPECT_TRUE(fs_result.status().IsInvalid());
     EXPECT_NE(fs_result.status().ToString().find("Invalid external filesystem property format"), std::string::npos);
@@ -121,7 +124,8 @@ TEST_F(ExternalFilesystemTest, ExternalFsRejectInvalidFormat) {
     api::Properties props;
     props["extfs..address"] = std::string("value");
 
-    auto fs_result = milvus_storage::FilesystemCache::getInstance().get(props, "s3://test.com/bucket/key");
+    auto fs_result = milvus_storage::FilesystemCache::getInstance().get(std::make_shared<const api::Properties>(props),
+                                                                        "s3://test.com/bucket/key");
     EXPECT_FALSE(fs_result.ok());
     EXPECT_TRUE(fs_result.status().IsInvalid());
     EXPECT_NE(fs_result.status().ToString().find("Empty external filesystem name"), std::string::npos);
@@ -132,7 +136,8 @@ TEST_F(ExternalFilesystemTest, ExternalFsRejectInvalidFormat) {
     api::Properties props;
     props["extfs.prod."] = std::string("value");
 
-    auto fs_result = milvus_storage::FilesystemCache::getInstance().get(props, "s3://test.com/bucket/key");
+    auto fs_result = milvus_storage::FilesystemCache::getInstance().get(std::make_shared<const api::Properties>(props),
+                                                                        "s3://test.com/bucket/key");
     EXPECT_FALSE(fs_result.ok());
     EXPECT_TRUE(fs_result.status().IsInvalid());
     EXPECT_NE(fs_result.status().ToString().find("Empty property name"), std::string::npos);
@@ -165,13 +170,14 @@ TEST_F(ExternalFilesystemTest, ExternalFsAllowDifferentBuckets) {
   props["extfs.backup.cloud_provider"] = std::string(kCloudProviderAWS);
 
   // Should succeed - different buckets are allowed
-  auto fs_result = milvus_storage::FilesystemCache::getInstance().get(props, "");
+  auto fs_result =
+      milvus_storage::FilesystemCache::getInstance().get(std::make_shared<const api::Properties>(props), "");
   ASSERT_TRUE(fs_result.ok()) << fs_result.status().ToString();
   fs_result = milvus_storage::FilesystemCache::getInstance().get(
-      props, "s3://s3.amazonaws.com/backup-bucket/data/file.parquet");
+      std::make_shared<const api::Properties>(props), "s3://s3.amazonaws.com/backup-bucket/data/file.parquet");
   ASSERT_TRUE(fs_result.ok()) << fs_result.status().ToString();
-  fs_result =
-      milvus_storage::FilesystemCache::getInstance().get(props, "s3://s3.amazonaws.com/prod-bucket/data/file.parquet");
+  fs_result = milvus_storage::FilesystemCache::getInstance().get(std::make_shared<const api::Properties>(props),
+                                                                 "s3://s3.amazonaws.com/prod-bucket/data/file.parquet");
   ASSERT_TRUE(fs_result.ok()) << fs_result.status().ToString();
 }
 
@@ -193,12 +199,13 @@ TEST_F(ExternalFilesystemTest, IntegrationExternalFsWithPath) {
   props["extfs.prod.access_key_value"] = std::string("test");
 
   // Get filesystem with matching URI - should use extfs.prod config
-  auto fs_result =
-      milvus_storage::FilesystemCache::getInstance().get(props, "s3://s3.amazonaws.com/prod-bucket/data/file.parquet");
+  auto fs_result = milvus_storage::FilesystemCache::getInstance().get(
+      std::make_shared<const api::Properties>(props), "s3://s3.amazonaws.com/prod-bucket/data/file.parquet");
   ASSERT_TRUE(fs_result.ok()) << fs_result.status().ToString();
 
   // Get filesystem with non-matching URI - should use default fs
-  auto fs_default = milvus_storage::FilesystemCache::getInstance().get(props, "");
+  auto fs_default =
+      milvus_storage::FilesystemCache::getInstance().get(std::make_shared<const api::Properties>(props), "");
   ASSERT_TRUE(fs_default.ok()) << fs_default.status().ToString();
 }
 
@@ -223,12 +230,12 @@ TEST_F(ExternalFilesystemTest, IntegrationMultipleExternalFs) {
 
   // Get filesystem with prod bucket URI
   auto fs_prod = milvus_storage::FilesystemCache::getInstance().get(
-      props, "s3://s3.us-west-2.amazonaws.com/prod-data/file.parquet");
+      std::make_shared<const api::Properties>(props), "s3://s3.us-west-2.amazonaws.com/prod-data/file.parquet");
   ASSERT_TRUE(fs_prod.ok()) << fs_prod.status().ToString();
 
   // Get filesystem with backup bucket URI
   auto fs_backup = milvus_storage::FilesystemCache::getInstance().get(
-      props, "s3://s3.us-east-1.amazonaws.com/backup-data/file.parquet");
+      std::make_shared<const api::Properties>(props), "s3://s3.us-east-1.amazonaws.com/backup-data/file.parquet");
   ASSERT_TRUE(fs_backup.ok()) << fs_backup.status().ToString();
 }
 
@@ -274,8 +281,8 @@ TEST_F(ExternalFilesystemTest, ExtractExternalFsPropertiesTypeConversion) {
   props["extfs.myfs.iops_max_rate"] = std::string("5000");
 
   // resolve_config should succeed and produce correctly typed values
-  auto config_result =
-      FilesystemCache::resolve_config(props, "s3://s3.us-west-2.amazonaws.com/my-bucket/data/file.parquet");
+  auto config_result = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props),
+                                                       "s3://s3.us-west-2.amazonaws.com/my-bucket/data/file.parquet");
   ASSERT_TRUE(config_result.ok()) << config_result.status().ToString();
 
   auto config = config_result.ValueOrDie();
@@ -319,45 +326,311 @@ TEST_F(ExternalFilesystemTest, ExtractExternalFsPropertiesTypeConversion) {
   EXPECT_EQ(config.alias, "myfs");
 }
 
+TEST_F(ExternalFilesystemTest, TalonBrokerReusesExternalUseIam) {
+  api::Properties props;
+  props["extfs.source.storage_type"] = std::string("remote");
+  props["extfs.source.cloud_provider"] = std::string("aws");
+  props["extfs.source.address"] = std::string("s3.us-west-2.amazonaws.com");
+  props["extfs.source.bucket_name"] = std::string("bucket");
+  props["extfs.source.region"] = std::string("us-west-2");
+  props["extfs.source.credential_endpoint"] = std::string("https://broker/credentials");
+  props["extfs.source.use_iam"] = std::string("true");
+  props["extfs.source.talon.mode"] = std::string("1");
+  props["extfs.source.talon.coordinator"] = std::string("127.0.0.1:1");
+  const auto config = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props),
+                                                      "s3://s3.us-west-2.amazonaws.com/bucket/key");
+  ASSERT_TRUE(config.ok()) << config.status();
+  EXPECT_TRUE(config->use_iam);
+  EXPECT_EQ(config->talon_mode, TalonMode::Full);
+  EXPECT_EQ(config->credential_endpoint, "https://broker/credentials");
+}
+
+TEST_F(ExternalFilesystemTest, AwsCredentialBrokerExternalConfig) {
+  for (const auto* cloud : {kCloudProviderAWS, kCloudProviderAliyun, kCloudProviderTencent}) {
+    SCOPED_TRACE(cloud);
+    api::Properties props;
+    props["extfs.broker.storage_type"] = std::string("remote");
+    props["extfs.broker.cloud_provider"] = std::string(cloud);
+    props["extfs.broker.address"] = std::string("s3.us-west-2.amazonaws.com");
+    props["extfs.broker.bucket_name"] = std::string("customer-bucket");
+    props["extfs.broker.region"] = std::string("us-west-2");
+    props["extfs.broker.role_arn"] = std::string("arn:aws:iam::123456789012:role/reader");
+    props["extfs.broker.credential_endpoint"] = std::string("http://credential-broker/v1/credentials/assume-role");
+
+    auto result = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props),
+                                                  "s3://s3.us-west-2.amazonaws.com/customer-bucket/file");
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(result->credential_endpoint, "http://credential-broker/v1/credentials/assume-role");
+    EXPECT_TRUE(result->IsAwsCredentialBrokerEnabled());
+    EXPECT_TRUE(result->IsAwsCredentialBrokerEnabled(/*include_iam=*/false));
+    EXPECT_FALSE(result->IsAzureCredentialBrokerEnabled());
+
+    api::Properties default_props;
+    const std::string external_prefix = "extfs.broker.";
+    for (const auto& [key, value] : props) {
+      default_props[std::string(PROPERTY_FS_PREFIX) + key.substr(external_prefix.size())] = value;
+    }
+    auto default_result = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(default_props));
+    ASSERT_TRUE(default_result.ok()) << default_result.status();
+    EXPECT_EQ(default_result->GetCacheKey(), result->GetCacheKey());
+
+    const std::pair<const char*, api::PropertyVariant> invalid_credential_options[] = {
+        {PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS, int64_t{0}},
+        {PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS, MIN_CREDENTIAL_REQUEST_TIMEOUT_MS - 1},
+        {PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS, MAX_CREDENTIAL_REQUEST_TIMEOUT_MS + 1},
+        {PROPERTY_FS_CRED_REQUEST_RETRY_COUNT, int32_t{-1}},
+        {PROPERTY_FS_CRED_REQUEST_RETRY_COUNT, MAX_CREDENTIAL_REQUEST_RETRY_COUNT + 1},
+    };
+    for (const auto& [key, value] : invalid_credential_options) {
+      SCOPED_TRACE(key);
+      auto invalid = default_props;
+      invalid[key] = value;
+      const auto invalid_config = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid));
+      EXPECT_TRUE(invalid_config.status().IsInvalid()) << invalid_config.status();
+      EXPECT_NE(invalid_config.status().message().find(key), std::string::npos);
+    }
+
+    auto maximum = default_props;
+    maximum[PROPERTY_FS_CRED_REQUEST_TIMEOUT_MS] = MAX_CREDENTIAL_REQUEST_TIMEOUT_MS;
+    maximum[PROPERTY_FS_CRED_REQUEST_RETRY_COUNT] = MAX_CREDENTIAL_REQUEST_RETRY_COUNT;
+    const auto maximum_config = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(maximum));
+    EXPECT_TRUE(maximum_config.ok()) << maximum_config.status();
+
+    auto tuned = props;
+    tuned["extfs.broker.request_timeout_ms"] = std::string("0");
+    tuned["extfs.broker.cred_request_timeout_ms"] = std::string("500");
+    tuned["extfs.broker.cred_request_retry_count"] = std::string("0");
+    const auto tuned_config = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(tuned),
+                                                              "s3://s3.us-west-2.amazonaws.com/customer-bucket/file");
+    ASSERT_TRUE(tuned_config.ok()) << tuned_config.status();
+    EXPECT_EQ(tuned_config->request_timeout_ms, 0);
+    EXPECT_EQ(tuned_config->cred_request_timeout_ms, 500);
+    EXPECT_EQ(tuned_config->cred_request_retry_count, 0);
+    EXPECT_EQ(result->cred_request_timeout_ms, DEFAULT_CREDENTIAL_REQUEST_TIMEOUT_MS);
+    EXPECT_EQ(result->cred_request_retry_count, 3);
+    auto other_timeout = *tuned_config;
+    other_timeout.cred_request_timeout_ms = 501;
+    EXPECT_NE(tuned_config->GetCacheKey(), other_timeout.GetCacheKey());
+    auto other_retries = *tuned_config;
+    other_retries.cred_request_retry_count = 1;
+    EXPECT_NE(tuned_config->GetCacheKey(), other_retries.GetCacheKey());
+
+    const auto valid = props;
+    for (const auto* field : {"region", "role_arn"}) {
+      auto invalid = valid;
+      invalid[std::string("extfs.broker.") + field] = std::string("");
+      EXPECT_FALSE(FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid),
+                                                   "s3://s3.us-west-2.amazonaws.com/customer-bucket/file")
+                       .ok());
+    }
+    auto invalid_duration = valid;
+    invalid_duration["extfs.broker.load_frequency"] = std::string("3601");
+    EXPECT_FALSE(FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid_duration),
+                                                 "s3://s3.us-west-2.amazonaws.com/customer-bucket/file")
+                     .ok());
+
+    props["extfs.broker.credential_endpoint"] = std::string("file:///credentials");
+    result = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props),
+                                             "s3://s3.us-west-2.amazonaws.com/customer-bucket/file");
+    ASSERT_FALSE(result.ok());
+    EXPECT_TRUE(result.status().IsInvalid());
+
+    // Broker IAM has no target role, but still validates its active request settings.
+    props["extfs.broker.use_iam"] = std::string("true");
+    props.erase("extfs.broker.role_arn");
+    result = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props),
+                                             "s3://s3.us-west-2.amazonaws.com/customer-bucket/file");
+    ASSERT_FALSE(result.ok());
+    EXPECT_TRUE(result.status().IsInvalid());
+    props["extfs.broker.credential_endpoint"] = valid.at("extfs.broker.credential_endpoint");
+    result = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props),
+                                             "s3://s3.us-west-2.amazonaws.com/customer-bucket/file");
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_TRUE(result->IsAwsCredentialBrokerEnabled());
+    EXPECT_FALSE(result->IsAwsCredentialBrokerEnabled(/*include_iam=*/false));
+    for (const auto& [field, value] : {std::pair{"region", ""},
+                                       {"cred_request_timeout_ms", "0"},
+                                       {"cred_request_timeout_ms", "499"},
+                                       {"cred_request_retry_count", "-1"},
+                                       {"load_frequency", "3601"}}) {
+      auto invalid_iam = props;
+      invalid_iam[std::string("extfs.broker.") + field] = std::string(value);
+      EXPECT_FALSE(FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid_iam),
+                                                   "s3://s3.us-west-2.amazonaws.com/customer-bucket/file")
+                       .ok());
+    }
+  }
+}
+
 TEST_F(ExternalFilesystemTest, AzureCredentialBrokerConfigValidation) {
   api::Properties props;
   props[PROPERTY_FS_STORAGE_TYPE] = std::string("remote");
   props[PROPERTY_FS_CLOUD_PROVIDER] = std::string(kCloudProviderAzure);
+  props[PROPERTY_FS_ADDRESS] = std::string("core.windows.net");
   props[PROPERTY_FS_ACCESS_KEY_ID] = std::string("account");
   props[PROPERTY_FS_BUCKET_NAME] = std::string("container");
   props[PROPERTY_FS_REGION] = std::string("westus3");
   props[PROPERTY_FS_AZURE_CLIENT_ID] = std::string("client");
   props[PROPERTY_FS_AZURE_TENANT_ID] = std::string("tenant");
-  props[PROPERTY_FS_AZURE_CREDENTIAL_ENDPOINT] = std::string("http://credential-broker/v1/credentials/assume-role");
+  props["fs.credential_endpoint"] = std::string("http://credential-broker/v1/credentials/assume-role");
 
-  auto config_result = FilesystemCache::resolve_config(props);
+  auto config_result = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props));
   ASSERT_TRUE(config_result.ok()) << config_result.status().ToString();
   EXPECT_TRUE(config_result->IsAzureCredentialBrokerEnabled());
+  EXPECT_TRUE(config_result->IsAzureCredentialBrokerEnabled(/*include_iam=*/false));
+  EXPECT_FALSE(config_result->IsAwsCredentialBrokerEnabled());
   EXPECT_EQ(config_result->azure_client_id, "client");
   EXPECT_EQ(config_result->azure_tenant_id, "tenant");
-  EXPECT_EQ(config_result->azure_credential_endpoint, "http://credential-broker/v1/credentials/assume-role");
+  EXPECT_EQ(config_result->credential_endpoint, "http://credential-broker/v1/credentials/assume-role");
+
+  api::Properties external_props;
+  const std::string fs_prefix = PROPERTY_FS_PREFIX;
+  for (const auto& [key, value] : props) {
+    external_props["extfs.broker." + key.substr(fs_prefix.size())] = value;
+  }
+  auto external_result = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(external_props),
+                                                         "azure://core.windows.net/container/file");
+  ASSERT_TRUE(external_result.ok()) << external_result.status();
+  EXPECT_EQ(external_result->GetCacheKey(), config_result->GetCacheKey());
 
   auto non_azure_config = *config_result;
   non_azure_config.cloud_provider = kCloudProviderAWS;
   EXPECT_FALSE(non_azure_config.IsAzureCredentialBrokerEnabled());
 
+  auto native_props = props;
+  native_props.erase(PROPERTY_FS_CREDENTIAL_ENDPOINT);
+  native_props[PROPERTY_FS_TALON_MODE] = static_cast<uint32_t>(TalonMode::Full);
+  native_props[PROPERTY_FS_TALON_COORDINATOR] = std::string("127.0.0.1:1");
+  native_props[PROPERTY_FS_USE_IAM] = true;
+  const auto native_config = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(native_props));
+  ASSERT_TRUE(native_config.ok()) << native_config.status();
+  EXPECT_FALSE(native_config->IsAzureCredentialBrokerEnabled());
+  auto other_target = *native_config;
+  other_target.azure_client_id = "other-client";
+  other_target.azure_tenant_id = "other-tenant";
+  EXPECT_EQ(native_config->GetCacheKey(), other_target.GetCacheKey());
+
   auto partial = props;
   partial.erase(PROPERTY_FS_AZURE_TENANT_ID);
-  auto partial_result = FilesystemCache::resolve_config(partial);
+  auto partial_result = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(partial));
   ASSERT_FALSE(partial_result.ok());
   EXPECT_TRUE(partial_result.status().IsInvalid());
 
   auto invalid_endpoint = props;
-  invalid_endpoint[PROPERTY_FS_AZURE_CREDENTIAL_ENDPOINT] = std::string("file:///tmp/credentials");
-  auto invalid_endpoint_result = FilesystemCache::resolve_config(invalid_endpoint);
+  invalid_endpoint[PROPERTY_FS_CREDENTIAL_ENDPOINT] = std::string("file:///tmp/credentials");
+  auto invalid_endpoint_result =
+      FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid_endpoint));
   ASSERT_FALSE(invalid_endpoint_result.ok());
   EXPECT_TRUE(invalid_endpoint_result.status().IsInvalid());
 
   auto missing_host = props;
-  missing_host[PROPERTY_FS_AZURE_CREDENTIAL_ENDPOINT] = std::string("http:///credentials");
-  auto missing_host_result = FilesystemCache::resolve_config(missing_host);
+  missing_host[PROPERTY_FS_CREDENTIAL_ENDPOINT] = std::string("http:///credentials");
+  auto missing_host_result = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(missing_host));
   ASSERT_FALSE(missing_host_result.ok());
   EXPECT_TRUE(missing_host_result.status().IsInvalid());
+}
+
+TEST_F(ExternalFilesystemTest, AzureBrokerIamValidatesActiveConfiguration) {
+  api::Properties props;
+  props[PROPERTY_FS_CLOUD_PROVIDER] = std::string(kCloudProviderAzure);
+  props[PROPERTY_FS_CREDENTIAL_ENDPOINT] = std::string("https://broker/credentials");
+  props[PROPERTY_FS_ACCESS_KEY_ID] = std::string("account");
+  props[PROPERTY_FS_BUCKET_NAME] = std::string("container");
+  props[PROPERTY_FS_REGION] = std::string();
+  props[PROPERTY_FS_USE_IAM] = true;
+  const auto config = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props));
+  ASSERT_TRUE(config.ok()) << config.status();
+  EXPECT_TRUE(config->IsAzureCredentialBrokerEnabled());
+  EXPECT_FALSE(config->IsAzureCredentialBrokerEnabled(/*include_iam=*/false));
+  EXPECT_TRUE(config->azure_client_id.empty());
+  EXPECT_TRUE(config->azure_tenant_id.empty());
+  EXPECT_TRUE(config->region.empty());
+
+  auto invalid_broker = props;
+  invalid_broker[PROPERTY_FS_CREDENTIAL_ENDPOINT] = std::string("file:///credentials");
+  EXPECT_TRUE(
+      FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid_broker)).status().IsInvalid());
+  for (const auto* key : {PROPERTY_FS_ACCESS_KEY_ID, PROPERTY_FS_BUCKET_NAME}) {
+    auto missing = props;
+    missing[key] = std::string();
+    EXPECT_TRUE(FilesystemCache::resolve_config(std::make_shared<const api::Properties>(missing)).status().IsInvalid());
+  }
+  for (const int32_t duration : {899, 3601}) {
+    auto invalid = props;
+    invalid[PROPERTY_FS_LOAD_FREQUENCY] = duration;
+    EXPECT_TRUE(FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid)).status().IsInvalid());
+  }
+  auto unused_broker = props;
+  unused_broker[PROPERTY_FS_CREDENTIAL_ENDPOINT] = std::string();
+  unused_broker[PROPERTY_FS_AZURE_CLIENT_ID] = std::string("unused-client");
+  EXPECT_TRUE(FilesystemCache::resolve_config(std::make_shared<const api::Properties>(unused_broker)).ok());
+  props[PROPERTY_FS_USE_IAM] = false;
+  EXPECT_TRUE(FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props)).status().IsInvalid());
+}
+
+TEST_F(ExternalFilesystemTest, GcpCredentialBrokerConfigValidation) {
+  api::Properties props;
+  props[PROPERTY_FS_STORAGE_TYPE] = std::string("remote");
+  props[PROPERTY_FS_CLOUD_PROVIDER] = std::string(kCloudProviderGCP);
+  props[PROPERTY_FS_ADDRESS] = std::string("storage.googleapis.com");
+  props[PROPERTY_FS_BUCKET_NAME] = std::string("bucket");
+  props[PROPERTY_FS_GCP_TARGET_SERVICE_ACCOUNT] = std::string("reader@project.iam.gserviceaccount.com");
+  props[PROPERTY_FS_CREDENTIAL_ENDPOINT] = std::string("http://credential-broker/v1/credentials/assume-role");
+
+  auto config_result = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props));
+  ASSERT_TRUE(config_result.ok()) << config_result.status().ToString();
+  EXPECT_EQ(config_result->credential_endpoint, "http://credential-broker/v1/credentials/assume-role");
+  EXPECT_TRUE(config_result->IsGcpCredentialBrokerEnabled(/*include_iam=*/false));
+
+  auto missing_target = props;
+  missing_target[PROPERTY_FS_GCP_TARGET_SERVICE_ACCOUNT] = std::string();
+  EXPECT_TRUE(
+      FilesystemCache::resolve_config(std::make_shared<const api::Properties>(missing_target)).status().IsInvalid());
+
+  auto invalid_endpoint = props;
+  invalid_endpoint[PROPERTY_FS_CREDENTIAL_ENDPOINT] = std::string("file:///tmp/credentials");
+  EXPECT_TRUE(
+      FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid_endpoint)).status().IsInvalid());
+
+  invalid_endpoint[PROPERTY_FS_USE_IAM] = true;
+  EXPECT_TRUE(
+      FilesystemCache::resolve_config(std::make_shared<const api::Properties>(invalid_endpoint)).status().IsInvalid());
+
+  auto broker_iam = missing_target;
+  broker_iam[PROPERTY_FS_USE_IAM] = true;
+  const auto iam_config = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(broker_iam));
+  ASSERT_TRUE(iam_config.ok()) << iam_config.status();
+  EXPECT_TRUE(iam_config->IsGcpCredentialBrokerEnabled());
+  EXPECT_FALSE(iam_config->IsGcpCredentialBrokerEnabled(/*include_iam=*/false));
+  auto missing_bucket = broker_iam;
+  missing_bucket[PROPERTY_FS_BUCKET_NAME] = std::string();
+  EXPECT_TRUE(
+      FilesystemCache::resolve_config(std::make_shared<const api::Properties>(missing_bucket)).status().IsInvalid());
+  broker_iam[PROPERTY_FS_CREDENTIAL_ENDPOINT] = std::string();
+  EXPECT_TRUE(FilesystemCache::resolve_config(std::make_shared<const api::Properties>(broker_iam)).ok());
+}
+
+TEST_F(ExternalFilesystemTest, GcpCacheKeySeparatesTargetIdentities) {
+  ArrowFileSystemConfig base;
+  base.storage_type = "remote";
+  base.cloud_provider = kCloudProviderGCP;
+  base.address = "storage.googleapis.com";
+  base.bucket_name = "bucket";
+  base.gcp_target_service_account = "a@project.iam.gserviceaccount.com";
+
+  auto other_target = base;
+  other_target.gcp_target_service_account = "b@project.iam.gserviceaccount.com";
+  EXPECT_NE(base.GetCacheKey(), other_target.GetCacheKey());
+
+  auto broker = base;
+  broker.credential_endpoint = "https://broker/credentials";
+  EXPECT_NE(base.GetCacheKey(), broker.GetCacheKey());
+
+  auto iam_target = base;
+  iam_target.use_iam = true;
+  auto iam_other_target = other_target;
+  iam_other_target.use_iam = true;
+  EXPECT_NE(iam_target.GetCacheKey(), iam_other_target.GetCacheKey());
 }
 
 TEST_F(ExternalFilesystemTest, ExtractExternalFsRejectsUndefinedProperty) {
@@ -371,7 +644,8 @@ TEST_F(ExternalFilesystemTest, ExtractExternalFsRejectsUndefinedProperty) {
   // Set an undefined property that doesn't map to any registered fs.* key
   props["extfs.myfs.nonexistent_key"] = std::string("some_value");
 
-  auto config_result = FilesystemCache::resolve_config(props, "s3://s3.amazonaws.com/my-bucket/data/file.parquet");
+  auto config_result = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props),
+                                                       "s3://s3.amazonaws.com/my-bucket/data/file.parquet");
   EXPECT_FALSE(config_result.ok());
   EXPECT_TRUE(config_result.status().IsInvalid());
 }
@@ -512,7 +786,7 @@ TEST_F(ExternalFilesystemTest, ResolveConfigWithQueryComponent) {
       {"abfs://myaccount.dfs.core.windows.net/az-container/tbl?fragment_id=6", "azprod", "azprod_key", "az-container"},
   };
   for (const auto& c : match_cases) {
-    auto cfg = FilesystemCache::resolve_config(props, c.uri);
+    auto cfg = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props), c.uri);
     ASSERT_TRUE(cfg.ok()) << c.uri << ": " << cfg.status().ToString();
     EXPECT_EQ(cfg.ValueOrDie().alias, c.expected_alias) << c.uri;
     EXPECT_EQ(cfg.ValueOrDie().access_key_id, c.expected_key) << c.uri;
@@ -525,15 +799,79 @@ TEST_F(ExternalFilesystemTest, ResolveConfigWithQueryComponent) {
            "gs://storage.googleapis.com/other-bucket/tbl?fragment_id=9",
            "abfss://myaccount.dfs.core.windows.net/other-container/tbl?fragment_id=9",
        }) {
-    auto cfg = FilesystemCache::resolve_config(props, uri);
+    auto cfg = FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props), uri);
     EXPECT_FALSE(cfg.ok()) << uri;
   }
 
   // 3) Relative path (no scheme): resolve_config must fall back to default fs.*.
-  auto rel = FilesystemCache::resolve_config(props, "lance-dir/tbl?fragment_id=42");
+  auto rel =
+      FilesystemCache::resolve_config(std::make_shared<const api::Properties>(props), "lance-dir/tbl?fragment_id=42");
   ASSERT_TRUE(rel.ok()) << rel.status().ToString();
   EXPECT_EQ(rel.ValueOrDie().bucket_name, "default-bucket");
   EXPECT_EQ(rel.ValueOrDie().access_key_id, "default_key");
+}
+
+TEST_F(ExternalFilesystemTest, EvictRecreatesOnlyMatchingFilesystem) {
+  auto& cache = FilesystemCache::getInstance();
+  api::Properties props;
+  props[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+  props[PROPERTY_FS_ROOT_PATH] = std::string("/tmp/evict-default");
+  props["extfs.collection.storage_type"] = std::string("local");
+  props["extfs.collection.root_path"] = std::string("/tmp/evict-external");
+  props["extfs.collection.address"] = std::string("endpoint");
+  props["extfs.collection.bucket_name"] = std::string("bucket");
+  const std::string path = "s3://endpoint/bucket/object";
+  const auto original = cache.get(std::make_shared<const api::Properties>(props), path);
+  const auto unrelated = cache.get(std::make_shared<const api::Properties>(props));
+  ASSERT_TRUE(original.ok()) << original.status();
+  ASSERT_TRUE(unrelated.ok()) << unrelated.status();
+  ASSERT_EQ(cache.size(), 2);
+
+  ASSERT_TRUE(cache.evict(std::make_shared<const api::Properties>(props), path).ok());
+  EXPECT_EQ(cache.size(), 1);
+  // Repeated eviction must not create a filesystem on a miss.
+  ASSERT_TRUE(cache.evict(std::make_shared<const api::Properties>(props), path).ok());
+  EXPECT_EQ(cache.size(), 1);
+  const auto replacement = cache.get(std::make_shared<const api::Properties>(props), path);
+  ASSERT_TRUE(replacement.ok()) << replacement.status();
+  EXPECT_NE(*original, *replacement);
+  EXPECT_EQ(*unrelated, *cache.get(std::make_shared<const api::Properties>(props)));
+  // Eviction releases the cache's reference, not the caller's live handle.
+  EXPECT_TRUE((*original)->GetFileInfo("missing-file").ok());
+}
+
+TEST_F(ExternalFilesystemTest, FFIEvictUsesConfigurationAndPreservesErrors) {
+  const char* keys[] = {"fs.storage_type", "fs.root_path"};
+  const char* values[] = {"local", "/tmp/evict-ffi"};
+  LoonProperties props;
+  auto result = loon_properties_create(keys, values, 2, &props);
+  ASSERT_TRUE(loon_ffi_is_success(&result));
+  loon_ffi_free_result(&result);
+  FileSystemHandle handle = 0;
+  result = loon_filesystem_get(&props, nullptr, 0, &handle);
+  ASSERT_TRUE(loon_ffi_is_success(&result));
+  loon_ffi_free_result(&result);
+  ASSERT_EQ(FilesystemCache::getInstance().size(), 1);
+  result = loon_filesystem_evict(&props, nullptr, 0);
+  EXPECT_TRUE(loon_ffi_is_success(&result));
+  loon_ffi_free_result(&result);
+  EXPECT_EQ(FilesystemCache::getInstance().size(), 0);
+  result = loon_filesystem_evict(&props, nullptr, 0);
+  EXPECT_TRUE(loon_ffi_is_success(&result));
+  loon_ffi_free_result(&result);
+  result = loon_filesystem_evict(nullptr, nullptr, 0);
+  EXPECT_FALSE(loon_ffi_is_success(&result));
+  loon_ffi_free_result(&result);
+  result = loon_filesystem_evict(&props, nullptr, 1);
+  EXPECT_FALSE(loon_ffi_is_success(&result));
+  loon_ffi_free_result(&result);
+  const std::string unknown = "s3://unknown/bucket/file";
+  result = loon_filesystem_evict(&props, unknown.data(), unknown.size());
+  EXPECT_FALSE(loon_ffi_is_success(&result));
+  EXPECT_NE(std::string(loon_ffi_get_errmsg(&result)).find("No matching external"), std::string::npos);
+  loon_ffi_free_result(&result);
+  loon_filesystem_destroy(handle);
+  loon_properties_free(&props);
 }
 
 }  // namespace milvus_storage::test

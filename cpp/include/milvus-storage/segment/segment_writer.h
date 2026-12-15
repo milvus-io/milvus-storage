@@ -22,10 +22,12 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "milvus-storage/column_groups.h"
+#include "milvus-storage/ffi_c.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/lob_column/lob_column_manager.h"
 #include "milvus-storage/manifest.h"
@@ -51,7 +53,7 @@ struct SegmentWriterConfig {
   //   - LOON_COLUMN_GROUP_POLICY_SINGLE: all columns in one group
   //   - LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED: group by column name patterns
   //   - LOON_COLUMN_GROUP_POLICY_SIZE_BASED: group by column sizes
-  api::Properties properties;
+  std::shared_ptr<const api::Properties> properties = std::make_shared<const api::Properties>();
 };
 
 // output returned by SegmentWriter::Close()
@@ -66,6 +68,9 @@ struct SegmentWriteOutput {
 
   // total number of rows written
   int64_t rows_written = 0;
+
+  // Borrowed TEXT encoder counters, valid until the writer is destroyed.
+  std::span<const LoonTextWriteSummary> text_summaries;
 };
 
 // legacy result (kept for backward compatibility with callers that manage Transaction externally)
@@ -101,7 +106,7 @@ struct SegmentWriterStats {
 //   auto output = writer->Close();  // returns ColumnGroups + LobFileInfo, does NOT commit
 //
 //   // caller commits via Transaction:
-//   auto txn = Transaction::Open(fs, segment_path, read_version, ...);
+//   auto txn = Transaction::Open(fs, segment_path, read_version, -1, ...);
 //   txn->AppendFiles(*output.column_groups);
 //   for (auto& lob : output.lob_files) txn->AddLobFile(lob);
 //   auto version = txn->Commit();
@@ -144,6 +149,7 @@ class SegmentWriter {
   //   - column_groups: parquet file metadata
   //   - lob_files: LOB file metadata for TEXT columns
   //   - rows_written: total rows written
+  //   - text_summaries: encoder counters by TEXT field ID
   // does NOT commit manifest — caller must use Transaction to commit
   virtual arrow::Result<SegmentWriteOutput> Close() = 0;
 

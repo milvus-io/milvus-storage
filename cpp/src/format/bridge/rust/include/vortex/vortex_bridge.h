@@ -20,11 +20,13 @@
 
 namespace arrow {
 class RecordBatchReader;
+class Schema;
 }  // namespace arrow
 
 namespace milvus_storage::vortex {
 
 namespace internal {
+arrow::Result<ArrowSchema> ExportVortexSchema(const std::shared_ptr<arrow::Schema>& schema);
 std::shared_ptr<arrow::RecordBatchReader> WrapVortexRecordBatchReader(std::shared_ptr<arrow::RecordBatchReader> inner);
 }  // namespace internal
 
@@ -183,10 +185,17 @@ class VortexFile;
 
 uint64_t VortexEofSize();
 
+using VortexOpenAsyncCallback = void (*)(void* ctx, uintptr_t handle, const char* error_msg);
+using VortexAsyncCallback = void (*)(void* ctx, ArrowArrayStream* out_stream, const char* error_msg);
+
 class VortexWriter {
   public:
-  static arrow::Result<VortexWriter> Open(
-      uint8_t* fs_rawptr, const std::string& path, bool enable_stats, uint32_t format_version, uint64_t row_group_size);
+  static arrow::Result<VortexWriter> Open(uint8_t* fs_rawptr,
+                                          const std::string& path,
+                                          bool enable_stats,
+                                          uint32_t format_version,
+                                          uint64_t row_group_size,
+                                          bool enable_zstd = false);
 
   arrow::Status Write(ArrowSchema& in_schema, ArrowArray& in_array);
   arrow::Status Flush();
@@ -214,7 +223,8 @@ class VortexFile {
   static arrow::Result<std::unique_ptr<VortexFile>> OpenUnique(uint8_t* fs_rawptr,
                                                                const std::string& path,
                                                                uint64_t file_size = 0,
-                                                               uint64_t footer_size = 0);
+                                                               uint64_t footer_size = 0,
+                                                               bool cache_initial_read = true);
   /// Adopt the owned raw handle returned by vortex_open_file_async().
   /// On success the returned VortexFile becomes responsible for destroying it.
   static arrow::Result<std::unique_ptr<VortexFile>> FromRawHandle(uintptr_t handle);
@@ -229,14 +239,19 @@ class VortexFile {
   /// Get the number of rows in the file.
   uint64_t RowCount() const;
 
-  /// Disable unkeyed point-scan reuse when this file is shared by readers with different configurations.
-  void DisableDirectPointReuse() const;
+  struct PointScan {
+    ffi::CoalescingWindow window;
+    std::vector<std::string> columns;
+    std::shared_ptr<arrow::Schema> read_schema;
+    std::shared_ptr<arrow::Schema> output_schema;
+    rust::Box<ffi::VortexPointScan> scan;
+  };
 
-  /// Reuse a prepared point scan for a dedicated reader with unchanged projection and output schema.
-  /// A false result or error means callback was not invoked and the caller still owns ctx.
-  /// On acceptance, callback, ctx, and output storage must remain valid until callback completes.
-  arrow::Result<bool> TryTakePreparedAsync(
-      uint64_t row, ArrowArrayStream* out_stream, ArrowArray* out_array, uintptr_t callback, void* ctx) const;
+  /// Reuse output conversion only for a matching projection. Rust shares the
+  /// underlying row-group readers across projections of this file and window.
+  arrow::Result<std::shared_ptr<const PointScan>> GetPointScan(ffi::CoalescingWindow window,
+                                                               const std::vector<std::string>& columns,
+                                                               const std::shared_ptr<arrow::Schema>& read_schema) const;
 
   /// Get the file schema, exported as Arrow C schema.
   arrow::Status GetFileSchema(ArrowSchema& out_schema) const;
@@ -259,13 +274,16 @@ class VortexFile {
 
   std::string RootLayoutEncoding() const;
   arrow::Result<uint64_t> RowGroupZoneMapCount() const;
+  // Return all ZoneMap columns and physical row-group boundaries in an Arrow stream.
+  // The stream and context must remain valid until the callback is invoked.
+  arrow::Status ReadRowGroupZoneMapsAsync(ArrowArrayStream& stream, VortexAsyncCallback callback, void* context) const;
   arrow::Result<bool> RowGroupZoneMapDataBeforeZones() const;
 
   /// Get flat segment IDs for all known Vortex zonemap layouts. This covers
   /// upstream V1 zoned layout and Milvus V2 row-group zonemap layout.
   arrow::Result<std::vector<uint64_t>> ZoneMapSegmentIds() const;
 
-  /// Get [offset, length] for the complete footer/tail region.
+  /// Get [offset, length] for the physical footer and EOF marker.
   arrow::Result<std::vector<uint64_t>> FooterByteRange(uint64_t file_size) const;
 
   /// Get [offset, length] for a given flat segment ID.
@@ -286,6 +304,7 @@ class VortexFile {
   explicit VortexFile(rust::Box<ffi::VortexFile> impl) : impl_(std::move(impl)) {}
 
   rust::Box<ffi::VortexFile> impl_;
+  mutable std::shared_ptr<const PointScan> point_scan_;
 };
 
 class ScanBuilder {
@@ -359,10 +378,6 @@ class ScanBuilder {
   rust::Box<ffi::VortexScanBuilder> impl_;
 };
 
-// Success supplies a stream/handle with null error_msg; failure supplies only error_msg.
-using VortexAsyncCallback = void (*)(void* ctx, ArrowArrayStream* out_stream, const char* error_msg);
-using VortexOpenAsyncCallback = void (*)(void* ctx, uintptr_t handle, const char* error_msg);
-
 extern "C" {
 
 /// Open a file on the shared Tokio runtime and invoke callback exactly once.
@@ -374,6 +389,7 @@ void vortex_open_file_async(uint8_t* fs_rawptr,
                             size_t path_len,
                             uint64_t file_size,
                             uint64_t footer_size,
+                            bool cache_initial_read,
                             VortexOpenAsyncCallback callback,
                             void* ctx);
 
@@ -383,12 +399,10 @@ void vortex_open_file_async(uint8_t* fs_rawptr,
 /// A non-null error_msg must be released with vortex_free_error_string().
 void vortex_scan_collect_async(uintptr_t handle, ArrowArrayStream* out_stream, VortexAsyncCallback callback, void* ctx);
 
-/// Like vortex_scan_collect_async, but export a single batch through out_array when non-null.
-/// Initialize both outputs to zero and retain them through callback. On success, exactly one
-/// output has a non-null release callback; import or release that output to take ownership.
-/// The caller must supply the matching output schema when importing out_array.
-void vortex_scan_collect_async_with_array(
-    uintptr_t handle, ArrowArrayStream* out_stream, ArrowArray* out_array, VortexAsyncCallback callback, void* ctx);
+/// Execute one row on Tokio. Keep out_array and ctx alive until the single completion callback.
+/// On success, import out_array with the point scan's output_schema.
+void vortex_take_point_async(
+    const ffi::VortexPointScan* scan, uint64_t row, ArrowArray* out_array, VortexAsyncCallback callback, void* ctx);
 
 /// Release a non-null error string received by an async Vortex callback.
 void vortex_free_error_string(char* ptr);

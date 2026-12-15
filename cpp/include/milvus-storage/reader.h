@@ -18,10 +18,12 @@
 #include <arrow/record_batch.h>
 #include <arrow/table.h>
 #include <arrow/type.h>
+#include <folly/CancellationToken.h>
 #include <folly/futures/Future.h>
 
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/common/row_offset_heap.h"
+#include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/thread_pool.h"
@@ -94,16 +96,22 @@ class ChunkReader {
    *
    * The returned future completes with the same ordered result as get_chunks().
    * Duplicate chunk indices are preserved in the output.
+   * Task aggregation preserves backend exceptions in the future and Arrow error statuses in the result.
+   * @param cancellation Caller-owned cancellation token; an empty token disables cancellation.
    *
    * @note The default implementation invokes get_chunks() before returning a
    *       ready future and may therefore block. Native implementations may defer work.
    * @note In the task-based override, parallelism is a task-granularity target,
    *       not a guaranteed concurrency limit.
+   * @note Cancellation is checked at request/task boundaries before data reads
+   *       and before returning results. File-open/footer work already handed to
+   *       the format/cache may run even if cancelled while queued. Submitted format
+   *       futures are awaited before Status::Cancelled(); real read errors take precedence.
    */
   [[nodiscard]] virtual folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>>
-  get_chunks_async(const std::vector<int64_t>& chunk_indices, size_t parallelism = 1) {
-    return folly::makeSemiFuture(get_chunks(chunk_indices, parallelism));
-  }
+  get_chunks_async(const std::vector<int64_t>& chunk_indices,
+                   size_t parallelism = 1,
+                   folly::CancellationToken cancellation = {});
 
   /**
    * @brief Returns the estimated decoded-memory size of every chunk.
@@ -142,6 +150,18 @@ class ChunkReader {
    * @return One exact row count per chunk, or an error status.
    */
   [[nodiscard]] virtual arrow::Result<std::vector<uint64_t>> get_chunk_rows() = 0;
+
+  /**
+   * @brief Return the ChunkInfo for a zero-based logical chunk index.
+   *
+   * Each entry's global_row_end is the exclusive end after manifest slicing
+   * and snapshot deletions, before query filtering. The logical start is
+   * global_row_end - number_of_rows. Column statistics are optional and may
+   * include columns outside the read projection. They are loaded at open when
+   * reader.enable_open_with_statistic is enabled.
+   * This call performs no I/O and returns Invalid for an out-of-range index.
+   */
+  [[nodiscard]] virtual arrow::Result<ChunkInfo> get_chunk_info(int64_t chunk_index) const;
 };
 
 /**
@@ -173,7 +193,7 @@ class Reader {
    * @param cgs Dataset column group information
    * @param schema Arrow schema defining the logical structure of the data.
    *        If nullptr, the schema is derived from the underlying file metadata.
-   * @param properties Read configuration properties including encryption settings
+   * @param properties Non-null shared read configuration; callers must not mutate it through aliases
    * @return Unique pointer to a Reader instance
    *
    * @example
@@ -183,11 +203,12 @@ class Reader {
    * Manifest manifest = LoadManifest(fs, "/path/to/dataset");
    * auto schema = manifest.schema();
    *
-   * ReadProperties props;
+   * Properties props;
    * props["cipher_type"] = "AES256";
    * props["buffer_size"] = "65536";
+   * auto properties = std::make_shared<const Properties>(std::move(props));
    *
-   * auto reader = Reader::create(manifest, schema, props);
+   * auto reader = Reader::create(manifest, schema, nullptr, properties);
    * auto batch_reader = reader->get_record_batch_reader().ValueOrDie();
    *
    * std::shared_ptr<arrow::RecordBatch> batch;
@@ -252,10 +273,11 @@ class Reader {
    *  Format Reader: If the schema is empty or nullptr, it reads the columns specified in
    *    `needed_columns`. If `needed_columns` is also empty or nullptr, it reads all columns.
    */
-  static std::unique_ptr<Reader> create(const std::shared_ptr<ColumnGroups>& cgs,
-                                        const std::shared_ptr<arrow::Schema>& schema = nullptr,
-                                        const std::shared_ptr<std::vector<std::string>>& needed_columns = nullptr,
-                                        const Properties& properties = {});
+  static std::unique_ptr<Reader> create(
+      const std::shared_ptr<ColumnGroups>& cgs,
+      const std::shared_ptr<arrow::Schema>& schema = nullptr,
+      const std::shared_ptr<std::vector<std::string>>& needed_columns = nullptr,
+      std::shared_ptr<const Properties> properties = std::make_shared<const Properties>());
 
   /**
    * @brief Virtual destructor
@@ -311,14 +333,18 @@ class Reader {
    *
    * The returned future includes the format-reader open/footer work needed to
    * initialize the chunk reader.
+   * @param cancellation Caller-owned cancellation token; an empty token disables cancellation.
    *
    * @note The default implementation invokes get_chunk_reader() before returning
    *       a ready future and may therefore block.
+   * @note Cancellation is checked on entry and after open. Once handed off,
+   *       file-open/footer work may finish even if cancelled while still queued.
+   *       Open errors are preserved.
    */
   [[nodiscard]] virtual folly::SemiFuture<arrow::Result<std::unique_ptr<ChunkReader>>> get_chunk_reader_async(
-      int64_t column_group_index, const std::shared_ptr<std::vector<std::string>>& needed_columns = nullptr) const {
-    return folly::makeSemiFuture(get_chunk_reader(column_group_index, needed_columns));
-  }
+      int64_t column_group_index,
+      const std::shared_ptr<std::vector<std::string>>& needed_columns = nullptr,
+      folly::CancellationToken cancellation = {}) const;
 
   /**
    * @brief Extracts specific rows by their global indices with parallel processing
@@ -352,18 +378,21 @@ class Reader {
    * @brief Asynchronously extracts specific rows by their global indices.
    *
    * The returned future completes with the same ordered table as take().
+   * Task aggregation preserves backend exceptions in the future and Arrow error statuses in the result.
+   * @param cancellation Caller-owned cancellation token; an empty token disables cancellation.
    *
    * @note The default implementation invokes take() before returning a ready
    *       future and may therefore block.
    * @note In the task-based override, parallelism controls task splitting;
    *       actual execution depends on the format backend and caller executor.
+   * @note Cancellation follows get_chunks_async(): submitted format futures are
+   *       awaited before returning Status::Cancelled(), and real read errors are preserved.
    */
   [[nodiscard]] virtual folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> take_async(
       const std::vector<int64_t>& row_indices,
       size_t parallelism = 1,
-      const std::shared_ptr<std::vector<std::string>>& needed_columns = nullptr) {
-    return folly::makeSemiFuture(take(row_indices, parallelism, needed_columns));
-  }
+      const std::shared_ptr<std::vector<std::string>>& needed_columns = nullptr,
+      folly::CancellationToken cancellation = {});
 
   /**
    * @brief Set a callback function to retrieve encryption keys based on metadata.

@@ -26,24 +26,24 @@ use std::ffi::c_void;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::{Bytes, BytesMut};
-#[cfg(feature = "s3-crt-async")]
 use futures::channel::oneshot;
 use opendal::raw::AccessorInfo;
 use opendal::{Capability, Operator, OperatorBuilder};
 
 use crate::TOKIO_RT;
 use crate::filesystem_c::{
-    LoonFFIError, LoonFileInfoList, ReaderHandle, check_loon_ffi_result,
-    loon_errcode_arrow, loon_errcode_aws_access_denied, loon_errcode_aws_not_found,
-    loon_errcode_aws_precondition_failed, loon_errcode_file_not_found,
-    loon_errcode_not_support, loon_errcode_permission_denied, loon_errcode_transient_throttling,
-    loon_filesystem_free_file_info_list, loon_filesystem_get_object_info,
-    loon_filesystem_list_dir, loon_filesystem_open_reader, loon_filesystem_reader_close,
-    loon_filesystem_reader_destroy, loon_filesystem_reader_readat, reader_supports_async,
+    LoonFFIError, LoonFileInfoList, ReaderHandle, check_loon_ffi_result, loon_errcode_arrow,
+    loon_errcode_aws_access_denied, loon_errcode_aws_not_found,
+    loon_errcode_aws_precondition_failed, loon_errcode_file_not_found, loon_errcode_not_support,
+    loon_errcode_permission_denied, loon_errcode_transient_throttling,
+    loon_filesystem_free_file_info_list, loon_filesystem_get_object_info, loon_filesystem_list_dir,
+    loon_filesystem_open_reader, loon_filesystem_reader_close,
+    loon_filesystem_reader_control_talon, loon_filesystem_reader_destroy,
+    loon_filesystem_reader_readat, reader_supports_async,
 };
-#[cfg(feature = "s3-crt-async")]
 use crate::filesystem_c::{LoonFFIResult, loon_filesystem_reader_readat_async};
 
 // TODO(jiaqizho): Move shared stat/read/list and CRT reader lifecycle plumbing
@@ -67,11 +67,7 @@ fn is_not_found_error_code(code: i32) -> bool {
 /// In particular, throttling stays both `RateLimited` and temporary. Consumers
 /// above OpenDAL can therefore retain retry/AIMD behavior instead of seeing an
 /// undifferentiated bridge failure.
-fn into_opendal_error(
-    error: LoonFFIError,
-    operation: &'static str,
-    path: &str,
-) -> opendal::Error {
+fn into_opendal_error(error: LoonFFIError, operation: &'static str, path: &str) -> opendal::Error {
     let code = error.err_code;
     let kind = if is_not_found_error_code(code) {
         opendal::ErrorKind::NotFound
@@ -164,7 +160,6 @@ impl opendal::raw::oio::List for FilesystemLister {
 // Optional CRT asynchronous range-read bridge
 // -----------------------------------------------------------------------------
 
-#[cfg(feature = "s3-crt-async")]
 /// State whose ownership is transferred to the C callback.
 ///
 /// Keeping the reader and buffer in the same box guarantees that the native
@@ -179,7 +174,6 @@ struct FilesystemAsyncReadCallbackState {
     expected_len: usize,
 }
 
-#[cfg(feature = "s3-crt-async")]
 fn send_async_read_completion<R: Send + 'static>(
     sender: Option<oneshot::Sender<(opendal::Result<Bytes>, R)>>,
     read_result: opendal::Result<Bytes>,
@@ -197,7 +191,6 @@ fn send_async_read_completion<R: Send + 'static>(
     }
 }
 
-#[cfg(feature = "s3-crt-async")]
 /// # Safety
 ///
 /// `user_data` must be either null or the unique pointer returned by
@@ -246,7 +239,6 @@ unsafe extern "C" fn filesystem_async_read_callback(
     send_async_read_completion(sender, read_result, reader);
 }
 
-#[cfg(feature = "s3-crt-async")]
 /// Submit one range read without blocking a Tokio worker.
 ///
 /// The callback state is deliberately self-contained: cancellation can drop the
@@ -290,6 +282,7 @@ async fn read_async_via_ffi(
                 range.start,
                 length,
                 out_data,
+                false,
                 filesystem_async_read_callback,
                 state_ptr.cast::<c_void>(),
             )
@@ -339,15 +332,27 @@ fn resolve_read_range(range: opendal::raw::BytesRange, size: u64) -> opendal::Re
 // Generic read-only OpenDAL Access implementation
 // -----------------------------------------------------------------------------
 
+#[derive(Clone)]
+struct FileReadContext {
+    metadata: ObjectInfo,
+    reader: Option<Arc<ReaderHandle>>,
+}
+
 /// OpenDAL accessor that delegates relative paths to one shared C++ filesystem.
 ///
 /// The shared pointer is the lifetime lease: cloning this accessor keeps the
 /// cached filesystem alive even if `FilesystemCache` is cleared concurrently.
 /// The wrapper is immutable after construction and is declared Send/Sync at the
 /// CXX boundary because the underlying Arrow filesystem is concurrency-safe.
+#[derive(Clone)]
 pub(crate) struct FilesystemAccess {
     filesystem: cxx::SharedPtr<crate::lance_ffi::FileSystemWrapper>,
     info: Arc<AccessorInfo>,
+    file: Option<FileReadContext>,
+    disable_talon: Option<Arc<AtomicBool>>,
+    // Counts native stat/open calls, including failed attempts.
+    #[cfg(test)]
+    pub(crate) io_counts: Arc<[std::sync::atomic::AtomicUsize; 2]>,
 }
 
 impl fmt::Debug for FilesystemAccess {
@@ -374,9 +379,7 @@ impl FilesystemAccess {
         Ok(Self::from_filesystem(filesystem))
     }
 
-    fn from_filesystem(
-        filesystem: cxx::SharedPtr<crate::lance_ffi::FileSystemWrapper>,
-    ) -> Self {
+    fn from_filesystem(filesystem: cxx::SharedPtr<crate::lance_ffi::FileSystemWrapper>) -> Self {
         let info = AccessorInfo::default();
         // Advertise only operations implemented below. OpenDAL rejects all
         // mutation methods before they can reach the filesystem ABI.
@@ -392,7 +395,16 @@ impl FilesystemAccess {
         Self {
             filesystem,
             info: Arc::new(info),
+            file: None,
+            disable_talon: None,
+            #[cfg(test)]
+            io_counts: Arc::new(Default::default()),
         }
+    }
+
+    pub(crate) fn with_talon_phase(mut self, disable_talon: Option<Arc<AtomicBool>>) -> Self {
+        self.disable_talon = disable_talon;
+        self
     }
 
     /// Finish the raw accessor without adding retry or credential layers. Those
@@ -401,11 +413,43 @@ impl FilesystemAccess {
         OperatorBuilder::new(self).finish()
     }
 
+    /// Retain metadata and a native handle for this reader's immutable file only.
+    /// The scoped operator is not exposed, so it cannot be used for another path.
+    pub(crate) async fn into_reader(mut self, path: &str) -> opendal::Result<opendal::Reader> {
+        let metadata = self.object_info(path).await?;
+        // Empty files need no ReadAt handle; directories are rejected by read().
+        let reader = if metadata.size == 0 || metadata.is_dir {
+            None
+        } else {
+            let access = self.clone();
+            let ffi_path = path.to_string();
+            Some(
+                TOKIO_RT
+                    .spawn_blocking(move || access.open_reader(&ffi_path, metadata.size))
+                    .await
+                    .map_err(|source| {
+                        opendal::Error::new(
+                            opendal::ErrorKind::Unexpected,
+                            "filesystem open blocking task failed",
+                        )
+                        .with_operation("read")
+                        .with_context("path", path)
+                        .set_source(source)
+                    })??,
+            )
+        };
+        self.file = Some(FileReadContext { metadata, reader });
+        self.into_operator().reader(path).await
+    }
+
     /// Fetch metadata for one relative filesystem path.
     ///
     /// No URI normalization belongs here; callers must bind and strip absolute
     /// URIs before entering the generic access layer.
     async fn object_info(&self, path: &str) -> opendal::Result<ObjectInfo> {
+        if let Some(file) = &self.file {
+            return Ok(file.metadata);
+        }
         // OpenDAL treats its empty root as a directory. Avoid a provider call
         // for this synthetic entry because some object stores have no root key.
         if path.is_empty() {
@@ -419,6 +463,8 @@ impl FilesystemAccess {
         let filesystem = self.filesystem.clone();
         let ffi_path = path.to_string();
         let error_path = ffi_path.clone();
+        #[cfg(test)]
+        let io_counts = self.io_counts.clone();
         // Arrow filesystem calls are synchronous. Move them off Tokio workers;
         // the cloned shared pointer keeps the C++ object alive in the task.
         TOKIO_RT
@@ -435,6 +481,8 @@ impl FilesystemAccess {
                 let mut size = 0;
                 let mut mtime_ns = 0;
                 let mut is_dir = false;
+                #[cfg(test)]
+                io_counts[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // SAFETY: the shared filesystem and path bytes outlive this
                 // synchronous call; all output pointers reference stack values.
                 let mut result = unsafe {
@@ -467,17 +515,70 @@ impl FilesystemAccess {
             })?
     }
 
+    // Called on the blocking pool by both ordinary and scoped readers.
+    fn open_reader(&self, path: &str, size: u64) -> opendal::Result<Arc<ReaderHandle>> {
+        let path_len = u32::try_from(path.len()).map_err(|source| {
+            opendal::Error::new(
+                opendal::ErrorKind::Unexpected,
+                "filesystem path length does not fit in u32",
+            )
+            .with_operation("read")
+            .with_context("path", path)
+            .set_source(source)
+        })?;
+        let mut reader_raw = std::ptr::null_mut();
+        #[cfg(test)]
+        self.io_counts[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: inputs stay alive for the synchronous open call and
+        // `reader_raw` is initialized by C++ on success.
+        let mut result = unsafe {
+            loon_filesystem_open_reader(
+                self.filesystem.as_mut_ptr().cast::<c_void>(),
+                path.as_ptr(),
+                path_len,
+                size,
+                &mut reader_raw,
+            )
+        };
+        check_loon_ffi_result(&mut result, "open OpenDAL object reader")
+            .map_err(|error| into_opendal_error(error, "read", path))?;
+
+        let capability = if self
+            .disable_talon
+            .as_ref()
+            .is_none_or(|flag| flag.load(Ordering::Acquire))
+        {
+            // No bytes have been read. Report the underlying provider's actual async capability.
+            Ok(unsafe { loon_filesystem_reader_control_talon(reader_raw, false) })
+        } else {
+            reader_supports_async(reader_raw)
+        };
+        let supports_async = match capability {
+            Ok(supported) => supported,
+            Err(error) => unsafe {
+                // Ownership has not reached ReaderHandle yet. Close and
+                // destroy the raw reader on this error path explicitly.
+                let mut close_result = loon_filesystem_reader_close(reader_raw);
+                if let Err(close_error) =
+                    check_loon_ffi_result(&mut close_result, "close OpenDAL object reader")
+                {
+                    eprintln!("Warning: ReaderHandle close failed: {close_error}");
+                }
+                loon_filesystem_reader_destroy(reader_raw);
+                return Err(into_opendal_error(error, "read", path));
+            },
+        };
+        Ok(Arc::new(ReaderHandle {
+            ptr: reader_raw,
+            supports_async,
+        }))
+    }
+
     /// Read one already-bounded range from a relative path.
     ///
-    /// A reader handle is opened per OpenDAL read request. Its RAII wrapper
-    /// closes the C++ RandomAccessFile after either the callback or blocking
-    /// ReadAt path completes.
-    async fn read_range(
-        &self,
-        path: &str,
-        range: Range<u64>,
-        size: u64,
-    ) -> opendal::Result<Bytes> {
+    /// Ordinary operators open per request; scoped readers retain the handle.
+    /// In-flight reads hold their own Arc until ReadAt or its callback completes.
+    async fn read_range(&self, path: &str, range: Range<u64>, size: u64) -> opendal::Result<Bytes> {
         if range.start > range.end || range.end > size {
             return Err(opendal::Error::new(
                 opendal::ErrorKind::RangeNotSatisfied,
@@ -501,12 +602,11 @@ impl FilesystemAccess {
         })?;
 
         enum ReadOutcome {
-            #[cfg(feature = "s3-crt-async")]
             Async(Arc<ReaderHandle>),
             Complete(Bytes),
         }
 
-        let filesystem = self.filesystem.clone();
+        let access = self.clone();
         let ffi_path = path.to_string();
         let error_path = ffi_path.clone();
         let offset = range.start;
@@ -515,53 +615,13 @@ impl FilesystemAccess {
         // blocking-pool thread while network I/O is in flight.
         let outcome = TOKIO_RT
             .spawn_blocking(move || {
-                let path_len = u32::try_from(ffi_path.len()).map_err(|source| {
-                    opendal::Error::new(
-                        opendal::ErrorKind::Unexpected,
-                        "filesystem path length does not fit in u32",
-                    )
-                    .with_operation("read")
-                    .with_context("path", &ffi_path)
-                    .set_source(source)
-                })?;
-                let mut reader_raw = std::ptr::null_mut();
-                // SAFETY: inputs stay alive for the synchronous open call and
-                // `reader_raw` is initialized by C++ on success.
-                let mut result = unsafe {
-                    loon_filesystem_open_reader(
-                        filesystem.as_mut_ptr().cast::<c_void>(),
-                        ffi_path.as_ptr(),
-                        path_len,
-                        size,
-                        &mut reader_raw,
-                    )
-                };
-                check_loon_ffi_result(&mut result, "open OpenDAL object reader")
-                    .map_err(|error| into_opendal_error(error, "read", &ffi_path))?;
-
-                let supports_async = match reader_supports_async(reader_raw) {
-                    Ok(supported) => supported,
-                    Err(error) => unsafe {
-                        // Ownership has not reached ReaderHandle yet. Close and
-                        // destroy the raw reader on this error path explicitly.
-                        let mut close_result = loon_filesystem_reader_close(reader_raw);
-                        if let Err(close_error) =
-                            check_loon_ffi_result(&mut close_result, "close OpenDAL object reader")
-                        {
-                            eprintln!("Warning: ReaderHandle close failed: {close_error}");
-                        }
-                        loon_filesystem_reader_destroy(reader_raw);
-                        return Err(into_opendal_error(error, "read", &ffi_path));
-                    },
-                };
-                let reader = ReaderHandle {
-                    ptr: reader_raw,
-                    supports_async,
+                let reader = match access.file.as_ref().and_then(|file| file.reader.as_ref()) {
+                    Some(reader) => reader.clone(),
+                    None => access.open_reader(&ffi_path, size)?,
                 };
 
-                #[cfg(feature = "s3-crt-async")]
                 if reader.supports_async {
-                    return Ok(ReadOutcome::Async(Arc::new(reader)));
+                    return Ok(ReadOutcome::Async(reader));
                 }
 
                 let mut buffer = BytesMut::with_capacity(length_usize);
@@ -590,10 +650,7 @@ impl FilesystemAccess {
             })??;
 
         match outcome {
-            #[cfg(feature = "s3-crt-async")]
-            ReadOutcome::Async(reader) => {
-                read_async_via_ffi(reader, path.to_string(), range).await
-            }
+            ReadOutcome::Async(reader) => read_async_via_ffi(reader, path.to_string(), range).await,
             ReadOutcome::Complete(bytes) => Ok(bytes),
         }
     }
@@ -692,9 +749,7 @@ impl FilesystemAccess {
                 } else {
                     // SAFETY: a nonzero count was validated to have a non-null
                     // pointer, and FileInfoListGuard keeps the allocation alive.
-                    unsafe {
-                        std::slice::from_raw_parts(list.0.entries, list.0.count as usize)
-                    }
+                    unsafe { std::slice::from_raw_parts(list.0.entries, list.0.count as usize) }
                 };
                 let mut entries = Vec::with_capacity(infos.len());
                 for info in infos {
@@ -709,10 +764,7 @@ impl FilesystemAccess {
                     // SAFETY: each path allocation remains owned by `list` and
                     // is valid for `path_len` bytes until the guard is dropped.
                     let bytes = unsafe {
-                        std::slice::from_raw_parts(
-                            info.path.cast::<u8>(),
-                            info.path_len as usize,
-                        )
+                        std::slice::from_raw_parts(info.path.cast::<u8>(), info.path_len as usize)
                     };
                     let mut entry_path = std::str::from_utf8(bytes)
                         .map_err(|source| {
@@ -786,9 +838,8 @@ impl opendal::raw::Access for FilesystemAccess {
         // so the potential saving is only three metadata RPCs per refresh (table
         // metadata, manifest list, and manifest). A future fix should reuse the C++
         // input stream's cached size rather than adding another metadata cache.
-        // TODO(jiaqizho): Replace the Buffer reader with a stateful oio::Read before
-        // enabling ranged FileRead consumers. Otherwise every range for one file
-        // repeats this stat plus reader open and close.
+        // Ranged consumers use into_reader() to retain one file's metadata and
+        // native handle; ordinary operators keep per-request stat/open/close.
         let info = self.object_info(path).await?;
         if info.is_dir {
             return Err(opendal::Error::new(
@@ -829,7 +880,7 @@ impl opendal::raw::Access for FilesystemAccess {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::filesystem_c::LoonFFIResult;
     use std::ffi::{CString, c_char};
@@ -855,15 +906,15 @@ mod tests {
         ) -> LoonFFIResult;
     }
 
-    struct LocalOperatorFixture {
-        operator: Operator,
-        root: tempfile::TempDir,
+    pub(crate) struct LocalOperatorFixture {
+        pub(crate) filesystem: cxx::SharedPtr<crate::lance_ffi::FileSystemWrapper>,
+        pub(crate) operator: Operator,
+        pub(crate) root: tempfile::TempDir,
+        pub(crate) access: FilesystemAccess,
     }
 
-    #[cfg(feature = "s3-crt-async")]
     struct DropThreadProbe(std::sync::mpsc::Sender<std::thread::ThreadId>);
 
-    #[cfg(feature = "s3-crt-async")]
     impl Drop for DropThreadProbe {
         fn drop(&mut self) {
             let _ = self.0.send(std::thread::current().id());
@@ -871,7 +922,7 @@ mod tests {
     }
 
     impl LocalOperatorFixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
 
             let storage_type_key = CString::new("fs.storage_type").unwrap();
@@ -905,8 +956,14 @@ mod tests {
             let filesystem = unsafe {
                 cxx::SharedPtr::from_raw(handle as *mut crate::lance_ffi::FileSystemWrapper)
             };
-            let operator = FilesystemAccess::new(filesystem).unwrap().into_operator();
-            Self { operator, root }
+            let access = FilesystemAccess::new(filesystem.clone()).unwrap();
+            let operator = access.clone().into_operator();
+            Self {
+                filesystem,
+                operator,
+                root,
+                access,
+            }
         }
     }
 
@@ -946,7 +1003,6 @@ mod tests {
         assert!(!capability.rename);
     }
 
-    #[cfg(feature = "s3-crt-async")]
     #[test]
     fn canceled_async_completion_defers_reader_drop() {
         let callback_thread = std::thread::current().id();
@@ -954,11 +1010,7 @@ mod tests {
         drop(receiver);
         let (drop_sender, drop_receiver) = std::sync::mpsc::channel();
 
-        send_async_read_completion(
-            Some(sender),
-            Ok(Bytes::new()),
-            DropThreadProbe(drop_sender),
-        );
+        send_async_read_completion(Some(sender), Ok(Bytes::new()), DropThreadProbe(drop_sender));
 
         let drop_thread = drop_receiver
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -1025,6 +1077,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(content.to_bytes().as_ref(), b"2345");
+        // Ordinary operators (including Iceberg's) retain per-request stat/open.
+        fixture
+            .operator
+            .read_with("payload.bin")
+            .range(0..1)
+            .await
+            .unwrap();
+        for count in fixture.access.io_counts.iter() {
+            assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 2);
+        }
     }
 
     #[tokio::test]

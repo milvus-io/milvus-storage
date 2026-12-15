@@ -23,6 +23,7 @@
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <memory>
 #include "AliyunSTSClient.h"
+#include "STSClientUtils.h"
 
 namespace milvus_storage {
 
@@ -35,12 +36,14 @@ class AWS_CORE_API AliyunSTSAssumeRoleWebIdentityCredentialsProvider : public ::
   public:
   // Reads role_arn, session_name, and OIDC token file from ALIBABA_CLOUD_* env
   // vars, with profile-config fallback.
-  AliyunSTSAssumeRoleWebIdentityCredentialsProvider();
+  explicit AliyunSTSAssumeRoleWebIdentityCredentialsProvider(const STSRequestOptions& sts_options = {});
 
   // Per-tenant ctor. role_arn and session_name come from the caller; OIDC
   // token file and provider ARN are still read from process env (machine
   // identity). No profile-config fallback — the caller is authoritative.
-  AliyunSTSAssumeRoleWebIdentityCredentialsProvider(const ::Aws::String& role_arn, const ::Aws::String& session_name);
+  AliyunSTSAssumeRoleWebIdentityCredentialsProvider(const ::Aws::String& role_arn,
+                                                    const ::Aws::String& session_name,
+                                                    const STSRequestOptions& sts_options = {});
 
   /**
    * Retrieves the credentials if found, otherwise returns empty credential set.
@@ -51,7 +54,7 @@ class AWS_CORE_API AliyunSTSAssumeRoleWebIdentityCredentialsProvider : public ::
   void Reload() override;
 
   private:
-  void InitializeClient();
+  void InitializeClient(const STSRequestOptions& sts_options);
   void RefreshIfExpired();
   ::Aws::String CalculateQueryString() const;
 

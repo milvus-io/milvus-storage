@@ -16,6 +16,7 @@
 
 #include <arrow/status.h>
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -132,6 +133,7 @@ TEST(AsyncTasksTest, TakeTaskBuildGroupsRowsByColumnGroupAndFile) {
   auto group = std::make_shared<ColumnGroup>();
   group->files = {
       {.path = "file0", .start_index = 10, .end_index = 13},
+      {.path = "empty", .start_index = 5, .end_index = 5},
       {.path = "file1", .start_index = 20, .end_index = 25},
   };
 
@@ -143,13 +145,75 @@ TEST(AsyncTasksTest, TakeTaskBuildGroupsRowsByColumnGroupAndFile) {
 
   EXPECT_EQ(tasks[0].reader_index, 0);
   EXPECT_EQ(tasks[0].file_index, 0);
-  EXPECT_EQ(tasks[0].row_indices, (std::vector<int64_t>{0, 2}));
-  EXPECT_EQ(tasks[0].original_positions, (std::vector<size_t>{0, 1}));
+  EXPECT_EQ(tasks[0].file_offsets, (std::vector<int64_t>{10, 12}));
+  EXPECT_EQ(tasks[0].original_position, 0);
 
   EXPECT_EQ(tasks[1].reader_index, 0);
-  EXPECT_EQ(tasks[1].file_index, 1);
-  EXPECT_EQ(tasks[1].row_indices, (std::vector<int64_t>{3, 6}));
-  EXPECT_EQ(tasks[1].original_positions, (std::vector<size_t>{2, 3}));
+  EXPECT_EQ(tasks[1].file_index, 2);
+  EXPECT_EQ(tasks[1].file_offsets, (std::vector<int64_t>{20, 23}));
+  EXPECT_EQ(tasks[1].original_position, 2);
+}
+
+TEST(AsyncTasksTest, TakeTaskBuildMatchesExpandedFileRanges) {
+  auto group = std::make_shared<ColumnGroup>();
+  std::vector<std::pair<size_t, int64_t>> reference;
+  for (size_t file = 0; file < 32; ++file) {
+    const int64_t start = 100 - file;
+    const int64_t end = start + file % 5;
+    group->files.push_back({.start_index = start, .end_index = end});
+    for (int64_t offset = start; offset < end; ++offset) {
+      reference.emplace_back(file, offset);
+    }
+  }
+
+  for (size_t stride : {1, 3, 7}) {
+    std::vector<int64_t> rows;
+    for (size_t row = 0; row < reference.size(); row += stride) {
+      rows.push_back(row);
+    }
+    for (size_t batch_size : {0, 4}) {
+      auto tasks = TakeTask::Build({group}, rows, batch_size);
+      ASSERT_TRUE(tasks.ok()) << tasks.status();
+      size_t position = 0;
+      for (const auto& task : *tasks) {
+        EXPECT_EQ(task.original_position, position);
+        for (size_t i = 0; i < task.file_offsets.size(); ++i, ++position) {
+          ASSERT_LT(position, rows.size());
+          const auto& [file, offset] = reference[rows[position]];
+          EXPECT_EQ(task.file_index, file);
+          EXPECT_EQ(task.file_offsets[i], offset);
+        }
+      }
+      EXPECT_EQ(position, rows.size());
+    }
+  }
+}
+
+TEST(AsyncTasksTest, TakeTaskSplitKeepsFileIdentityWhenOffsetRangesOverlap) {
+  auto group = std::make_shared<ColumnGroup>();
+  group->files = {{.path = "a", .start_index = 10, .end_index = 13}, {.path = "b", .start_index = 10, .end_index = 13}};
+  auto result = TakeTask::Build({group}, {3, 5});
+  ASSERT_TRUE(result.ok());
+  auto& left = result->front();
+  auto right = TakeTask::SplitTraits{}.split(left);
+  EXPECT_EQ(left.file_index, 1);
+  EXPECT_EQ(right.file_index, 1);
+  EXPECT_EQ(left.file_offsets, (std::vector<int64_t>{10}));
+  EXPECT_EQ(right.file_offsets, (std::vector<int64_t>{12}));
+  EXPECT_EQ(right.original_position, 1);
+}
+
+TEST(AsyncTasksTest, TakeTaskBuildBalancesRowsAcrossFileBoundaries) {
+  auto group = std::make_shared<ColumnGroup>();
+  group->files = {{.start_index = 10, .end_index = 15}, {.start_index = 5, .end_index = 6}};
+  auto result = TakeTask::Build({group}, {0, 1, 2, 3, 4, 5}, 2);
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result->size(), 4);
+  EXPECT_EQ((*result)[0].file_offsets, (std::vector<int64_t>{10, 11}));
+  EXPECT_EQ((*result)[1].file_offsets, (std::vector<int64_t>{12, 13}));
+  EXPECT_EQ((*result)[2].file_offsets, (std::vector<int64_t>{14}));
+  EXPECT_EQ((*result)[3].file_offsets, (std::vector<int64_t>{5}));
+  EXPECT_EQ((*result)[2].original_position / 2, (*result)[3].original_position / 2);
 }
 
 TEST(AsyncTasksTest, TakeTaskBuildRejectsInvalidRows) {
@@ -160,7 +224,19 @@ TEST(AsyncTasksTest, TakeTaskBuildRejectsInvalidRows) {
 
   EXPECT_FALSE(TakeTask::Build({group}, {-1}).ok());
   EXPECT_FALSE(TakeTask::Build({group}, {1, 1}).ok());
+  EXPECT_FALSE(TakeTask::Build({group}, {1, 0}).ok());
   EXPECT_FALSE(TakeTask::Build({group}, {2}).ok());
+}
+
+TEST(AsyncTasksTest, TakeTaskBuildRejectsInvalidFileRanges) {
+  auto group = std::make_shared<ColumnGroup>();
+  group->files = {{.start_index = 4, .end_index = 2}, {.start_index = 0, .end_index = 3}};
+  EXPECT_FALSE(TakeTask::Build({group}, {0}).ok());
+
+  const auto max = std::numeric_limits<int64_t>::max();
+  group->files = {{.start_index = 0, .end_index = max}, {.start_index = 0, .end_index = 1}};
+  EXPECT_TRUE(TakeTask::Build({group}, {max - 1}).ok());
+  EXPECT_FALSE(TakeTask::Build({group}, {max}).ok());
 }
 
 TEST(AsyncTasksTest, TakeTaskBuildAddsReaderIndex) {
@@ -183,21 +259,22 @@ TEST(AsyncTasksTest, TakeTaskBuildAddsReaderIndex) {
 
   EXPECT_EQ(tasks[0].reader_index, 0);
   EXPECT_EQ(tasks[0].file_index, 0);
-  EXPECT_EQ(tasks[0].row_indices, (std::vector<int64_t>{0}));
-  EXPECT_EQ(tasks[0].original_positions, (std::vector<size_t>{0}));
+  EXPECT_EQ(tasks[0].file_offsets, (std::vector<int64_t>{0}));
+  EXPECT_EQ(tasks[0].original_position, 0);
 
   EXPECT_EQ(tasks[1].reader_index, 0);
   EXPECT_EQ(tasks[1].file_index, 1);
-  EXPECT_EQ(tasks[1].row_indices, (std::vector<int64_t>{2, 3}));
-  EXPECT_EQ(tasks[1].original_positions, (std::vector<size_t>{1, 2}));
+  EXPECT_EQ(tasks[1].file_offsets, (std::vector<int64_t>{0, 1}));
+  EXPECT_EQ(tasks[1].original_position, 1);
 
   EXPECT_EQ(tasks[2].reader_index, 1);
   EXPECT_EQ(tasks[2].file_index, 0);
-  EXPECT_EQ(tasks[2].row_indices, (std::vector<int64_t>{0, 2, 3}));
-  EXPECT_EQ(tasks[2].original_positions, (std::vector<size_t>{0, 1, 2}));
+  EXPECT_EQ(tasks[2].file_offsets, (std::vector<int64_t>{0, 2, 3}));
+  EXPECT_EQ(tasks[2].original_position, 0);
 }
 
 TEST(AsyncTasksTest, ChunkTaskNestedSplitTraitsSplitsChunkRange) {
+  folly::CancellationSource cancellation;
   std::vector<ChunkInfo> chunk_infos = {
       {.file_index = 0, .row_offset_in_file = 0, .number_of_rows = 10},
       {.file_index = 0, .row_offset_in_file = 10, .number_of_rows = 10},
@@ -210,6 +287,7 @@ TEST(AsyncTasksTest, ChunkTaskNestedSplitTraitsSplitsChunkRange) {
       .chunk_indices = {0, 1, 2, 3},
       .range_start = 0,
       .range_end = 40,
+      .cancellation = cancellation.getToken(),
   };
 
   ChunkTask::SplitTraits traits{get_chunk_info};
@@ -221,14 +299,19 @@ TEST(AsyncTasksTest, ChunkTaskNestedSplitTraitsSplitsChunkRange) {
   EXPECT_EQ(right.chunk_indices, (std::vector<int64_t>{2, 3}));
   EXPECT_EQ(right.range_start, 20);
   EXPECT_EQ(right.range_end, 40);
+  cancellation.requestCancellation();
+  EXPECT_TRUE(task.cancellation.isCancellationRequested());
+  EXPECT_TRUE(right.cancellation.isCancellationRequested());
 }
 
 TEST(AsyncTasksTest, TakeTaskNestedSplitTraitsSplitsRowsAndPositionsTogether) {
+  folly::CancellationSource cancellation;
   TakeTask task{
       .reader_index = 3,
       .file_index = 5,
-      .row_indices = {0, 1, 2, 3},
-      .original_positions = {10, 11, 12, 13},
+      .file_offsets = {0, 1, 2, 3},
+      .original_position = 10,
+      .cancellation = cancellation.getToken(),
   };
 
   TakeTask::SplitTraits traits;
@@ -238,40 +321,43 @@ TEST(AsyncTasksTest, TakeTaskNestedSplitTraitsSplitsRowsAndPositionsTogether) {
 
   EXPECT_EQ(task.reader_index, 3);
   EXPECT_EQ(task.file_index, 5);
-  EXPECT_EQ(task.row_indices, (std::vector<int64_t>{0, 1}));
-  EXPECT_EQ(task.original_positions, (std::vector<size_t>{10, 11}));
+  EXPECT_EQ(task.file_offsets, (std::vector<int64_t>{0, 1}));
+  EXPECT_EQ(task.original_position, 10);
 
   EXPECT_EQ(right.reader_index, 3);
   EXPECT_EQ(right.file_index, 5);
-  EXPECT_EQ(right.row_indices, (std::vector<int64_t>{2, 3}));
-  EXPECT_EQ(right.original_positions, (std::vector<size_t>{12, 13}));
+  EXPECT_EQ(right.file_offsets, (std::vector<int64_t>{2, 3}));
+  EXPECT_EQ(right.original_position, 12);
+  cancellation.requestCancellation();
+  EXPECT_TRUE(task.cancellation.isCancellationRequested());
+  EXPECT_TRUE(right.cancellation.isCancellationRequested());
 }
 
 TEST(AsyncTasksTest, SplitToParallelismPreservesLargestFirstOrder) {
   std::vector<TakeTask> tasks = {{
       .reader_index = 0,
       .file_index = 0,
-      .row_indices = {0, 1, 2, 3, 4, 5, 6, 7},
-      .original_positions = {10, 11, 12, 13, 14, 15, 16, 17},
+      .file_offsets = {0, 1, 2, 3, 4, 5, 6, 7},
+      .original_position = 10,
   }};
 
   SplitAsyncTasks(tasks, 3, TakeTask::SplitTraits{}, AsyncTaskSplitStrategy::kSplitToParallelism);
 
   ASSERT_EQ(tasks.size(), 3);
-  EXPECT_EQ(tasks[0].row_indices, (std::vector<int64_t>{0, 1}));
-  EXPECT_EQ(tasks[1].row_indices, (std::vector<int64_t>{4, 5, 6, 7}));
-  EXPECT_EQ(tasks[2].row_indices, (std::vector<int64_t>{2, 3}));
-  EXPECT_EQ(tasks[0].original_positions, (std::vector<size_t>{10, 11}));
-  EXPECT_EQ(tasks[1].original_positions, (std::vector<size_t>{14, 15, 16, 17}));
-  EXPECT_EQ(tasks[2].original_positions, (std::vector<size_t>{12, 13}));
+  EXPECT_EQ(tasks[0].file_offsets, (std::vector<int64_t>{0, 1}));
+  EXPECT_EQ(tasks[1].file_offsets, (std::vector<int64_t>{4, 5, 6, 7}));
+  EXPECT_EQ(tasks[2].file_offsets, (std::vector<int64_t>{2, 3}));
+  EXPECT_EQ(tasks[0].original_position, 10);
+  EXPECT_EQ(tasks[1].original_position, 14);
+  EXPECT_EQ(tasks[2].original_position, 12);
 }
 
 TEST(AsyncTasksTest, SplitAllCreatesOneTaskPerLogicalItem) {
   std::vector<TakeTask> tasks = {{
       .reader_index = 3,
       .file_index = 5,
-      .row_indices = {0, 1, 2, 3, 4, 5, 6, 7},
-      .original_positions = {10, 11, 12, 13, 14, 15, 16, 17},
+      .file_offsets = {0, 1, 2, 3, 4, 5, 6, 7},
+      .original_position = 10,
   }};
 
   SplitAsyncTasks(tasks, 1, TakeTask::SplitTraits{}, AsyncTaskSplitStrategy::kSplitAll);
@@ -279,17 +365,109 @@ TEST(AsyncTasksTest, SplitAllCreatesOneTaskPerLogicalItem) {
   ASSERT_EQ(tasks.size(), 8);
   std::vector<bool> seen(8, false);
   for (const auto& task : tasks) {
-    ASSERT_EQ(task.row_indices.size(), 1);
-    ASSERT_EQ(task.original_positions.size(), 1);
-    ASSERT_GE(task.row_indices[0], 0);
-    ASSERT_LT(task.row_indices[0], static_cast<int64_t>(seen.size()));
-    EXPECT_EQ(task.original_positions[0], static_cast<size_t>(task.row_indices[0] + 10));
-    EXPECT_FALSE(seen[task.row_indices[0]]);
-    seen[task.row_indices[0]] = true;
+    ASSERT_EQ(task.file_offsets.size(), 1);
+    ASSERT_GE(task.file_offsets[0], 0);
+    ASSERT_LT(task.file_offsets[0], static_cast<int64_t>(seen.size()));
+    EXPECT_EQ(task.original_position, static_cast<size_t>(task.file_offsets[0] + 10));
+    EXPECT_FALSE(seen[task.file_offsets[0]]);
+    seen[task.file_offsets[0]] = true;
   }
   for (bool item_seen : seen) {
     EXPECT_TRUE(item_seen);
   }
+}
+
+TEST(AsyncTasksTest, SplitByBytesPacksWholeChunksWithinNaturalRanges) {
+  std::vector<ChunkInfo> infos = {
+      {.file_index = 0, .row_offset_in_file = 0, .number_of_rows = 10, .read_size = 3},
+      {.file_index = 0, .row_offset_in_file = 10, .number_of_rows = 10, .read_size = 5},
+      {.file_index = 0, .row_offset_in_file = 20, .number_of_rows = 10, .read_size = 9},
+      {.file_index = 0, .row_offset_in_file = 30, .number_of_rows = 10, .read_size = 2},
+      {.file_index = 0, .row_offset_in_file = 40, .number_of_rows = 10, .read_size = 4},
+      {.file_index = 0, .row_offset_in_file = 60, .number_of_rows = 10, .read_size = 1},
+      {.file_index = 1, .row_offset_in_file = 0, .number_of_rows = 10, .read_size = 1},
+  };
+  auto lookup = [&infos](int64_t i) -> const ChunkInfo& { return infos[i]; };
+  auto tasks = ChunkTask::Build({0, 1, 2, 3, 4, 5, 6}, lookup);
+  folly::CancellationSource cancellation;
+  for (auto& task : tasks) {
+    task.cancellation = cancellation.getToken();
+  }
+  SplitAsyncTasks(tasks, 1, ChunkTask::SplitTraits{lookup}, AsyncTaskSplitStrategy::kSplitByBytes, 8);
+  ASSERT_EQ(tasks.size(), 5);
+  EXPECT_EQ(tasks[0].chunk_indices, (std::vector<int64_t>{0, 1}));
+  EXPECT_EQ(tasks[0].range_start, 0);
+  EXPECT_EQ(tasks[0].range_end, 20);
+  EXPECT_EQ(tasks[1].chunk_indices, (std::vector<int64_t>{2}));
+  EXPECT_EQ(tasks[1].range_start, 20);
+  EXPECT_EQ(tasks[1].range_end, 30);
+  EXPECT_EQ(tasks[2].chunk_indices, (std::vector<int64_t>{3, 4}));
+  EXPECT_EQ(tasks[2].range_start, 30);
+  EXPECT_EQ(tasks[2].range_end, 50);
+  EXPECT_EQ(tasks[3].chunk_indices, (std::vector<int64_t>{5}));
+  EXPECT_EQ(tasks[3].range_start, 60);
+  EXPECT_EQ(tasks[4].file_index, 1);
+  cancellation.requestCancellation();
+  for (const auto& task : tasks) {
+    EXPECT_TRUE(task.cancellation.isCancellationRequested());
+  }
+}
+
+TEST(AsyncTasksTest, SplitByBytesFallsBackWhenStoredSizesAreUnavailable) {
+  std::vector<ChunkInfo> infos = {
+      {.row_offset_in_file = 0, .number_of_rows = 10, .read_size = 4},
+      {.row_offset_in_file = 10, .number_of_rows = 10},
+      {.row_offset_in_file = 20, .number_of_rows = 10, .read_size = 4},
+      {.row_offset_in_file = 30, .number_of_rows = 10, .read_size = 4},
+  };
+  auto lookup = [&infos](int64_t i) -> const ChunkInfo& { return infos[i]; };
+  auto tasks = ChunkTask::Build({0, 1, 2, 3}, lookup);
+  SplitAsyncTasks(tasks, 2, ChunkTask::SplitTraits{lookup}, AsyncTaskSplitStrategy::kSplitByBytes, 1);
+  ASSERT_EQ(tasks.size(), 2);
+  EXPECT_EQ(tasks[0].chunk_indices, (std::vector<int64_t>{0, 1}));
+  EXPECT_EQ(tasks[1].chunk_indices, (std::vector<int64_t>{2, 3}));
+}
+
+TEST(AsyncTasksTest, SplitByBytesHandlesZeroAndMaximumStoredSizes) {
+  std::vector<ChunkInfo> infos = {
+      {.row_offset_in_file = 0, .number_of_rows = 1, .read_size = 0},
+      {.row_offset_in_file = 1, .number_of_rows = 1, .read_size = UINT64_MAX},
+      {.row_offset_in_file = 2, .number_of_rows = 1, .read_size = 1},
+  };
+  auto lookup = [&infos](int64_t i) -> const ChunkInfo& { return infos[i]; };
+  auto tasks = ChunkTask::Build({0, 1, 2}, lookup);
+  SplitAsyncTasks(tasks, 1, ChunkTask::SplitTraits{lookup}, AsyncTaskSplitStrategy::kSplitByBytes, UINT64_MAX);
+  ASSERT_EQ(tasks.size(), 2);
+  EXPECT_EQ(tasks[0].chunk_indices, (std::vector<int64_t>{0, 1}));
+  EXPECT_EQ(tasks[1].chunk_indices, (std::vector<int64_t>{2}));
+  tasks.clear();
+  SplitAsyncTasks(tasks, 1, ChunkTask::SplitTraits{lookup}, AsyncTaskSplitStrategy::kSplitByBytes, 8);
+  EXPECT_TRUE(tasks.empty());
+}
+
+TEST(AsyncTasksTest, SplitByBytesUsesParallelismForTakeTasks) {
+  std::vector<TakeTask> tasks = {
+      {.reader_index = 0, .file_index = 0, .file_offsets = {0, 1, 2, 3}, .original_position = 0}};
+  SplitAsyncTasks(tasks, 2, TakeTask::SplitTraits{}, AsyncTaskSplitStrategy::kSplitByBytes, 1);
+  ASSERT_EQ(tasks.size(), 2);
+  EXPECT_EQ(tasks[0].file_offsets, (std::vector<int64_t>{0, 1}));
+  EXPECT_EQ(tasks[1].original_position, 2);
+}
+
+TEST(AsyncTasksTest, BytesPropertiesKeepParallelismDefaultAndRejectZeroSize) {
+  Properties properties;
+  ASSERT_TRUE(GetValue<std::string>(std::make_shared<const api::Properties>(properties),
+                                    PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY)
+                  .ok());
+  EXPECT_EQ(GetAsyncTaskSplitStrategy(std::make_shared<const api::Properties>(properties)),
+            AsyncTaskSplitStrategy::kSplitToParallelism);
+  EXPECT_EQ(GetValueNoError<uint64_t>(std::make_shared<const api::Properties>(properties),
+                                      PROPERTY_READER_ASYNC_TASK_SPLIT_SIZE_BYTES),
+            8388608);
+  EXPECT_EQ(SetValue(properties, PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY, "bytes"), std::nullopt);
+  EXPECT_EQ(GetAsyncTaskSplitStrategy(std::make_shared<const api::Properties>(properties)),
+            AsyncTaskSplitStrategy::kSplitByBytes);
+  EXPECT_NE(SetValue(properties, PROPERTY_READER_ASYNC_TASK_SPLIT_SIZE_BYTES, "0"), std::nullopt);
 }
 
 }  // namespace milvus_storage::test
