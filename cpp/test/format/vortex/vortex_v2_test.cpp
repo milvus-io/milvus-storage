@@ -217,6 +217,14 @@ TEST_F(VortexV2Test, TestV2StatsDisabledUsesPlainRowGroupLayout) {
   ASSERT_AND_ASSIGN(auto chunked_array, vx_reader.blocking_read(0, recordBatchsRows(), kSmallCoalescingWindow));
   ASSERT_AND_ASSIGN(auto rb, ChunkedArrayToRecordBatch(chunked_array));
   ASSERT_EQ(recordBatchsRows(), rb->num_rows());
+
+  // A file without ZoneMaps uses the chunked data layout as its root.
+  const auto boundary = static_cast<int64_t>(splits.front());
+  for (const auto row : {boundary - 1, boundary, recordBatchsRows() - 1}) {
+    ASSERT_AND_ASSIGN(auto table, vx_reader.take_async({row}).get());
+    ASSERT_AND_ASSIGN(auto point, table->CombineChunksToBatch());
+    EXPECT_TRUE(point->Equals(*rb->Slice(row, 1)));
+  }
 }
 
 TEST_F(VortexV2Test, TestV1StatsEnabledExposesZoneMapSegments) {
@@ -291,11 +299,14 @@ TEST_F(VortexV2Test, TestV2RowGroupWrite) {
   for (const auto& rb : record_batches_) {
     ASSERT_TRUE(vx_writer->Write(rb).ok());
   }
+  // Write enough data to overflow the 16-entry point reader cache.
+  const auto total_rows = 3 * recordBatchsRows();
+  ASSERT_AND_ASSIGN(auto tail, CreateTestData(schema_, recordBatchsRows(), false, total_rows - recordBatchsRows(), 4,
+                                              50, {true, true, true, false}));
+  ASSERT_STATUS_OK(vx_writer->Write(tail));
   ASSERT_TRUE(vx_writer->Flush().ok());
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
-  ASSERT_EQ(recordBatchsRows(), cgfile.end_index);
-
-  auto total_rows = recordBatchsRows();
+  ASSERT_EQ(total_rows, cgfile.end_index);
 
   // --- blocking_read: full scan ---
   auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
@@ -316,7 +327,7 @@ TEST_F(VortexV2Test, TestV2RowGroupWrite) {
 
   // --- get_chunk: per row-group read ---
   ASSERT_AND_ASSIGN(auto rg_infos, vx_reader.get_chunk_metadatas());
-  ASSERT_GT(rg_infos.size(), 1u);
+  ASSERT_GT(rg_infos.size(), 16u);
   uint64_t offset = 0;
   for (size_t i = 0; i < rg_infos.size(); ++i) {
     ASSERT_AND_ASSIGN(auto chunk_rb, vx_reader.get_chunk(static_cast<int>(i)));
@@ -343,6 +354,21 @@ TEST_F(VortexV2Test, TestV2RowGroupWrite) {
   for (size_t i = 0; i < take_indices.size(); ++i) {
     ASSERT_EQ(take_id->Value(i), take_indices[i]);
   }
+
+  // Warm the first group before filling the cache with other groups in parallel.
+  ASSERT_AND_ASSIGN(auto first, take_reader.take_async({0}).get());
+  std::vector<folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>>> points;
+  for (size_t i = 1; i < rg_infos.size(); ++i) {
+    points.push_back(take_reader.take_async({static_cast<int64_t>(rg_infos[i].start_offset)}));
+  }
+  for (size_t i = 0; i < points.size(); ++i) {
+    ASSERT_AND_ASSIGN(auto point, std::move(points[i]).get());
+    ASSERT_EQ(point->num_rows(), 1);
+    EXPECT_TRUE(point->column(0)->Equals(arrow::ChunkedArray(id_array->Slice(rg_infos[i + 1].start_offset, 1))));
+  }
+  ASSERT_AND_ASSIGN(auto reloaded, take_reader.take_async({0}).get());
+  EXPECT_TRUE(first->column(0)->Equals(arrow::ChunkedArray(id_array->Slice(0, 1))));
+  EXPECT_TRUE(reloaded->Equals(*first));
 
   // --- read_with_range: partial range read ---
   uint64_t range_start = rg_infos[0].end_offset;

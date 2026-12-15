@@ -894,6 +894,31 @@ BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadTakeAsync)
     ->Unit(::benchmark::kMillisecond)
     ->UseRealTime();
 
+// Keep the public reader and its file metadata alive across different point lookups.
+BENCHMARK_DEFINE_F(FormatReadBenchmark, VortexPointTakeAsync)(::benchmark::State& st) {
+  std::shared_ptr<ColumnGroups> cgs;
+  std::string path;
+  const auto status = PrepareTestData(LOON_FORMAT_VORTEX, cgs, path);
+  BENCH_ASSERT_STATUS_OK(status, st);
+  auto reader = Reader::create(cgs, schema_, nullptr, properties_);
+  BENCH_ASSERT_NOT_NULL(reader, st);
+  folly::CPUThreadPoolExecutor executor(1);
+  const auto rows = GetLoaderNumRows();
+  std::vector<int64_t> indices{0};
+  BENCH_ASSERT_AND_ASSIGN(auto table, reader->take_async(indices, 1).via(&executor).get(), st);
+  for (auto _ : st) {
+    indices[0] = (indices[0] + 7919) % rows;
+    BENCH_ASSERT_AND_ASSIGN(table, reader->take_async(indices, 1).via(&executor).get(), st);
+    if (table->num_rows() != 1) {
+      st.SkipWithError("Expected one row from Vortex point take");
+      return;
+    }
+  }
+  st.SetLabel(GetDataDescription());
+}
+
+BENCHMARK_REGISTER_F(FormatReadBenchmark, VortexPointTakeAsync)->Unit(::benchmark::kMicrosecond)->UseRealTime();
+
 // Args: [format_idx, num_threads]
 BENCHMARK_DEFINE_F(FormatReadBenchmark, ReadEncrypted)(::benchmark::State& st) {
   auto format_idx = static_cast<size_t>(st.range(0));

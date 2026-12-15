@@ -815,6 +815,14 @@ pub mod vortex_ffi {
 
         // reader
         type VortexFile;
+        type VortexPointScan;
+        unsafe fn point_scan(
+            self: &VortexFile,
+            window: CoalescingWindow,
+            columns: Vec<String>,
+            in_schema: *mut u8,
+            out_schema: *mut u8,
+        ) -> Result<Box<VortexPointScan>>;
         fn row_count(self: &VortexFile) -> u64;
         unsafe fn get_schema(self: &VortexFile, out_schema: *mut u8) -> Result<()>;
         fn scan_builder(
