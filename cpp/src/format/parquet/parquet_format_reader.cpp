@@ -648,6 +648,8 @@ arrow::Status ParquetFormatReader::finish_open(std::shared_ptr<::parquet::arrow:
     row_group_infos_ = std::move(row_group_infos);
     projected_leaf_column_indices_ = std::move(projected_leaf_column_indices);
     return arrow::Status::OK();
+  } catch (const ::parquet::ParquetStatusException& e) {
+    return e.status();
   } catch (const std::bad_alloc& e) {
     return arrow::Status::OutOfMemory(
         fmt::format("Failed to finalize parquet reader. [path={}, error={}]", path_, e.what()));
@@ -918,6 +920,8 @@ static arrow::Future<std::shared_ptr<::parquet::arrow::FileReader>> create_file_
                             }
                             file_reader_future.MarkFinished(
                                 std::shared_ptr<::parquet::arrow::FileReader>(std::move(arrow_reader)));
+                          } catch (const ::parquet::ParquetStatusException& e) {
+                            file_reader_future.MarkFinished(e.status());
                           } catch (const std::bad_alloc& e) {
                             file_reader_future.MarkFinished(arrow::Status::OutOfMemory(
                                 fmt::format("Failed to create async parquet reader. [error={}]", e.what())));
@@ -957,6 +961,10 @@ static arrow::Future<std::shared_ptr<::parquet::arrow::FileReader>> create_file_
                 arrow::Status::UnknownError("Unknown exception while registering async parquet reader completion"));
           }
           return file_reader_future;
+        } catch (const ::parquet::ParquetStatusException& e) {
+          return FileReaderFuture::MakeFinished(e.status());
+        } catch (const std::bad_alloc&) {
+          return FileReaderFuture::MakeFinished(arrow::Status::OutOfMemory("Starting async parquet open"));
         } catch (const std::exception& e) {
           return FileReaderFuture::MakeFinished(arrow::Status::UnknownError(
               fmt::format("Exception while starting async parquet open. [error={}]", e.what())));

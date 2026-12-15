@@ -40,6 +40,7 @@
 #include <folly/executors/ManualExecutor.h>
 #include <folly/synchronization/Baton.h>
 #include <nlohmann/json.hpp>
+#include <parquet/exception.h>
 
 #include "include/test_env.h"
 #include "milvus-storage/common/arrow_util.h"
@@ -1675,59 +1676,49 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithChunkReader) {
 }
 
 TEST_P(APIWriterReaderTest, RowAlignmentWithMultipleRowGroups) {
-  // Test row alignment when data spans multiple row groups
-  int batch_size = 10000;                // Large amount of data
-  const char* small_buffer = "1048576";  // 1MB buffer, forcing multiple row groups
-
-  // Create multiple column groups
-  std::string patterns = "id|name, value|vector";
-  ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
-
-  auto properties = milvus_storage::api::Properties{};
-  ASSERT_STATUS_OK(milvus_storage::InitTestProperties(properties));
-  SetValue(properties, PROPERTY_WRITER_BUFFER_SIZE, small_buffer);
+  // The narrow group fits in one Parquet row group. Wide vectors force
+  // several refills while the narrow group still has unconsumed rows.
+  ASSERT_AND_ASSIGN(auto input, CreateTestData(schema_, 0, false, 4096, 128));
+  ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy("id|name,value|vector", format, schema_));
+  ASSERT_EQ(SetValue(properties_, PROPERTY_WRITER_BUFFER_SIZE, "1048576"), std::nullopt);
   auto writer =
-      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties));
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
+  ASSERT_STATUS_OK(writer->write(input));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 2);
 
-  // Write test data
-  for (int i = 0; i < batch_size / 100; ++i) {
-    ASSERT_OK(writer->write(test_batch_));
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_RECORD_BATCH_MAX_SIZE, "1"), std::nullopt);
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_RECORD_BATCH_MAX_ROWS, "127"), std::nullopt);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
+  if (format == LOON_FORMAT_PARQUET) {
+    ASSERT_AND_ASSIGN(auto narrow, reader->get_chunk_reader(0));
+    ASSERT_AND_ASSIGN(auto wide, reader->get_chunk_reader(1));
+    ASSERT_EQ(narrow->total_number_of_chunks(), 1);
+    ASSERT_GT(wide->total_number_of_chunks(), 1);
   }
 
-  auto cgs_result = writer->close();
-  ASSERT_TRUE(cgs_result.ok()) << cgs_result.status().ToString();
-  auto cgs = std::move(cgs_result).ValueOrDie();
-
-  // Read and verify row alignment across multiple row groups
-  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
-  auto batch_reader_result = reader->get_record_batch_reader();
-  ASSERT_TRUE(batch_reader_result.ok()) << batch_reader_result.status().ToString();
-  auto batch_reader = std::move(batch_reader_result).ValueOrDie();
-
-  int total_rows = 0;
-  int batch_count = 0;
+  ASSERT_AND_ASSIGN(auto scan, reader->get_record_batch_reader());
+  int64_t offset = 0;
   std::shared_ptr<arrow::RecordBatch> batch;
-
   while (true) {
-    ASSERT_OK(batch_reader->ReadNext(&batch));
-    if (batch == nullptr) {
+    ASSERT_STATUS_OK(scan->ReadNext(&batch));
+    if (!batch) {
       break;
     }
-
-    batch_count++;
-    total_rows += batch->num_rows();
-
-    // Verify row alignment in each batch
-    EXPECT_EQ(batch->num_columns(), 4);
-    for (int i = 0; i < batch->num_columns(); ++i) {
-      EXPECT_EQ(batch->column(i)->length(), batch->num_rows());
+    ASSERT_GT(batch->num_rows(), 0);
+    ASSERT_LE(batch->num_rows(), 127);
+    ASSERT_LE(offset + batch->num_rows(), input->num_rows());
+    ASSERT_EQ(batch->num_columns(), input->num_columns());
+    auto expected = input->Slice(offset, batch->num_rows());
+    for (int column : {0, 2, 3}) {
+      EXPECT_TRUE(batch->column(column)->Equals(*expected->column(column)));
     }
-
-    ASSERT_STATUS_OK(ValidateRowAlignment(batch));
+    for (int64_t row = 0; row < batch->num_rows(); ++row) {
+      ExpectStandardTestValue(batch->column(1), "name", row, offset + row);
+    }
+    offset += batch->num_rows();
   }
-
-  EXPECT_EQ(total_rows, batch_size);
-  EXPECT_GT(batch_count, 1);
+  EXPECT_EQ(offset, input->num_rows());
 }
 
 TEST_P(VortexWriterBufferTest, V2BoundsRetainedInputBuffers) {
@@ -2059,12 +2050,17 @@ TEST_P(APIWriterReaderTest, PublicGetChunksAsync) {
   EXPECT_TRUE(default_chunks[0]->Equals(*chunks[0]));
   EXPECT_TRUE(default_chunks[1]->Equals(*chunks[0]));
 
+  const auto past_end = static_cast<int64_t>(chunk_reader->total_number_of_chunks());
+  for (size_t workers : {1, 2}) {
+    ASSERT_AND_ASSIGN(auto empty, chunk_reader->get_chunks({}, workers));
+    EXPECT_TRUE(empty.empty());
+    EXPECT_TRUE(chunk_reader->get_chunks({-1}, workers).status().IsInvalid());
+    EXPECT_TRUE(chunk_reader->get_chunks({past_end}, workers).status().IsInvalid());
+  }
   ASSERT_AND_ASSIGN(auto empty_chunks, std::move(chunk_reader->get_chunks_async({}, parallelism_)).get());
   EXPECT_TRUE(empty_chunks.empty());
   ASSERT_STATUS_NOT_OK(std::move(chunk_reader->get_chunks_async({-1, 0}, parallelism_)).get());
-  ASSERT_STATUS_NOT_OK(std::move(chunk_reader->get_chunks_async(
-                                     {0, static_cast<int64_t>(chunk_reader->total_number_of_chunks())}, parallelism_))
-                           .get());
+  ASSERT_STATUS_NOT_OK(std::move(chunk_reader->get_chunks_async({0, past_end}, parallelism_)).get());
 }
 
 TEST_P(APIWriterReaderTest, PublicGetChunksAsyncMultipleRowGroups) {
@@ -2090,18 +2086,34 @@ TEST_P(APIWriterReaderTest, PublicGetChunksAsyncMultipleRowGroups) {
   ASSERT_GT(chunk_reader->total_number_of_chunks(), 1);
   std::vector<int64_t> indices(chunk_reader->total_number_of_chunks());
   std::iota(indices.begin(), indices.end(), 0);
-  ASSERT_AND_ASSIGN(auto expected, chunk_reader->get_chunks(indices, parallelism_));
+  std::vector<std::shared_ptr<arrow::RecordBatch>> expected;
+  for (auto index : indices) {
+    ASSERT_AND_ASSIGN(auto chunk, chunk_reader->get_chunk(index));
+    expected.push_back(std::move(chunk));
+  }
   std::reverse(indices.begin(), indices.end());
   indices.push_back(indices.front());
 
   auto pool = ThreadPoolHolder::GetThreadPool(parallelism_);
-  for (const auto* strategy : {"parallelism", "none", "all"}) {
+  for (const auto* strategy : {"parallelism", "none", "all", "bytes"}) {
     ASSERT_EQ(SetValue(properties_, PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY, strategy), std::nullopt);
     auto async_reader = Reader::create(cgs, schema_, columns, std::make_shared<const api::Properties>(properties_));
+    ASSERT_AND_ASSIGN(auto scan, async_reader->get_record_batch_reader());
+    ASSERT_AND_ASSIGN(auto scanned, scan->ToTable());
+    ASSERT_EQ(scanned->num_columns(), 1);
+    ASSERT_AND_ASSIGN(auto combined, scanned->CombineChunksToBatch());
+    EXPECT_TRUE(combined->column(0)->Equals(*batch->GetColumnByName("vector"))) << strategy;
+
     ASSERT_AND_ASSIGN(auto async_chunks, async_reader->get_chunk_reader(0));
     ASSERT_AND_ASSIGN(auto actual, std::move(async_chunks->get_chunks_async(indices)).via(pool.get()).get());
+    ASSERT_AND_ASSIGN(auto serial, async_chunks->get_chunks(indices, 1));
+    ASSERT_AND_ASSIGN(auto parallel, async_chunks->get_chunks(indices, 3));
+    ASSERT_EQ(serial.size(), indices.size());
+    ASSERT_EQ(parallel.size(), indices.size());
     ASSERT_EQ(actual.size(), indices.size());
     for (size_t i = 0; i < indices.size(); ++i) {
+      EXPECT_TRUE(serial[i]->Equals(*expected[indices[i]]));
+      EXPECT_TRUE(parallel[i]->Equals(*expected[indices[i]]));
       EXPECT_TRUE(actual[i]->Equals(*expected[indices[i]]));
     }
   }
@@ -2200,8 +2212,8 @@ TEST_P(APIWriterReaderTest, ColumnGroupPreCancelledTasksSkipFileOpen) {
   ASSERT_AND_ASSIGN(auto lazy,
                     ColumnGroupLazyReader::create(schema_, group, std::make_shared<const api::Properties>(properties_),
                                                   group->columns, nullptr));
-  auto tasks =
-      ChunkTask::Build({0}, [&chunks](int64_t index) -> const ChunkInfo& { return chunks->get_chunk_info(index); });
+  auto tasks = ChunkTask::Build(
+      {{0}}, [&chunks](size_t, int64_t index) -> const ChunkInfo& { return chunks->get_chunk_info(index); });
   ASSERT_EQ(tasks.size(), 1);
   TakeTask take_task{0, 0, {0, 3, 7}, 0};
   folly::CancellationSource cancellation;
@@ -2488,9 +2500,30 @@ TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
   ASSERT_AND_ASSIGN(auto warm_table, std::move(reader->take_async({0, test_batch_->num_rows()}, parallelism_)).get());
   ASSERT_EQ(warm_table->num_rows(), 2);
 
+  // The synchronous API must return the backend error through arrow::Result.
+  const auto storage_error =
+      ToSegcoreError(MakeExtendError(ExtendStatusCode::StorageTransientNetwork, "network failure"));
+  const auto invalid = arrow::Status::Invalid("corrupt backend data");
+  for (size_t workers : {1, 2}) {
+    SCOPED_TRACE(workers);
+    failure = std::make_exception_ptr(storage_error);
+    EXPECT_EQ(ToSegcoreErrorCode(chunk_reader->get_chunks({0}, workers).status()), milvus::StorageTransientError);
+    failure = std::make_exception_ptr(::parquet::ParquetStatusException(invalid));
+    EXPECT_EQ(chunk_reader->get_chunks({0}, workers).status(), invalid);
+    failure = std::make_exception_ptr(std::bad_alloc());
+    EXPECT_TRUE(chunk_reader->get_chunks({0}, workers).status().IsOutOfMemory());
+    failure = std::make_exception_ptr(folly::FutureCancellation());
+    EXPECT_TRUE(chunk_reader->get_chunks({0}, workers).status().IsCancelled());
+    failure = std::make_exception_ptr(folly::OperationCancelled());
+    EXPECT_TRUE(chunk_reader->get_chunks({0}, workers).status().IsCancelled());
+    failure = {};
+    ASSERT_AND_ASSIGN(auto recovered, chunk_reader->get_chunks({0}, workers));
+    ASSERT_EQ(recovered.size(), 1);
+    EXPECT_TRUE(recovered.front()->Equals(*test_batch_));
+  }
+
   hold_reopen = true;
   folly::CPUThreadPoolExecutor executor(2);
-  const auto storage_error = ToSegcoreError(arrow::Status::Invalid("corrupt backend data"));
   for (const auto& injected :
        {std::exception_ptr{}, std::make_exception_ptr(std::bad_alloc()),
         std::make_exception_ptr(folly::OperationCancelled()), std::make_exception_ptr(folly::FutureCancellation()),
@@ -2544,7 +2577,6 @@ TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
     });
   }
   multiple_children = true;
-  failure = std::make_exception_ptr(folly::FutureCancellation());
   auto verify_multiple_children = [&](auto make_future) {
     folly::CancellationSource cancellation;
     reopen_started.reset();
@@ -2564,12 +2596,16 @@ TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
     const auto result = std::move(future).get();
     EXPECT_TRUE(result.status().IsIOError()) << result.status();
   };
-  verify_multiple_children([&](folly::CancellationToken cancellation) {
-    return chunk_reader->get_chunks_async({0, 1}, parallelism_, std::move(cancellation));
-  });
-  verify_multiple_children([&](folly::CancellationToken cancellation) {
-    return reader->take_async({0, test_batch_->num_rows()}, parallelism_, nullptr, std::move(cancellation));
-  });
+  for (const auto& cancelled :
+       {std::make_exception_ptr(folly::FutureCancellation()), std::make_exception_ptr(folly::OperationCancelled())}) {
+    failure = cancelled;
+    verify_multiple_children([&](folly::CancellationToken cancellation) {
+      return chunk_reader->get_chunks_async({0, 1}, parallelism_, std::move(cancellation));
+    });
+    verify_multiple_children([&](folly::CancellationToken cancellation) {
+      return reader->take_async({0, test_batch_->num_rows()}, parallelism_, nullptr, std::move(cancellation));
+    });
+  }
 }
 
 TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {

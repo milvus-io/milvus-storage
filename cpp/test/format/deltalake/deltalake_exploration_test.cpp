@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: Copyright Zilliz
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <future>
+#include <thread>
 
 #include <arrow/api.h>
 #include <arrow/filesystem/localfs.h>
@@ -1413,8 +1415,8 @@ TEST_F(DeltaReaderTest, ProjectedReadBytesDriveSchedulingWithoutScalingForDeleti
                      .number_of_rows = group.end_offset - group.start_offset,
                      .read_size = group.read_size});
   }
-  const auto lookup = [&infos](int64_t index) -> const api::ChunkInfo& { return infos[index]; };
-  auto tasks = api::ChunkTask::Build({0, 1, 2, 3}, lookup);
+  const auto lookup = [&infos](size_t, int64_t index) -> const api::ChunkInfo& { return infos[index]; };
+  auto tasks = api::ChunkTask::Build({{0, 1, 2, 3}}, lookup);
   ASSERT_EQ(tasks.size(), 1);
   ASSERT_TRUE(narrow_groups[1].read_size.has_value());
   ASSERT_TRUE(narrow_groups[3].read_size.has_value());
@@ -2036,6 +2038,38 @@ TEST_F(DeltaReaderTest, ColumnGroupDispatchSupportsCachedAndUncachedReads) {
     ASSERT_AND_ASSIGN(auto async_chunks, chunk_reader->get_chunks_async({0, 1}, 2).get());
     ASSERT_EQ(async_chunks.size(), batches.size());
     for (size_t index = 0; index < batches.size(); ++index) EXPECT_TRUE(async_chunks[index]->Equals(*batches[index]));
+  }
+}
+
+TEST_F(DeltaReaderTest, ParallelChunkReadsDeferFileOpen) {
+  const auto table = Table();
+  const std::string key = "0123456789abcdef0123456789abcdef";
+  auto schema = arrow::schema({arrow::field("id", arrow::int64())});
+  for (const auto* name : {"a.parquet", "b.parquet"}) {
+    ::parquet::FileEncryptionProperties::Builder encryption(key);
+    encryption.footer_key_metadata(name);
+    WriteRows(table + "/" + name, schema, {Json{{"id", 0}}}, 1, encryption.build());
+  }
+  Commit(table, 0, {Protocol(), Metadata(Schema()), Add(table, "a.parquet", 1), Add(table, "b.parquet", 1)});
+  ASSERT_AND_ASSIGN(auto files, Explore(table));
+  auto group = std::make_shared<api::ColumnGroup>(api::ColumnGroup{{"id"}, LOON_FORMAT_DELTALAKE_TABLE, files});
+
+  // Each encrypted footer needs a key on reopen, even with metadata cached.
+  for (bool enabled : {false, true}) {
+    const auto caller = std::this_thread::get_id();
+    std::atomic<size_t> reopens{0};
+    auto retrieve = [&](const std::string&) {
+      if (std::this_thread::get_id() != caller) {
+        ++reopens;
+      }
+      return key;
+    };
+    ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema, group, {"id"}, properties_, retrieve, "",
+                                                                  MetadataCache(enabled)));
+    reopens = 0;
+    ASSERT_AND_ASSIGN(auto batches, reader->get_chunks({0, 1}, 2));
+    ASSERT_EQ(batches.size(), 2);
+    EXPECT_GE(reopens.load(), 2);
   }
 }
 

@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <arrow/status.h>
 #include <arrow/result.h>
@@ -26,6 +27,17 @@
 
 namespace milvus_storage {
 namespace {
+
+class SegcoreStatusDetail final : public arrow::StatusDetail {
+  public:
+  explicit SegcoreStatusDetail(milvus::ErrorCode code) : code_(code) {}
+  const char* type_id() const override { return "milvus_storage::SegcoreStatusDetail"; }
+  std::string ToString() const override { return std::to_string(code_); }
+  milvus::ErrorCode code() const { return code_; }
+
+  private:
+  milvus::ErrorCode code_;
+};
 
 const char* kErrorDetailTypeId = "milvus_storage::ExtendStatusDetail";
 
@@ -229,18 +241,26 @@ milvus::ErrorCode ToSegcoreErrorCode(ExtendStatusCode code) {
 }
 #pragma GCC diagnostic pop
 
-milvus::SegcoreError ToSegcoreError(const arrow::Status& status) {
+arrow::Status MakeSegcoreStatus(milvus::ErrorCode code, std::string message) {
+  return arrow::Status::IOError(std::move(message)).WithDetail(std::make_shared<SegcoreStatusDetail>(code));
+}
+
+milvus::ErrorCode ToSegcoreErrorCode(const arrow::Status& status) {
   if (status.ok()) {
-    return milvus::SegcoreError::success();
+    return milvus::Success;
   }
 
   auto detail = ExtendStatusDetail::UnwrapStatus(status);
   if (detail) {
-    return {ToSegcoreErrorCode(detail->code()), status.ToString()};
+    return ToSegcoreErrorCode(detail->code());
+  }
+
+  if (auto native = std::dynamic_pointer_cast<SegcoreStatusDetail>(status.detail())) {
+    return native->code();
   }
 
   if (arrow::internal::ErrnoFromStatus(status) == ENOENT) {
-    return {milvus::ObjectNotExist, status.ToString()};
+    return milvus::ObjectNotExist;
   }
 
   // No structured ExtendStatusDetail attached: this is the LIVE read path (plain
@@ -259,7 +279,14 @@ milvus::SegcoreError ToSegcoreError(const arrow::Status& status) {
   } else {
     code = milvus::StorageError;  // 2044, permanent internal error
   }
-  return {code, status.ToString()};
+  return code;
+}
+
+milvus::SegcoreError ToSegcoreError(const arrow::Status& status) {
+  if (status.ok()) {
+    return milvus::SegcoreError::success();
+  }
+  return {ToSegcoreErrorCode(status), status.ToString()};
 }
 
 }  // namespace milvus_storage

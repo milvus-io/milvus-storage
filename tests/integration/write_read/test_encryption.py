@@ -1,6 +1,8 @@
 """End-to-end Parquet encryption through the Python API."""
 
 import base64
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pyarrow as pa
 import pytest
@@ -90,6 +92,52 @@ def test_rust_writer_rejects_unsupported_encryption(
         with Writer(temp_case_path, batch.schema, props) as writer:
             writer.write(batch)
     assert encoded not in str(error.value)
+
+
+@pytest.mark.e2e_smoke
+def test_parallel_encrypted_groups_share_one_key_callback(
+    temp_case_path, simple_schema, batch_generator, default_properties
+):
+    key = bytes(range(16))
+    properties = dict(default_properties)
+    properties.update(
+        {
+            "writer.policy": "schema_based",
+            "writer.split.schema_based.patterns": "id|name,value",
+            "writer.enc.enable": "true",
+            "writer.enc.key": base64.b64encode(key).decode("ascii"),
+            "writer.enc.meta": "scan-key",
+        }
+    )
+    batch = batch_generator(10)
+    with Writer(temp_case_path, simple_schema, properties) as writer:
+        writer.write(batch)
+        groups = writer.close()
+
+    # Both groups must be able to request a key before either callback returns.
+    opened = threading.Event()
+    ready = threading.Barrier(2, action=opened.set, timeout=10)
+
+    def lookup(metadata):
+        if not opened.is_set():
+            ready.wait()
+        return key if metadata == "scan-key" else None
+
+    with groups, Reader(groups, simple_schema, properties=default_properties) as reader:
+        reader.set_key_retriever(lookup)
+
+        def read_group(index):
+            with reader.get_chunk_reader(index) as chunks:
+                return chunks.get_chunk(0)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            columns = list(workers.map(read_group, range(2)))
+        assert opened.is_set()
+        for group in columns:
+            for name in group.schema.names:
+                assert group.column(name).equals(batch.column(name))
+        with reader.scan() as scan:
+            assert scan.read_all().equals(pa.Table.from_batches([batch]))
 
 
 @pytest.mark.parametrize("cache_enabled", ["true", "false"])

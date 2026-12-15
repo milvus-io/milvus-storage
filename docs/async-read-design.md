@@ -20,15 +20,14 @@ The async surface covers random reads:
 - `ColumnGroupLazyReader::take_async(TakeTask&&)`
 - `FormatReader` async-shaped methods
 
-The following paths remain synchronous:
+The following APIs remain synchronous for callers:
 
 - `Reader::create()`
 - `Reader::get_record_batch_reader()`
 - `PackedRecordBatchReader` full scans
 
-There is no `AsyncReadOptions`, no executor argument in the storage API, and no
-storage-owned `folly::via()` call. The caller and the format backend determine
-where work actually runs.
+Random-read callers select the executor when consuming a future. Packed scans
+consume the futures internally on the reader pool and wait for the full round.
 
 ## Problem
 
@@ -60,11 +59,6 @@ This exposed two core problems:
    the same file without first establishing file-aware natural task boundaries,
    increasing repeated opens, row-group reads, and decode work.
 
-In the current implementation, `PackedRecordBatchReader` full scans still process
-column groups in a loop. The centralized task model is used by the async random
-chunk and take overrides. Synchronous random reads retain their legacy paths, and
-converting full scans to the same async model is out of scope.
-
 ## Solution: Centralized Task Planning + Async Execution
 
 The original proposal established the core direction: plan work centrally, pass
@@ -75,8 +69,8 @@ refined:
 | Original proposal mechanism | Current implementation |
 |---|---|
 | Column-group `get_natural_tasks()` APIs | `ChunkTask::Build()` and `TakeTask::Build()` in `async_tasks.*` |
-| Split toward `ThreadPoolHolder::numThreads()` | Split toward the API `parallelism` target using a configurable policy |
-| Storage submits work with `folly::via()` | Storage does not choose a Folly executor |
+| Split toward `ThreadPoolHolder::numThreads()` | Split once per request using the configured policy and the API or reader pool parallelism |
+| Storage submits work with `folly::via()` | Async callers select the executor. Packed scans use the reader pool. |
 | Clone an already-open `FormatReader` per task | Open an independent task reader, reusing cached immutable metadata when enabled |
 
 The executor change is a later design decision, not part of the original Problem
@@ -86,18 +80,18 @@ while physical I/O follows the filesystem backend.
 
 The implemented solution has four parts.
 
-1. **Build tasks before format execution.** The async overrides in `reader.cpp` use
+1. **Build tasks before format execution.** The readers use
    `ChunkTask::Build()` or `TakeTask::Build()` to create file-aware natural tasks.
-   Take planning sees all required column groups and produces one flat task list.
+   Take and packed scan planning each produce one task list across all required groups.
 2. **Separate natural task construction from optional splitting.** Nested
    `SplitTraits` describe how each task type is bisected, while
-   `SplitAsyncTasks()` applies the configured `none`, `parallelism`, or `all`
+   `SplitAsyncTasks()` applies the configured `none`, `parallelism`, `all`, or `bytes`
    policy.
 3. **Pass one planned task through each lower layer.** Column-group readers execute
    `ChunkTask` or `TakeTask`; they no longer expose a separate
    `get_natural_tasks()` interface or make async-path parallelism decisions.
-4. **Let the format own native execution.** Storage constructs and combines
-   `SemiFuture`s without calling `folly::via()`. Parquet generator work inherits
+4. **Let the format own native execution.** The format layer returns
+   `SemiFuture`s to the consuming reader. Parquet generator work inherits
    the executor from the consumed Folly chain, Vortex scan orchestration and
    collection run on the shared Tokio runtime, and formats without native async
    support use the synchronous ready-future fallback.
@@ -122,7 +116,7 @@ ChunkReaderImpl::get_chunks_async()
   ColumnGroupReader::get_chunks_async(task) for every task
       |
       v
-  collectAll -> map by chunk index -> restore request order and duplicates
+  collectAll -> group ordered ranges -> restore request order and duplicates
 ```
 
 ```text
@@ -184,7 +178,7 @@ the task runs.
 - **Explicit granularity trade-off:** `none` keeps natural locality, `all` fully
   fragments work, and the default policy splits only until the requested task
   target is reached when possible.
-- **Executor ownership stays outside storage:** callers can select the Folly
+- **Executor ownership:** async callers select the Folly
   executor used by Parquet generator work. Vortex scan orchestration and
   collection use Tokio, while its physical reads use the filesystem backend.
 - **Stable result semantics:** chunk indices and take rows are reconstructed in the
@@ -213,13 +207,11 @@ make a synchronous implementation non-blocking.
 chunk and take reads use the task-based implementation described below;
 chunk-reader creation uses the async-shaped open chain.
 
-The synchronous APIs remain separate and do not call an async override or wait on
-one with `.get()`:
+Synchronous reads use the following paths.
 
-- `ChunkReaderImpl::get_chunks()` always calls its synchronous helper, which then
-  calls `ColumnGroupReader::get_chunks()`. With `parallelism <= 1` it reads
-  directly; with `parallelism > 1` the legacy column-group implementation uses
-  `ThreadPoolHolder` and `split_chunks()`.
+- `ChunkReaderImpl::get_chunks()` validates indices before acquiring a pool.
+  Serial reads reuse a file handle across gaps on the calling thread.
+  Parallel reads run the shared chunk plan on the reader pool.
 - `ReaderImpl::take()` always calls `take_tables_sync()` and visits the required
   column groups serially. Within each column group,
   `ColumnGroupLazyReader::take()` reads directly for `parallelism <= 1` or uses
@@ -240,22 +232,15 @@ ReaderImpl::get_chunk_reader_async()
   -> ColumnGroupReader::create_async()
   -> ColumnGroupReaderImpl::open_async()
   -> open_reader_for_file_async() for each file
-       -> cache enabled:
-            Parquet/Vortex -> deferred get_or_open_async()
-                              -> hit: cached metadata
-                              -> miss leader: load_metadata_async()
-                              -> synchronous create_from_metadata()
-            Lance/Iceberg  -> synchronous metadata-cache path
-       -> cache disabled:
-            FormatReader::create_async()
+       -> cache enabled: deferred get_or_open_async()
+            -> on miss: load immutable metadata
+            -> create an independent reader from metadata
+       -> cache disabled: deferred FormatReader::create_async()
 ```
 
-This chain has mixed execution semantics. On cache-disabled or cache-miss paths,
-Parquet defers a blocking open to the inherited Folly context, while Vortex wraps
-a native Tokio open. On a cache hit, neither format runs its metadata loader or
-calls `FormatReader::open_async()`; `create_from_metadata()` reconstructs reader
-state synchronously and may still open backend state. Lance and Iceberg retain
-the synchronous compatibility fallback. See "Open and Metadata Loading" below.
+A format that only provides synchronous open methods runs them when the
+executor consumes the task. Building the task list does not wait for one
+file to open before submitting the next.
 
 ### Chunk Reads
 
@@ -267,12 +252,12 @@ ChunkReaderImpl::get_chunks_async(chunk_indices, parallelism)
   -> SplitAsyncTasks(...)
   -> ColumnGroupReader::get_chunks_async(task) for every task
   -> folly::collectAll(...)
-  -> map results by chunk index
+  -> append ordered task results to each group
   -> restore the caller's original order and duplicates
 ```
 
-`ChunkReader` is already bound to one column group, so `ChunkTask` does not need a
-column-group or reader index.
+A random read has just one group with `reader_index = 0`. Packed scans use
+the same plan with one list of chunk indices per projected group.
 
 ### Take Reads
 
@@ -310,6 +295,8 @@ struct ChunkTask {
   std::vector<int64_t> chunk_indices;
   uint64_t range_start;
   uint64_t range_end;
+  folly::CancellationToken cancellation;
+  size_t reader_index = 0;
 
   class SplitTraits;
 
@@ -321,7 +308,8 @@ struct ChunkTask {
 
 `ChunkTask::Build()`:
 
-1. Groups requested chunks by file.
+1. Groups requested chunks by reader and then by file. Each reader has its
+   own file and chunk indices, even when two groups use the same numbers.
 2. Preserves the sorted chunk order within each file.
 3. Merges adjacent chunks only when their physical row ranges are exactly
    contiguous.
@@ -332,9 +320,8 @@ The high-level caller sorts, deduplicates, and validates chunk indices before
 calling `Build()`. The final aggregation restores the original order and duplicate
 requests.
 
-`ChunkTask::SplitTraits` bisects a task by chunk count. It preserves `file_index`
-and updates the left and right range boundary from `ChunkInfo`. Both resulting
-tasks therefore remain continuous file ranges.
+`ChunkTask::SplitTraits` bisects a task by chunk count. It preserves both
+`reader_index` and `file_index` and uses `ChunkInfo` to keep each range contiguous.
 
 ### TakeTask
 
@@ -375,13 +362,14 @@ same row group or open the same file independently.
 
 ## Split Policies
 
-The property `reader.async.task_split_strategy` selects one of three strategies:
+The property `reader.async.task_split_strategy` selects one of four strategies:
 
 | Value | Behavior |
 |---|---|
 | `parallelism` | Default. Split the largest splittable task until task count reaches the requested `parallelism`. |
 | `none` | Keep the natural tasks unchanged. |
 | `all` | Keep splitting until every task contains one chunk or one row. |
+| `bytes` | Group chunks by projected stored bytes. Fall back to `parallelism` when sizes are unknown or for take tasks. |
 
 Missing or unrecognized property values select the default `parallelism` policy.
 The async callers normalize `parallelism` to at least 1 before splitting.
@@ -421,7 +409,7 @@ ColumnGroupReader::get_chunks_async(const ChunkTask& task)
 ColumnGroupLazyReader::take_async(TakeTask&& task)
 ```
 
-This boundary is specific to the async task path. The synchronous chunk reader splits its own input.
+The serial chunk reader consumes the natural file ranges without further splitting.
 The synchronous take reader uses the same file-offset planner and groups its tasks
 into row batches. Both methods use `ThreadPoolHolder` when `parallelism` is greater than 1. A preconfigured singleton can then
 determine the actual pool size.
@@ -432,15 +420,9 @@ Each task opens an independent format reader for its file index and calls the co
 This independent-reader model avoids concurrent mutation of a shared
 `FormatReader`. The async task path does not currently call `clone_reader()`.
 
-When metadata caching is enabled, independent readers reuse immutable metadata.
-Parquet and Vortex use deferred `get_or_open_async()` lookup and singleflight: a
-cache hit returns the existing metadata, while only the miss leader runs the
-async loader. Lance and Iceberg use the synchronous cache loader. Every task
-still constructs an independent stateful reader from that metadata.
-
-When caching is disabled, each task uses `FormatReader::create_async()`. Parquet
-and Vortex follow their format-specific deferred open paths, while Lance and
-Iceberg may complete reader creation synchronously.
+Chunk tasks share immutable metadata through the deferred cache lookup.
+A cache hit skips the loader, but each task still reconstructs its own
+stateful reader. With the cache disabled, each task opens its own file.
 
 The public `ChunkReader` API has no predicate argument and constructs its
 column-group reader with an empty predicate, so its async chunk path does not
@@ -476,7 +458,7 @@ The compatibility defaults for `open_async()`, `read_with_range_async()`, and
 while `PlainFormat` defers filesystem resolution, reader construction, and
 `open_async()` until the future is consumed.
 
-The storage wrappers do not select `ThreadPoolHolder`, call `folly::via()`, or
+The format wrappers do not select `ThreadPoolHolder`, call `folly::via()`, or
 choose a storage-owned Folly executor. A backend override may still submit work
 to its own runtime, as Vortex does with Tokio. Execution follows the selected
 format implementation and the consumed Folly chain.
@@ -492,11 +474,9 @@ behavior is:
 | Lance | Synchronous `Format` fallback | Synchronous compatibility default |
 | Iceberg | Synchronous `Format` fallback | Synchronous compatibility default |
 
-When metadata caching is enabled, both hits and misses bypass the format factory
-shown in the table. A miss runs the format's metadata loader: Parquet and Vortex
-use deferred `load_metadata_async()`, while Lance and Iceberg use synchronous
-`load_metadata()`. A hit skips that metadata load. Both outcomes then call
-`create_from_metadata()` synchronously to construct stateful reader state.
+With the cache enabled, chunk reads use the format's async metadata
+methods when available. For a synchronous format, the cache miss leader
+loads metadata on its executor and each task reopens its reader there.
 
 Skipping the metadata load and `FormatReader::open_async()` does not mean that no
 backend object is opened. Vortex reuses the cached `VortexFile` directly. Parquet
@@ -505,11 +485,8 @@ and readers configured with a key retriever may need to load their footer again
 because Parquet metadata is not cached in that configuration. Lance and Iceberg
 can also synchronously open their stateful backend readers from cached metadata.
 
-For Lance and Iceberg, calling an async-shaped method can block before it returns
-the `SemiFuture`. Splitting tasks does not make these format calls concurrent,
-because each synchronous fallback completes while the task-future list is being
-constructed. Synchronous work performed by a deferred Parquet cache-hit or cold
-path instead runs when the Folly chain is consumed.
+The lazy reader used for take has its own acquisition path. A synchronous
+fallback there can still block while the task list is being built.
 
 ## Parquet Execution Model
 
@@ -544,7 +521,8 @@ ParquetFormatReader::{read_with_range_async,take_async}
   and do not gain the stronger lifetime guarantee.
 - `bridge_arrow_future()` retains the adapter until the Arrow future completes.
 
-Storage never chooses the Folly executor:
+Public async callers select the Folly executor. Synchronous parallel
+reads and packed scans use the reader pool when available.
 
 - If the consumer attaches `.via(pool)` before consuming the returned future,
   Parquet decode/materialization tasks use that executor. Folly preserves the
@@ -554,7 +532,7 @@ Storage never chooses the Folly executor:
 - `folly::InlineExecutor` is rejected on the C++ backend because re-entrant
   inline Arrow generator callbacks can deadlock or starve progress.
 
-Therefore, `parallelism=N` alone does not create N Folly worker threads. Under the
+For async callers, `parallelism=N` alone does not create N Folly worker threads. Under the
 default policy it asks the splitter to reach N task units when possible; the final
 count can still be below N when tasks are indivisible or above N when the natural
 task count already exceeds N. CPU parallelism requires a multi-thread executor
@@ -602,7 +580,7 @@ Key differences from the C++ backend:
   issued concurrently, while retaining cross-row-group coalesced buffers for
   subsequent row groups. Decoding sets `batch_size = usize::MAX` so each row
   group decodes into a single `RecordBatch` for
-  `ColumnGroupReaderImpl::read_chunks_from_files()`.
+  `SliceChunks()`.
 - **Talon `open_only`**: Regular Parquet files route footer reads through Talon
   during open and disable Talon on the reader handle immediately after footer
   parsing (or immediately upon `OpenWithMetadata` cache hits). Iceberg positional
@@ -679,16 +657,9 @@ does not call `FormatReader::create()` directly. `PlainFormat` defers filesystem
 resolution, reader construction, and `open_async()` until future consumption.
 This is the cache-disabled path used to create a fresh format reader.
 
-With metadata caching enabled, reader acquisition takes a different path:
-
-- Parquet and Vortex call deferred `get_or_open_async()`. Lookup occurs when the
-  returned Folly chain is consumed. A hit returns cached immutable metadata; a
-  miss leader runs `load_metadata_async()`, and same-key followers wait on the
-  shared result without blocking a thread.
-- After either a hit or a successful miss, `create_from_metadata()` runs
-  synchronously to create independent stateful reader state.
-- Lance and Iceberg use their synchronous metadata-cache loaders and synchronous
-  `create_from_metadata()` implementations.
+For chunk reads the deferred lookup shares a cache miss across tasks
+with the same key. Followers wait on the shared result without blocking
+a worker. After the lookup each task applies its own projection and predicate.
 
 On a Parquet cache miss or cache-disabled path, `open_async()` is lazy but
 internally calls blocking `open()`. Its one-read footer fast path uses
@@ -722,35 +693,31 @@ entry:
 - When a key retriever is configured, footer metadata is intentionally not cached
   on either backend, so reader construction re-opens and re-verifies the footer.
 
-Consequently, `Reader::get_chunk_reader_async()` has cache- and format-dependent
-behavior. Cold/no-cache Vortex opens natively on Tokio; cold/no-cache Parquet
-defers a blocking open to the consumed Folly context. Warm cache hits skip
-metadata loading and `FormatReader::open_async()` but still reconstruct reader
-state synchronously, which may include opening a file handle or backend reader.
-Lance and Iceberg may block before the composed future is returned.
-
 ## ThreadPoolHolder and Full Scans
 
-The task-based async path does not use `ThreadPoolHolder` and does not call
-`folly::via()`.
+Random-read async APIs leave executor selection to the caller. Synchronous
+`ColumnGroupReader::get_chunks()` and `ColumnGroupLazyReader::take()` use
+`ThreadPoolHolder` for parallel reads.
 
-`ThreadPoolHolder` still exists in legacy synchronous paths:
+`PackedRecordBatchReader` opens all projected groups together. The reader pool
+drives deferred opens and reads when it has multiple workers. Otherwise the
+caller drives them.
 
-- `ColumnGroupReader::get_chunks(..., parallelism)`
-- `ColumnGroupLazyReader::take(..., parallelism)`
-- `PackedRecordBatchReader`, which reads its configured parallelism from the
-  singleton pool
+When a group runs out of rows, the scan plans chunks in row-offset order
+under the existing shared memory limit. It charges the full chunk estimate
+even for partial projections. `ReadChunkGroupsAsync()` splits the combined
+file ranges once per round. For example, with four groups and eight workers,
+the default split target is eight tasks across all four groups.
 
-`PackedRecordBatchReader::load_internal()` still processes column groups in a
-loop. A column group can perform internal parallel reads, but the full-scan path
-does not use the centralized cross-column-group async task list described for
-`Reader::take_async()`.
+Queues and cursors advance only after every read succeeds, so a failed round
+can be retried. Predicate scans keep per-chunk reads because filtering changes
+row counts.
 
 ## Result Ordering
 
-Chunk reads execute sorted unique chunk indices, then rebuild the output from a
-chunk-index map. The caller receives the same order and duplicate positions as in
-the original request.
+Tasks are sorted by group and first chunk before submission. `collectAll()`
+preserves submission order. Random reads restore the requested order and
+duplicates after collecting the sorted unique chunks.
 
 Take planning groups rows by column group and file, and splitting appends new tasks
 to the task list. Completion order therefore cannot be used as output order.
@@ -768,7 +735,9 @@ result-type conversion without repeating the concrete `T` at every return site.
 High-level fan-in uses `folly::collectAll()`:
 
 - It waits for every task, even when one task has already failed.
-- Folly exceptions are converted to Arrow `IOError`.
+- File opens, group opens and reads report failures ahead of cancellation.
+  Async chunk and take reads preserve typed exceptions. Synchronous reads
+  retain Parquet statuses and native error codes when converting to Arrow.
 - Arrow `Status` errors propagate through `arrow::Result`.
 - Reader and format-reader lifetimes are extended by captures in the relevant
   continuations or callback contexts.
@@ -794,7 +763,7 @@ There is no end-to-end cancellation bridge from the public Folly future:
 4. `SplitAll` can create large future lists and repeat file or row-group work.
 5. Vortex async range reads collect the complete result before completing.
 6. The public async path has no end-to-end cancellation propagation.
-7. Full scans remain on the synchronous `PackedRecordBatchReader` path.
+7. Full scans wait for each round before returning a batch to the caller.
 8. The public random-read APIs do not expose predicates. Full-scan predicate
    pushdown is limited to one column group and formats that implement it
    (currently Vortex). The lower-level batched synchronous and async chunk methods

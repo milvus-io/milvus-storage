@@ -26,6 +26,7 @@
 
 #include "test_env.h"
 #include "milvus-storage/common/fiu_local.h"
+#include "milvus-storage/common/layout.h"
 #include "milvus-storage/writer.h"
 #include "milvus-storage/reader.h"
 #include "milvus-storage/column_groups.h"
@@ -91,6 +92,34 @@ TEST_F(FaultInjectionTest, LocalFileSyncFailurePropagatesThroughWriterClose) {
   auto result = WriteTestData();
   ASSERT_FALSE(result.ok());
   ASSERT_TRUE(result.status().IsIOError()) << result.status().ToString();
+}
+
+TEST_F(FaultInjectionTest, WriterCloseDrainsColumnGroupsOnFailure) {
+  if (IsCloudEnv()) {
+    GTEST_SKIP() << "Local close fault";
+  }
+  ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy("id|name,value|vector", LOON_FORMAT_PARQUET, schema_));
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
+  ASSERT_STATUS_OK(writer->write(test_batch_));
+
+  ScopedFiuFault fault(FIUKEY_LOCAL_OUTPUT_CLOSE_FAIL);
+  auto result = writer->close();
+  ASSERT_TRUE(result.status().IsIOError()) << result.status().ToString();
+  EXPECT_TRUE(writer->close().status().IsInvalid());
+
+  // The local close fault fires after the footer is written. Both files must
+  // have their footer even though the writer returned no column groups.
+  arrow::fs::FileSelector selector;
+  selector.base_dir = get_data_path(base_path_);
+  ASSERT_AND_ASSIGN(auto files, fs_->GetFileInfo(selector));
+  ASSERT_EQ(files.size(), 2);
+  for (const auto& file : files) {
+    ASSERT_GT(file.size(), 4);
+    ASSERT_AND_ASSIGN(auto input, fs_->OpenInputFile(file.path()));
+    ASSERT_AND_ASSIGN(auto magic, input->ReadAt(file.size() - 4, 4));
+    EXPECT_EQ(magic->ToString(), "PAR1");
+  }
 }
 
 TEST_F(FaultInjectionTest, WriterWriteFail) {
@@ -289,6 +318,39 @@ TEST_F(FaultInjectionTest, RecoveryAfterReaderFault) {
   // But retry succeeds
   ASSERT_AND_ASSIGN(auto chunk, chunk_reader->get_chunk(0));
   EXPECT_EQ(chunk->num_rows(), test_batch_->num_rows());
+}
+
+TEST_F(FaultInjectionTest, PackedReadRetryKeepsAllColumnGroups) {
+  ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy("id|name,value|vector", LOON_FORMAT_PARQUET, schema_));
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
+  ASSERT_AND_ASSIGN(auto input, CreateTestData(schema_, 0, false, 4096, 128));
+  ASSERT_STATUS_OK(writer->write(input));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 2);
+  ASSERT_AND_ASSIGN(auto expected, arrow::Table::FromRecordBatches({input}));
+
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_RECORD_BATCH_MAX_SIZE, "1"), std::nullopt);
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_RECORD_BATCH_MAX_ROWS, "4096"), std::nullopt);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
+  ASSERT_AND_ASSIGN(auto scan, reader->get_record_batch_reader());
+  std::shared_ptr<arrow::RecordBatch> batch;
+  FIU_ENABLE_FAULT_ONETIME(FIUKEY_COLUMN_GROUP_READ_FAIL);
+  ASSERT_TRUE(scan->ReadNext(&batch).IsIOError());
+  ASSERT_STATUS_OK(scan->ReadNext(&batch));
+  ASSERT_NE(batch, nullptr);
+  const auto rows = batch->num_rows();
+  ASSERT_GT(rows, 0);
+  ASSERT_LT(rows, input->num_rows());
+  EXPECT_TRUE(batch->Equals(*input->Slice(0, rows)));
+
+  // Fail a refill with the first group's remaining rows already queued.
+  FIU_ENABLE_FAULT_ONETIME(FIUKEY_COLUMN_GROUP_READ_FAIL);
+  ASSERT_TRUE(scan->ReadNext(&batch).IsIOError());
+  ASSERT_AND_ASSIGN(auto actual, scan->ToTable());
+  EXPECT_TRUE(actual->Equals(*expected->Slice(rows)));
+  ASSERT_STATUS_OK(scan->ReadNext(&batch));
+  EXPECT_EQ(batch, nullptr);
 }
 
 TEST_F(FaultInjectionTest, GetChunksFail) {

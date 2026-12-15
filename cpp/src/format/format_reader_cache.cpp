@@ -21,6 +21,7 @@
 #include <folly/Try.h>
 #include <glog/raw_logging.h>
 
+#include "async_read.h"
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
 #include "milvus-storage/format/deltalake/deltalake_format_reader.h"
 #include "milvus-storage/format/paimon/paimon_format_reader.h"
@@ -94,37 +95,15 @@ arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
 
   // Run the loader outside mutex_ so unrelated cache operations are not serialized
   // behind metadata I/O. The leader publishes both success and failure below.
-  auto status = arrow::Status::OK();
-  MetadataPtr metadata;
-  try {
-    auto load_result = load_fn();
-    status = load_result.status();
-    if (load_result.ok()) {
-      metadata = load_result.ValueOrDie();
-      if (!metadata) {
-        status = arrow::Status::Invalid("Format reader metadata loader returned null metadata");
-      }
-    }
-  } catch (const std::exception& e) {
-    status = arrow::Status::UnknownError("Exception while loading format reader metadata: ", e.what());
-  } catch (...) {
-    status = arrow::Status::UnknownError("Unknown exception while loading format reader metadata");
-  }
-
-  // The sync leader owns the InFlightLoad and must publish its result to all
-  // followers. An independent sync load must leave the async leader's marker
-  // and promise untouched, otherwise that leader could complete them twice.
+  auto result = api::internal::UnwrapReadResult(folly::makeTryWith(load_fn), arrow::StatusCode::UnknownError);
   if (owns_in_flight_load) {
-    if (!status.ok()) {
-      return complete_load(key, in_flight_load, status);
-    }
-    return complete_load(key, in_flight_load, std::move(metadata));
+    return complete_load(key, in_flight_load, std::move(result));
   }
 
-  if (!status.ok()) {
-    // This bypass is intentionally independent of the async flight. Return its
-    // own load error without waiting for or completing the async leader.
-    return status;
+  // An independent load must not complete the async leader's promise.
+  ARROW_ASSIGN_OR_RAISE(auto metadata, std::move(result));
+  if (!metadata) {
+    return arrow::Status::Invalid("Format reader metadata loader returned null metadata");
   }
 
   // The async leader may have populated the cache while this independent load
@@ -185,33 +164,22 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
                   error ? error->what() : "unknown exception");
         }
       });
-      auto pending = std::move(load_future)
-                         .defer([self, key, in_flight_load, cleanup = std::move(cleanup)](
-                                    folly::Try<MetadataResult>&& load_try) mutable -> MetadataResult {
-                           MetadataResult result = [&]() -> MetadataResult {
-                             if (load_try.hasException()) {
-                               auto message = load_try.exception().what();
-                               return arrow::Status::UnknownError(
-                                   "Exception while asynchronously loading format reader metadata: ",
-                                   std::string(message.data(), message.size()));
-                             }
-                             return std::move(load_try).value();
-                           }();
-                           auto completed = self->complete_load(key, in_flight_load, std::move(result));
-                           cleanup.dismiss();
-                           return completed;
-                         });
+      auto pending =
+          std::move(load_future)
+              .defer([self, key, in_flight_load,
+                      cleanup = std::move(cleanup)](folly::Try<MetadataResult>&& load_try) mutable -> MetadataResult {
+                auto result = api::internal::UnwrapReadResult(std::move(load_try), arrow::StatusCode::UnknownError);
+                auto completed = self->complete_load(key, in_flight_load, std::move(result));
+                cleanup.dismiss();
+                return completed;
+              });
       // Attachment failures belong to the catch below, not to cancellation.
       in_flight_load->continuation_attached.store(true, std::memory_order_release);
       return pending;
-    } catch (const std::exception& e) {
-      return folly::makeSemiFuture(self->complete_load(
-          key, in_flight_load,
-          arrow::Status::UnknownError("Exception while asynchronously loading format reader metadata: ", e.what())));
     } catch (...) {
-      return folly::makeSemiFuture(self->complete_load(
-          key, in_flight_load,
-          arrow::Status::UnknownError("Unknown exception while asynchronously loading format reader metadata")));
+      auto status = api::internal::ReadExceptionStatus(folly::exception_wrapper(std::current_exception()),
+                                                       arrow::StatusCode::UnknownError);
+      return folly::makeSemiFuture(self->complete_load(key, in_flight_load, std::move(status)));
     }
   });
 }
