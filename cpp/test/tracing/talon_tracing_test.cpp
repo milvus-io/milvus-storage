@@ -724,8 +724,9 @@ TEST_F(TalonTracingTest, RawStatRespectsStorageSamplerDrop) {
   auto snapshot = CaptureTalonTrace();
   ASSERT_NE(snapshot, nullptr);
   const auto& child = TalonParent(*snapshot);
+  const opentelemetry::nostd::span<const uint8_t, 8> parent_id(upstream.span_id.data(), 8);
   EXPECT_EQ(child.trace_id(), TraceId());
-  EXPECT_NE(child.span_id(), ot::SpanId(upstream.span_id));
+  EXPECT_NE(child.span_id(), ot::SpanId(parent_id));
   EXPECT_FALSE(child.IsRemote());
   EXPECT_FALSE(child.IsSampled());
 
