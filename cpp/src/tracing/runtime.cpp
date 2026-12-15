@@ -271,11 +271,21 @@ OperationTrace::OperationTrace(const char* name, bool io, SpanAttributes attribu
       values[count++] = {"storage.range_count", *attributes.ranges};
     state->span =
         config->tracer->StartSpan(name, opentelemetry::nostd::span<const Attribute>(values.data(), count), options);
-    if (state->span && state->span->GetContext().IsValid()) {
-      child->identity = state->span->GetContext();
-      context_ = std::move(child);
-      state_ = std::move(state);
+    if (!state->span)
+      return;
+    auto identity = state->span->GetContext();
+    if (!identity.IsValid())
+      return;
+    // OTel C++ 1.23 can leave the parent's sampled bit on a dropped child.
+    // Clear it before any continuation can propagate that child as a parent.
+    if (identity.IsSampled() && !state->span->IsRecording()) {
+      const auto flags = ot::TraceFlags(identity.trace_flags().flags() & ~ot::TraceFlags::kIsSampled);
+      identity =
+          ot::SpanContext(identity.trace_id(), identity.span_id(), flags, identity.IsRemote(), identity.trace_state());
     }
+    child->identity = identity;
+    context_ = std::move(child);
+    state_ = std::move(state);
   } catch (...) {
     RecordFailure();
   }

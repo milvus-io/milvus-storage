@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -239,6 +240,11 @@ class SdkPeer {
 
 class ColdOrigin final : public arrow::fs::LocalFileSystem {
   public:
+  ~ColdOrigin() override {
+    // An assertion can exit before the shared HEAD is released. Unblock its waiters.
+    if (!file->metadata.is_finished())
+      file->metadata.MarkFinished(arrow::Status::Cancelled("test ended before HEAD"));
+  }
   class File final : public arrow::io::BufferReader {
  public:
     File() : BufferReader(arrow::Buffer::FromString("payload")) {}
@@ -247,6 +253,10 @@ class ColdOrigin final : public arrow::fs::LocalFileSystem {
       if (++heads == 1)
         requested.MarkFinished();
       return metadata;
+    }
+    void CompleteHead() {
+      metadata.MarkFinished(
+          std::shared_ptr<const arrow::KeyValueMetadata>(arrow::key_value_metadata({"ETag"}, {"v1"})));
     }
     std::atomic<int> heads{0};
     arrow::Future<> requested = arrow::Future<>::Make();
@@ -258,6 +268,22 @@ class ColdOrigin final : public arrow::fs::LocalFileSystem {
   }
   std::shared_ptr<File> file = std::make_shared<File>();
 };
+
+auto OpenColdFile(const SdkPeer& peer, const std::shared_ptr<ColdOrigin>& origin) {
+  ArrowFileSystemConfig config;
+  config.talon_mode = TalonMode::Full;
+  config.talon_coordinator = peer.address();
+  auto fs = talon::internal::MakeTalonFileSystem(config, origin, "bucket").ValueOrDie();
+  return fs->OpenInputFile("bucket/key").ValueOrDie();
+}
+
+// Dropping the caller's future does not cancel a read. The outer completion
+// covers deferred HEAD, SDK writes and any subsequent origin fallback.
+template <typename T, typename... Owners>
+arrow::Future<T> KeepAlive(arrow::Future<T> read, const std::shared_ptr<Owners>&... owners) {
+  read.AddCallback([owners...](const arrow::Result<T>&) {});
+  return read;
+}
 
 std::string WireParent(const sdk::SpanData& span) {
   char trace[32], id[16];
@@ -409,8 +435,8 @@ TEST_F(TalonTracingTest, ProviderChangesKeepInflightSnapshotAndRouteNewRequests)
   SdkPeer old_peer(1);
   auto old_reader = Reader(old_peer.address());
   auto parent = AttachParent(Parent());
-  uint8_t out = 0;
-  auto pending = old_reader.ReadAtAsync(0, 1, &out);
+  auto out = std::make_shared<uint8_t>(0);
+  auto pending = KeepAlive(old_reader.ReadAtAsync(0, 1, out.get()), out);
   ASSERT_TRUE(old_peer.Wait());
   ASSERT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
   SdkPeer disabled_peer;
@@ -441,7 +467,7 @@ TEST_F(TalonTracingTest, ProviderChangesKeepInflightSnapshotAndRouteNewRequests)
   ASSERT_TRUE(old_peer.WaitForReads());
   SdkPeer::ReplyToRead(old_peer.reads[0]);
   ASSERT_TRUE(pending.status().ok()) << pending.status();
-  EXPECT_EQ(out, 0x5a);
+  EXPECT_EQ(*out, 0x5a);
   auto spans = Spans();
   ASSERT_EQ(spans.size(), 4);
   EXPECT_EQ(std::count_if(spans.begin(), spans.end(),
@@ -456,12 +482,8 @@ TEST_F(TalonTracingTest, ProviderChangesKeepInflightSnapshotAndRouteNewRequests)
 
 TEST_F(TalonTracingTest, ColdFileRestoresEachReadTaskAfterSharedHead) {
   SdkPeer peer(3);
-  ArrowFileSystemConfig config;
-  config.talon_mode = TalonMode::Full;
-  config.talon_coordinator = peer.address();
   auto origin = std::make_shared<ColdOrigin>();
-  auto fs = talon::internal::MakeTalonFileSystem(config, origin, "bucket").ValueOrDie();
-  auto file = fs->OpenInputFile("bucket/key").ValueOrDie();
+  auto file = OpenColdFile(peer, origin);
   auto* async_file = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
   ASSERT_NE(async_file, nullptr);
   std::array parents{Parent(6), Parent(6)};
@@ -472,22 +494,21 @@ TEST_F(TalonTracingTest, ColdFileRestoresEachReadTaskAfterSharedHead) {
   };
   auto first = task(parents[0]);
   auto second = task(parents[1]);
-  uint8_t out = 0;
+  auto out = std::make_shared<uint8_t>(0);
   auto into = [&] {
     ContextScope scope(first.context());
-    return async_file->ReadAtAsyncInto(0, 1, &out);
+    return KeepAlive(async_file->ReadAtAsyncInto(0, 1, out.get()), file, out);
   }();
   ASSERT_TRUE(origin->file->requested.Wait(5));
   auto allocated = [&] {
     ContextScope scope(second.context());
-    return file->ReadAsync({}, 1, 1);
+    return KeepAlive(file->ReadAsync({}, 1, 1), file);
   }();
-  auto unparented = file->ReadAsync({}, 2, 1);
+  auto unparented = KeepAlive(file->ReadAsync({}, 2, 1), file);
   EXPECT_FALSE(into.is_finished());
   EXPECT_FALSE(allocated.is_finished());
   EXPECT_FALSE(unparented.is_finished());
-  origin->file->metadata.MarkFinished(
-      std::shared_ptr<const arrow::KeyValueMetadata>(arrow::key_value_metadata({"ETag"}, {"v1"})));
+  origin->file->CompleteHead();
   ASSERT_TRUE(peer.WaitForReads());
   for (const auto& read : peer.reads) SdkPeer::ReplyToRead(read);
   first.Finish(into.status());
@@ -496,7 +517,7 @@ TEST_F(TalonTracingTest, ColdFileRestoresEachReadTaskAfterSharedHead) {
   ASSERT_TRUE(allocated.status().ok()) << allocated.status();
   ASSERT_TRUE(unparented.status().ok()) << unparented.status();
   EXPECT_EQ(*into.result(), 1);
-  EXPECT_EQ(out, 0x5a);
+  EXPECT_EQ(*out, 0x5a);
   EXPECT_EQ((*allocated.result())->ToString(), "Z");
   EXPECT_EQ((*unparented.result())->ToString(), "Z");
   EXPECT_EQ(origin->file->heads.load(), 1);
@@ -529,13 +550,56 @@ TEST_F(TalonTracingTest, ColdFileRestoresEachReadTaskAfterSharedHead) {
   EXPECT_TRUE(peer.reads[2].carrier.state.empty());
 }
 
+TEST_F(TalonTracingTest, ColdOriginTeardownUnblocksPendingHead) {
+  SdkPeer peer;
+  arrow::Future<std::shared_ptr<arrow::Buffer>> read;
+  {
+    auto origin = std::make_shared<ColdOrigin>();
+    auto file = OpenColdFile(peer, origin);
+    read = KeepAlive(file->ReadAsync({}, 0, 1), file);
+    ASSERT_TRUE(origin->file->requested.Wait(5));
+  }
+  ASSERT_TRUE(read.Wait(5));
+  EXPECT_TRUE(read.status().IsCancelled()) << read.status();
+}
+
+TEST_F(TalonTracingTest, DroppedColdReadKeepsDestinationThroughPeerTeardown) {
+  struct Destination {
+    uint8_t value = 0;
+    arrow::Future<uint8_t> released = arrow::Future<uint8_t>::Make();
+    ~Destination() { released.MarkFinished(value); }
+  };
+  arrow::Future<uint8_t> released;
+  {
+    SdkPeer peer(1);
+    auto origin = std::make_shared<ColdOrigin>();
+    {
+      auto file = OpenColdFile(peer, origin);
+      auto* async_file = dynamic_cast<NonBlockingRandomAccessFile*>(file.get());
+      ASSERT_NE(async_file, nullptr);
+      auto out = std::make_shared<Destination>();
+      released = out->released;
+      (void)KeepAlive(async_file->ReadAtAsyncInto(0, 1, &out->value), file, out);
+    }
+    ASSERT_TRUE(origin->file->requested.Wait(5));
+    ASSERT_FALSE(released.is_finished());
+    origin->file->CompleteHead();
+    ASSERT_TRUE(peer.WaitForReads());
+    EXPECT_FALSE(released.is_finished());
+    // Closing the held range socket forces a late write through the origin.
+  }
+  ASSERT_TRUE(released.Wait(5));
+  EXPECT_EQ(*released.result(), 'p');
+}
+
 TEST_F(TalonTracingTest, CancelledBlockRpcEndsWhenSiblingFails) {
   constexpr uint64_t block = 8U * 1024U * 1024U;
   SdkPeer peer(2);
   auto reader = Reader(peer.address(), talon::TalonObjectStat{block + 1, "v1"});
   auto parent = AttachParent(Parent());
-  std::array<uint8_t, 2> out{42, 42};
-  auto result = reader.ReadAtAsync(block - 1, 2, out.data());
+  auto out = std::make_shared<std::array<uint8_t, 2>>();
+  out->fill(42);
+  auto result = KeepAlive(reader.ReadAtAsync(block - 1, out->size(), out->data()), out);
   ASSERT_TRUE(peer.WaitForReads());
   EXPECT_NE(peer.reads[0].offset, peer.reads[1].offset);
   ASSERT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
@@ -548,8 +612,8 @@ TEST_F(TalonTracingTest, CancelledBlockRpcEndsWhenSiblingFails) {
   ASSERT_TRUE(result.Wait(5));
   EXPECT_FALSE(result.status().ok());
   EXPECT_NE(result.status().message().find("sibling failed"), std::string::npos) << result.status();
-  EXPECT_EQ(out[0], 42);
-  EXPECT_EQ(out[1], 42);
+  EXPECT_EQ((*out)[0], 42);
+  EXPECT_EQ((*out)[1], 42);
   auto spans = Spans();
   ASSERT_EQ(spans.size(), 3);
   unsigned cancelled = 0, errors = 0;
@@ -646,6 +710,39 @@ TEST_F(TalonTracingTest, RawStatRespectsRemoteSamplerDrop) {
   }
 }
 
+TEST_F(TalonTracingTest, RawStatRespectsStorageSamplerDrop) {
+  provider_ = MakeProvider(data_, true);
+  ASSERT_EQ(SetTracerProvider(provider_), TraceConfigResult::kOk);
+  SdkPeer peer;
+  auto client = Client(peer.address());
+  auto upstream = Parent();
+  upstream.is_remote = true;
+  auto parent = AttachParent(upstream);
+  OperationTrace operation("storage.read");
+  ContextScope scope(operation.context());
+  // The host rejects the remote parent. A sampled local child would restart recording in Talon.
+  auto snapshot = CaptureTalonTrace();
+  ASSERT_NE(snapshot, nullptr);
+  const auto& child = TalonParent(*snapshot);
+  EXPECT_EQ(child.trace_id(), TraceId());
+  EXPECT_NE(child.span_id(), ot::SpanId(upstream.span_id));
+  EXPECT_FALSE(child.IsRemote());
+  EXPECT_FALSE(child.IsSampled());
+
+  auto stat = client->StatAsync("s3://bucket/key");
+  ASSERT_TRUE(peer.Wait());
+  peer.Release();
+  ASSERT_TRUE(stat.Wait(5));
+  ASSERT_TRUE(stat.status().ok()) << stat.status();
+  operation.Finish(stat.status());
+  char id[16];
+  child.span_id().ToLowerBase16(id);
+  EXPECT_EQ(peer.stat.version, 2);
+  EXPECT_EQ(peer.stat.parent, "00-01000000000000000000000000000000-" + std::string(id, sizeof(id)) + "-00");
+  EXPECT_EQ(peer.stat.state, upstream.tracestate);
+  EXPECT_TRUE(Spans().empty());
+}
+
 TEST_F(TalonTracingTest, RawStatAndDiscoveryStayNeutralAfterProviderRemoval) {
   ASSERT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
   SdkPeer peer;
@@ -718,10 +815,10 @@ TEST_F(TalonTracingTest, InvalidAttachmentSuppressesAnEnclosingParent) {
 TEST_F(TalonTracingTest, ReadErrorsRetainCallerBufferAndReachProvider) {
   auto reader = Reader("127.0.0.1:0", talon::TalonObjectStat{7, "v1"});
   auto parent = AttachParent(Parent());
-  uint8_t destination = 42;
-  auto result = reader.ReadAtAsync(0, 1, &destination);
+  auto destination = std::make_shared<uint8_t>(42);
+  auto result = KeepAlive(reader.ReadAtAsync(0, 1, destination.get()), destination);
   EXPECT_FALSE(result.status().ok());
-  EXPECT_EQ(destination, 42);
+  EXPECT_EQ(*destination, 42);
   auto spans = Spans();
   bool found = false;
   for (const auto& span : spans) {
@@ -735,13 +832,13 @@ TEST_F(TalonTracingTest, ReadErrorsRetainCallerBufferAndReachProvider) {
 }
 TEST_F(TalonTracingTest, SharedReaderUsesEachCallsParent) {
   auto reader = Reader("127.0.0.1:0", talon::TalonObjectStat{7, "v1"});
-  std::array<uint8_t, 2> destinations{};
-  auto submit = [&](uint8_t id, uint8_t* destination) {
+  auto submit = [&](uint8_t id) {
     auto parent = AttachParent(Parent(id));
-    return reader.ReadAtAsync(0, 1, destination);
+    auto destination = std::make_shared<uint8_t>(0);
+    return KeepAlive(reader.ReadAtAsync(0, 1, destination.get()), destination);
   };
-  auto first = submit(4, &destinations[0]);
-  auto second = submit(5, &destinations[1]);
+  auto first = submit(4);
+  auto second = submit(5);
   EXPECT_FALSE(first.status().ok());
   EXPECT_FALSE(second.status().ok());
   auto spans = Spans();
