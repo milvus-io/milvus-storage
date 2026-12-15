@@ -56,7 +56,6 @@ pub mod ffi {
             name: &str,
             kind: u8,
             parent: &TraceCarrier,
-            start_ns: u64,
             attributes: &[SpanAttribute],
         ) -> SharedPtr<TalonSpan>;
         fn talon_span_context(span: &TalonSpan) -> Result<TraceCarrier>;
@@ -64,7 +63,6 @@ pub mod ffi {
             span: &TalonSpan,
             name: &str,
             status: u8,
-            end_ns: u64,
             attributes: &[SpanAttribute],
         );
     }

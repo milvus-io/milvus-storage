@@ -5,13 +5,11 @@
 #include "tracing/runtime.h"
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <opentelemetry/trace/trace_state.h>
 
 namespace milvus_storage::talon::ffi {
 namespace ot = opentelemetry::trace;
 namespace {
-using Clock = std::chrono::steady_clock;
 opentelemetry::nostd::string_view View(rust::Str value) { return {value.data(), value.size()}; }
 opentelemetry::nostd::string_view View(const rust::String& value) { return {value.data(), value.size()}; }
 TraceCarrier Carrier(const ot::SpanContext& context) {
@@ -60,15 +58,10 @@ class Attributes final : public opentelemetry::common::KeyValueIterable {
   rust::Slice<const SpanAttribute> values_;
 };
 
-opentelemetry::common::SteadyTimestamp SteadyTime(Clock::time_point time) {
-  return opentelemetry::common::SteadyTimestamp{
-      std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch())};
-}
 }  // namespace
 
 struct TalonSpan {
-  TalonSpan(std::shared_ptr<TalonTrace> trace, uint64_t start_ns, Clock::time_point start_steady)
-      : trace(std::move(trace)), start_ns(start_ns), start_steady(start_steady) {}
+  explicit TalonSpan(std::shared_ptr<TalonTrace> trace) : trace(std::move(trace)) {}
   ~TalonSpan() {
     if (span && !finished.load(std::memory_order_relaxed))
       span->End();
@@ -76,8 +69,6 @@ struct TalonSpan {
 
   const std::shared_ptr<TalonTrace> trace;
   opentelemetry::nostd::shared_ptr<ot::Span> span;
-  const uint64_t start_ns;
-  const Clock::time_point start_steady;
   mutable std::atomic<bool> finished{false};
 };
 
@@ -87,7 +78,6 @@ std::shared_ptr<TalonSpan> start_talon_span(const std::shared_ptr<TalonTrace>& t
                                             rust::Str name,
                                             uint8_t kind,
                                             const TraceCarrier& parent,
-                                            uint64_t start_ns,
                                             rust::Slice<const SpanAttribute> attributes) noexcept {
   if (!trace)
     return nullptr;
@@ -103,12 +93,7 @@ std::shared_ptr<TalonSpan> start_talon_span(const std::shared_ptr<TalonTrace>& t
     ot::StartSpanOptions options;
     options.parent = parent_context;
     options.kind = kind == 1 ? ot::SpanKind::kClient : ot::SpanKind::kInternal;
-    const auto start_system = std::chrono::nanoseconds(start_ns);
-    const auto elapsed = std::chrono::system_clock::now().time_since_epoch() - start_system;
-    const auto start_steady = Clock::now() - std::chrono::duration_cast<Clock::duration>(elapsed);
-    options.start_system_time = opentelemetry::common::SystemTimestamp{start_system};
-    options.start_steady_time = SteadyTime(start_steady);
-    auto span = std::make_shared<TalonSpan>(trace, start_ns, start_steady);
+    auto span = std::make_shared<TalonSpan>(trace);
     span->span = tracing::StartTalonSpan(*trace, View(name), Attributes(attributes), options);
     return span->span && span->span->GetContext().IsValid() ? span : nullptr;
   } catch (...) {
@@ -120,7 +105,6 @@ TraceCarrier talon_span_context(const TalonSpan& span) { return Carrier(span.spa
 void finish_talon_span(const TalonSpan& span,
                        rust::Str name,
                        uint8_t status,
-                       uint64_t end_ns,
                        rust::Slice<const SpanAttribute> attributes) noexcept {
   if (span.finished.exchange(true, std::memory_order_relaxed))
     return;
@@ -129,9 +113,7 @@ void finish_talon_span(const TalonSpan& span,
   // Talon reports sanitized outcome labels; do not export business error text.
   if (status != 0)
     span.span->SetStatus(status == 1 ? ot::StatusCode::kOk : ot::StatusCode::kError);
-  ot::EndSpanOptions options;
-  const auto elapsed = std::chrono::nanoseconds(end_ns > span.start_ns ? end_ns - span.start_ns : 0);
-  options.end_steady_time = SteadyTime(span.start_steady + std::chrono::duration_cast<Clock::duration>(elapsed));
-  span.span->End(options);
+  // The Rust layer's last exit may be a Pending poll far before cancellation.
+  span.span->End();
 }
 }  // namespace milvus_storage::talon::ffi

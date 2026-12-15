@@ -8,11 +8,8 @@ use opentelemetry::trace::{
     Tracer, noop::NoopSpan,
 };
 use opentelemetry::{Context, KeyValue, Value};
-use std::{
-    future::Future,
-    sync::OnceLock,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::future::Future;
+use std::sync::{LazyLock, OnceLock};
 use talon::{RequestOptions, TraceContext, TraceParent};
 use tracing::instrument::WithSubscriber;
 use tracing_opentelemetry::{OtelData, PreSampledTracer};
@@ -47,9 +44,29 @@ fn initialize_storage_talon_tracing() -> bool {
     })
 }
 
+// Register the filtered subscriber once. Only the request owns a provider.
+static DISPATCH: LazyLock<tracing::Dispatch> = LazyLock::new(|| {
+    tracing::Dispatch::new(
+        tracing_subscriber::registry().with(
+            tracing_opentelemetry::layer()
+                .with_tracer(StorageTracer)
+                .with_location(false)
+                .with_threads(false)
+                .with_tracked_inactivity(false)
+                .with_filter(tracing_subscriber::filter::filter_fn(|m| {
+                    m.target() == "talon_telemetry"
+                })),
+        ),
+    )
+});
+
+tokio::task_local! {
+    static REQUEST_TRACE: cxx::SharedPtr<ffi::TalonTrace>;
+}
+
 pub(super) struct RequestTrace {
     operation: talon_telemetry::Operation,
-    dispatch: Option<tracing::Dispatch>,
+    snapshot: Option<cxx::SharedPtr<ffi::TalonTrace>>,
 }
 impl RequestTrace {
     pub fn capture() -> Self {
@@ -62,23 +79,9 @@ impl RequestTrace {
                 TraceContext::from_otel(&Context::new().with_remote_span_context(context(&carrier)))
             });
         let record = parent.as_ref().is_some_and(TraceContext::sampled);
-        let dispatch = record.then(|| {
-            tracing::Dispatch::new(
-                tracing_subscriber::registry().with(
-                    tracing_opentelemetry::layer()
-                        .with_tracer(StorageTracer(trace))
-                        .with_location(false)
-                        .with_threads(false)
-                        .with_tracked_inactivity(false)
-                        .with_filter(tracing_subscriber::filter::filter_fn(|m| {
-                            m.target() == "talon_telemetry"
-                        })),
-                ),
-            )
-        });
         Self {
             operation: talon_telemetry::Operation::request(parent, record),
-            dispatch,
+            snapshot: record.then_some(trace),
         }
     }
     pub fn options<'a>(&'a self, options: RequestOptions<'a>) -> RequestOptions<'a> {
@@ -90,19 +93,19 @@ impl RequestTrace {
     }
     pub async fn run<F: Future>(&self, future: F) -> F::Output {
         let future = self.operation.scope(future);
-        match &self.dispatch {
-            Some(dispatch) => future.with_subscriber(dispatch.clone()).await,
+        match &self.snapshot {
+            // Tokio reinstalls the snapshot both on poll and when dropping a
+            // pending future. with_subscriber alone only covers poll.
+            Some(snapshot) => {
+                REQUEST_TRACE
+                    .scope(snapshot.clone(), future.with_subscriber(DISPATCH.clone()))
+                    .await
+            }
             None => future.await,
         }
     }
 }
 
-fn nanos(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .min(i64::MAX as u128) as u64
-}
 fn context(c: &ffi::TraceCarrier) -> SpanContext {
     SpanContext::new(
         TraceId::from_bytes(c.trace_id),
@@ -155,7 +158,7 @@ fn attributes(values: &[KeyValue]) -> Vec<ffi::SpanAttribute> {
         .collect()
 }
 
-struct StorageTracer(cxx::SharedPtr<ffi::TalonTrace>);
+struct StorageTracer;
 #[derive(Clone)]
 struct StartedSpan {
     span: cxx::SharedPtr<ffi::TalonSpan>,
@@ -163,14 +166,17 @@ struct StartedSpan {
 }
 impl StorageTracer {
     fn start(&self, builder: &SpanBuilder, parent: &Context) -> StartedSpan {
-        let native = ffi::start_talon_span(
-            &self.0,
-            &builder.name,
-            u8::from(builder.span_kind == Some(SpanKind::Client)),
-            &carrier(parent.span().span_context()),
-            nanos(builder.start_time.unwrap_or_else(SystemTime::now)),
-            &attributes(builder.attributes.as_deref().unwrap_or_default()),
-        );
+        let native = REQUEST_TRACE
+            .try_with(|trace| {
+                ffi::start_talon_span(
+                    trace,
+                    &builder.name,
+                    u8::from(builder.span_kind == Some(SpanKind::Client)),
+                    &carrier(parent.span().span_context()),
+                    &attributes(builder.attributes.as_deref().unwrap_or_default()),
+                )
+            })
+            .unwrap_or_else(|_| cxx::SharedPtr::null());
         let sc = native
             .as_ref()
             .and_then(|span| ffi::talon_span_context(span).ok())
@@ -210,11 +216,9 @@ impl PreSampledTracer for StorageTracer {
 impl Tracer for StorageTracer {
     type Span = NoopSpan;
     fn build_with_context(&self, builder: SpanBuilder, parent: &Context) -> Self::Span {
-        let started = self
-            .cached(&builder, parent)
-            .cloned()
-            .unwrap_or_else(|| self.start(&builder, parent));
-        if let Some(span) = started.span.as_ref() {
+        // Talon calls span.context() at creation to get its wire ID. Close
+        // only that native span, which owns its original provider even on drop.
+        if let Some(span) = self.cached(&builder, parent).and_then(|s| s.span.as_ref()) {
             let status = match builder.status {
                 Status::Unset => 0,
                 Status::Ok => 1,
@@ -224,11 +228,54 @@ impl Tracer for StorageTracer {
                 span,
                 &builder.name,
                 status,
-                nanos(builder.end_time.unwrap_or_else(SystemTime::now)),
                 &attributes(builder.attributes.as_deref().unwrap_or_default()),
             );
         }
         // C++ has ended the span and sampled_context supplied its identity.
         NoopSpan::DEFAULT
     }
+}
+
+#[test]
+fn overlapping_requests_share_dispatch_and_scope_snapshot_through_drop() {
+    use futures::FutureExt;
+    use tracing_subscriber::Registry;
+
+    fn sampled() -> RequestTrace {
+        let parent = TraceContext::from_w3c(
+            "00-01010101010101010101010101010101-0101010101010101-01",
+            None,
+        );
+        RequestTrace {
+            operation: talon_telemetry::Operation::request(parent, true),
+            // Only task-local presence matters here. The native tests exercise
+            // real providers and verify the exported spans.
+            snapshot: Some(cxx::SharedPtr::null()),
+        }
+    }
+    fn registry() -> *const Registry {
+        tracing::dispatcher::get_default(|d| {
+            std::ptr::from_ref(d.downcast_ref::<Registry>().unwrap())
+        })
+    }
+    struct OnCancel;
+    impl Drop for OnCancel {
+        fn drop(&mut self) {
+            assert!(REQUEST_TRACE.try_with(|_| ()).is_ok());
+        }
+    }
+
+    let first = sampled();
+    let mut first_registry = None;
+    let mut pending = Box::pin(first.run(async {
+        let _guard = OnCancel;
+        first_registry = Some(registry());
+        std::future::pending::<()>().await;
+    }));
+    assert!(pending.as_mut().now_or_never().is_none());
+    assert!(REQUEST_TRACE.try_with(|_| ()).is_err());
+    let second = sampled().run(async { registry() }).now_or_never().unwrap();
+    drop(pending);
+    assert_eq!(first_registry, Some(second));
+    assert!(REQUEST_TRACE.try_with(|_| ()).is_err());
 }

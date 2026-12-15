@@ -17,12 +17,10 @@ std::shared_ptr<TalonSpan> start_talon_span(const std::shared_ptr<TalonTrace>& t
                                             rust::Str name,
                                             uint8_t kind,
                                             const TraceCarrier& parent,
-                                            uint64_t start_ns,
                                             rust::Slice<const SpanAttribute> attributes) noexcept;
 TraceCarrier talon_span_context(const TalonSpan& span);
 void finish_talon_span(const TalonSpan& span,
                        rust::Str name,
                        uint8_t status,
-                       uint64_t end_ns,
                        rust::Slice<const SpanAttribute> attributes) noexcept;
 }  // namespace milvus_storage::talon::ffi
