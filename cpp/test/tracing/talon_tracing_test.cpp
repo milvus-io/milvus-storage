@@ -552,6 +552,40 @@ TEST_F(TalonTracingTest, RawStatTracesTheRequestAndLeavesDiscoveryNeutral) {
   for (const auto& span : spans) EXPECT_EQ(span->GetTraceId(), TraceId());
 }
 
+TEST_F(TalonTracingTest, RawStatRespectsRemoteSamplerDrop) {
+  provider_ = MakeProvider(data_, true);
+  ASSERT_EQ(SetTracerProvider(provider_), TraceConfigResult::kOk);
+  for (bool remote : {true, false}) {
+    SdkPeer peer;
+    auto client = Client(peer.address());
+    auto upstream = Parent();
+    upstream.is_remote = remote;
+    auto parent = AttachParent(upstream);
+    auto stat = client->StatAsync("s3://bucket/key");
+    ASSERT_TRUE(peer.Wait());
+    peer.Release();
+    ASSERT_TRUE(stat.status().ok()) << stat.status();
+    EXPECT_EQ(stat.result()->size, 7);
+    EXPECT_EQ(peer.stat.version, 2);
+    ASSERT_EQ(peer.stat.parent.size(), 55);
+    EXPECT_EQ(peer.stat.parent.substr(0, 36), "00-01000000000000000000000000000000-");
+    EXPECT_NE(peer.stat.parent.substr(36, 16), "0000000000000000");
+    EXPECT_EQ(peer.stat.state, "vendor=value");
+    auto spans = Spans();
+    if (remote) {
+      EXPECT_EQ(peer.stat.parent.substr(53), "00");
+      EXPECT_TRUE(spans.empty());
+    } else {
+      ASSERT_EQ(spans.size(), 2);
+      EXPECT_EQ(std::count_if(spans.begin(), spans.end(),
+                              [&](const auto& span) {
+                                return span->GetName() == "talon.rpc" && WireParent(*span) == peer.stat.parent;
+                              }),
+                1);
+    }
+  }
+}
+
 TEST_F(TalonTracingTest, RawStatAndDiscoveryStayNeutralAfterProviderRemoval) {
   ASSERT_EQ(SetTracerProvider(nullptr), TraceConfigResult::kOk);
   SdkPeer peer;

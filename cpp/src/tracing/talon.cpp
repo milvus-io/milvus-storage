@@ -101,7 +101,15 @@ std::shared_ptr<TalonSpan> start_talon_span(const std::shared_ptr<TalonTrace>& t
     return nullptr;
   }
 }
-TraceCarrier talon_span_context(const TalonSpan& span) { return Carrier(span.span->GetContext()); }
+TraceCarrier talon_span_context(const TalonSpan& span) {
+  const auto context = span.span->GetContext();
+  auto carrier = Carrier(context);
+  // OpenTelemetry C++ 1.23 can leave the parent's sampled bit on a DROP
+  // NoopSpan. Propagate the child ID without re-enabling recording in Talon.
+  if (context.IsValid() && !span.span->IsRecording())
+    carrier.flags &= ~ot::TraceFlags::kIsSampled;
+  return carrier;
+}
 void finish_talon_span(const TalonSpan& span,
                        rust::Str name,
                        uint8_t status,
