@@ -13,8 +13,8 @@ io-trace = []
 talon = ["dep:talon", "dep:talon-telemetry", "dep:opentelemetry", "dep:tracing", "dep:tracing-opentelemetry", "dep:tracing-subscriber"]
 
 [dependencies]
-talon = { package = "talon-rust-client", git = "https://github.com/milvus-io/talon.git", rev = "7073ec6b2b2935b5c64c7f9d4142b429762ee1c5", optional = true }
-talon-telemetry = { git = "https://github.com/milvus-io/talon.git", rev = "7073ec6b2b2935b5c64c7f9d4142b429762ee1c5", features = ["recording"], optional = true }
+talon = { package = "talon-rust-client", git = "https://github.com/milvus-io/talon.git", rev = "da3aaf641e163d6272cf927e59e072e4fce4fdc1", optional = true }
+talon-telemetry = { git = "https://github.com/milvus-io/talon.git", rev = "da3aaf641e163d6272cf927e59e072e4fce4fdc1", features = ["recording"], optional = true }
 opentelemetry = { version = "=0.28.0", default-features = false, features = ["trace"], optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-opentelemetry = { version = "=0.29.0", default-features = false, optional = true }

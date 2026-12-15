@@ -23,6 +23,7 @@
 #include <opentelemetry/sdk/trace/samplers/parent.h>
 #include <opentelemetry/sdk/trace/samplers/always_on.h>
 #include <opentelemetry/sdk/trace/samplers/always_off.h>
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/talon/talon_file_system.h"
 #include "milvus-storage/tracing.h"
@@ -92,6 +93,10 @@ class SdkPeer {
       Reply(read.client, header, &value, 1);
     }
   }
+  void ReplyWithStatTimeout(std::string diagnostic) {
+    stat_timeout_ = std::move(diagnostic);
+    Release();
+  }
   void Release() {
     if (!released_.exchange(true))
       release_promise_.set_value();
@@ -131,6 +136,11 @@ class SdkPeer {
     std::vector<uint8_t> frame(header.begin(), header.end());
     frame.insert(frame.end(), body, body + size);
     (void)send(client, frame.data(), frame.size(), 0);
+  }
+  static void AppendString(std::vector<uint8_t>& reply, const std::string& value) {
+    const uint64_t size = value.size();
+    for (size_t i = 0; i < 8; ++i) reply.push_back(static_cast<uint8_t>(size >> (8 * i)));
+    reply.insert(reply.end(), value.begin(), value.end());
   }
   bool ServeRequest(int client) {
     timeval timeout{5, 0};
@@ -192,15 +202,10 @@ class SdkPeer {
       reply[23] = 0x75;
       if (expected_reads_) {
         reply[32] = 1;  // One serving worker on this listener.
-        auto append = [&](const std::string& value) {
-          reply.push_back(static_cast<uint8_t>(value.size()));
-          reply.insert(reply.end(), 7, 0);
-          reply.insert(reply.end(), value.begin(), value.end());
-        };
-        append("worker");
+        AppendString(reply, "worker");
         reply.insert(reply.end(), {0, 0, 2, 0, 0, 0});
-        append("instance");
-        append(address_);
+        AppendString(reply, "instance");
+        AppendString(reply, address_);
       }
       Reply(client, header, reply.data(), reply.size());
       return false;
@@ -210,6 +215,13 @@ class SdkPeer {
     stat = std::move(carrier);
     received_.set_value();
     release_.wait();
+    if (!stat_timeout_.empty()) {
+      // Schema 7 ControlFailure (18), DataErrorCode::Timeout (5).
+      std::vector<uint8_t> reply{7, 0, 18, 0, 0, 0, 5, 0, 0, 0};
+      AppendString(reply, stat_timeout_);
+      Reply(client, header, reply.data(), reply.size());
+      return false;
+    }
     // Schema 7 ObjectStat, with size 7 and version "v1".
     const std::array<uint8_t, 24> reply{7, 0, 9, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 'v', '1'};
     Reply(client, header, reply.data(), reply.size());
@@ -218,6 +230,7 @@ class SdkPeer {
   const size_t expected_reads_;
   int socket_;
   std::string address_;
+  std::string stat_timeout_;
   std::thread thread_;
   std::promise<void> received_, membership_received_, reads_received_, release_promise_;
   std::future<void> release_;
@@ -343,6 +356,53 @@ TEST_F(TalonTracingTest, SdkAndWireUseTheStorageProviderAndActualParent) {
   EXPECT_EQ(peer.stat.version, 2);
   EXPECT_EQ(peer.stat.parent, WireParent(*rpc));
   EXPECT_EQ(peer.stat.state, "vendor=value");
+}
+
+TEST_F(TalonTracingTest, ControlTimeoutMarksStatAndRpcAsErrors) {
+  SdkPeer peer;
+  auto reader = Reader(peer.address());
+  const auto upstream = Parent();
+  auto parent = AttachParent(upstream);
+  auto result = reader.StatAsync();
+  ASSERT_TRUE(peer.Wait());
+  const std::string diagnostic = "private-stat-deadline-7b91";
+  peer.ReplyWithStatTimeout(diagnostic);
+  ASSERT_TRUE(result.Wait(5));
+  const auto& status = result.status();
+  ASSERT_TRUE(status.IsIOError()) << status;
+  const auto detail = ExtendStatusDetail::UnwrapStatus(status);
+  ASSERT_NE(detail, nullptr) << status;
+  EXPECT_EQ(detail->code(), ExtendStatusCode::StorageTransientTimeout);
+  EXPECT_TRUE(detail->retryable());
+  const auto message = "coordinator error: Timeout: " + diagnostic;
+  EXPECT_EQ(detail->extra_info(), message);
+  EXPECT_EQ(status.message(), "Failed to stat Talon object (Talon error code 4): " + message);
+
+  auto spans = Spans();
+  ASSERT_EQ(spans.size(), 2);
+  const sdk::SpanData *stat = nullptr, *rpc = nullptr;
+  for (const auto& span : spans) {
+    SCOPED_TRACE(std::string(span->GetName()));
+    if (span->GetName() == "talon.stat")
+      stat = span.get();
+    if (span->GetName() == "talon.rpc")
+      rpc = span.get();
+    EXPECT_EQ(span->GetTraceId(), TraceId());
+    EXPECT_EQ(span->GetStatus(), ot::StatusCode::kError);
+    const auto& attributes = span->GetAttributes();
+    EXPECT_EQ(opentelemetry::nostd::get<std::string>(attributes.at("talon.outcome")), "error");
+    for (const auto& [key, value] : attributes) {
+      EXPECT_EQ(key.find(diagnostic), std::string::npos);
+      if (const auto* text = opentelemetry::nostd::get_if<std::string>(&value))
+        EXPECT_EQ(text->find(diagnostic), std::string::npos) << key;
+    }
+  }
+  ASSERT_NE(stat, nullptr);
+  ASSERT_NE(rpc, nullptr);
+  EXPECT_EQ(stat->GetParentSpanId(), ot::SpanId(upstream.span_id));
+  EXPECT_EQ(rpc->GetParentSpanId(), stat->GetSpanId());
+  EXPECT_EQ(rpc->GetSpanKind(), ot::SpanKind::kClient);
+  EXPECT_EQ(peer.stat.parent, WireParent(*rpc));
 }
 
 TEST_F(TalonTracingTest, ProviderChangesKeepInflightSnapshotAndRouteNewRequests) {
