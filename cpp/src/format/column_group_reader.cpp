@@ -291,13 +291,12 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> ColumnGroupReaderImpl
   auto file = column_group_->files[file_index];
   if (!cache_.enabled()) {
     // A format factory may open the file inline. Run it on the consuming executor.
+    // Once queued, preserve open errors even if the caller cancels.
     return folly::makeSemiFuture()
         .deferValue([schema = schema_, format = column_group_->format, file = std::move(file), properties = properties_,
-                     columns = needed_columns_, key_retriever = key_retriever_, cancellation,
-                     context = tracing::Capture()](
+                     columns = needed_columns_, key_retriever = key_retriever_, context = tracing::Capture()](
                         folly::Unit) -> folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> {
           tracing::ContextScope scope(context);
-          FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
           return FormatReader::create_async(schema, format, file, properties, columns, key_retriever);
         })
         .deferValue([predicate = predicate_,

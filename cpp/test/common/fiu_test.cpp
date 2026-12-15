@@ -345,6 +345,7 @@ TEST_F(FaultInjectionTest, PackedReadRetryKeepsAllColumnGroups) {
   EXPECT_TRUE(batch->Equals(*input->Slice(0, rows)));
 
   // Fail a refill with the first group's remaining rows already queued.
+  FIU_DISABLE_FAULT(FIUKEY_COLUMN_GROUP_READ_FAIL);
   FIU_ENABLE_FAULT_ONETIME(FIUKEY_COLUMN_GROUP_READ_FAIL);
   ASSERT_TRUE(scan->ReadNext(&batch).IsIOError());
   ASSERT_AND_ASSIGN(auto actual, scan->ToTable());
