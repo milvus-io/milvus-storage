@@ -1,4 +1,4 @@
-.PHONY: build clean test test-all test-cloud-storage \
+.PHONY: build deps clean test test-all test-cloud-storage \
 	python-lib java-lib package \
 	fix-format check-format fix-tidy check-tidy \
 	check-error-ratchet update-error-ratchet \
@@ -28,11 +28,23 @@ ifeq ($(uname_s),Darwin)
 	export LDFLAGS := $(LDFLAGS) -headerpad_max_install_names
 endif
 
-# Common conan flags
+# Common conan flags. arrow is pinned by recipe revision in conanfile.py, so
+# --build=missing is enough: a matching binary from the cache/remote is reused
+# instead of force-rebuilding arrow from source in every job.
 CONAN_SETTINGS = ${libcxx_setting} -s:h build_type=${build_type} -s:b build_type=${build_type}
-CONAN_BASE = conan install .. --build=arrow --build=missing ${CONAN_SETTINGS}
+CONAN_BASE = conan install .. --build=missing ${CONAN_SETTINGS}
 
-build:
+# Resolve/install Conan dependencies only, without building the project. Used by
+# the lint job to materialize the package include dirs referenced by the build
+# job's compile database when the restored cache is not an exact primary-key hit.
+deps:
+	mkdir -p build && cd build && \
+	${CONAN_BASE} \
+ 	-o "&:with_ut=${with_ut}" -o "&:with_benchmark=${with_benchmark}" -o "&:with_asan=${use_asan}" \
+ 	-o "&:with_jni=${use_jni}" -o "&:with_python_binding=${use_python_binding}" -o "&:with_fiu=${with_fiu}" \
+ 	-o "&:with_crt=${with_crt}"
+
+build: deps
 	# Example building debug mode: BUILD_TYPE=Debug WITH_UT=False make
 	# Example building with fault injection: WITH_FIU=True make
 	@echo "with_ut: ${with_ut}"
@@ -43,12 +55,7 @@ build:
 	@echo "use_python_binding: ${use_python_binding}"
 	@echo "with_fiu: ${with_fiu}"
 	@echo "with_crt: ${with_crt}"
-
-	mkdir -p build && cd build && \
-	${CONAN_BASE} \
-	-o "&:with_ut=${with_ut}" -o "&:with_benchmark=${with_benchmark}" -o "&:with_asan=${use_asan}" \
-	-o "&:with_jni=${use_jni}" -o "&:with_python_binding=${use_python_binding}" -o "&:with_fiu=${with_fiu}" \
-	-o "&:with_crt=${with_crt}" && \
+	cd build && \
 	conan build .. ${CONAN_SETTINGS} \
 	-o "&:with_ut=${with_ut}" -o "&:with_benchmark=${with_benchmark}" -o "&:with_asan=${use_asan}" \
 	-o "&:with_jni=${use_jni}" -o "&:with_python_binding=${use_python_binding}" -o "&:with_fiu=${with_fiu}" \
@@ -142,7 +149,7 @@ update-error-ratchet:
 	@bash scripts/error_handling_ratchet.sh update
 
 check-tidy:
-	python3 ./scripts/run-clang-tidy.py -p build/${build_type}
+	python3 ./scripts/run-clang-tidy.py -p build/${build_type} ${TIDY_FILES}
 
 fix-tidy:
 	python3 ./scripts/run-clang-tidy.py -fix -p build/${build_type}

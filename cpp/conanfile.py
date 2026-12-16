@@ -139,6 +139,25 @@ class StorageConan(ConanFile):
             # aws-sdk-cpp uses a hyphenated option name; package-pattern syntax
             # sets the real option, while .s3_crt does not.
             self.options.update(options_values={"aws-sdk-cpp/*:s3-crt": "True"})
+        if self.settings.os == "Linux" and self.settings.arch in ("x86_64", "x86"):
+            # Use OpenBLAS runtime CPU dispatch on native x86 builds: on
+            # AVX-512-capable build hosts the auto-detected SKYLAKEX target
+            # compiles AVX-512 kernels that fail with GCC 11 ("inlining failed
+            # in call to 'always_inline' '_mm512_*': target specific option
+            # mismatch"), breaking cold dependency rebuilds on such runners.
+            # DYNAMIC_ARCH compiles per-architecture kernels with their own
+            # -march flags and dispatches at runtime, so AVX-512 is kept where
+            # the toolchain can compile it. This matches milvus's internal/core
+            # conanfile. The runtime cost is irrelevant because OpenBLAS is only
+            # required to build milvus-common's thread_pool.cc and is not on a
+            # hot BLAS path.
+            #
+            # Note: this option diverges from the published openblas binary
+            # (which defaults dynamic_arch=False), so the first build after this
+            # change compiles openblas from source once per toolchain in every
+            # build job until the toolchain-keyed main cache is refreshed; that
+            # is a one-time few-minute cost, not a per-PR cost.
+            self.options["openblas"].dynamic_arch = True
         self.options["arrow"].with_azure = True
         # Arrow is always compiled with the acero engine (dataset_modules forces
         # ARROW_ACERO=ON), but the milvus/dev recipe only registers the acero
