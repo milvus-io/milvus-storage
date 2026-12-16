@@ -572,7 +572,11 @@ async fn read_batches(
         metadata.metadata(),
         &groups,
         &projection.leaf_indices,
-        prune_pages.then_some(selections.as_deref()).flatten(),
+        if prune_pages {
+            selections.as_deref()
+        } else {
+            None
+        },
     )
     .await?;
 
@@ -728,14 +732,30 @@ impl RustParquetMetadata {
     }
 
     async fn try_load_offset_index(&self, io: &mut impl AsyncFileReader) -> Result<()> {
+        const MAX_OFFSET_INDEX_SPAN_BYTES: u64 = 64 * 1024 * 1024;
         let footer = self.0.metadata.read().unwrap().metadata().clone();
         let groups = footer.row_groups();
-        if !groups.iter().any(|rg| rg.num_columns() > 0)
-            || !groups.iter().flat_map(|rg| rg.columns()).all(|col| {
-                col.offset_index_offset().is_some_and(|o| o >= 0)
-                    && col.offset_index_length().is_some_and(|l| l >= 0)
-            })
-        {
+        let mut min_start = u64::MAX;
+        let mut max_end = 0u64;
+        let mut has_columns = false;
+        for col in groups.iter().flat_map(|rg| rg.columns()) {
+            has_columns = true;
+            let (Some(offset), Some(length)) =
+                (col.offset_index_offset(), col.offset_index_length())
+            else {
+                return Ok(());
+            };
+            if offset < 0 || length < 0 {
+                return Ok(());
+            }
+            let start = offset as u64;
+            let Some(end) = start.checked_add(length as u64) else {
+                return Ok(());
+            };
+            min_start = min_start.min(start);
+            max_end = max_end.max(end);
+        }
+        if !has_columns || max_end.saturating_sub(min_start) > MAX_OFFSET_INDEX_SPAN_BYTES {
             return Ok(());
         }
         let mut reader = ParquetMetaDataReader::new_with_metadata(footer.as_ref().clone())
@@ -743,7 +763,9 @@ impl RustParquetMetadata {
         reader.load_page_index(io).await?;
         let indexed =
             ArrowReaderMetadata::try_new(Arc::new(reader.finish()?), ArrowReaderOptions::new())?;
-        *self.0.metadata.write().unwrap() = indexed;
+        if indexed.metadata().offset_index().is_some() {
+            *self.0.metadata.write().unwrap() = indexed;
+        }
         Ok(())
     }
 

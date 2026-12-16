@@ -68,8 +68,8 @@ struct Layout {
   int rows_per_group;
   std::vector<Column> columns;
   bool page_index = true;
-  int page_size = 64 * 1024;
-  int write_batch = 1024;
+  int page_size = ::parquet::kDefaultDataPageSize;
+  int write_batch = ::parquet::DEFAULT_WRITE_BATCH_SIZE;
   Compression::type compression = Compression::ZSTD;
   bool encrypted = false;
 
@@ -82,20 +82,20 @@ const Column kPayload{"payload", arrow::utf8(), 96};
 const Column kVector{"vec", arrow::fixed_size_binary(kVectorBytes)};
 
 const Layout kT1{"t1.parquet", 2, 250000, {kId, {"cat", arrow::utf8(), 16, true}, kPayload, kScore}};
-const Layout kT1Page1M{"t1_1m.parquet",
-                       2,
-                       250000,
-                       {kId, {"cat", arrow::utf8(), 16, true}, kPayload, kScore},
-                       true,
-                       ::parquet::kDefaultDataPageSize,
-                       ::parquet::DEFAULT_WRITE_BATCH_SIZE};
-const Layout kT2{"t2.parquet", 2, 25000, {kId, kVector}, true, 64 * 1024, 16, Compression::UNCOMPRESSED};
+const Layout kT2{"t2.parquet",
+                 2,
+                 25000,
+                 {kId, kVector},
+                 true,
+                 ::parquet::kDefaultDataPageSize,
+                 ::parquet::DEFAULT_WRITE_BATCH_SIZE,
+                 Compression::UNCOMPRESSED};
 // write_batch=128 (~384 KiB per check) lets Arrow flush ~1.1 MiB vector pages rather than 3 MiB batches.
-const Layout kT2Page1M{"t2_1m.parquet",          2, 25000, {kId, kVector}, true, ::parquet::kDefaultDataPageSize, 128,
-                       Compression::UNCOMPRESSED};
-const Layout kT3a{"t3a.parquet", 16,
-                  16384,         {kId, {"name", arrow::utf8(), 64}, {"val", arrow::float64()}},
-                  false,         ::parquet::kDefaultDataPageSize};
+const Layout kT2Page1MWB128{
+    "t2_1m_wb128.parquet",    2, 25000, {kId, kVector}, true, ::parquet::kDefaultDataPageSize, 128,
+    Compression::UNCOMPRESSED};
+const Layout kT2Page64K{"t2_64k.parquet", 2, 25000, {kId, kVector}, true, 64 * 1024, 16, Compression::UNCOMPRESSED};
+const Layout kT3a{"t3a.parquet", 16, 16384, {kId, {"name", arrow::utf8(), 64}, {"val", arrow::float64()}}, false};
 const Layout kT3b{"t3b.parquet",
                   32,
                   340,
@@ -125,8 +125,23 @@ const Layout kT5 = [] {
   return layout;
 }();
 const Layout kT6{"t6.parquet", 4, 4096, {kId, kScore, {"tag", arrow::utf8(), 16}}, true, 16 * 1024 * 1024};
-const Layout kT7{"t7.parquet", 1, 25000, {kId, kPayload, kVector}, true, 64 * 1024, 16, Compression::ZSTD, true};
-const Layout kT8b{"t8b.parquet", 2, 25000, {kId, kVector}, false, 64 * 1024, 16, Compression::UNCOMPRESSED};
+const Layout kT7{"t7.parquet",
+                 1,
+                 25000,
+                 {kId, kPayload, kVector},
+                 true,
+                 ::parquet::kDefaultDataPageSize,
+                 ::parquet::DEFAULT_WRITE_BATCH_SIZE,
+                 Compression::ZSTD,
+                 true};
+const Layout kT8b{"t8b.parquet",
+                  2,
+                  25000,
+                  {kId, kVector},
+                  false,
+                  ::parquet::kDefaultDataPageSize,
+                  ::parquet::DEFAULT_WRITE_BATCH_SIZE,
+                  Compression::UNCOMPRESSED};
 
 std::shared_ptr<arrow::Schema> MakeSchema(std::span<const Column> columns) {
   arrow::FieldVector fields;
@@ -284,13 +299,52 @@ arrow::Status EnsureCorpusFile(const Layout& layout, const std::filesystem::path
   return arrow::Status::OK();
 }
 
+struct IOStats {
+  int64_t talon_bytes = 0;
+  int64_t talon_ops = 0;
+  int64_t talon_failed = 0;
+  int64_t origin_bytes = 0;
+  int64_t origin_ops = 0;
+  bool has_talon = false;
+
+  void Add(const IOStats& other) {
+    talon_bytes += other.talon_bytes;
+    talon_ops += other.talon_ops;
+    talon_failed += other.talon_failed;
+    origin_bytes += other.origin_bytes;
+    origin_ops += other.origin_ops;
+    has_talon = has_talon || other.has_talon;
+  }
+};
+
 struct Source {
   api::ColumnGroupFile file;
   std::shared_ptr<const api::Properties> props;
-  std::shared_ptr<FilesystemMetrics> metrics;
+  std::shared_ptr<FilesystemMetrics> origin_metrics;
+  std::shared_ptr<FilesystemMetrics> talon_metrics;
   std::span<const Column> projection;
   KeyRetriever key;
   parquet::Backend backend;
+
+  void ResetMetrics() const {
+    origin_metrics->Reset();
+    if (talon_metrics) {
+      talon_metrics->Reset();
+    }
+  }
+
+  IOStats ReadStats() const {
+    IOStats stats;
+    stats.origin_bytes = origin_metrics->GetReadBytes();
+    stats.origin_ops = origin_metrics->GetReadCount();
+    if (talon_metrics) {
+      stats.has_talon = true;
+      stats.talon_bytes = talon_metrics->GetReadBytes();
+      stats.talon_ops = talon_metrics->GetReadCount();
+      stats.talon_failed = talon_metrics->GetFailedCount();
+    }
+    return stats;
+  }
 
   template <typename Reader>
   arrow::Result<std::shared_ptr<FormatReader>> OpenReader() const {
@@ -317,6 +371,20 @@ arrow::Result<Source> Prepare(const Layout& layout, const std::filesystem::path&
   }
   api::SetValue(properties, PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT, "0");
   api::SetValue(properties, PROPERTY_READER_PARQUET_PREBUFFER_LAZY, "true");
+  for (const auto& [env, key] : std::array<std::pair<const char*, const char*>, 6>{{
+           {"PARQUET_TAKE_CREDENTIAL_ENDPOINT", PROPERTY_FS_CREDENTIAL_ENDPOINT},
+           {"PARQUET_TAKE_USE_VIRTUAL_HOST", PROPERTY_FS_USE_VIRTUAL_HOST},
+           {"PARQUET_TAKE_LOAD_FREQUENCY", PROPERTY_FS_LOAD_FREQUENCY},
+           {"PARQUET_TAKE_TALON_NAMESPACE", PROPERTY_FS_TALON_NAMESPACE},
+           {"PARQUET_TAKE_TALON_OPEN_ONLY", PROPERTY_FS_TALON_OPEN_ONLY},
+           {"PARQUET_TAKE_TALON_MODE", PROPERTY_FS_TALON_MODE},
+       }}) {
+    if (const auto value = GetEnvVar(env); value.ok() && !value->empty()) {
+      if (const auto err = api::SetValue(properties, key, value->c_str()); err) {
+        return arrow::Status::Invalid(env, ": ", *err);
+      }
+    }
+  }
 
   const bool remote = IsCloudEnv();
   if (!remote) {
@@ -326,6 +394,7 @@ arrow::Result<Source> Prepare(const Layout& layout, const std::filesystem::path&
   ARROW_ASSIGN_OR_RAISE(auto fs, GetFileSystem(props));
   const auto filename = CorpusFilename(layout);
   std::string path = filename;
+  int64_t file_size = 0;
   if (remote) {
     const auto prefix = dir.relative_path();
     path = (prefix / filename).string();
@@ -341,15 +410,26 @@ arrow::Result<Source> Prepare(const Layout& layout, const std::filesystem::path&
       ARROW_RETURN_NOT_OK(arrow::fs::CopyFiles({{local, (dir / filename).string()}}, {{fs, temp}}));
       ARROW_RETURN_NOT_OK(fs->Move(temp, path));
       cleanup.dismiss();
+      ARROW_ASSIGN_OR_RAISE(info, fs->GetFileInfo(path));
     }
+    file_size = info.size();
+  } else {
+    file_size = static_cast<int64_t>(std::filesystem::file_size(dir / filename));
   }
   auto observable = std::dynamic_pointer_cast<Observable>(fs);
   if (!observable) {
     return arrow::Status::Invalid("Parquet benchmark filesystem does not expose metrics");
   }
-  ARROW_ASSIGN_OR_RAISE(auto metrics, observable->GetMetrics(kOriginMetricsSource));
-  if (!metrics) {
+  ARROW_ASSIGN_OR_RAISE(auto origin_metrics, observable->GetMetrics(kOriginMetricsSource));
+  if (!origin_metrics) {
     return arrow::Status::Invalid("Missing origin filesystem metrics");
+  }
+  std::shared_ptr<FilesystemMetrics> talon_metrics;
+  if (IsTalonEnv()) {
+    ARROW_ASSIGN_OR_RAISE(talon_metrics, observable->GetMetrics(kTalonMetricsSource));
+    if (!talon_metrics) {
+      return arrow::Status::Invalid("Missing Talon filesystem metrics");
+    }
   }
   ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(props));
   KeyRetriever key;
@@ -360,8 +440,17 @@ arrow::Result<Source> Prepare(const Layout& layout, const std::filesystem::path&
   if (&layout == &kT5) {
     projection = projection.first(2);
   }
-  return Source{
-      {path, 0, layout.rows(), {}}, std::move(props), std::move(metrics), projection, std::move(key), backend};
+  std::unordered_map<std::string, std::string> file_props;
+  if (file_size > 0 && GetEnvVar("PARQUET_TAKE_OMIT_FILE_SIZE").ValueOr("0") != "1") {
+    file_props[api::kPropertyFileSize] = std::to_string(file_size);
+  }
+  return Source{{path, 0, layout.rows(), std::move(file_props)},
+                std::move(props),
+                std::move(origin_metrics),
+                std::move(talon_metrics),
+                projection,
+                std::move(key),
+                backend};
 }
 
 enum class Pattern { Random, Alt50, Block50, Rand80 };
@@ -392,11 +481,25 @@ Indices SelectRows(const Layout& layout, Pattern pattern, int64_t count) {
   return GenerateRandomIndices(count, rows);
 }
 
-void Report(State& st, int64_t bytes, int64_t ops, int64_t rows_per_iteration) {
-  st.counters["io_read_bytes"] = Counter(bytes, Counter::kAvgIterations);
-  st.counters["read_ops"] = Counter(ops, Counter::kAvgIterations);
-  st.counters["rows_per_sec"] = Counter(st.iterations() * rows_per_iteration, Counter::kIsRate);
+void Report(State& st, const IOStats& stats, int64_t rows_per_iteration, double divisor = 0.0) {
+  auto avg = [&](int64_t value) {
+    return divisor > 0.0 ? Counter(static_cast<double>(value) / divisor) : Counter(value, Counter::kAvgIterations);
+  };
+  st.counters["io_read_bytes"] = avg(stats.talon_bytes + stats.origin_bytes);
+  st.counters["read_ops"] = avg(stats.talon_ops + stats.origin_ops);
+  if (rows_per_iteration > 0) {
+    st.counters["rows_per_sec"] = Counter(st.iterations() * rows_per_iteration, Counter::kIsRate);
+  }
+  if (stats.has_talon) {
+    st.counters["talon_read_bytes"] = avg(stats.talon_bytes);
+    st.counters["talon_read_ops"] = avg(stats.talon_ops);
+    st.counters["talon_failed_ops"] = avg(stats.talon_failed);
+    st.counters["origin_read_bytes"] = avg(stats.origin_bytes);
+    st.counters["origin_read_ops"] = avg(stats.origin_ops);
+  }
 }
+
+bool SkipWarmup() { return GetEnvVar("PARQUET_TAKE_SKIP_WARMUP").ValueOr("0") == "1"; }
 
 arrow::Status CheckRows(TablePtr& table, const Indices& indices) {
   ::benchmark::DoNotOptimize(table);
@@ -408,42 +511,56 @@ arrow::Status CheckRows(TablePtr& table, const Indices& indices) {
 
 template <typename Take>
 arrow::Status MeasureWarm(State& st, const Source& source, const Indices& indices, Take take) {
-  {
+  const bool skip_warmup = SkipWarmup();
+  if (!skip_warmup) {
     ARROW_ASSIGN_OR_RAISE(auto table, take());
     ARROW_RETURN_NOT_OK(Verify(table, source.projection, indices));
   }
-  source.metrics->Reset();
+  TablePtr last_table;
+  source.ResetMetrics();
   for (auto _ : st) {
     ARROW_ASSIGN_OR_RAISE(auto table, take());
     ARROW_RETURN_NOT_OK(CheckRows(table, indices));
+    if (skip_warmup) {
+      last_table = std::move(table);
+    }
   }
-  Report(st, source.metrics->GetReadBytes(), source.metrics->GetReadCount(), indices.size());
+  Report(st, source.ReadStats(), indices.size());
+  if (skip_warmup && last_table) {
+    ARROW_RETURN_NOT_OK(Verify(last_table, source.projection, indices));
+  }
   return arrow::Status::OK();
 }
 
 arrow::Status MeasureCold(State& st, const Source& source, const Indices& indices) {
-  {
+  const bool skip_warmup = SkipWarmup();
+  if (!skip_warmup) {
     ARROW_ASSIGN_OR_RAISE(auto reader, source.Open());
     ARROW_ASSIGN_OR_RAISE(auto table, reader->take(indices));
     ARROW_RETURN_NOT_OK(Verify(table, source.projection, indices));
   }
-  int64_t bytes = 0;
-  int64_t ops = 0;
+  IOStats total;
+  TablePtr last_table;
   for (auto _ : st) {
     st.PauseTiming();
     {
       ARROW_ASSIGN_OR_RAISE(auto reader, source.Open());
-      source.metrics->Reset();
+      source.ResetMetrics();
       st.ResumeTiming();
       ARROW_ASSIGN_OR_RAISE(auto table, reader->take(indices));
       ARROW_RETURN_NOT_OK(CheckRows(table, indices));
       st.PauseTiming();
-      bytes += source.metrics->GetReadBytes();
-      ops += source.metrics->GetReadCount();
+      total.Add(source.ReadStats());
+      if (skip_warmup) {
+        last_table = std::move(table);
+      }
     }
     st.ResumeTiming();
   }
-  Report(st, bytes, ops, indices.size());
+  Report(st, total, indices.size());
+  if (skip_warmup && last_table) {
+    ARROW_RETURN_NOT_OK(Verify(last_table, source.projection, indices));
+  }
   return arrow::Status::OK();
 }
 
@@ -469,7 +586,7 @@ arrow::Status MeasureRetained(State& st, const Source& source) {
     selections[i] = GenerateRandomIndices(kRows, source.file.end_index, kSeed + i);
   }
   ARROW_ASSIGN_OR_RAISE(auto reader, source.Open());
-  source.metrics->Reset();
+  source.ResetMetrics();
   const auto before = CurrentRSS();
   for (auto _ : st) {
     for (int i = 0; i < kTakes; ++i) {
@@ -481,7 +598,7 @@ arrow::Status MeasureRetained(State& st, const Source& source) {
   const auto peak = GetMaxRSS();
   st.counters["live_rss_delta"] = delta;
   st.counters["peak_rss"] = peak;
-  Report(st, source.metrics->GetReadBytes(), source.metrics->GetReadCount(), kTakes * kRows);
+  Report(st, source.ReadStats(), kTakes * kRows);
   // GetTableMemorySize sums exposed Arrow buffer lengths for 16 sequential sync takes. Rust tests check spare capacity.
   int64_t exposed_table_bytes = 0;
   for (int i = 0; i < kTakes; ++i) {
@@ -500,9 +617,11 @@ arrow::Status MeasureConcurrent(State& st, const Source& source, int64_t row_cou
     selections[i] = GenerateRandomIndices(row_count, source.file.end_index, kSeed + i);
   }
   ARROW_ASSIGN_OR_RAISE(auto base_reader, source.Open());
-  {
-    ARROW_ASSIGN_OR_RAISE(auto warm, base_reader->take(selections[0]));
-    ARROW_RETURN_NOT_OK(Verify(warm, source.projection, selections[0]));
+  if (!SkipWarmup()) {
+    for (int i = 0; i < concurrency; ++i) {
+      ARROW_ASSIGN_OR_RAISE(auto warm, base_reader->take(selections[i]));
+      ARROW_RETURN_NOT_OK(Verify(warm, source.projection, selections[i]));
+    }
   }
   std::vector<std::shared_ptr<FormatReader>> readers(concurrency);
   for (int i = 0; i < concurrency; ++i) {
@@ -510,7 +629,7 @@ arrow::Status MeasureConcurrent(State& st, const Source& source, int64_t row_cou
   }
   folly::CPUThreadPoolExecutor exec(concurrency);
   std::vector<double> latencies_us;
-  source.metrics->Reset();
+  source.ResetMetrics();
   for (auto _ : st) {
     using Clock = std::chrono::steady_clock;
     std::vector<folly::Future<arrow::Result<std::pair<TablePtr, double>>>> futures;
@@ -535,8 +654,7 @@ arrow::Status MeasureConcurrent(State& st, const Source& source, int64_t row_cou
   }
   const int64_t total_queries = st.iterations() * concurrency;
   st.counters["qps"] = Counter(static_cast<double>(total_queries), Counter::kIsRate);
-  st.counters["io_read_bytes"] = Counter(static_cast<double>(source.metrics->GetReadBytes()) / total_queries);
-  st.counters["read_ops"] = Counter(static_cast<double>(source.metrics->GetReadCount()) / total_queries);
+  Report(st, source.ReadStats(), 0, static_cast<double>(total_queries));
   if (!latencies_us.empty()) {
     std::sort(latencies_us.begin(), latencies_us.end());
     auto pct = [&](double p) {
@@ -623,11 +741,13 @@ auto Register(const char* name,
 const bool registered = [] {
   Register("T1_Sync", kT1)->Arg(10)->Arg(100)->Arg(1000);
   Register("T1_Async", kT1, Mode::Async)->Arg(10)->Arg(100)->Arg(1000);
-  Register("T1_Page1M", kT1Page1M)->Arg(100)->Arg(1000);
   Register("T2_Sync", kT2)->Arg(10)->Arg(100)->Arg(500);
-  Register("T2_Page1M", kT2Page1M)->Arg(100)->Arg(500);
-  Register("T2_Conc8", kT2, Mode::Concurrent, Pattern::Random, 8)->Arg(100)->Arg(500);
-  Register("T2_Conc16", kT2, Mode::Concurrent, Pattern::Random, 16)->Arg(100);
+  Register("T2_Page1M_WB128", kT2Page1MWB128)->Arg(10)->Arg(100)->Arg(500);
+  Register("T2_Page64K", kT2Page64K)->Arg(10)->Arg(100)->Arg(500);
+  Register("T2_Conc8", kT2, Mode::Concurrent, Pattern::Random, 8)->Arg(10)->Arg(100);
+  Register("T2_Page1M_WB128_Conc8", kT2Page1MWB128, Mode::Concurrent, Pattern::Random, 8)->Arg(100);
+  Register("T2_Page64K_Conc8", kT2Page64K, Mode::Concurrent, Pattern::Random, 8)->Arg(100)->Arg(500);
+  Register("T2_Page64K_Conc16", kT2Page64K, Mode::Concurrent, Pattern::Random, 16)->Arg(100);
   Register("T3a_NoIndex", kT3a)->Arg(100)->Arg(1000);
   Register("T3b_NoIndex", kT3b)->Arg(100)->Arg(1000);
   Register("T3b_WithIndex", kT3bWithIndex)->Arg(100);
@@ -640,7 +760,7 @@ const bool registered = [] {
   Register("T5_Warm", kT5)->Arg(10);
   Register("T6_Cold", kT6, Mode::Cold)->Arg(10);
   Register("T6_Warm", kT6)->Arg(10);
-  Register("T7_Sync", kT7)->Arg(100);
+  Register("T7_Sync", kT7)->Arg(10)->Arg(100);
   Register("T7_Async", kT7, Mode::Async)->Arg(100);
   Register("T8a_WithIndex", kT2, Mode::Retained)->Iterations(1);
   Register("T8b_NoIndex", kT8b, Mode::Retained)->Iterations(1);
