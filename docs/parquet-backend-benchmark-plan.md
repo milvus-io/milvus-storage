@@ -2,7 +2,7 @@
 
 ## 1. Goal and Acceptance Gates
 
-This document defines the benchmark methodology, workload matrix, and baseline results for comparing `parquet.backend=rust` against `parquet.backend=cpp` on V3 Parquet workloads.
+This document defines the benchmark methodology, workload matrix, and baseline results for comparing Rust and C++ readers and writers independently on V3 Parquet workloads.
 
 Before switching the default backend, every compared workload must meet these gates:
 
@@ -43,22 +43,24 @@ Before switching the default backend, every compared workload must meet these ga
 
 ### 2.3 Running the Suite
 
-Run the named `ParquetBackendBench/` cases directly through the compiled Google Benchmark binary (from `cpp/`), switching backends via `TEST_ENV_PARQUET_BACKEND` and pinning the shared read corpus writer via `TEST_ENV_PARQUET_WRITE_BACKEND`:
+Run the named `ParquetBackendBench/` cases directly through the compiled Google Benchmark binary (from `cpp/`), switching readers via `TEST_ENV_PARQUET_READ_BACKEND` and selecting writers via `TEST_ENV_PARQUET_WRITE_BACKEND`:
 
 ```bash
-# Run all ParquetBackendBench cases (C++ vs Rust)
-TEST_ENV_PARQUET_BACKEND=cpp TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
+# Compare C++ and Rust reads on C++ files and run the C++ write baseline
+TEST_ENV_PARQUET_READ_BACKEND=cpp TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
   ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/" --benchmark_min_time=0.3s
 
-TEST_ENV_PARQUET_BACKEND=rust TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
-  ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/" --benchmark_min_time=0.3s
+TEST_ENV_PARQUET_WRITE_BACKEND=rust \
+  ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/Write" --benchmark_min_time=0.3s
+TEST_ENV_PARQUET_READ_BACKEND=rust TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
+  ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/(Read|Crt)" --benchmark_min_time=0.3s
 
 # Run local-only cases (exclude remote S3 CRT cases)
-TEST_ENV_PARQUET_BACKEND=rust TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
-  ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/(Write|Read)" --benchmark_min_time=0.3s
+TEST_ENV_PARQUET_READ_BACKEND=rust TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
+  ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/Read" --benchmark_min_time=0.3s
 
 # Run remote S3 CRT cases (requires TEST_ENV_STORAGE_TYPE=remote and cloud env vars)
-TEST_ENV_PARQUET_BACKEND=rust TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
+TEST_ENV_PARQUET_READ_BACKEND=rust TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
   ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/Crt" --benchmark_min_time=1x
 
 # Exclude ParquetBackendBench cases when running other suites

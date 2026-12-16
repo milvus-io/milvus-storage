@@ -121,6 +121,7 @@ FFI_EXPORT extern const char* loon_properties_fs_iops_max_rate;
 
 // --- Export Writer property keys ---
 FFI_EXPORT extern const char* loon_properties_writer_policy;
+FFI_EXPORT extern const char* loon_properties_writer_parquet_backend;
 FFI_EXPORT extern const char* loon_properties_writer_format;
 FFI_EXPORT extern const char* loon_properties_writer_schema_base_patterns;
 FFI_EXPORT extern const char* loon_properties_writer_schema_base_formats;
@@ -142,6 +143,7 @@ FFI_EXPORT extern const char* loon_properties_reader_record_batch_max_rows;
 FFI_EXPORT extern const char* loon_properties_reader_record_batch_max_size;
 FFI_EXPORT extern const char* loon_properties_reader_logical_chunk_rows;
 FFI_EXPORT extern const char* loon_properties_reader_metadata_cache_enable;
+FFI_EXPORT extern const char* loon_properties_reader_parquet_backend;
 FFI_EXPORT extern const char* loon_properties_reader_parquet_prebuffer_hole_size_limit;
 FFI_EXPORT extern const char* loon_properties_reader_parquet_prebuffer_range_size_limit;
 FFI_EXPORT extern const char* loon_properties_reader_parquet_prebuffer_lazy;

@@ -30,7 +30,7 @@ arrow::Result<std::shared_ptr<FormatReader>> ParquetFormat::make_reader(
     const std::function<std::string(const std::string&)>& key_retriever,
     uint64_t file_size,
     uint64_t footer_size) {
-  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetReaderBackend(properties));
   if (backend == parquet::Backend::Rust) {
     return std::make_shared<parquet::ParquetRustFormatReader>(fs, resolved_path, properties, needed_columns,
                                                               key_retriever, file_size, footer_size);
@@ -44,7 +44,7 @@ arrow::Result<std::unique_ptr<FormatWriter>> ParquetFormat::make_writer(
     const std::shared_ptr<arrow::Schema>& schema,
     const std::string& file_path,
     const std::shared_ptr<const api::Properties>& properties) {
-  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetWriterBackend(properties));
   if (backend == parquet::Backend::Rust) {
     return parquet::ParquetRustFileWriter::Make(fs, schema, file_path, properties);
   }

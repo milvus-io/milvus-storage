@@ -359,7 +359,7 @@ def test_rust_parquet_is_readable_by_pyarrow(temp_case_path, test_config, codec)
     ])
     batch = pa.record_batch([pa.array([value], type=dtype) for _, dtype, value in fields], schema=schema)
     props = test_config.get_properties(**{
-        "parquet.backend": "rust",
+        "writer.parquet.backend": "rust",
         "writer.format": "parquet",
         "writer.policy": "single",
         "writer.compression": codec,
@@ -384,7 +384,7 @@ def test_rust_parquet_is_readable_by_pyarrow(temp_case_path, test_config, codec)
 
         # Verify both C++ and Rust public Readers decode the file identically.
         for read_backend in ("cpp", "rust"):
-            read_props = test_config.get_properties(**{"parquet.backend": read_backend})
+            read_props = test_config.get_properties(**{"reader.parquet.backend": read_backend})
             try:
                 with Reader(groups, schema, properties=read_props) as reader:
                     assert pa.Table.from_batches(list(reader.scan())).to_pydict() == batch.to_pydict(), read_backend
@@ -405,7 +405,7 @@ def test_snappy_compression_level_validation_matches_across_backends(temp_case_p
 
     # Omitting writer.compression_level inherits the registry default (3), rejected on both backends.
     default_level_props = test_config.get_properties(**{
-        "parquet.backend": backend,
+        "writer.parquet.backend": backend,
         "writer.format": "parquet",
         "writer.policy": "single",
         "writer.compression": "snappy",
@@ -417,7 +417,7 @@ def test_snappy_compression_level_validation_matches_across_backends(temp_case_p
 
     # Explicitly passing writer.compression_level=-1 succeeds on both backends.
     valid_props = test_config.get_properties(**{
-        "parquet.backend": backend,
+        "writer.parquet.backend": backend,
         "writer.format": "parquet",
         "writer.policy": "single",
         "writer.compression": "snappy",

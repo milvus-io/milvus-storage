@@ -70,6 +70,7 @@ const char* loon_properties_fs_iops_max_rate = PROPERTY_FS_IOPS_MAX_RATE;
 
 // --- Define Writer property keys ---
 const char* loon_properties_writer_policy = PROPERTY_WRITER_POLICY;
+const char* loon_properties_writer_parquet_backend = PROPERTY_WRITER_PARQUET_BACKEND;
 const char* loon_properties_writer_format = PROPERTY_WRITER_FORMAT;
 const char* loon_properties_writer_schema_base_patterns = PROPERTY_WRITER_SCHEMA_BASE_PATTERNS;
 const char* loon_properties_writer_schema_base_formats = PROPERTY_WRITER_SCHEMA_BASE_FORMATS;
@@ -91,6 +92,7 @@ const char* loon_properties_reader_record_batch_max_rows = PROPERTY_READER_RECOR
 const char* loon_properties_reader_record_batch_max_size = PROPERTY_READER_RECORD_BATCH_MAX_SIZE;
 const char* loon_properties_reader_logical_chunk_rows = PROPERTY_READER_LOGICAL_CHUNK_ROWS;
 const char* loon_properties_reader_metadata_cache_enable = PROPERTY_READER_METADATA_CACHE_ENABLE;
+const char* loon_properties_reader_parquet_backend = PROPERTY_READER_PARQUET_BACKEND;
 const char* loon_properties_reader_parquet_prebuffer_hole_size_limit =
     PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT;
 const char* loon_properties_reader_parquet_prebuffer_range_size_limit =

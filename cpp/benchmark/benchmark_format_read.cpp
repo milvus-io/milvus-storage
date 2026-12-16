@@ -181,7 +181,7 @@ arrow::Result<std::vector<std::shared_ptr<FormatReader>>> OpenManyReadersFromSha
     int64_t* rss_after_metadata,
     uint64_t* metadata_cache_size) {
   if (format == LOON_FORMAT_PARQUET) {
-    ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+    ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetReaderBackend(properties));
     if (backend == parquet::Backend::Rust) {
       return OpenManyReadersFromSharedMetadata<parquet::ParquetRustFormatReader>(
           file, properties, read_schema, needed_columns, reader_count, rss_after_metadata, metadata_cache_size);
@@ -238,17 +238,6 @@ class FormatReadBenchmark : public FormatBenchFixtureBase<> {
     return nullptr;
   }
 
-  std::shared_ptr<const api::Properties> MakeWriteProperties(
-      const std::shared_ptr<const api::Properties>& base_props) const {
-    if (const auto write_backend = GetEnvVar("TEST_ENV_PARQUET_WRITE_BACKEND");
-        write_backend.ok() && !write_backend->empty()) {
-      api::Properties copy = *base_props;
-      api::SetValue(copy, PROPERTY_PARQUET_BACKEND, write_backend->c_str());
-      return std::make_shared<const api::Properties>(std::move(copy));
-    }
-    return base_props;
-  }
-
   // Prepare test data by writing to storage using streaming reader (memory-efficient)
   arrow::Status PrepareTestData(const std::string& format,
                                 std::shared_ptr<ColumnGroups>& out_cgs,
@@ -260,7 +249,7 @@ class FormatReadBenchmark : public FormatBenchFixtureBase<> {
     std::string patterns = GetSchemaBasePatterns();
     ARROW_ASSIGN_OR_RAISE(auto policy, CreateSchemaBasePolicy(patterns, format, schema_));
 
-    auto write_props = MakeWriteProperties(override_props ? override_props : properties_);
+    auto write_props = override_props ? override_props : properties_;
     auto writer = Writer::create(out_path, schema_, std::move(policy), write_props);
     if (!writer) {
       return arrow::Status::Invalid("Failed to create writer");
@@ -336,8 +325,8 @@ class FormatReadBenchmark : public FormatBenchFixtureBase<> {
 
   arrow::Result<PreparedReaderFile> PreparePaddedParquetReaderFile() {
     auto path = GetUniquePath("parquet_open_many_reader_test") + "/data.parquet";
-    auto write_props = MakeWriteProperties(properties_);
-    ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(write_props));
+    const auto& write_props = properties_;
+    ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetWriterBackend(write_props));
     ARROW_ASSIGN_OR_RAISE(auto batch_reader, GetLoaderBatchReader());
     auto write_padded = [&](auto& writer) -> arrow::Result<ColumnGroupFile> {
       std::shared_ptr<arrow::RecordBatch> batch;

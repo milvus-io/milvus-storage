@@ -1136,17 +1136,22 @@ TEST_P(FormatReaderTest, RustParquetReaderSyncAsyncRangeTakeProjectionAndClone) 
   auto full_batch = arrow::RecordBatch::Make(nested_schema, kRows, {id_arr, user_arr, score_arr});
 
   auto rust_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
   auto cpp_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
 
   for (const std::string writer_backend : {"cpp", "rust"}) {
     SCOPED_TRACE("writer=" + writer_backend);
-    auto write_props = std::make_shared<api::Properties>(properties_);
-    ASSERT_EQ(SetValue(*write_props, PROPERTY_PARQUET_BACKEND, writer_backend.c_str()), std::nullopt);
+    auto write_props = std::make_shared<api::Properties>(*rust_props);
+    ASSERT_EQ(SetValue(*write_props, PROPERTY_WRITER_PARQUET_BACKEND, writer_backend.c_str()), std::nullopt);
     const auto path = base_path_ + "/rust_reader_from_" + writer_backend + ".parquet";
     ASSERT_AND_ASSIGN(auto parquet_fmt, Format::get(LOON_FORMAT_PARQUET));
     ASSERT_AND_ASSIGN(auto writer, parquet_fmt->create_writer(fs_, nested_schema, path, "", write_props));
+    if (writer_backend == "cpp") {
+      ASSERT_NE(dynamic_cast<parquet::ParquetFileWriter*>(writer.get()), nullptr);
+    } else {
+      ASSERT_NE(dynamic_cast<parquet::ParquetRustFileWriter*>(writer.get()), nullptr);
+    }
     ASSERT_STATUS_OK(writer->Write(full_batch->Slice(0, 100)));
     ASSERT_STATUS_OK(writer->Flush());
     ASSERT_STATUS_OK(writer->Write(full_batch->Slice(100, 100)));
@@ -1159,6 +1164,9 @@ TEST_P(FormatReaderTest, RustParquetReaderSyncAsyncRangeTakeProjectionAndClone) 
                       FormatReader::create(nested_schema, LOON_FORMAT_PARQUET, file, cpp_props, proj, nullptr));
     ASSERT_AND_ASSIGN(auto rust_reader,
                       FormatReader::create(nested_schema, LOON_FORMAT_PARQUET, file, rust_props, proj, nullptr));
+
+    ASSERT_NE(dynamic_cast<parquet::ParquetFormatReader*>(cpp_reader.get()), nullptr);
+    ASSERT_NE(dynamic_cast<parquet::ParquetRustFormatReader*>(rust_reader.get()), nullptr);
 
     // Schema metadata (PARQUET:field_id), row group infos, and column memory estimates must match C++.
     ASSERT_NE(rust_reader->get_schema(), nullptr);
@@ -1237,7 +1245,7 @@ TEST_P(FormatReaderTest, RustParquetReaderSyncAsyncRangeTakeProjectionAndClone) 
       }
       SCOPED_TRACE("codec=" + codec + "_writer=" + writer_backend);
       auto wprops = std::make_shared<api::Properties>(properties_);
-      ASSERT_EQ(SetValue(*wprops, PROPERTY_PARQUET_BACKEND, writer_backend.c_str()), std::nullopt);
+      ASSERT_EQ(SetValue(*wprops, PROPERTY_WRITER_PARQUET_BACKEND, writer_backend.c_str()), std::nullopt);
       ASSERT_EQ(SetValue(*wprops, PROPERTY_WRITER_COMPRESSION, codec.c_str()), std::nullopt);
       if (codec == "uncompressed" || codec == "snappy" || codec == "lz4") {
         ASSERT_EQ(SetValue(*wprops, PROPERTY_WRITER_COMPRESSION_LEVEL, "-1"), std::nullopt);
@@ -1328,7 +1336,7 @@ TEST_P(FormatReaderTest, RustParquetLazyPrebufferIssuesWithinRowGroupRangesConcu
 
   ASSERT_AND_ASSIGN(auto file_info, fs_->GetFileInfo(file_path));
   auto rust_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
   ASSERT_EQ(SetValue(*rust_props, PROPERTY_READER_PARQUET_PREBUFFER_LAZY, "true"), std::nullopt);
   ASSERT_EQ(SetValue(*rust_props, PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT, "8192"), std::nullopt);
   ASSERT_EQ(SetValue(*rust_props, PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT, "33554432"), std::nullopt);
@@ -1482,9 +1490,9 @@ TEST_P(FormatReaderTest, RustParquetReaderEncryptionCompatibilityAndRejections) 
   ASSERT_AND_ASSIGN(auto expected_table, arrow::Table::FromRecordBatches({batch}));
 
   auto cpp_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
   auto rust_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
 
   // 1. Plaintext file with a configured key_retriever must succeed (plaintext_files_allowed).
   {
@@ -1558,7 +1566,7 @@ TEST_P(FormatReaderTest, RustParquetReaderEncryptionCompatibilityAndRejections) 
 
   // Both the default (omitted) and explicit C++ readers decode historical files that Rust rejects.
   auto default_props = std::make_shared<api::Properties>(properties_);
-  default_props->erase(PROPERTY_PARQUET_BACKEND);
+  default_props->erase(PROPERTY_READER_PARQUET_BACKEND);
   auto check_rejected = [&](const std::string& path, const std::string& key, const char* error, const char* secret) {
     auto retriever = [key](const std::string&) { return key; };
     api::ColumnGroupFile file{path, 0, 32};
@@ -1684,7 +1692,7 @@ TEST_P(FormatReaderTest, ParquetOpenRejectsMismatchedRowGroupMetadataAcrossBacke
   for (const std::string backend : {"cpp", "rust"}) {
     SCOPED_TRACE(backend);
     auto props = std::make_shared<api::Properties>(properties_);
-    ASSERT_EQ(SetValue(*props, PROPERTY_PARQUET_BACKEND, backend.c_str()), std::nullopt);
+    ASSERT_EQ(SetValue(*props, PROPERTY_READER_PARQUET_BACKEND, backend.c_str()), std::nullopt);
 
     // Honest metadata opens and reads all rows while preserving memory_size from ROW_GROUP_META_KEY.
     {
@@ -1762,7 +1770,7 @@ TEST_P(FormatReaderTest, RustParquetColdCacheKeyedAsyncOpenWithInlineExecutor) {
   }
 
   auto rust_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
   auto retriever = [raw_key](const std::string&) { return raw_key; };
 
   const auto main_thread = std::this_thread::get_id();
@@ -1834,7 +1842,7 @@ TEST_P(FormatReaderTest, RustParquetRejectsInvalidUtf8Path) {
   }
 
   auto rust_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
   const std::string invalid_utf8_path = base_path_ + "/\xff\xfe.parquet";
 
   auto bad_sync = std::make_shared<parquet::ParquetRustFormatReader>(fs_, invalid_utf8_path, rust_props,
@@ -1854,9 +1862,9 @@ TEST_P(FormatReaderTest, RustParquetHistoricalFooterLimitsBinaryKvAndRowGroupOrd
   }
 
   auto cpp_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
   auto rust_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  ASSERT_EQ(SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
 
   // 1. Non-UTF-8 binary KV metadata value written by Arrow C++: C++ reads it, Rust rejects it cleanly.
   {
@@ -1932,7 +1940,7 @@ TEST_P(FormatReaderTest, ParquetAsyncReadUsesCallerExecutorForDecode) {
   ASSERT_AND_ASSIGN(auto file, writer->Close());
 
   auto cpp_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
   ASSERT_AND_ASSIGN(auto reader, FormatReader::create(schema_, LOON_FORMAT_PARQUET, file, cpp_props,
                                                       /*needed_columns=*/{}, nullptr));
 
@@ -1970,7 +1978,7 @@ TEST_P(FormatReaderTest, ParquetByteTasksProgressWhileEarlierReadsArePending) {
     // Keep each selected column chunk in its own lazy read range. Holding a
     // response must not stop independent row groups from issuing their reads.
     auto properties = properties_;
-    ASSERT_EQ(SetValue(properties, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+    ASSERT_EQ(SetValue(properties, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
     ASSERT_EQ(SetValue(properties, PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY, "bytes"), std::nullopt);
     ASSERT_EQ(SetValue(properties, PROPERTY_READER_ASYNC_TASK_SPLIT_SIZE_BYTES, "2"), std::nullopt);
     ASSERT_EQ(SetValue(properties, PROPERTY_READER_PARQUET_PREBUFFER_LAZY, "true"), std::nullopt);
@@ -2293,7 +2301,7 @@ TEST_P(FormatReaderTest, ParquetAsyncReadRejectsInlineExecutor) {
   ASSERT_AND_ASSIGN(auto file, writer->Close());
 
   auto cpp_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
   ASSERT_AND_ASSIGN(auto reader, FormatReader::create(schema_, LOON_FORMAT_PARQUET, file, cpp_props,
                                                       /*needed_columns=*/{}, nullptr));
 
@@ -2426,7 +2434,7 @@ TEST_P(FormatReaderTest, ParquetOpenAsyncGetsMissingFileSizeAsynchronously) {
   auto stats = std::make_shared<FileSystemReadStats>();
   auto counting_fs = std::make_shared<AsyncCountingFileSystem>(fs_, stats);
   auto cpp_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
   auto reader =
       std::make_shared<parquet::ParquetFormatReader>(counting_fs, file_path, cpp_props,
                                                      /*needed_columns=*/std::vector<std::string>{}, nullptr,
@@ -2489,7 +2497,7 @@ TEST_P(FormatReaderTest, ParquetOpenAsyncKeepsCallerExecutorAvailableWhileIoIsPe
   auto pending_open = std::make_shared<PendingAsyncOpenState>();
   auto counting_fs = std::make_shared<AsyncCountingFileSystem>(fs_, stats, pending_open);
   auto cpp_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
   auto reader =
       std::make_shared<parquet::ParquetFormatReader>(counting_fs, file_path, cpp_props,
                                                      /*needed_columns=*/std::vector<std::string>{}, nullptr,
@@ -2540,7 +2548,7 @@ TEST_P(FormatReaderTest, ParquetOpenAsyncRunsOpenContinuationsOnCallerExecutor) 
   auto pending_open = std::make_shared<PendingAsyncOpenState>();
   auto counting_fs = std::make_shared<AsyncCountingFileSystem>(fs_, stats, pending_open);
   auto cpp_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
   auto reader = std::make_shared<parquet::ParquetFormatReader>(counting_fs, file_path, cpp_props,
                                                                /*needed_columns=*/std::vector<std::string>{}, nullptr,
                                                                /*file_size=*/0, /*footer_size=*/8);
@@ -2594,7 +2602,7 @@ TEST_P(FormatReaderTest, ParquetOpenAsyncPropagatesCallerExecutorRejection) {
   auto pending_open = std::make_shared<PendingAsyncOpenState>();
   auto counting_fs = std::make_shared<AsyncCountingFileSystem>(fs_, stats, pending_open);
   auto cpp_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
   auto reader =
       std::make_shared<parquet::ParquetFormatReader>(counting_fs, file_path, cpp_props,
                                                      /*needed_columns=*/std::vector<std::string>{}, nullptr,
@@ -2857,7 +2865,7 @@ TEST_P(FormatReaderTest, TalonStreamSwitchesToOriginAfterOpen) {
       SCOPED_TRACE(async);
       std::shared_ptr<FormatReader> reader;
       if (format == LOON_FORMAT_PARQUET) {
-        ASSERT_AND_ASSIGN(auto backend, parquet::GetBackend(props));
+        ASSERT_AND_ASSIGN(auto backend, parquet::GetReaderBackend(props));
         if (backend == parquet::Backend::Rust) {
           reader = std::make_shared<parquet::ParquetRustFormatReader>(read_fs, uri.key, props, columns, KeyRetriever{},
                                                                       file_size, footer_size);
@@ -2923,7 +2931,7 @@ TEST_P(FormatReaderTest, RustParquetTalonOpenOnlyAndDisableBeforeOpen) {
 
   const auto bucket_root = root + "/" + config.bucket_name;
   ASSERT_EQ(SetValue(properties, PROPERTY_FS_ROOT_PATH, bucket_root.c_str()), std::nullopt);
-  ASSERT_EQ(SetValue(properties, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  ASSERT_EQ(SetValue(properties, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
   auto props = std::make_shared<const api::Properties>(std::move(properties));
   ASSERT_AND_ASSIGN(auto origin, GetFileSystem(props));
   ASSERT_STATUS_OK(CreateTestDir(origin, "test"));
@@ -2991,7 +2999,7 @@ TEST_P(FormatReaderTest, RustParquetTalonOpenOnlyAndDisableBeforeOpen) {
     // on both C++ (sync & async) and Rust backends.
     if (talon_open_only) {
       auto cpp_open_props = std::make_shared<api::Properties>(*props);
-      ASSERT_EQ(SetValue(*cpp_open_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+      ASSERT_EQ(SetValue(*cpp_open_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
       for (const auto& [name, test_props] : std::vector<std::pair<std::string, std::shared_ptr<const api::Properties>>>{
                {"rust", props}, {"cpp", cpp_open_props}}) {
         for (const bool async : {false, true}) {
@@ -3112,7 +3120,7 @@ TEST_P(FormatReaderTest, TalonFilesystemSuppliesFooterOnly) {
       ASSERT_NO_FATAL_FAILURE(verify_data(async_cached, !encrypted));
     };
     if (format == LOON_FORMAT_PARQUET) {
-      ASSERT_AND_ASSIGN(auto backend, parquet::GetBackend(props));
+      ASSERT_AND_ASSIGN(auto backend, parquet::GetReaderBackend(props));
       if (backend == parquet::Backend::Rust) {
         ASSERT_NO_FATAL_FAILURE(verify_cached_data.template operator()<parquet::ParquetRustFormatReader>());
       } else {
@@ -3138,7 +3146,7 @@ TEST_P(FormatReaderTest, ParquetLoadMetadataAsyncUsesCallerExecutor) {
   const auto& file = column_groups->front()->files.front();
 
   auto cpp_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
   auto future = parquet::ParquetFormatReader::MetaTrait::load_metadata_async(file, cpp_props, nullptr);
   EXPECT_FALSE(future.isReady());
 

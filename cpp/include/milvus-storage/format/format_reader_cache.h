@@ -187,7 +187,7 @@ class MetadataCache final {
 
     if (format == LOON_FORMAT_PARQUET) {
       if (properties) {
-        auto backend_res = parquet::GetBackend(properties);
+        auto backend_res = parquet::GetReaderBackend(properties);
         if (!backend_res.ok()) {
           return ReturnT(backend_res.status());
         }

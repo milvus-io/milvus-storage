@@ -30,28 +30,19 @@ TEST_F(APIPropertiesTest, TestEnvironmentSelectsCrtMode) {
   EXPECT_EQ(config.s3_use_crt, mode == "true");
 }
 
-TEST_F(APIPropertiesTest, ParquetBackend) {
+TEST_F(APIPropertiesTest, TestEnvironmentSelectsParquetBackends) {
+  const auto reader = GetEnvVar(ENV_VAR_PARQUET_READ_BACKEND).ValueOr("");
+  const auto writer = GetEnvVar(ENV_VAR_PARQUET_WRITE_BACKEND).ValueOr("");
   auto properties = std::make_shared<api::Properties>();
-  EXPECT_EQ(GetValueNoError<std::string>(properties, PROPERTY_PARQUET_BACKEND), "cpp");
-  for (const auto* backend : {"rust", "cpp"}) {
-    ASSERT_EQ(SetValue(*properties, PROPERTY_PARQUET_BACKEND, backend), std::nullopt);
-    EXPECT_EQ(GetValueNoError<std::string>(properties, PROPERTY_PARQUET_BACKEND), backend);
-  }
-  EXPECT_TRUE(SetValue(*properties, PROPERTY_PARQUET_BACKEND, "auto").has_value());
-}
-
-TEST_F(APIPropertiesTest, TestEnvironmentSelectsParquetBackend) {
-  const auto backend = GetEnvVar(ENV_VAR_PARQUET_BACKEND).ValueOr("");
-  api::Properties properties;
-  const auto status = InitTestProperties(properties);
-  if (!backend.empty() && backend != "cpp" && backend != "rust") {
+  const auto status = InitTestProperties(*properties);
+  if ((!reader.empty() && reader != "cpp" && reader != "rust") ||
+      (!writer.empty() && writer != "cpp" && writer != "rust")) {
     EXPECT_TRUE(status.IsInvalid()) << status.ToString();
     return;
   }
   ASSERT_STATUS_OK(status);
-  const auto expected = backend.empty() ? "cpp" : backend;
-  EXPECT_EQ(GetValueNoError<std::string>(std::make_shared<const api::Properties>(properties), PROPERTY_PARQUET_BACKEND),
-            expected);
+  EXPECT_EQ(GetValueNoError<std::string>(properties, PROPERTY_READER_PARQUET_BACKEND), reader.empty() ? "cpp" : reader);
+  EXPECT_EQ(GetValueNoError<std::string>(properties, PROPERTY_WRITER_PARQUET_BACKEND), writer.empty() ? "cpp" : writer);
 }
 
 TEST_F(APIPropertiesTest, basic) {

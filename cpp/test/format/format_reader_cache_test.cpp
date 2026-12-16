@@ -1518,11 +1518,12 @@ TEST_P(FormatReaderMetadataCacheIOTest, ParquetMetadataCacheIsolatesCppAndRustBa
   const auto& file = (*cgs)[0]->files[0];
 
   auto default_props = std::make_shared<api::Properties>(properties_);
-  default_props->erase(PROPERTY_PARQUET_BACKEND);
-  auto cpp_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
-  auto rust_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  default_props->erase(PROPERTY_READER_PARQUET_BACKEND);
+  auto cpp_props = std::make_shared<api::Properties>(*default_props);
+  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_WRITER_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto rust_props = std::make_shared<api::Properties>(*cpp_props);
+  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
 
   // C++ and Rust Parquet readers are distinct types with separate typed caches
   // inside MetadataCache (`get<ParquetFormatReader>()` vs `get<ParquetRustFormatReader>()`).
@@ -1534,7 +1535,7 @@ TEST_P(FormatReaderMetadataCacheIOTest, ParquetMetadataCacheIsolatesCppAndRustBa
 
   MetadataCache shared_cache(true);
 
-  // 1. Default C++ loads once; explicit "cpp" hits the exact same entry in the C++ cache.
+  // 1. Explicit C++ reads reuse the default C++ entry.
   ASSERT_AND_ASSIGN(auto cg_def, api::ColumnGroupReader::create(schema_, (*cgs)[0], {"id"}, default_props, nullptr, "",
                                                                 shared_cache));
   ASSERT_AND_ASSIGN(auto cg_cpp,
@@ -1545,7 +1546,7 @@ TEST_P(FormatReaderMetadataCacheIOTest, ParquetMetadataCacheIsolatesCppAndRustBa
   EXPECT_FALSE(
       shared_cache.get<parquet::ParquetRustFormatReader>()->get(RustTrait::cache_key(file, rust_props)).has_value());
 
-  // 2. Rust loads its own entry into the distinct Rust typed cache in the same MetadataCache.
+  // 2. Rust reads of the same file use the Rust cache.
   ASSERT_AND_ASSIGN(auto cg_rust, api::ColumnGroupReader::create(schema_, (*cgs)[0], {"id", "name"}, rust_props,
                                                                  nullptr, "", shared_cache));
   auto rust_entry = shared_cache.get<parquet::ParquetRustFormatReader>()->get(RustTrait::cache_key(file, rust_props));
@@ -1587,10 +1588,10 @@ TEST_P(FormatReaderMetadataCacheIOTest, ParquetMetadataCacheIsolatesCppAndRustBa
   }
   EXPECT_EQ(failures.load(), 0);
 
-  // 4. An invalid parquet.backend (non-string or unknown string) in Properties must
+  // 4. An invalid reader.parquet.backend (non-string or unknown string) in Properties must
   // fail identically on both a cold cache and a warm cache before touching any cache entry.
   auto invalid_props = std::make_shared<api::Properties>(*default_props);
-  (*invalid_props)[PROPERTY_PARQUET_BACKEND] = int32_t{42};
+  (*invalid_props)[PROPERTY_READER_PARQUET_BACKEND] = int32_t{42};
   EXPECT_EQ(parquet::BackendCacheKeySuffix(invalid_props), ";backend=invalid");
 
   MetadataCache cold_cache(true);

@@ -456,7 +456,7 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
   if (parsed.read_path == kDirectFileReadPath) {
     size_t direct_cache_size = 0;
     if (parsed.data_format == "parquet") {
-      ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+      ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetReaderBackend(properties));
       if (backend == parquet::Backend::Rust) {
         ARROW_ASSIGN_OR_RAISE(auto parquet_metadata, parquet::ParquetRustFormatReader::MetaTrait::load_metadata(
                                                          file, properties, key_retriever));
