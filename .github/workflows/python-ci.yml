@@ -1,7 +1,11 @@
 name: Python CI
 
 on:
+  # The push trigger is restricted to the integration branches so same-repo PR
+  # head branches do not run the whole workflow twice (once for `push`, once for
+  # `pull_request`). Fork PRs are unaffected.
   push:
+    branches: [main, '2.6', '3.0']
     paths:
       - 'python/**'
       - 'cpp/**'
@@ -17,7 +21,32 @@ on:
       - '.github/workflows/python-ci.yml'
 
 jobs:
+  # The workflow-level paths already restrict Python CI to cpp/python/tests
+  # changes, but the Python bindings are unaffected by test/benchmark-only C++
+  # edits. Gate the expensive jobs on the relevant sources instead of running
+  # them for every cpp/** change.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            run:
+              - 'python/**'
+              - 'cpp/**'
+              - '!cpp/test/**'
+              - '!cpp/benchmark/**'
+              - 'tests/**'
+              - '.github/actions/setup-python-test/**'
+              - '.github/workflows/python-ci.yml'
+
   lint:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +68,8 @@ jobs:
         run: make lint
 
   test:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     strategy:

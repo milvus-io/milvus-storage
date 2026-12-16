@@ -1,7 +1,11 @@
 name: cpp
 
 on:
+  # The push trigger is restricted to the integration branches so same-repo PR
+  # head branches do not run the whole workflow twice (once for `push`, once for
+  # `pull_request`). Fork PRs are unaffected.
   push:
+   branches: [main, '2.6', '3.0']
    paths:
     - 'cpp/**'
     - '.github/workflows/cpp-ci.yml'
@@ -46,13 +50,25 @@ jobs:
           restore-keys: |
             storage-bridge-rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-toolchain.outputs.cachekey }}-
 
+      - name: Resolve compiler version
+        id: compiler
+        run: echo "version=$(gcc -dumpfullversion)" >> "$GITHUB_OUTPUT"
+
       - name: Restore conan package cache
         id: conan-cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.conan2
-          key: conan-cpp-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('./cpp/conanfile.py') }}
+          # The toolchain is part of the Conan package id, so the cache must be
+          # keyed on the compiler version too. Otherwise a runner image compiler
+          # bump restores a stale cache whose packages no longer match, forcing
+          # a full rebuild that is never re-saved because the restore still hits.
+          key: conan-cpp-${{ runner.os }}-${{ runner.arch }}-gcc${{ steps.compiler.outputs.version }}-${{ hashFiles('./cpp/conanfile.py') }}
           restore-keys: |
+            conan-cpp-${{ runner.os }}-${{ runner.arch }}-gcc${{ steps.compiler.outputs.version }}-
+            # Fallback to the toolchain-agnostic cache so a key-format change or
+            # a conanfile-only edit does not force a full dependency rebuild when
+            # the toolchain still matches.
             conan-cpp-${{ runner.os }}-${{ runner.arch }}-
 
       - name: setup conan
@@ -79,7 +95,22 @@ jobs:
             cpp/build/Release/cargo/build
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
+      - name: Trim conan cache before save
+        # Only the installed package binaries are needed for reuse; drop the
+        # per-package build trees, sources, download and temp folders so the
+        # multi-GB conan cache stays within GitHub's cache quota and the
+        # rarely-used macOS cache is not evicted. conan recreates/redownloads
+        # them on a from-source rebuild.
+        if: github.ref == 'refs/heads/main' && steps.conan-cache.outputs.cache-hit != 'true'
+        run: conan cache clean "*" -b -s -d -t
+
       - name: Save conan package cache
+        # The toolchain-keyed primary key is what makes a compiler bump self-heal:
+        # the bumped compiler misses the primary key, so main rebuilds once and
+        # saves the fresh cache under the new key. On a fallback restore or a miss
+        # this also saves so main always leaves the current-toolchain cache behind
+        # (`cache-hit` is true only on an exact primary-key match in
+        # actions/cache@v4).
         if: github.ref == 'refs/heads/main' && steps.conan-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         continue-on-error: true
@@ -99,45 +130,69 @@ jobs:
             cpp/build/Release/libmilvus-storage.so*
             cpp/build/Release/**/*.gcno
 
+      # The compile database plus the build-tree headers it references (CXX-
+      # generated rust-bridge headers, FetchContent deps such as libfiu and
+      # milvus-common, and the configure-time aws-sdk header overlay) are enough
+      # for the lint job to run clang-tidy without rebuilding the whole project.
+      - name: Upload compile database
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-db
+          path: |
+            cpp/build/Release/compile_commands.json
+            cpp/build/Release/src/format/bridge/rust/corrosion_generated/
+            cpp/build/Release/_deps/
+            cpp/build/Release/milvus-common-src/
+            cpp/build/Release/sdk-extension/
+
   lint:
     runs-on: ubuntu-22.04
+    needs: build
     timeout-minutes: 180
     steps:
+      # Full history is required so the PR base sha is present to diff the
+      # changed files for the scoped clang-tidy run below.
       - uses: actions/checkout@v4
-
-      - name: Install dependencies
-        uses: aminya/setup-cpp@v1
         with:
-          conan: 2.33.0
-          cmake: true
+          fetch-depth: 0
 
-      # Conan 2.x CMakeDeps doesn't propagate system_libs through shared library targets,
-      # so libaio (required by folly) must be explicitly installed and linked.
-      - name: Install system libraries
-        run: sudo apt-get update && sudo apt-get install -y libaio-dev
-
-      - name: Setup Rust
-        id: rust-toolchain
-        uses: dtolnay/rust-toolchain@1.95.0
-
-      - name: Restore rust build cache
-        id: rust-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            cpp/build/Release/cargo/build
-          key: storage-bridge-rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-toolchain.outputs.cachekey }}-${{ hashFiles('cpp/src/format/bridge/rust/Cargo.lock', 'cpp/src/format/bridge/rust/Cargo.toml') }}
-          restore-keys: |
-            storage-bridge-rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-toolchain.outputs.cachekey }}-
+      # clang-tidy analyzes the compile database uploaded by the build job, so
+      # lint no longer needs to rebuild the whole project (~30min). The restored
+      # Conan cache keeps the dependency include dirs referenced by the compile
+      # database available at the same absolute paths.
+      - name: Resolve compiler version
+        id: compiler
+        run: echo "version=$(gcc -dumpfullversion)" >> "$GITHUB_OUTPUT"
 
       - name: Restore conan package cache
         id: conan-cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.conan2
-          key: conan-cpp-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('./cpp/conanfile.py') }}
+          # The toolchain is part of the Conan package id, so the cache must be
+          # keyed on the compiler version too. Otherwise a runner image compiler
+          # bump restores a stale cache whose packages no longer match, forcing
+          # a full rebuild that is never re-saved because the restore still hits.
+          key: conan-cpp-${{ runner.os }}-${{ runner.arch }}-gcc${{ steps.compiler.outputs.version }}-${{ hashFiles('./cpp/conanfile.py') }}
           restore-keys: |
+            conan-cpp-${{ runner.os }}-${{ runner.arch }}-gcc${{ steps.compiler.outputs.version }}-
+            # Fallback to the toolchain-agnostic cache so a key-format change or
+            # a conanfile-only edit does not force a full dependency rebuild when
+            # the toolchain still matches.
             conan-cpp-${{ runner.os }}-${{ runner.arch }}-
+
+      # The compile database references Conan package include dirs under
+      # ~/.conan2/p/... that the build job resolved during its install. On an
+      # exact primary-key cache hit the restored cache already matches; on a
+      # fallback restore or a miss (compiler bump, conanfile change, cache
+      # eviction) the build job may have materialized packages the restored
+      # cache lacks, so resolve them via `conan install` (no project build)
+      # before clang-tidy runs.
+      - name: Install dependencies
+        uses: aminya/setup-cpp@v1
+        with:
+          conan: 2.33.0
+          cmake: true
 
       - name: setup conan
         run: |
@@ -146,32 +201,64 @@ jobs:
           conan remote add default-conan-local2 https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local2 || true
           conan remote list
 
-      - name: Build
+      - name: Resolve dependencies for compile database
+        if: steps.conan-cache.outputs.cache-hit != 'true'
         working-directory: ./cpp
         run: |
-          make build BUILD_TYPE=Release
+          make deps
 
-      - name: Save rust build cache
-        if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        continue-on-error: true
+      - name: Download compile database
+        uses: actions/download-artifact@v4
         with:
-          path: |
-            cpp/build/Release/cargo/build
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+          name: compile-db
+          path: ./cpp/build/Release
 
-      - name: Save conan package cache
-        if: github.ref == 'refs/heads/main' && steps.conan-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        continue-on-error: true
-        with:
-          path: ~/.conan2
-          key: ${{ steps.conan-cache.outputs.cache-primary-key }}
+      - name: Prepare clang-tidy working directories
+        working-directory: ./cpp
+        run: |
+          # clang-tidy chdir()s into each entry's working directory; the compile
+          # database references build/Release subdirectories (test, benchmark,
+          # tools, ...) that lint does not otherwise recreate.
+          python3 - <<'EOF'
+          import json, os
+          with open('build/Release/compile_commands.json') as f:
+              db = json.load(f)
+          for entry in db:
+              os.makedirs(entry.get('directory', '.'), exist_ok=True)
+          EOF
 
       - name: check-tidy
         working-directory: ./cpp
         run: |
-          make check-tidy
+          # On PRs only analyze the translation units the PR touches; a full
+          # clang-tidy pass over the whole codebase takes ~40-60 minutes while
+          # the diff-scoped pass finishes in minutes. Push builds to main keep
+          # the full scan as a safety net.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            mapfile -t changed < <(git diff --name-only "${base}...HEAD" -- 'cpp/**')
+            cpp_files=()
+            header_files=()
+            for f in "${changed[@]}"; do
+              case "$f" in
+                *.cpp|*.cc|*.c) cpp_files+=("$f") ;;
+                *.h|*.hh|*.hpp|*.hxx) header_files+=("$f") ;;
+              esac
+            done
+            if [ ${#cpp_files[@]} -gt 0 ]; then
+              make check-tidy TIDY_FILES="$(printf '%s ' "${cpp_files[@]}")"
+            elif [ ${#header_files[@]} -gt 0 ]; then
+              # Header-only change: headers are not compilation units, so run the
+              # full scan to also analyze the translation units that include the
+              # changed headers.
+              echo "Header-only change; running full clang-tidy"
+              make check-tidy
+            else
+              echo "No changed C++ files in this PR; skipping clang-tidy"
+            fi
+          else
+            make check-tidy
+          fi
 
   unittest:
     name: ${{ matrix.s3_use_crt == 'true' && 'unittest-crt' || 'unittest' }}
