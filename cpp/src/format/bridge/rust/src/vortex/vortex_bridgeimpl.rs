@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::{Display, Formatter};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow::array::ArrayData;
 use arrow::compute::nullif;
@@ -1206,6 +1206,7 @@ pub(crate) struct VortexFile {
     file_size: u64,
     default_window: CoalescingWindowKey,
     views_by_window: Mutex<HashMap<CoalescingWindowKey, vortex::file::VortexFile>>,
+    natural_split_count: OnceLock<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1337,12 +1338,28 @@ impl VortexFile {
         self.inner.row_count()
     }
 
+    fn natural_splits(&self) -> VortexResult<Vec<Range<u64>>> {
+        let ranges = self.inner.splits()?;
+        // FormatReader already requests the splits on open. Coalescing windows
+        // share the same footer, so all scan builders can reuse just the count.
+        self.natural_split_count.get_or_init(|| ranges.len());
+        Ok(ranges)
+    }
+
+    fn natural_split_count(&self) -> VortexResult<usize> {
+        match self.natural_split_count.get() {
+            Some(&count) => Ok(count),
+            // Direct bridge callers can create a scan before requesting splits.
+            None => Ok(self.natural_splits()?.len()),
+        }
+    }
+
     pub(crate) fn scan_builder(
         &self,
         window: crate::vortex_ffi::CoalescingWindow,
     ) -> Result<Box<VortexScanBuilder>> {
         let file = self.open_with_coalescing_window(window)?;
-        let num_natural_splits = file.splits().map_err(VortexError::from)?.len();
+        let num_natural_splits = self.natural_split_count()?;
         Ok(Box::new(VortexScanBuilder {
             inner: file.scan()?,
             filter: None,
@@ -1368,7 +1385,7 @@ impl VortexFile {
             .as_ref()
             .map(|conversion| Arc::new(conversion.schema.clone()))
             .unwrap_or_else(|| original_schema.clone());
-        let num_natural_splits = self.inner.splits().map_err(VortexError::from)?.len();
+        let num_natural_splits = self.natural_split_count()?;
 
         Ok(Box::new(VortexScanBuilder {
             inner: self.inner.scan()?,
@@ -1392,16 +1409,11 @@ impl VortexFile {
     }
 
     pub(crate) fn splits(&self) -> Result<Vec<u64>> {
-        // get the Vec<Range<u64>> from the inner file
-        let ranges = self.inner.splits().map_err(|e| VortexError::from(e))?;
-
-        // map each Range<u64> to its end (right-hand side)
-        let ends = ranges
+        Ok(self
+            .natural_splits()?
             .into_iter()
-            .map(|r: Range<u64>| r.end - r.start)
-            .collect::<Vec<u64>>();
-
-        Ok(ends)
+            .map(|r| r.end - r.start)
+            .collect())
     }
 
     pub(crate) fn uncompressed_sizes(&self) -> Vec<u64> {
@@ -1812,6 +1824,7 @@ async fn open_file_impl(
         file_size,
         default_window: CoalescingWindowKey::from_ffi(&default_window),
         views_by_window: Mutex::new(HashMap::new()),
+        natural_split_count: OnceLock::new(),
     }))
 }
 

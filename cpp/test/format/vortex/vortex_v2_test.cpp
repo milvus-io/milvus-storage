@@ -16,6 +16,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <string>
@@ -209,6 +210,21 @@ TEST_F(VortexV2Test, TestV2StatsDisabledUsesPlainRowGroupLayout) {
   ASSERT_TRUE(zone_map_segment_ids.empty());
   ASSERT_AND_ASSIGN(auto splits, vxfile.Splits());
   ASSERT_GT(splits.size(), 1u);
+
+  // Auto mode merges adjacent indices only above the physical split count.
+  std::vector<uint64_t> adjacent(splits.size() + 1);
+  ASSERT_GE(splits.front(), adjacent.size());
+  std::iota(adjacent.begin(), adjacent.end(), uint64_t{0});
+  for (const size_t count : {splits.size(), adjacent.size()}) {
+    ArrowSchema schema{};
+    ASSERT_STATUS_OK(vxfile.GetFileSchema(schema));
+    ASSERT_AND_ASSIGN(auto builder, vxfile.CreateScanBuilderWithSchema(schema));
+    builder.WithIncludeByIndex(adjacent.data(), count);
+    ASSERT_AND_ASSIGN(auto stream, std::move(builder).IntoStream());
+    ASSERT_AND_ASSIGN(auto result, arrow::ImportChunkedArray(&stream));
+    ASSERT_EQ(result->length(), count);
+    EXPECT_EQ(result->num_chunks(), count == splits.size() ? count : 1);
+  }
 
   auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
                                               std::make_shared<const api::Properties>(properties_), data_columns(),
