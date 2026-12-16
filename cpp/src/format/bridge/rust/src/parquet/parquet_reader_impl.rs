@@ -546,13 +546,15 @@ async fn read_batches(
     groups: Vec<usize>,
     selections: Option<Vec<RowSelection>>,
     projection: ResolvedProjection,
+    prune_pages: bool,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     if groups.is_empty() {
         return Ok((projection.projected_schema, Vec::new()));
     }
-    if selections
-        .as_ref()
-        .is_some_and(|sels| sels.iter().any(|s| s.skipped_row_count() != 0))
+    if prune_pages
+        && selections
+            .as_ref()
+            .is_some_and(|sels| sels.iter().any(|s| s.skipped_row_count() != 0))
     {
         cached.load_offset_index(&mut io).await;
     }
@@ -577,7 +579,7 @@ async fn read_batches(
         metadata.metadata(),
         &groups,
         &projection.leaf_indices,
-        selections.as_deref(),
+        prune_pages.then_some(selections.as_deref()).flatten(),
     )
     .await?;
 
@@ -649,6 +651,7 @@ fn prepare_open_reader(
         Ok(Box::new(RustParquetReader {
             io,
             metadata: RustParquetMetadata::new(metadata),
+            prune_pages: config.prune_pages,
         }))
     })
 }
@@ -964,6 +967,7 @@ impl RustParquetMetadata {
 pub struct RustParquetReader {
     io: FilesystemParquetReader,
     metadata: RustParquetMetadata,
+    prune_pages: bool,
 }
 
 impl RustParquetReader {
@@ -1017,6 +1021,7 @@ impl RustParquetReader {
                     groups,
                     selections,
                     projection,
+                    reader.prune_pages,
                 )
                 .await?;
                 export_batches_to_stream(schema, batches, stream_addr as *mut u8);
@@ -1104,6 +1109,7 @@ pub fn open_parquet_reader_with_metadata(
     Ok(Box::new(RustParquetReader {
         io,
         metadata: metadata.clone(),
+        prune_pages: config.prune_pages,
     }))
 }
 
@@ -1156,6 +1162,15 @@ mod tests {
         cached: &RustParquetMetadata,
         rows: &[i64],
     ) -> Result<Vec<RecordBatch>> {
+        take_from_io_with_pruning(io, cached, rows, true).await
+    }
+
+    async fn take_from_io_with_pruning(
+        io: impl AsyncFileReader + Unpin + 'static,
+        cached: &RustParquetMetadata,
+        rows: &[i64],
+        prune_pages: bool,
+    ) -> Result<Vec<RecordBatch>> {
         let metadata = cached.snapshot();
         let projection = resolve_projection_by_root_indices(&metadata, &[0])?;
         let (groups, selections) = select_rows(metadata.metadata(), rows)?;
@@ -1166,6 +1181,7 @@ mod tests {
             groups,
             Some(selections),
             projection,
+            prune_pages,
         )
         .await?;
         Ok(batches)
@@ -1408,6 +1424,7 @@ mod tests {
             groups,
             Some(selections),
             projection,
+            true,
         )
         .await?;
         assert_eq!(
@@ -1564,6 +1581,7 @@ mod tests {
             groups,
             Some(selections),
             projection,
+            true,
         )
         .await?;
         let projected = batch.project(&[1, 0])?;
@@ -1693,6 +1711,16 @@ mod tests {
         let rows: Vec<_> = (8..16).collect();
         let taken = take_from_io(io.clone(), &cached, &rows).await?;
         assert_eq!(int64_values(&taken, 0), rows);
+        assert_eq!(io.attempts.load(Ordering::Relaxed), 0);
+        assert!(cached.snapshot().metadata().offset_index().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn take_without_page_pruning_skips_offset_index_and_reads_full_chunk() -> Result<()> {
+        let (io, cached) = indexed_take_fixture()?;
+        let taken = take_from_io_with_pruning(io.clone(), &cached, &[1, 9], false).await?;
+        assert_eq!(int64_values(&taken, 0), [1, 9]);
         assert_eq!(io.attempts.load(Ordering::Relaxed), 0);
         assert!(cached.snapshot().metadata().offset_index().is_none());
         Ok(())
@@ -1849,6 +1877,7 @@ mod tests {
             groups,
             Some(selections),
             projection,
+            true,
         )
         .await?;
         assert_eq!(int64_values(&taken, 0), [ids[2], ids[6]]);
