@@ -718,8 +718,8 @@ TEST_P(FormatReaderTest, ParquetByteTasksProgressWhileEarlierReadsArePending) {
       infos.push_back(
           {.file_index = 0, .row_offset_in_file = start, .number_of_rows = end - start, .read_size = group.read_size});
     }
-    auto lookup = [&infos](int64_t index) -> const ChunkInfo& { return infos[index]; };
-    auto tasks = ChunkTask::Build({0, 1, 2, 3}, lookup);
+    auto lookup = [&infos](size_t, int64_t index) -> const ChunkInfo& { return infos[index]; };
+    auto tasks = ChunkTask::Build({{0, 1, 2, 3}}, lookup);
     SplitAsyncTasks(tasks, 1, ChunkTask::SplitTraits{lookup}, GetAsyncTaskSplitStrategy(properties),
                     GetValueNoError<uint64_t>(properties, PROPERTY_READER_ASYNC_TASK_SPLIT_SIZE_BYTES));
     ASSERT_EQ(tasks.size(), 4);

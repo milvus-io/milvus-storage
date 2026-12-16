@@ -17,6 +17,9 @@
 #include <exception>
 #include <utility>
 
+#include <folly/Try.h>
+
+#include "async_read.h"
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
 #include "milvus-storage/format/paimon/paimon_format_reader.h"
 #include "milvus-storage/format/lance/lance_table_reader.h"
@@ -99,10 +102,9 @@ arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
         status = arrow::Status::Invalid("Format reader metadata loader returned null metadata");
       }
     }
-  } catch (const std::exception& e) {
-    status = arrow::Status::UnknownError("Exception while loading format reader metadata: ", e.what());
   } catch (...) {
-    status = arrow::Status::UnknownError("Unknown exception while loading format reader metadata");
+    status = api::internal::ReadExceptionStatus(folly::exception_wrapper(std::current_exception()),
+                                                arrow::StatusCode::UnknownError);
   }
 
   // The sync leader owns the InFlightLoad and must publish its result to all
@@ -137,51 +139,41 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
   // not start until the returned SemiFuture is consumed.
   auto self = this->shared_from_this();
 
-  return folly::makeSemiFuture().deferValue([self = std::move(self), key,
-                                             load_fn](folly::Unit) -> folly::SemiFuture<MetadataResult> {
-    std::shared_ptr<InFlightLoad> in_flight_load;
-    {
-      std::lock_guard<std::mutex> lock(self->mutex_);
+  return folly::makeSemiFuture().deferValue(
+      [self = std::move(self), key, load_fn](folly::Unit) -> folly::SemiFuture<MetadataResult> {
+        std::shared_ptr<InFlightLoad> in_flight_load;
+        {
+          std::lock_guard<std::mutex> lock(self->mutex_);
 
-      // Recheck the cache at execution time because another caller may have
-      // populated it after get_or_open_async() returned its deferred future.
-      auto cached = self->entries_.find(key);
-      if (cached != self->entries_.end()) {
-        return folly::makeSemiFuture(MetadataResult(cached->second.metadata));
-      }
+          // Recheck the cache at execution time because another caller may have
+          // populated it after get_or_open_async() returned its deferred future.
+          auto cached = self->entries_.find(key);
+          if (cached != self->entries_.end()) {
+            return folly::makeSemiFuture(MetadataResult(cached->second.metadata));
+          }
 
-      // Async followers subscribe to the leader's SharedPromise instead of
-      // blocking a thread. Only the caller that inserts the marker runs load_fn.
-      auto [it, inserted] = self->in_flight_loads_.try_emplace(key, std::make_shared<InFlightLoad>());
-      in_flight_load = it->second;
-      if (!inserted) {
-        return in_flight_load->async_result.getSemiFuture();
-      }
-    }
-
-    // Start the async loader outside mutex_. Its continuation normalizes and
-    // publishes the result through the same path used by the synchronous leader.
-    try {
-      return load_fn().defer([self, key, in_flight_load](folly::Try<MetadataResult>&& load_try) -> MetadataResult {
-        if (load_try.hasException()) {
-          auto message = load_try.exception().what();
-          return self->complete_load(
-              key, in_flight_load,
-              arrow::Status::UnknownError("Exception while asynchronously loading format reader metadata: ",
-                                          std::string(message.data(), message.size())));
+          // Async followers subscribe to the leader's SharedPromise instead of
+          // blocking a thread. Only the caller that inserts the marker runs load_fn.
+          auto [it, inserted] = self->in_flight_loads_.try_emplace(key, std::make_shared<InFlightLoad>());
+          in_flight_load = it->second;
+          if (!inserted) {
+            return in_flight_load->async_result.getSemiFuture();
+          }
         }
-        return self->complete_load(key, in_flight_load, std::move(load_try).value());
+
+        // Start the async loader outside mutex_. Its continuation normalizes and
+        // publishes the result through the same path used by the synchronous leader.
+        try {
+          return load_fn().defer([self, key, in_flight_load](folly::Try<MetadataResult>&& load_try) -> MetadataResult {
+            auto result = api::internal::UnwrapReadResult(std::move(load_try), arrow::StatusCode::UnknownError);
+            return self->complete_load(key, in_flight_load, std::move(result));
+          });
+        } catch (...) {
+          auto status = api::internal::ReadExceptionStatus(folly::exception_wrapper(std::current_exception()),
+                                                           arrow::StatusCode::UnknownError);
+          return folly::makeSemiFuture(self->complete_load(key, in_flight_load, std::move(status)));
+        }
       });
-    } catch (const std::exception& e) {
-      return folly::makeSemiFuture(self->complete_load(
-          key, in_flight_load,
-          arrow::Status::UnknownError("Exception while asynchronously loading format reader metadata: ", e.what())));
-    } catch (...) {
-      return folly::makeSemiFuture(self->complete_load(
-          key, in_flight_load,
-          arrow::Status::UnknownError("Unknown exception while asynchronously loading format reader metadata")));
-    }
-  });
 }
 
 template <typename ReaderT>
