@@ -1001,6 +1001,15 @@ TEST_P(VortexBasicTest, TestSlicedFixedSizeBinaryWriteRead) {
     auto read_array = std::dynamic_pointer_cast<arrow::FixedSizeBinaryArray>(read_rb->column(0));
     AssertFixedSizeBinaryArray(read_array, slice_offset + 1, slice_length - 1, vector_width);
   }
+
+  for (const auto row : {slice_length - 1, int64_t{0}, int64_t{1}}) {
+    ASSERT_AND_ASSIGN(auto table, vx_reader.take_async({row}).get());
+    ASSERT_AND_ASSIGN(auto batch, table->CombineChunksToBatch());
+    ASSERT_EQ(batch->column(0)->type_id(), arrow::Type::FIXED_SIZE_BINARY);
+    EXPECT_FALSE(batch->schema()->field(0)->HasMetadata());
+    AssertFixedSizeBinaryArray(std::static_pointer_cast<arrow::FixedSizeBinaryArray>(batch->column(0)),
+                               slice_offset + row, 1, vector_width);
+  }
 }
 
 TEST_P(VortexBasicTest, TestNestedFixedSizeBinaryWriteRead) {
@@ -1403,6 +1412,91 @@ TEST_P(VortexBasicTest, TestBasicTake) {
   take_verify(vx_reader, all_rows, recordBatchsRows());
   // Note: vortex 0.56+ does not gracefully handle out-of-range indices (panics instead of returning error),
   // so we removed the out-of-range index tests.
+}
+
+TEST_P(VortexBasicTest, PointScanMatchesWindowProjectionAndSchema) {
+  ASSERT_AND_ASSIGN(auto file, WriteVortexFile(test_file_name_));
+  ASSERT_AND_ASSIGN(auto metadata, VortexFormatReader::MetaTrait::load_metadata(
+                                       file, std::make_shared<const api::Properties>(properties_), nullptr));
+  const auto& vxfile = metadata->payload.vxfile;
+  const auto schema = arrow::schema({schema_->field(1)});
+  ASSERT_AND_ASSIGN(auto first, vxfile->GetPointScan(kSmallCoalescingWindow, {"name"}, schema));
+  ASSERT_AND_ASSIGN(auto same, vxfile->GetPointScan(kSmallCoalescingWindow, {"name"}, arrow::schema(schema->fields())));
+  EXPECT_EQ(first, same);
+
+  auto window = kSmallCoalescingWindow;
+  window.max_size *= 8;
+  ASSERT_AND_ASSIGN(auto large, vxfile->GetPointScan(window, {"name"}, schema));
+  EXPECT_NE(first, large);
+  window.distance /= 2;
+  ASSERT_AND_ASSIGN(auto closer, vxfile->GetPointScan(window, {"name"}, schema));
+  EXPECT_NE(large, closer);
+
+  ASSERT_AND_ASSIGN(auto inferred, vxfile->GetPointScan(window, {"name"}, nullptr));
+  EXPECT_NE(inferred, closer);
+  EXPECT_EQ(inferred->output_schema->field(0)->type()->id(), arrow::Type::STRING_VIEW);
+  EXPECT_EQ(closer->output_schema->field(0)->type()->id(), arrow::Type::STRING);
+  ASSERT_AND_ASSIGN(auto id, vxfile->GetPointScan(window, {"id"}, nullptr));
+  EXPECT_NE(id, inferred);
+  EXPECT_EQ(id->output_schema->field(0)->name(), "id");
+
+  // A normal point take must use the small window even when a different view was cached last.
+  ASSERT_AND_ASSIGN(auto reader,
+                    VortexFormatReader::MetaTrait::create_from_metadata(metadata, file, nullptr, {"id"}, ""));
+  ASSERT_AND_ASSIGN(auto table, reader->take_async({0}).get());
+  ASSERT_EQ(table->num_rows(), 1);
+  ASSERT_AND_ASSIGN(auto replaced, vxfile->GetPointScan(window, {"id"}, nullptr));
+  EXPECT_NE(replaced, id);
+}
+
+TEST_P(VortexBasicTest, AsyncPointTakeAcrossSharedReaders) {
+  ASSERT_AND_ASSIGN(auto file, WriteVortexFile(test_file_name_));
+  ASSERT_AND_ASSIGN(auto metadata, VortexFormatReader::MetaTrait::load_metadata(
+                                       file, std::make_shared<const api::Properties>(properties_), nullptr));
+  const auto id_schema = arrow::schema({schema_->field(0)});
+  ASSERT_AND_ASSIGN(auto ids,
+                    VortexFormatReader::MetaTrait::create_from_metadata(metadata, file, id_schema, {"id"}, ""));
+  ASSERT_AND_ASSIGN(auto values,
+                    VortexFormatReader::MetaTrait::create_from_metadata(metadata, file, nullptr, {"value"}, ""));
+  for (const int64_t row : {int64_t{0}, recordBatchsRows() - 1, int64_t{42}}) {
+    auto id = ids->take_async({row});
+    const auto next = (row + 1) % recordBatchsRows();
+    auto other_id = ids->take_async({next});
+    auto value = values->take_async({row});
+    ASSERT_AND_ASSIGN(auto table, std::move(id).get());
+    ASSERT_EQ(table->num_rows(), 1);
+    ASSERT_EQ(table->num_columns(), 1);
+    ASSERT_EQ(table->field(0)->name(), "id");
+    EXPECT_FALSE(table->field(0)->HasMetadata());
+    EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(table->column(0)->chunk(0))->Value(0), row);
+    ASSERT_AND_ASSIGN(auto other, std::move(other_id).get());
+    ASSERT_EQ(other->num_rows(), 1);
+    ASSERT_EQ(other->num_columns(), 1);
+    ASSERT_EQ(other->field(0)->name(), "id");
+    EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(other->column(0)->chunk(0))->Value(0), next);
+    ASSERT_AND_ASSIGN(auto projected, std::move(value).get());
+    ASSERT_EQ(projected->num_rows(), 1);
+    ASSERT_EQ(projected->num_columns(), 1);
+    ASSERT_EQ(projected->field(0)->name(), "value");
+    EXPECT_DOUBLE_EQ(std::static_pointer_cast<arrow::DoubleArray>(projected->column(0)->chunk(0))->Value(0), row * 1.5);
+  }
+  EXPECT_TRUE(ids->take_async({-1}).get().status().IsInvalid());
+  EXPECT_TRUE(ids->take_async({recordBatchsRows()}).get().status().IsInvalid());
+  ASSERT_AND_ASSIGN(auto sparse, ids->take_async({0, 3, recordBatchsRows() - 1}).get());
+  EXPECT_EQ(sparse->num_rows(), 3);
+
+  // Exercise projection changes while a prior lookup still owns its reader.
+  auto pending = ids->take_async({42});
+  for (const auto& columns :
+       std::vector<std::vector<std::string>>{{"name"}, {"id", "name"}, {"name", "id"}, {"value", "id"}, {"id"}}) {
+    ASSERT_AND_ASSIGN(auto reader,
+                      VortexFormatReader::MetaTrait::create_from_metadata(metadata, file, nullptr, columns, ""));
+    ASSERT_AND_ASSIGN(auto result, reader->take_async({1}).get());
+    EXPECT_EQ(result->ColumnNames(), columns);
+    EXPECT_EQ(result->num_rows(), 1);
+  }
+  ASSERT_AND_ASSIGN(auto original, std::move(pending).get());
+  EXPECT_TRUE(original->column(0)->Equals(arrow::ChunkedArray(record_batches_[0]->column(0)->Slice(42, 1))));
 }
 
 TEST_P(VortexBasicTest, AsyncScanFailureCompletesCallbackWithError) {

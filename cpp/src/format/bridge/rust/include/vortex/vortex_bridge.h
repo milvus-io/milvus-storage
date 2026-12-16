@@ -20,11 +20,13 @@
 
 namespace arrow {
 class RecordBatchReader;
+class Schema;
 }  // namespace arrow
 
 namespace milvus_storage::vortex {
 
 namespace internal {
+arrow::Result<ArrowSchema> ExportVortexSchema(const std::shared_ptr<arrow::Schema>& schema);
 std::shared_ptr<arrow::RecordBatchReader> WrapVortexRecordBatchReader(std::shared_ptr<arrow::RecordBatchReader> inner);
 }  // namespace internal
 
@@ -237,6 +239,20 @@ class VortexFile {
   /// Get the number of rows in the file.
   uint64_t RowCount() const;
 
+  struct PointScan {
+    ffi::CoalescingWindow window;
+    std::vector<std::string> columns;
+    std::shared_ptr<arrow::Schema> read_schema;
+    std::shared_ptr<arrow::Schema> output_schema;
+    rust::Box<ffi::VortexPointScan> scan;
+  };
+
+  /// Reuse output conversion only for a matching projection. Rust shares the
+  /// underlying row-group readers across projections of this file and window.
+  arrow::Result<std::shared_ptr<const PointScan>> GetPointScan(ffi::CoalescingWindow window,
+                                                               const std::vector<std::string>& columns,
+                                                               const std::shared_ptr<arrow::Schema>& read_schema) const;
+
   /// Get the file schema, exported as Arrow C schema.
   arrow::Status GetFileSchema(ArrowSchema& out_schema) const;
 
@@ -288,6 +304,7 @@ class VortexFile {
   explicit VortexFile(rust::Box<ffi::VortexFile> impl) : impl_(std::move(impl)) {}
 
   rust::Box<ffi::VortexFile> impl_;
+  mutable std::shared_ptr<const PointScan> point_scan_;
 };
 
 class ScanBuilder {
@@ -381,6 +398,11 @@ void vortex_open_file_async(uint8_t* fs_rawptr,
 /// callback may run synchronously for setup errors; out_stream and ctx must stay valid.
 /// A non-null error_msg must be released with vortex_free_error_string().
 void vortex_scan_collect_async(uintptr_t handle, ArrowArrayStream* out_stream, VortexAsyncCallback callback, void* ctx);
+
+/// Execute one row on Tokio. Keep out_array and ctx alive until the single completion callback.
+/// On success, import out_array with the point scan's output_schema.
+void vortex_take_point_async(
+    const ffi::VortexPointScan* scan, uint64_t row, ArrowArray* out_array, VortexAsyncCallback callback, void* ctx);
 
 /// Release a non-null error string received by an async Vortex callback.
 void vortex_free_error_string(char* ptr);

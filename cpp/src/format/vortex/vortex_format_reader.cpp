@@ -199,28 +199,6 @@ static arrow::Status apply_read_plan_selection(ScanBuilder* scan_builder,
   return arrow::Status::Invalid("Unsupported Vortex read plan operation");
 }
 
-static void remove_metadata_from_schema(ArrowSchema* schema) {
-  assert(schema != nullptr);
-  for (int64_t i = 0; i < schema->n_children; ++i) {
-    remove_metadata_from_schema(schema->children[i]);
-  }
-  schema->metadata = nullptr;
-}
-
-static arrow::Result<ArrowSchema> export_c_arrow_schema(const std::shared_ptr<arrow::Schema>& schema) {
-  ArrowSchema c_arrow_schema;
-
-  ARROW_RETURN_NOT_OK(arrow::ExportSchema(*schema, &c_arrow_schema));
-  // Can't use metadata in vortex, because different implementation of arrow in rust and c++:
-  // the datatype compare in rust will check the metadata equality, but vortex won't record the metadata
-  // in writer side. So caller have to set metadata to nullptr here.
-  // Don't consider memory leak here, direct set to nullptr is safe, because the metadata alloced by arrow::ExportSchema
-  // which stored in the private_data of c_schema_, so when c_schema_ destructed, the metadata will be freed too.
-  remove_metadata_from_schema(&c_arrow_schema);
-
-  return c_arrow_schema;
-}
-
 static arrow::Result<std::shared_ptr<arrow::Schema>> import_vortex_file_schema(const VortexFile& vxfile) {
   ArrowSchema c_schema;
   ARROW_RETURN_NOT_OK(MakeBridgeErrorStatus("Failed to get vortex file schema", vxfile.GetFileSchema(c_schema)));
@@ -851,7 +829,7 @@ arrow::Result<ArrowArrayStream> VortexFormatReader::read_with_plan(const VortexR
   }
 
   if (read_schema_) {
-    ARROW_ASSIGN_OR_RAISE(auto c_arrow_schema, export_c_arrow_schema(read_schema_));
+    ARROW_ASSIGN_OR_RAISE(auto c_arrow_schema, internal::ExportVortexSchema(read_schema_));
     ARROW_RETURN_NOT_OK(
         MakeBridgeErrorStatus("Failed to read vortex file with plan", scan_builder.WithOutputSchema(c_arrow_schema)));
   }
@@ -907,7 +885,7 @@ arrow::Result<ArrowArrayStream> VortexFormatReader::read(uint64_t row_start,
   }
 
   if (read_schema_) {
-    ARROW_ASSIGN_OR_RAISE(auto c_arrow_schema, export_c_arrow_schema(read_schema_));
+    ARROW_ASSIGN_OR_RAISE(auto c_arrow_schema, internal::ExportVortexSchema(read_schema_));
     ARROW_RETURN_NOT_OK(
         MakeBridgeErrorStatus("Failed to read vortex file", scan_builder.WithOutputSchema(c_arrow_schema)));
   }
@@ -952,7 +930,7 @@ arrow::Result<std::shared_ptr<arrow::Table>> VortexFormatReader::take(const std:
   }
 
   if (read_schema_) {
-    ARROW_ASSIGN_OR_RAISE(auto c_arrow_schema, export_c_arrow_schema(read_schema_));
+    ARROW_ASSIGN_OR_RAISE(auto c_arrow_schema, internal::ExportVortexSchema(read_schema_));
     ARROW_RETURN_NOT_OK(
         MakeBridgeErrorStatus("Failed to take from vortex file", scan_builder.WithOutputSchema(c_arrow_schema)));
   }
@@ -1012,18 +990,33 @@ struct VortexAsyncContext {
   }
 };
 
+struct VortexTakeContext : VortexAsyncContext<std::shared_ptr<arrow::Table>> {
+  std::shared_ptr<const VortexFile::PointScan> point;
+  ArrowArray array{};
+};
+
 static void vortex_take_async_callback(void* ctx_raw,
                                        ArrowArrayStream* /*out_stream*/,
                                        const char* error_msg) noexcept {
   // Reclaim the callback context exactly once after Rust finishes the scan.
-  std::unique_ptr<VortexAsyncContext<std::shared_ptr<arrow::Table>>> ctx(
-      static_cast<VortexAsyncContext<std::shared_ptr<arrow::Table>>*>(ctx_raw));
+  std::unique_ptr<VortexTakeContext> ctx(static_cast<VortexTakeContext*>(ctx_raw));
+  ArrowCDataReleaseGuard array_guard(&ctx->array);
   std::unique_ptr<char, decltype(&vortex_free_error_string)> error(const_cast<char*>(error_msg),
                                                                    &vortex_free_error_string);
 
   try {
     if (error) {
       ctx->promise.setValue(MakeBridgeErrorStatus("Failed to take from vortex file", error.get()));
+      return;
+    }
+
+    if (ctx->point) {
+      auto batch = arrow::ImportRecordBatch(&ctx->array, ctx->point->output_schema);
+      if (!batch.ok()) {
+        ctx->promise.setValue(MakeBridgeErrorStatus("Failed to import vortex point take", batch.status()));
+        return;
+      }
+      ctx->promise.setValue(arrow::Table::FromRecordBatches({std::move(batch).ValueUnsafe()}));
       return;
     }
 
@@ -1137,6 +1130,17 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatRead
     const std::vector<int64_t>& row_indices) {
   assert(vxfile_);
 
+  FOLLY_ARROW_ASSIGN_OR_RAISE(const auto indices,
+                              validate_and_cast_row_indices(row_indices, vxfile_->RowCount(), path_));
+  auto ctx = std::make_unique<VortexTakeContext>();
+  auto semi_future = ctx->promise.getSemiFuture();
+  if (indices.size() == 1) {
+    FOLLY_ARROW_ASSIGN_OR_RAISE(ctx->point, vxfile_->GetPointScan(kSmallCoalescingWindow, proj_cols_, read_schema_));
+    auto* raw = ctx.release();
+    vortex_take_point_async(&*raw->point->scan, indices.front(), &raw->array, vortex_take_async_callback, raw);
+    return semi_future;
+  }
+
   // Configure one native scan from the already-open Vortex file. Actual scan
   // execution is handed to the shared Rust Tokio runtime below.
   FOLLY_ARROW_ASSIGN_OR_RAISE(auto scan_builder, vxfile_->CreateScanBuilder(kSmallCoalescingWindow));
@@ -1148,19 +1152,12 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatRead
   // read_schema_ carries logical Arrow types that may require conversion on the
   // Rust side; it is independent of the physical column projection above.
   if (read_schema_) {
-    FOLLY_ARROW_ASSIGN_OR_RAISE(auto c_schema, export_c_arrow_schema(read_schema_));
+    FOLLY_ARROW_ASSIGN_OR_RAISE(auto c_schema, internal::ExportVortexSchema(read_schema_));
     FOLLY_ARROW_RETURN_NOT_OK(
         MakeBridgeErrorStatus("Failed to take from vortex file", scan_builder.WithOutputSchema(c_schema)));
   }
 
-  // The bridge accepts unsigned file-local indices. Validate before the FFI
-  // handoff and attach the exact sparse-row selection to the scan.
-  FOLLY_ARROW_ASSIGN_OR_RAISE(auto include_indices,
-                              validate_and_cast_row_indices(row_indices, vxfile_->RowCount(), path_));
-  scan_builder.WithIncludeByIndex(include_indices.data(), include_indices.size());
-
-  auto ctx = std::make_unique<VortexAsyncContext<std::shared_ptr<arrow::Table>>>();
-  auto semi_future = ctx->promise.getSemiFuture();
+  scan_builder.WithIncludeByIndex(indices.data(), indices.size());
   // Rust consumes the scan handle and may invoke the callback synchronously on
   // setup failure, so hand off the callback context before the FFI call.
   uintptr_t handle = std::move(scan_builder).IntoRawHandle();
@@ -1186,7 +1183,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> Vort
   }
 
   if (read_schema_) {
-    FOLLY_ARROW_ASSIGN_OR_RAISE(auto c_schema, export_c_arrow_schema(read_schema_));
+    FOLLY_ARROW_ASSIGN_OR_RAISE(auto c_schema, internal::ExportVortexSchema(read_schema_));
     FOLLY_ARROW_RETURN_NOT_OK(
         MakeBridgeErrorStatus("Failed to read vortex file", scan_builder.WithOutputSchema(c_schema)));
   }

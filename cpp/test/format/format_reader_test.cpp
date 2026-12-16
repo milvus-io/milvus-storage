@@ -55,6 +55,7 @@
 
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/constants.h"
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/reader.h"
@@ -2716,7 +2717,22 @@ TEST_P(FormatReaderTest, VortexReadWithRangeAsyncCreatesLargeWindowViewSynchrono
   ASSERT_STATUS_OK(writer->Write(test_batch_));
   ASSERT_AND_ASSIGN(auto file, writer->Close());
 
+  // Observe the actual file handle used for data I/O, even for a file that fits in the initial read.
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ, "false"), std::nullopt);
+  struct ReadState {
+    std::atomic<arrow::io::RandomAccessFile*> last_read{nullptr};
+    std::atomic<bool> fail_next{false};
+  };
+  const auto state = std::make_shared<ReadState>();
   auto stats = std::make_shared<FileSystemReadStats>();
+  stats->read_at_async_into = [state](const auto& file, int64_t position, int64_t size, uint8_t* out) {
+    state->last_read.store(file.get());
+    if (state->fail_next.exchange(false)) {
+      return arrow::Future<int64_t>::MakeFinished(
+          MakeExtendError(ExtendStatusCode::StorageTransientNetwork, "injected point read failure"));
+    }
+    return arrow::Future<int64_t>::MakeFinished(file->ReadAt(position, size, out));
+  };
   auto counting_fs = std::make_shared<AsyncCountingFileSystem>(fs_, stats);
   auto reader = std::make_shared<vortex::VortexFormatReader>(
       counting_fs, schema_, file_path, std::make_shared<const api::Properties>(properties_),
@@ -2725,6 +2741,11 @@ TEST_P(FormatReaderTest, VortexReadWithRangeAsyncCreatesLargeWindowViewSynchrono
 
   const auto caller_thread = std::this_thread::get_id();
   ASSERT_STATUS_OK(std::move(reader->open_async()).get());
+  const auto* small_window = state->last_read.exchange(nullptr);
+  ASSERT_NE(small_window, nullptr);
+  ASSERT_AND_ASSIGN(auto first, reader->take_async({0}).get());
+  ASSERT_EQ(first->num_rows(), 1);
+  ASSERT_EQ(state->last_read.exchange(nullptr), small_window);
   const auto open_count_before_read =
       stats->open_path_count.load(std::memory_order_relaxed) + stats->open_info_count.load(std::memory_order_relaxed);
 
@@ -2745,6 +2766,26 @@ TEST_P(FormatReaderTest, VortexReadWithRangeAsyncCreatesLargeWindowViewSynchrono
     row_count += batch->num_rows();
   }
   EXPECT_EQ(row_count, test_batch_->num_rows());
+  const auto* large_window = state->last_read.exchange(nullptr);
+  ASSERT_NE(large_window, nullptr);
+  EXPECT_NE(large_window, small_window);
+
+  ASSERT_AND_ASSIGN(auto last, reader->take_async({test_batch_->num_rows() - 1}).get());
+  ASSERT_EQ(last->num_rows(), 1);
+  EXPECT_EQ(state->last_read.load(), small_window);
+
+  state->fail_next.store(true);
+  const auto status = reader->take_async({1}).get().status();
+  const auto detail = ExtendStatusDetail::UnwrapStatus(status);
+  ASSERT_NE(detail, nullptr) << status.ToString();
+  EXPECT_EQ(detail->code(), ExtendStatusCode::StorageTransientNetwork);
+  EXPECT_TRUE(detail->retryable());
+  EXPECT_NE(status.ToString().find("injected point read failure"), std::string::npos);
+  auto pending_retry = reader->take_async({1});
+  reader.reset();
+  ASSERT_AND_ASSIGN(auto retry, std::move(pending_retry).get());
+  EXPECT_EQ(retry->num_rows(), 1);
+  EXPECT_TRUE(retry->column(0)->Equals(arrow::ChunkedArray(test_batch_->column(0)->Slice(1, 1))));
 }
 
 TEST_P(FormatReaderTest, VortexOpenAsyncReturnsFailureThroughFuture) {
