@@ -19,6 +19,7 @@
 
 #include "common/key_retriever_c.h"
 #include "milvus-storage/common/config.h"
+#include "milvus-storage/filesystem/talon/talon_file_system.h"
 #include "runtime/bridge_util.h"
 
 namespace milvus_storage::parquet {
@@ -76,6 +77,7 @@ arrow::Result<rust::Str> ValidateUtf8Str(const std::string& value, std::string_v
 }
 
 arrow::Result<PreparedReaderConfig> prepare_reader_config(
+    const std::shared_ptr<arrow::fs::FileSystem>& fs,
     const std::shared_ptr<const api::Properties>& properties,
     const std::function<std::string(const std::string&)>& key_retriever,
     uint64_t file_size,
@@ -95,6 +97,7 @@ arrow::Result<PreparedReaderConfig> prepare_reader_config(
   prepared.config.range_size_limit = static_cast<uint64_t>(cache_options.range_size_limit);
   prepared.config.lazy_prebuffer = cache_options.lazy;
   prepared.config.disable_talon_before_open = disable_talon_before_open;
+  prepared.config.prune_pages = talon::internal::IsTalonDataReadEnabled(fs.get());
 
   if (key_retriever) {
     prepared.key_ctx =
@@ -337,7 +340,7 @@ arrow::Result<std::shared_ptr<RustReaderBridge>> RustReaderBridge::Open(
     uint64_t footer_size,
     bool disable_talon_before_open) {
   ARROW_ASSIGN_OR_RAISE(auto rust_path, ValidateUtf8Str(path, "Parquet reader path"));
-  ARROW_ASSIGN_OR_RAISE(auto prepared, prepare_reader_config(properties, key_retriever, file_size, footer_size,
+  ARROW_ASSIGN_OR_RAISE(auto prepared, prepare_reader_config(fs, properties, key_retriever, file_size, footer_size,
                                                              disable_talon_before_open));
   return CatchRustResult<std::shared_ptr<RustReaderBridge>>("open Rust Parquet reader", [&] {
     // Allocate the wrapper while `prepared.key_ctx` is still RAII-owned.
@@ -358,7 +361,7 @@ arrow::Result<std::shared_ptr<RustReaderBridge>> RustReaderBridge::OpenWithMetad
     return arrow::Status::Invalid("Cannot open Rust Parquet reader with null cached metadata");
   }
   ARROW_ASSIGN_OR_RAISE(auto rust_path, ValidateUtf8Str(path, "Parquet reader path"));
-  ARROW_ASSIGN_OR_RAISE(auto prepared, prepare_reader_config(properties, nullptr, file_size, footer_size,
+  ARROW_ASSIGN_OR_RAISE(auto prepared, prepare_reader_config(fs, properties, nullptr, file_size, footer_size,
                                                              /*disable_talon_before_open=*/true));
   return CatchRustResult<std::shared_ptr<RustReaderBridge>>("open Rust Parquet reader from metadata", [&] {
     auto fs_wrapper = std::make_shared<FileSystemWrapper>(fs);
@@ -383,7 +386,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<RustReaderBridge>>> RustReaderBr
   const auto rust_path = rust_path_result.ValueUnsafe();
 
   auto prepared_result =
-      prepare_reader_config(properties, key_retriever, file_size, footer_size, disable_talon_before_open);
+      prepare_reader_config(fs, properties, key_retriever, file_size, footer_size, disable_talon_before_open);
   if (!prepared_result.ok()) {
     return folly::makeSemiFuture(arrow::Result<std::shared_ptr<RustReaderBridge>>(prepared_result.status()));
   }

@@ -558,6 +558,10 @@ class TalonFileSystem final : public arrow::fs::FileSystem,
 
   std::string type_name() const override { return origin_fs_->type_name(); }
 
+  bool IsDataReadEnabled() const {
+    return state_->config.talon_mode != TalonMode::Disabled && !state_->config.talon_open_only;
+  }
+
   arrow::Result<std::string> NormalizePath(std::string path) override {
     return origin_fs_->NormalizePath(std::move(path));
   }
@@ -741,6 +745,16 @@ bool ControlTalonForFile(arrow::io::RandomAccessFile* file, bool enable) {
     return talon_file->ControlTalon(enable);
   }
   return dynamic_cast<NonBlockingRandomAccessFile*>(file) != nullptr;
+}
+
+bool IsTalonDataReadEnabled(const arrow::fs::FileSystem* fs) {
+  while (const auto* subtree = dynamic_cast<const arrow::fs::SubTreeFileSystem*>(fs)) {
+    fs = subtree->base_fs().get();
+  }
+  if (const auto* talon_fs = dynamic_cast<const TalonFileSystem*>(fs)) {
+    return talon_fs->IsDataReadEnabled();
+  }
+  return false;
 }
 
 arrow::Result<ArrowFileSystemPtr> MakeTalonFileSystem(const ArrowFileSystemConfig& config,
