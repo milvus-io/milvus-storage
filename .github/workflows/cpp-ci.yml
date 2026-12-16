@@ -129,8 +129,10 @@ jobs:
 
       # The compile database plus the build-tree headers it references (CXX-
       # generated rust-bridge headers, FetchContent deps such as libfiu and
-      # milvus-common, and the configure-time aws-sdk header overlay) are enough
-      # for the lint job to run clang-tidy without rebuilding the whole project.
+      # milvus-common, the configure-time aws-sdk header overlay, and the
+      # milvus-common-otel overlay generated when STORAGE_OTEL_STL_VERSION >=
+      # 2020) are enough for the lint job to run clang-tidy without rebuilding
+      # the whole project.
       - name: Upload compile database
         uses: actions/upload-artifact@v4
         with:
@@ -140,6 +142,7 @@ jobs:
             cpp/build/Release/src/format/bridge/rust/corrosion_generated/
             cpp/build/Release/_deps/
             cpp/build/Release/milvus-common-src/
+            cpp/build/Release/milvus-common-otel/
             cpp/build/Release/sdk-extension/
 
   lint:
