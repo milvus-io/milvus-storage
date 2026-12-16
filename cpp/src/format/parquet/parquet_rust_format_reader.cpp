@@ -274,7 +274,7 @@ ParquetRustFormatReader::MetaTrait::create_from_metadata_async(MetadataPtr metad
                                              metadata->payload.key_retriever, file_size, footer_size)
               .deferValue(
                   [reader = std::move(reader)](arrow::Result<std::shared_ptr<RustReaderBridge>>&& bridge_res) mutable
-                  -> arrow::Result<std::shared_ptr<ParquetRustFormatReader>> {
+                      -> arrow::Result<std::shared_ptr<ParquetRustFormatReader>> {
                     ARROW_ASSIGN_OR_RAISE(auto rust_reader, std::move(bridge_res));
                     ARROW_RETURN_NOT_OK(reader->finish_open(std::move(rust_reader)));
                     return reader;
@@ -672,7 +672,7 @@ ParquetRustFormatReader::ParquetRustFormatReader(const ParquetRustFormatReader& 
       projected_root_column_indices_(other.projected_root_column_indices_),
       row_group_infos_(other.row_group_infos_),
       rust_reader_(std::move(cloned_rust_reader)),
-      rust_metadata_(other.rust_metadata_) {}
+      rust_metadata_(other.key_retriever_ ? rust_reader_->Metadata() : other.rust_metadata_) {}
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>>
 ParquetRustFormatReader::read_with_range_async(uint64_t start_offset, uint64_t end_offset) {

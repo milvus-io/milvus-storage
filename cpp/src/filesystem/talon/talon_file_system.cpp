@@ -551,7 +551,7 @@ class TalonFileSystem final : public arrow::fs::FileSystem,
   std::string type_name() const override { return origin_fs_->type_name(); }
 
   bool IsDataReadEnabled() const {
-    return state_->config.talon_mode != TalonMode::Disabled && !state_->config.talon_open_only;
+    return state_->config.talon_mode == TalonMode::Full && !state_->config.talon_open_only;
   }
 
   arrow::Result<std::string> NormalizePath(std::string path) override {

@@ -1566,7 +1566,7 @@ TEST_P(FormatReaderMetadataCacheIOTest, RustParquetTakePrunesPagesAndSharesOffse
       {"talon_open_only_indexed", TalonMode::Full, true, true, false},
       {"talon_full_unindexed", TalonMode::Full, false, false, false},
       {"talon_full_indexed", TalonMode::Full, false, true, true},
-      {"talon_small_reads_indexed", TalonMode::SmallReads, false, true, true},
+      {"talon_small_reads_indexed", TalonMode::SmallReads, false, true, false},
   };
 
   for (const auto& tc : cases) {
