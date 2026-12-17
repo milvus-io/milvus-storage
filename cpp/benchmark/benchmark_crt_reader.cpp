@@ -382,17 +382,7 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
 
     auto base_path = GetUniquePath(config.path_suffix);
     ARROW_ASSIGN_OR_RAISE(auto policy, CreateSinglePolicy(format, loader.schema()));
-    // Control the writer backend independently from the reader backend under test
-    // when TEST_ENV_PARQUET_WRITE_BACKEND is set so both backends read identical files.
-    auto write_props = properties;
-    if (const char* wb = std::getenv("TEST_ENV_PARQUET_WRITE_BACKEND"); wb && *wb != '\0') {
-      auto copy = std::make_shared<api::Properties>(*properties);
-      if (auto err = api::SetValue(*copy, PROPERTY_PARQUET_BACKEND, wb); err.has_value()) {
-        return arrow::Status::Invalid("Invalid TEST_ENV_PARQUET_WRITE_BACKEND: ", *err);
-      }
-      write_props = std::move(copy);
-    }
-    auto writer = Writer::create(base_path, loader.schema(), std::move(policy), write_props);
+    auto writer = Writer::create(base_path, loader.schema(), std::move(policy), properties);
     if (!writer) {
       return arrow::Status::Invalid("Failed to create CRT reader benchmark writer");
     }

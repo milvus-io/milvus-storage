@@ -798,7 +798,7 @@ class ParquetReadTracingTest : public StorageTracingTest {
     using namespace milvus_storage::api;
     Properties options;
     ASSERT_NO_FATAL_FAILURE(SetUpLocalRoot(options));
-    ASSERT_EQ(SetValue(options, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+    ASSERT_EQ(SetValue(options, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
     ASSERT_EQ(SetValue(options, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
     properties = std::make_shared<const Properties>(std::move(options));
     ASSERT_AND_ASSIGN(fs, GetFileSystem(properties));

@@ -186,7 +186,7 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
   // through the ordinary Parquet metadata loader and the original properties.
   if (table->binding.is_local)
     source->physical_file.path = resolved.path;
-  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetReaderBackend(properties));
   if (backend == parquet::Backend::Rust) {
     ARROW_ASSIGN_OR_RAISE(source->parquet, parquet::ParquetRustFormatReader::MetaTrait::load_metadata(
                                                source->physical_file, properties, key_retriever));

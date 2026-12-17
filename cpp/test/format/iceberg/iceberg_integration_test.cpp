@@ -388,7 +388,7 @@ TEST_F(IcebergIntegrationTest, ExploreAndReadPositionalDeletesWithUtf8ViewFilePa
   for (const std::string backend : {"cpp", "rust"}) {
     SCOPED_TRACE(backend);
     auto props = std::make_shared<api::Properties>(properties_);
-    ASSERT_EQ(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, backend.c_str()), std::nullopt);
+    ASSERT_EQ(api::SetValue(*props, PROPERTY_READER_PARQUET_BACKEND, backend.c_str()), std::nullopt);
     ASSERT_AND_ASSIGN(auto reader, FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, explored_files.front(),
                                                         props, {"id"}, nullptr));
     ASSERT_AND_ASSIGN(auto chunks, reader->get_chunks({0}));

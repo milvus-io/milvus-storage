@@ -127,7 +127,7 @@ arrow::Status ParquetRustFileWriter::AppendKVMetadata(const std::string& key, co
   arrow::util::InitializeUTF8();
   if (!arrow::util::ValidateUTF8(key) || !arrow::util::ValidateUTF8(value)) {
     return arrow::Status::Invalid(
-        "Rust Parquet backend requires UTF-8 key-value metadata; use parquet.backend=cpp for binary metadata.");
+        "Rust Parquet backend requires UTF-8 key-value metadata; use writer.parquet.backend=cpp for binary metadata.");
   }
   kv_metadata_->Append(key, value);
   return arrow::Status::OK();

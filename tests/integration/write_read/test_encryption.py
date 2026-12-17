@@ -38,7 +38,7 @@ def test_binary_encryption_key_roundtrip(
     key = bytes((i * 17 + 1) % 256 for i in range(key_length))
     properties = dict(default_properties)
     if backend:
-        properties["parquet.backend"] = backend
+        properties["writer.parquet.backend"] = backend
     properties.update(
         {
             "writer.format": "parquet",
@@ -59,7 +59,7 @@ def test_binary_encryption_key_roundtrip(
         for read_backend in read_backends:
             read_props = dict(default_properties)
             if read_backend:
-                read_props["parquet.backend"] = read_backend
+                read_props["reader.parquet.backend"] = read_backend
             with Reader(column_groups, schema, properties=read_props) as reader:
                 reader.set_key_retriever(
                     lambda metadata: key if metadata == "e2e-key" else None
@@ -80,7 +80,7 @@ def test_rust_writer_rejects_unsupported_encryption(
     props = {
         **default_properties,
         "writer.format": "parquet",
-        "parquet.backend": "rust",
+        "writer.parquet.backend": "rust",
         "writer.enc.enable": "true",
         "writer.enc.key": encoded,
         "writer.enc.algorithm": algorithm,

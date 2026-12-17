@@ -150,6 +150,7 @@ struct PropertyInfo {
 
 // --- Define Writer property keys ---
 #define PROPERTY_WRITER_POLICY "writer.policy"
+#define PROPERTY_WRITER_PARQUET_BACKEND "writer.parquet.backend"
 #define PROPERTY_WRITER_FORMAT "writer.format"
 #define PROPERTY_WRITER_SCHEMA_BASE_PATTERNS "writer.split.schema_based.patterns"
 #define PROPERTY_WRITER_SCHEMA_BASE_FORMATS "writer.split.schema_based.formats"
@@ -179,6 +180,7 @@ struct PropertyInfo {
 #define PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC "reader.enable_open_with_statistic"
 #define PROPERTY_READER_ENABLE_OPEN_WITH_BLOOMFILTER "reader.enable_open_with_bloomfilter"
 #define PROPERTY_READER_METADATA_CACHE_ENABLE "reader.metadata_cache.enable"
+#define PROPERTY_READER_PARQUET_BACKEND "reader.parquet.backend"
 #define PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT "reader.parquet.prebuffer.hole_size_limit"
 #define PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT "reader.parquet.prebuffer.range_size_limit"
 #define PROPERTY_READER_PARQUET_PREBUFFER_LAZY "reader.parquet.prebuffer.lazy"
@@ -186,9 +188,6 @@ struct PropertyInfo {
 #define PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES "reader.vortex.split_row_indices"
 #define PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY "reader.async.task_split_strategy"
 #define PROPERTY_READER_ASYNC_TASK_SPLIT_SIZE_BYTES "reader.async.task_split_size_bytes"
-
-// Backend selection shared by V3 Parquet readers and writers.
-#define PROPERTY_PARQUET_BACKEND "parquet.backend"
 
 // --- Define external table common property keys ---
 #define PROPERTY_READER_EXTTABLE_SNAPSHOT_ID "reader.exttable.snapshot_id"
