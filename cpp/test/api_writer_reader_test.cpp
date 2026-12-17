@@ -25,6 +25,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -55,6 +56,7 @@
 #include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/column_group_writer.h"
 #include "milvus-storage/manifest.h"
+#include "milvus-storage/thread_pool.h"
 #include "milvus-storage/transaction/transaction.h"
 #include "test_env.h"
 
@@ -70,6 +72,13 @@ constexpr int32_t kPrebufferFixedBinaryWidth = 2048;
 constexpr int64_t kPrebufferSmallHoleLimit = 1;
 constexpr int64_t kPrebufferLargeHoleLimit = 128LL * 1024;
 constexpr int64_t kPrebufferRangeSizeLimit = 64LL * 1024 * 1024;
+
+class CountingTaskObserver final : public folly::ThreadPoolExecutor::TaskObserver {
+  public:
+  void taskEnqueued(const folly::ThreadPoolExecutor::TaskInfo&) noexcept override { ++count; }
+
+  std::atomic<size_t> count{0};
+};
 
 class CountingExecutor final : public folly::Executor {
   public:
@@ -126,7 +135,7 @@ class SyncOnlyReader final : public Reader {
   [[nodiscard]] std::shared_ptr<ColumnGroups> get_column_groups() const override { return nullptr; }
 
   [[nodiscard]] arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> get_record_batch_reader(
-      const std::string& /*predicate*/) const override {
+      const std::string&, folly::Executor::KeepAlive<>, size_t) const override {
     return nullptr;
   }
 
@@ -1689,7 +1698,14 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithMultipleRowGroups) {
 
   ASSERT_EQ(SetValue(properties_, PROPERTY_READER_RECORD_BATCH_MAX_SIZE, "1"), std::nullopt);
   ASSERT_EQ(SetValue(properties_, PROPERTY_READER_RECORD_BATCH_MAX_ROWS, "127"), std::nullopt);
-  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
+  const auto properties = std::make_shared<const api::Properties>(properties_);
+  auto storage_pool = ThreadPoolHolder::GetThreadPool(parallelism_);
+  auto observer = std::make_unique<CountingTaskObserver>();
+  const auto* storage_tasks = observer.get();
+  storage_pool->addTaskObserver(std::move(observer));
+
+  CountingExecutor executor;
+  auto reader = Reader::create(cgs, schema_, nullptr, properties);
   if (format == LOON_FORMAT_PARQUET) {
     ASSERT_AND_ASSIGN(auto narrow, reader->get_chunk_reader(0));
     ASSERT_AND_ASSIGN(auto wide, reader->get_chunk_reader(1));
@@ -1697,28 +1713,46 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithMultipleRowGroups) {
     ASSERT_GT(wide->total_number_of_chunks(), 1);
   }
 
-  ASSERT_AND_ASSIGN(auto scan, reader->get_record_batch_reader());
-  int64_t offset = 0;
-  std::shared_ptr<arrow::RecordBatch> batch;
-  while (true) {
-    ASSERT_STATUS_OK(scan->ReadNext(&batch));
-    if (!batch) {
-      break;
+  // Reuse the reader and the same executor for another scan.
+  ASSERT_AND_ASSIGN(auto first, reader->get_record_batch_reader("", &executor, parallelism_));
+  const auto first_open = executor.add_count();
+  EXPECT_GT(first_open, 0);
+  first.reset();
+  ASSERT_AND_ASSIGN(auto scan, reader->get_record_batch_reader("", &executor, parallelism_));
+  const auto open_count = executor.add_count();
+  EXPECT_GT(open_count, first_open);
+  auto check_scan = [&](const std::shared_ptr<arrow::RecordBatchReader>& batches) {
+    int64_t offset = 0;
+    std::shared_ptr<arrow::RecordBatch> batch;
+    while (true) {
+      ASSERT_STATUS_OK(batches->ReadNext(&batch));
+      if (!batch) {
+        break;
+      }
+      ASSERT_GT(batch->num_rows(), 0);
+      ASSERT_LE(batch->num_rows(), 127);
+      ASSERT_LE(offset + batch->num_rows(), input->num_rows());
+      ASSERT_EQ(batch->num_columns(), input->num_columns());
+      auto expected = input->Slice(offset, batch->num_rows());
+      for (int column : {0, 2, 3}) {
+        EXPECT_TRUE(batch->column(column)->Equals(*expected->column(column)));
+      }
+      for (int64_t row = 0; row < batch->num_rows(); ++row) {
+        ExpectStandardTestValue(batch->column(1), "name", row, offset + row);
+      }
+      offset += batch->num_rows();
     }
-    ASSERT_GT(batch->num_rows(), 0);
-    ASSERT_LE(batch->num_rows(), 127);
-    ASSERT_LE(offset + batch->num_rows(), input->num_rows());
-    ASSERT_EQ(batch->num_columns(), input->num_columns());
-    auto expected = input->Slice(offset, batch->num_rows());
-    for (int column : {0, 2, 3}) {
-      EXPECT_TRUE(batch->column(column)->Equals(*expected->column(column)));
-    }
-    for (int64_t row = 0; row < batch->num_rows(); ++row) {
-      ExpectStandardTestValue(batch->column(1), "name", row, offset + row);
-    }
-    offset += batch->num_rows();
-  }
-  EXPECT_EQ(offset, input->num_rows());
+    EXPECT_EQ(offset, input->num_rows());
+  };
+  ASSERT_AND_ASSIGN(auto default_scan, reader->get_record_batch_reader());
+  const auto storage_open_count = storage_tasks->count.load();
+  EXPECT_EQ(storage_open_count > 0, parallelism_ > 1);
+  reader.reset();
+  check_scan(scan);
+  EXPECT_GT(executor.add_count(), open_count);
+  EXPECT_EQ(storage_tasks->count.load(), storage_open_count);
+  check_scan(default_scan);
+  EXPECT_EQ(storage_tasks->count.load() > storage_open_count, parallelism_ > 1);
 }
 
 TEST_P(VortexWriterBufferTest, V2BoundsRetainedInputBuffers) {
@@ -2098,7 +2132,7 @@ TEST_P(APIWriterReaderTest, PublicGetChunksAsyncMultipleRowGroups) {
   for (const auto* strategy : {"parallelism", "none", "all", "bytes"}) {
     ASSERT_EQ(SetValue(properties_, PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY, strategy), std::nullopt);
     auto async_reader = Reader::create(cgs, schema_, columns, std::make_shared<const api::Properties>(properties_));
-    ASSERT_AND_ASSIGN(auto scan, async_reader->get_record_batch_reader());
+    ASSERT_AND_ASSIGN(auto scan, async_reader->get_record_batch_reader("", pool.get(), parallelism_));
     ASSERT_AND_ASSIGN(auto scanned, scan->ToTable());
     ASSERT_EQ(scanned->num_columns(), 1);
     ASSERT_AND_ASSIGN(auto combined, scanned->CombineChunksToBatch());
@@ -2212,8 +2246,8 @@ TEST_P(APIWriterReaderTest, ColumnGroupPreCancelledTasksSkipFileOpen) {
   ASSERT_AND_ASSIGN(auto lazy,
                     ColumnGroupLazyReader::create(schema_, group, std::make_shared<const api::Properties>(properties_),
                                                   group->columns, nullptr));
-  auto tasks = ChunkTask::Build(
-      {{0}}, [&chunks](size_t, int64_t index) -> const ChunkInfo& { return chunks->get_chunk_info(index); });
+  auto tasks =
+      ChunkTask::Build({0}, [&chunks](int64_t index) -> const ChunkInfo& { return chunks->get_chunk_info(index); });
   ASSERT_EQ(tasks.size(), 1);
   TakeTask take_task{0, 0, {0, 3, 7}, 0};
   folly::CancellationSource cancellation;
@@ -2501,13 +2535,19 @@ TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
   ASSERT_EQ(warm_table->num_rows(), 2);
 
   // The synchronous API must return the backend error through arrow::Result.
-  const auto storage_error =
-      ToSegcoreError(MakeExtendError(ExtendStatusCode::StorageTransientNetwork, "network failure"));
+  const std::string diagnostic = "private callback diagnostic";
+  const auto transient = MakeExtendError(ExtendStatusCode::StorageTransientNetwork, "network failure");
   const auto invalid = arrow::Status::Invalid("corrupt backend data");
   for (size_t workers : {1, 2}) {
     SCOPED_TRACE(workers);
-    failure = std::make_exception_ptr(storage_error);
-    EXPECT_EQ(ToSegcoreErrorCode(chunk_reader->get_chunks({0}, workers).status()), milvus::StorageTransientError);
+    failure = std::make_exception_ptr(std::runtime_error(diagnostic));
+    const auto status = chunk_reader->get_chunks({0}, workers).status();
+    ASSERT_TRUE(status.IsIOError());
+    EXPECT_EQ(status.ToString().find(diagnostic), std::string::npos);
+    failure = std::make_exception_ptr(::parquet::ParquetStatusException(transient));
+    const auto reported = chunk_reader->get_chunks({0}, workers).status();
+    EXPECT_EQ(reported, transient);
+    EXPECT_EQ(reported.detail(), transient.detail());
     failure = std::make_exception_ptr(::parquet::ParquetStatusException(invalid));
     EXPECT_EQ(chunk_reader->get_chunks({0}, workers).status(), invalid);
     failure = std::make_exception_ptr(std::bad_alloc());
@@ -2527,7 +2567,7 @@ TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
   for (const auto& injected :
        {std::exception_ptr{}, std::make_exception_ptr(std::bad_alloc()),
         std::make_exception_ptr(folly::OperationCancelled()), std::make_exception_ptr(folly::FutureCancellation()),
-        std::make_exception_ptr(storage_error)}) {
+        std::make_exception_ptr(std::runtime_error(diagnostic))}) {
     failure = injected;
     auto verify_completion = [&](auto make_future) {
       for (const std::string cancel_mode : {"none", "late", "in_flight"}) {

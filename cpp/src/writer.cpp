@@ -15,7 +15,6 @@
 #include "milvus-storage/writer.h"
 
 #include <cstdint>
-#include <future>
 #include <iostream>
 #include <regex>
 #include <sstream>
@@ -25,13 +24,11 @@
 
 #include <arrow/io/file.h>
 #include <arrow/util/key_value_metadata.h>
-#include <arrow/util/thread_pool.h>
 #include <arrow/array.h>
 #include <arrow/type.h>
 #include <arrow/compute/api.h>
 #include <parquet/properties.h>
 #include <fmt/format.h>
-#include <folly/ScopeGuard.h>
 
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/fiu_local.h"
@@ -41,7 +38,6 @@
 #include "milvus-storage/common/layout.h"
 #include "milvus-storage/common/log.h"
 #include "milvus-storage/format/column_group_writer.h"
-#include "tracing/runtime.h"
 
 namespace milvus_storage::api {
 
@@ -412,21 +408,25 @@ class WriterImpl : public Writer {
                       schema_->ToString(true), column_group_writers_.size(), column_groups_.size()));
     }
 
+    // If any column group writer have not been created. just closed the exist one.
+    for (int i = 0; i < column_group_writers_.size(); i++) {
+      ARROW_ASSIGN_OR_RAISE(auto column_group_files, column_group_writers_[i]->Close());
+      std::swap(column_groups_[i]->files, column_group_files);
+      cgs_->emplace_back(column_groups_[i]);
+    }
+
     closed_ = true;
-    ARROW_ASSIGN_OR_RAISE(auto completed, close_column_groups());
+
     if (column_group_writers_.size() < column_groups_.size()) {
       LOG_STORAGE_WARNING_ << fmt::format(
           "Current writer have not been inited success. just return a emptu column groups."
           "[base_path={}, schema={}, writers={}, groups={}]",
           base_path_,  // NOLINT
           schema_->ToString(true), column_group_writers_.size(), column_groups_.size());
+      cgs_->clear();
       return cgs_;
     }
 
-    for (size_t i = 0; i < completed.size(); ++i) {
-      column_groups_[i]->files = std::move(completed[i]);
-      cgs_->emplace_back(column_groups_[i]);
-    }
     return cgs_;
   }
 
@@ -450,45 +450,6 @@ class WriterImpl : public Writer {
   std::vector<size_t> group_memory_usage_;  ///< Buffered input bytes per column group
 
   // ==================== Internal Helper Methods ====================
-
-  arrow::Result<std::vector<std::vector<ColumnGroupFile>>> close_column_groups() {
-    using Files = std::vector<ColumnGroupFile>;
-    const auto count = column_group_writers_.size();
-    std::vector<Files> completed(count);
-    if (count == 1) {
-      ARROW_ASSIGN_OR_RAISE(completed.front(), column_group_writers_.front()->Close());
-      return completed;
-    }
-
-    auto* pool = count == 0 ? nullptr : arrow::internal::GetCpuThreadPool();
-    // A pool worker must not block waiting for work queued to its own pool.
-    const bool parallel = pool && !pool->OwnsThisThread();
-
-    std::vector<std::future<arrow::Result<Files>>> futures;
-    futures.reserve(count);
-    // Workers borrow the writers. Drain them on submission errors and failed closes.
-    auto drain = folly::makeGuard([&]() noexcept {
-      for (auto& future : futures) {
-        if (future.valid()) {
-          future.wait();
-        }
-      }
-    });
-    for (const auto& writer : column_group_writers_) {
-      std::packaged_task<arrow::Result<Files>()> task(tracing::Bind([group = writer.get()] { return group->Close(); }));
-      auto future = task.get_future();
-      if (parallel) {
-        ARROW_RETURN_NOT_OK(pool->Spawn(std::move(task)));
-      } else {
-        task();
-      }
-      futures.emplace_back(std::move(future));
-    }
-    for (size_t i = 0; i < count; ++i) {
-      ARROW_ASSIGN_OR_RAISE(completed[i], futures[i].get());
-    }
-    return completed;
-  }
 
   /**
    * @brief Initializes column group writers based on the policy

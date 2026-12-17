@@ -729,8 +729,7 @@ TEST_F(StorageTracingTest, ColumnGroupEntriesKeepSeparateParentsWithSharedMetada
   ASSERT_AND_ASSIGN(auto chunk, std::move(warm_cache));
   EXPECT_FALSE(Spans().empty());
   ASSERT_AND_ASSIGN(auto lazy, ColumnGroupLazyReader::create(schema, groups->front(), properties, columns, {}, cache));
-  auto tasks =
-      ChunkTask::Build({{0}}, [&](size_t, int64_t index) -> const ChunkInfo& { return chunk->get_chunk_info(index); });
+  auto tasks = ChunkTask::Build({0}, [&](int64_t index) -> const ChunkInfo& { return chunk->get_chunk_info(index); });
   ASSERT_EQ(tasks.size(), 1);
 
   auto pending_chunk = [&] {
@@ -845,8 +844,7 @@ TEST_F(ParquetReadTracingTest, ColdAsyncUnknownSizeHeadBelongsToSubmittingTask) 
   ASSERT_EQ(group->files.front().Get<uint64_t>(kPropertyFileSize), 0);
   ASSERT_AND_ASSIGN(auto chunk,
                     ColumnGroupReader::create(schema, group, group->columns, properties, {}, "", MetadataCache(false)));
-  const auto tasks =
-      ChunkTask::Build({{0}}, [&](size_t, int64_t i) -> const ChunkInfo& { return chunk->get_chunk_info(i); });
+  const auto tasks = ChunkTask::Build({0}, [&](int64_t i) -> const ChunkInfo& { return chunk->get_chunk_info(i); });
   ASSERT_EQ(tasks.size(), 1);
 
   auto parent = AttachParent(Parent(1));
@@ -970,8 +968,7 @@ TEST_F(ParquetReadTracingTest, SameTraceTasksAttributeReadsOnTheSameFile) {
     auto parent = Parent(parent_id);
     parent.trace_id = Parent(1).trace_id;
     auto scope = AttachParent(parent);
-    auto tasks =
-        ChunkTask::Build({{index}}, [&](size_t, int64_t i) -> const ChunkInfo& { return chunk->get_chunk_info(i); });
+    auto tasks = ChunkTask::Build({index}, [&](int64_t i) -> const ChunkInfo& { return chunk->get_chunk_info(i); });
     return chunk->get_chunks_async(tasks.front());
   };
   auto first = submit(0, 2);

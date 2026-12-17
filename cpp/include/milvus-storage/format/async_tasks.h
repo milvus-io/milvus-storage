@@ -45,19 +45,16 @@ AsyncTaskSplitStrategy GetAsyncTaskSplitStrategy(const std::shared_ptr<const Pro
 // One natural chunk task covers a contiguous half-open row range in one file.
 // Splitting preserves the file and range-continuity invariant.
 struct ChunkTask {
-  using ChunkInfoGetter = std::function<const ChunkInfo&(size_t reader_index, int64_t chunk_index)>;
-
   size_t file_index;
   std::vector<int64_t> chunk_indices;
   uint64_t range_start;
   uint64_t range_end;
   folly::CancellationToken cancellation;  // Bound by the submitting reader, after planning.
-  size_t reader_index = 0;                // Column group in the request, independent of file_index.
 
   class SplitTraits {
  public:
     // Bind the chunk metadata lookup used to place splits on chunk boundaries.
-    explicit SplitTraits(ChunkInfoGetter get_chunk_info);
+    explicit SplitTraits(std::function<const ChunkInfo&(int64_t)> get_chunk_info);
 
     // Return the number of logical chunks used as this task's split weight.
     [[nodiscard]] size_t size(const ChunkTask& task) const;
@@ -68,15 +65,33 @@ struct ChunkTask {
     // Pack complete chunks in file order. Return false without modifying tasks
     // when projected stored-byte sizes are unavailable.
     bool split_by_bytes(std::vector<ChunkTask>& tasks, uint64_t target_bytes) const;
+    // Append splits for a positive byte target. Discard the pending plan on failure.
+    bool split_by_bytes(const ChunkTask& task, uint64_t target_bytes, std::vector<ChunkTask>& out) const;
 
  private:
-    ChunkInfoGetter get_chunk_info_;
+    std::function<const ChunkInfo&(int64_t)> get_chunk_info_;
   };
 
-  // Each reader supplies sorted, unique, validated chunk indices. An empty
-  // group retains its position so tasks always refer to the original reader.
-  static std::vector<ChunkTask> Build(const std::vector<std::vector<int64_t>>& chunks_by_reader,
-                                      const ChunkInfoGetter& get_chunk_info);
+  // Build one natural task per contiguous chunk range in each file. Callers
+  // provide sorted, unique, validated chunk indices.
+  static std::vector<ChunkTask> Build(const std::vector<int64_t>& chunk_indices,
+                                      const std::function<const ChunkInfo&(int64_t)>& get_chunk_info);
+};
+
+// File and chunk numbers are local to a reader. Only the packed scan needs
+// the group index to split and dispatch a round across readers.
+struct GroupedChunkTask {
+  size_t reader_index;
+  ChunkTask task;
+
+  struct SplitTraits {
+    std::vector<ChunkTask::SplitTraits> reader_traits;
+
+    [[nodiscard]] size_t size(const GroupedChunkTask& task) const;
+    [[nodiscard]] bool can_split(const GroupedChunkTask& task) const;
+    [[nodiscard]] GroupedChunkTask split(GroupedChunkTask& left) const;
+    bool split_by_bytes(std::vector<GroupedChunkTask>& tasks, uint64_t target_bytes) const;
+  };
 };
 
 // One task reads one file and covers consecutive positions in the input request.

@@ -17,9 +17,7 @@
 #include "milvus-storage/format/column_group_reader.h"
 
 #include <algorithm>
-#include <iterator>
 #include <sstream>
-#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -35,7 +33,8 @@
 #include <arrow/type_fwd.h>
 #include <fmt/format.h>
 
-#include "async_read.h"
+#include "chunk_read.h"
+#include "read_status.h"
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/log.h"
@@ -54,8 +53,6 @@
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 
 namespace milvus_storage::api {
-
-using internal::ChunkBatches;
 
 template <typename ReaderT>
 class ColumnGroupReaderImpl : public ColumnGroupReader {
@@ -93,9 +90,10 @@ class ColumnGroupReaderImpl : public ColumnGroupReader {
 
   private:
   arrow::Result<std::shared_ptr<arrow::RecordBatch>> get_chunk_impl(int64_t chunk_index);
+  arrow::Result<ChunkBatches> read_chunks_from_files(const std::vector<int64_t>& sorted);
+  arrow::Result<ChunkBatches> read_chunks_from_files_impl(const std::vector<int64_t>& sorted);
   arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> get_chunks_impl(
       const std::vector<int64_t>& chunk_indices, size_t parallelism);
-  arrow::Result<ChunkBatches> read_chunks_serial(const internal::ChunkPlan& plan);
   folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>> get_chunks_async_impl(
       const ChunkTask& task, const tracing::OperationTrace& trace);
 
@@ -290,6 +288,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> ColumnGroupReaderImpl
 
   auto file = column_group_->files[file_index];
   if (!cache_.enabled()) {
+    // Without metadata caching, create and open a fresh stateful format reader.
     // A format factory may open the file inline. Run it on the consuming executor.
     // Once queued, preserve open errors even if the caller cancels.
     return folly::makeSemiFuture()
@@ -315,6 +314,8 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> ColumnGroupReaderImpl
         });
   }
 
+  // Share only immutable metadata across tasks, then apply projection and
+  // predicate to a new stateful reader for this file operation.
   // Cache lookup is deferred. Synchronous formats must also open inside the
   // continuation so one file cannot block submission of the remaining tasks.
   auto key = ReaderT::MetaTrait::cache_key(file, properties_);
@@ -389,7 +390,8 @@ folly::SemiFuture<arrow::Status> ColumnGroupReaderImpl<ReaderT>::open_async(foll
 
   std::vector<folly::SemiFuture<arrow::Result<OpenedFile>>> futures;
   futures.reserve(cg_files.size());
-  // Build all deferred opens before waiting for any file.
+  // Create every file-open future before fan-in. Defer synchronous factories
+  // as well so opening one file does not block submission of the next.
   for (size_t file_idx = 0; file_idx < cg_files.size(); ++file_idx) {
     auto cg_file = cg_files[file_idx];
     auto future =
@@ -410,7 +412,8 @@ folly::SemiFuture<arrow::Status> ColumnGroupReaderImpl<ReaderT>::open_async(foll
   return folly::collectAll(std::move(futures))
       .deferValue([this, file_count = cg_files.size(),
                    cancellation = std::move(cancellation)](auto&& open_results) -> arrow::Status {
-        ARROW_RETURN_NOT_OK(internal::UnwrapReadResult(internal::CollectReadStatus(open_results)));
+        // Drain every open and preserve any real error before cancellation.
+        ARROW_RETURN_NOT_OK(UnwrapReadResult(CollectReadStatus(open_results), "Column group file open"));
         ARROW_RETURN_IF_CANCELLED(cancellation);
         chunk_infos_.clear();
         file_schema_.reset();
@@ -503,10 +506,25 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> ColumnGroupReaderImpl<ReaderT
   return rb;
 }
 
-namespace {
+// Retain the synchronous API's contiguous blocks and worker-based split size.
+static std::vector<std::vector<int64_t>> split_chunks(const std::vector<int64_t>& sorted, size_t workers) {
+  const auto block_size =
+      sorted.size() > workers ? 1 + (sorted.size() - 1) / std::max<size_t>(workers, 1) : sorted.size();
+  std::vector<std::vector<int64_t>> blocks;
+  for (size_t first = 0; first < sorted.size();) {
+    size_t end = first + 1;
+    while (end < sorted.size() && end - first < block_size && sorted[end] == sorted[end - 1] + 1) {
+      ++end;
+    }
+    blocks.emplace_back(sorted.begin() + first, sorted.begin() + end);
+    first = end;
+  }
+  return blocks;
+}
 
-// A task can outlive its caller. Only the row counts are needed to slice its result.
-arrow::Result<std::vector<size_t>> TaskChunkRows(const ChunkTask& task, const std::vector<ChunkInfo>& chunks) {
+// Validate the task before opening a backend reader and copy the row counts
+// needed to slice its result. Async continuations can outlive the caller.
+static arrow::Result<std::vector<size_t>> task_chunk_rows(const ChunkTask& task, const std::vector<ChunkInfo>& chunks) {
   std::vector<size_t> result;
   result.reserve(task.chunk_indices.size());
   for (auto index : task.chunk_indices) {
@@ -523,11 +541,13 @@ arrow::Result<std::vector<size_t>> TaskChunkRows(const ChunkTask& task, const st
   return result;
 }
 
-arrow::Result<ChunkBatches> SliceChunks(arrow::RecordBatchReader& rb_reader, const std::vector<size_t>& chunk_rows) {
+static arrow::Result<ChunkBatches> slice_chunks(arrow::RecordBatchReader& rb_reader,
+                                                const std::vector<size_t>& chunk_rows) {
   ARROW_ASSIGN_OR_RAISE(auto rbs, rb_reader.ToRecordBatches());
 
   // A format may coalesce the range into different batch boundaries;
-  // slice it back into one result per logical chunk.
+  // slice it back into one result per logical chunk. Validate the row counts
+  // from file metadata before accessing the returned record batches.
   ChunkBatches result;
   result.reserve(chunk_rows.size());
   size_t rbs_idx = 0;
@@ -548,142 +568,76 @@ arrow::Result<ChunkBatches> SliceChunks(arrow::RecordBatchReader& rb_reader, con
   return result;
 }
 
-}  // namespace
-
-namespace internal {
-
-arrow::Result<ChunkPlan> PlanChunks(const std::vector<int64_t>& indices, size_t count) {
-  ChunkPlan plan(1, indices);
-  auto& sorted = plan.front();
-  std::sort(sorted.begin(), sorted.end());
-  sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
-  if (!sorted.empty() && (sorted.front() < 0 || static_cast<size_t>(sorted.back()) >= count)) {
-    return arrow::Status::Invalid("Chunk index out of range: ", sorted.front() < 0 ? sorted.front() : sorted.back(),
-                                  " out of ", count);
-  }
-  return plan;
-}
-
-ChunkBatches RestoreOrder(const std::vector<int64_t>& indices,
-                          const std::vector<int64_t>& sorted,
-                          ChunkBatches batches) {
-  if (indices == sorted) {
-    return batches;
-  }
-  ChunkBatches result;
-  result.reserve(indices.size());
-  for (auto index : indices) {
-    result.push_back(batches[std::lower_bound(sorted.begin(), sorted.end(), index) - sorted.begin()]);
-  }
-  return result;
-}
-
-folly::SemiFuture<arrow::Result<std::vector<ChunkBatches>>> ReadChunkGroupsAsync(
-    folly::FunctionRef<ColumnGroupReader*(size_t)> reader_at,
-    const ChunkPlan& plan,
-    const std::shared_ptr<const Properties>& properties,
-    size_t parallelism,
-    folly::CancellationToken cancellation) {
-  FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
-  auto lookup = [&](size_t group, int64_t index) -> const ChunkInfo& {
-    return reader_at(group)->get_chunk_info(index);
-  };
-  auto tasks = ChunkTask::Build(plan, lookup);
-  SplitAsyncTasks(tasks, std::max<size_t>(parallelism, 1), ChunkTask::SplitTraits{lookup},
-                  GetAsyncTaskSplitStrategy(properties),
-                  GetValueNoError<uint64_t>(properties, PROPERTY_READER_ASYNC_TASK_SPLIT_SIZE_BYTES));
-
-  // Split appends right halves. collectAll preserves submission order, so
-  // restoring range order here also restores chunk order within each group.
-  std::sort(tasks.begin(), tasks.end(), [](const ChunkTask& a, const ChunkTask& b) {
-    return std::tie(a.reader_index, a.chunk_indices.front()) < std::tie(b.reader_index, b.chunk_indices.front());
-  });
-  std::vector<folly::SemiFuture<arrow::Result<ChunkBatches>>> futures;
-  futures.reserve(tasks.size());
-  std::vector<std::pair<size_t, size_t>> layout;
-  layout.reserve(tasks.size());
-  for (auto& task : tasks) {
-    task.cancellation = cancellation;
-    layout.emplace_back(task.reader_index, task.chunk_indices.size());
-    futures.push_back(reader_at(task.reader_index)->get_chunks_async(task));
-  }
-  return folly::collectAll(std::move(futures))
-      .deferValue([layout = std::move(layout), groups = plan.size(), cancellation = std::move(cancellation)](
-                      auto&& all_results) -> arrow::Result<std::vector<ChunkBatches>> {
-        ARROW_RETURN_NOT_OK(CollectReadStatus(all_results).value());
-        ARROW_RETURN_IF_CANCELLED(cancellation);
-        std::vector<ChunkBatches> batches(groups);
-        for (size_t i = 0; i < layout.size(); ++i) {
-          const auto [group, count] = layout[i];
-          auto result = std::move(all_results[i].value()).ValueOrDie();
-          if (result.size() != count || std::find(result.begin(), result.end(), nullptr) != result.end()) {
-            return arrow::Status::Invalid("Invalid chunk results for column group ", group);
-          }
-          std::move(result.begin(), result.end(), std::back_inserter(batches[group]));
-        }
-        ARROW_RETURN_IF_CANCELLED(cancellation);
-        return batches;
-      });
-}
-
-}  // namespace internal
-
 template <typename ReaderT>
-arrow::Result<ChunkBatches> ColumnGroupReaderImpl<ReaderT>::get_chunks(const std::vector<int64_t>& chunk_indices,
-                                                                       size_t parallelism) {
-  return tracing::Run("storage.read",
-                      [&] {
-                        return internal::UnwrapReadResult(
-                            folly::makeTryWith([&] { return get_chunks_impl(chunk_indices, parallelism); }));
-                      },
-                      false, {.operation = "get_chunks"});
+arrow::Result<ChunkBatches> ColumnGroupReaderImpl<ReaderT>::read_chunks_from_files(const std::vector<int64_t>& sorted) {
+  return tracing::Run("storage.read_task", [&] { return read_chunks_from_files_impl(sorted); }, false,
+                      {.operation = "read_chunks_from_files", .format = column_group_->format.c_str()});
 }
 
 template <typename ReaderT>
-arrow::Result<ChunkBatches> ColumnGroupReaderImpl<ReaderT>::get_chunks_impl(const std::vector<int64_t>& chunk_indices,
-                                                                            size_t parallelism) {
+arrow::Result<ChunkBatches> ColumnGroupReaderImpl<ReaderT>::read_chunks_from_files_impl(
+    const std::vector<int64_t>& sorted) {
+  // Build contiguous file ranges and reuse one reader across disjoint ranges in the same file.
+  auto tasks = ChunkTask::Build(sorted, [this](int64_t i) -> const ChunkInfo& { return chunk_infos_[i]; });
+  ChunkBatches batches;
+  batches.reserve(sorted.size());
+  std::shared_ptr<ReaderT> reader;
+  size_t file = 0;
+  for (const auto& task : tasks) {
+    ARROW_ASSIGN_OR_RAISE(auto rows, task_chunk_rows(task, chunk_infos_));
+    if (!reader || file != task.file_index) {
+      file = task.file_index;
+      ARROW_ASSIGN_OR_RAISE(reader, open_reader_for_file(file));
+    }
+    ARROW_ASSIGN_OR_RAISE(auto range, reader->read_with_range(task.range_start, task.range_end));
+    ARROW_ASSIGN_OR_RAISE(auto result, slice_chunks(*range, rows));
+    ARROW_RETURN_NOT_OK(AppendChunks(batches, std::move(result), task.chunk_indices.size()));
+  }
+  return batches;
+}
+
+template <typename ReaderT>
+arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ColumnGroupReaderImpl<ReaderT>::get_chunks(
+    const std::vector<int64_t>& chunk_indices, size_t parallelism) {
+  return tracing::Run(
+      "storage.read",
+      [&] { return UnwrapReadResult(folly::makeTryWith([&] { return get_chunks_impl(chunk_indices, parallelism); })); },
+      false, {.operation = "get_chunks"});
+}
+
+template <typename ReaderT>
+arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> ColumnGroupReaderImpl<ReaderT>::get_chunks_impl(
+    const std::vector<int64_t>& chunk_indices, size_t parallelism) {
   assert(opened_);
-  ARROW_ASSIGN_OR_RAISE(auto plan, internal::PlanChunks(chunk_indices, total_number_of_chunks()));
-  if (plan.front().empty()) {
+  FIU_RETURN_ON(FIUKEY_COLUMN_GROUP_READ_FAIL,
+                arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_COLUMN_GROUP_READ_FAIL)));
+  ARROW_ASSIGN_OR_RAISE(auto sorted, PlanChunks(chunk_indices, total_number_of_chunks()));
+  if (sorted.empty()) {
     return ChunkBatches{};
   }
 
   ChunkBatches batches;
   if (parallelism > 1) {
     auto pool = ThreadPoolHolder::GetThreadPool(parallelism);
-    auto read = internal::ReadChunkGroupsAsync([this](size_t) { return this; }, plan, properties_, pool->numThreads());
-    ARROW_ASSIGN_OR_RAISE(auto groups, std::move(read).via(pool.get()).get());
-    batches = std::move(groups.front());
-  } else {
-    ARROW_ASSIGN_OR_RAISE(
-        batches, tracing::Run("storage.read_task", [&] { return read_chunks_serial(plan); }, false,
-                              {.operation = "read_chunks_from_files", .format = column_group_->format.c_str()}));
-  }
-  return internal::RestoreOrder(chunk_indices, plan.front(), std::move(batches));
-}
-
-template <typename ReaderT>
-arrow::Result<ChunkBatches> ColumnGroupReaderImpl<ReaderT>::read_chunks_serial(const internal::ChunkPlan& plan) {
-  // A serial call can run on the pool's only worker. Read on the caller
-  // and reuse one file handle across disjoint ranges of that file.
-  FIU_RETURN_ON(FIUKEY_COLUMN_GROUP_READ_FAIL,
-                arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_COLUMN_GROUP_READ_FAIL)));
-  auto tasks = ChunkTask::Build(plan, [this](size_t, int64_t i) -> const ChunkInfo& { return chunk_infos_[i]; });
-  ChunkBatches batches;
-  batches.reserve(plan.front().size());
-  std::shared_ptr<ReaderT> reader;
-  size_t file = 0;
-  for (const auto& task : tasks) {
-    ARROW_ASSIGN_OR_RAISE(auto rows, TaskChunkRows(task, chunk_infos_));
-    if (!reader || file != task.file_index) {
-      file = task.file_index;
-      ARROW_ASSIGN_OR_RAISE(reader, open_reader_for_file(file));
+    auto blocks = split_chunks(sorted, pool->numThreads());
+    std::vector<folly::SemiFuture<arrow::Result<ChunkBatches>>> futures;
+    std::vector<size_t> counts;
+    futures.reserve(blocks.size());
+    counts.reserve(blocks.size());
+    auto context = tracing::Capture();
+    for (auto& block : blocks) {
+      counts.push_back(block.size());
+      futures.push_back(folly::makeSemiFuture().deferValue([this, block = std::move(block), context](folly::Unit) {
+        tracing::ContextScope scope(context);
+        return read_chunks_from_files(block);
+      }));
     }
-    ARROW_ASSIGN_OR_RAISE(auto range, reader->read_with_range(task.range_start, task.range_end));
-    ARROW_ASSIGN_OR_RAISE(auto result, SliceChunks(*range, rows));
-    std::move(result.begin(), result.end(), std::back_inserter(batches));
+    auto results = folly::collectAll(std::move(futures)).via(pool.get()).get();
+    ARROW_ASSIGN_OR_RAISE(batches, CollectChunks(std::move(results), counts, sorted.size()));
+  } else {
+    ARROW_ASSIGN_OR_RAISE(batches, read_chunks_from_files(sorted));
   }
-  return batches;
+  return RestoreOrder(chunk_indices, sorted, std::move(batches));
 }
 
 template <typename ReaderT>
@@ -773,7 +727,7 @@ ColumnGroupReaderImpl<ReaderT>::get_chunks_async_impl(const ChunkTask& task, con
                 folly::makeSemiFuture(arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>>(
                     arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_COLUMN_GROUP_READ_FAIL)))));
 
-  FOLLY_ARROW_ASSIGN_OR_RAISE(auto rows, TaskChunkRows(task, chunk_infos_));
+  FOLLY_ARROW_ASSIGN_OR_RAISE(auto rows, task_chunk_rows(task, chunk_infos_));
 
   // Each task opens independent mutable format-reader state; immutable cached
   // metadata may still be shared across those readers.
@@ -795,7 +749,7 @@ ColumnGroupReaderImpl<ReaderT>::get_chunks_async_impl(const ChunkTask& task, con
                       // the independent FormatReader that produced it.
                       (void)reader;
                       ARROW_ASSIGN_OR_RAISE(auto rb_reader, std::move(rb_reader_result));
-                      ARROW_ASSIGN_OR_RAISE(auto result, SliceChunks(*rb_reader, rows));
+                      ARROW_ASSIGN_OR_RAISE(auto result, slice_chunks(*rb_reader, rows));
                       ARROW_RETURN_IF_CANCELLED(cancellation);
                       return result;
                     }));

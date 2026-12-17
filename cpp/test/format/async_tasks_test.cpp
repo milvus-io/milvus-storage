@@ -21,8 +21,9 @@
 #include <string>
 #include <vector>
 
-#include "format/async_read.h"
+#include "format/read_status.h"
 #include "milvus-storage/common/arrow_util.h"
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/format/async_tasks.h"
 #include "milvus-storage/format/column_group_reader.h"
 
@@ -102,9 +103,7 @@ TEST(AsyncTasksTest, FollyArrowAssignOrRaiseSupportsSuccessfulStatusSemiFuture) 
   EXPECT_TRUE(status.ok()) << status.ToString();
 }
 
-TEST(AsyncTasksTest, OpenPreservesReadErrorsAcrossCancelledFilesAndGroups) {
-  using api::internal::CollectReadStatus;
-  using api::internal::UnwrapReadResult;
+TEST(ReadStatusTest, PreservesReadErrorsAcrossCancelledFilesAndGroups) {
   const auto cancelled = arrow::Status::Cancelled("cancelled open");
   std::vector<folly::Try<arrow::Result<int>>> files;
   files.emplace_back(folly::make_exception_wrapper<::parquet::ParquetStatusException>(cancelled));
@@ -117,7 +116,9 @@ TEST(AsyncTasksTest, OpenPreservesReadErrorsAcrossCancelledFilesAndGroups) {
   std::vector<folly::Try<arrow::Result<int>>> groups;
   groups.emplace_back(arrow::Result<int>(first));
   groups.emplace_back(arrow::Result<int>(second));
-  EXPECT_EQ(ToSegcoreErrorCode(UnwrapReadResult(CollectReadStatus(groups))), milvus::StorageTransientError);
+  const auto status = UnwrapReadResult(CollectReadStatus(groups));
+  EXPECT_EQ(status, failure);
+  EXPECT_EQ(status.detail(), failure.detail());
 }
 
 TEST(AsyncTasksTest, ChunkTaskBuildGroupsByFileAndMergesContiguousRanges) {
@@ -127,11 +128,9 @@ TEST(AsyncTasksTest, ChunkTaskBuildGroupsByFileAndMergesContiguousRanges) {
       {.file_index = 1, .row_offset_in_file = 0, .number_of_rows = 7},
       {.file_index = 0, .row_offset_in_file = 30, .number_of_rows = 5},
   };
-  auto get_chunk_info = [&chunk_infos](size_t, int64_t chunk_index) -> const ChunkInfo& {
-    return chunk_infos[chunk_index];
-  };
+  auto get_chunk_info = [&chunk_infos](int64_t chunk_index) -> const ChunkInfo& { return chunk_infos[chunk_index]; };
 
-  auto tasks = ChunkTask::Build({{0, 1, 2, 3}}, get_chunk_info);
+  auto tasks = ChunkTask::Build({0, 1, 2, 3}, get_chunk_info);
 
   ASSERT_EQ(tasks.size(), 3);
   EXPECT_EQ(tasks[0].file_index, 0);
@@ -154,45 +153,56 @@ TEST(AsyncTasksTest, ChunkTasksSplitAcrossReadersUsingTheirOwnMetadata) {
   std::vector<std::vector<ChunkInfo>> infos(3);
   for (size_t i : {0, 2}) {
     const size_t rows = i == 0 ? 10 : 7;
-    for (size_t j = 0; j < 8; ++j) {
+    for (size_t j = 0; j < 4; ++j) {
       infos[i].push_back(
           {.file_index = 0, .row_offset_in_file = j * rows, .number_of_rows = rows, .read_size = i == 0 ? 2 : 4});
     }
   }
-  auto lookup = [&](size_t reader, int64_t index) -> const ChunkInfo& { return infos.at(reader).at(index); };
-  const ChunkTask::SplitTraits traits{lookup};
-  auto single = ChunkTask::Build({{}, {}, {0, 1, 2, 3, 4, 5, 6, 7}}, lookup);
-  ASSERT_EQ(single.size(), 1);
-  SplitAsyncTasks(single, 4, traits, AsyncTaskSplitStrategy::kSplitToParallelism);
-  ASSERT_EQ(single.size(), 4);
-  for (const auto& task : single) {
-    EXPECT_EQ(task.reader_index, 2);
-    ASSERT_EQ(task.chunk_indices.size(), 2);
-    EXPECT_EQ(task.range_start, task.chunk_indices.front() * 7);
-    EXPECT_EQ(task.range_end, task.range_start + 14);
+  GroupedChunkTask::SplitTraits traits;
+  std::vector<GroupedChunkTask> natural;
+  for (size_t i = 0; i < infos.size(); ++i) {
+    auto lookup = [&, i](int64_t index) -> const ChunkInfo& { return infos.at(i).at(index); };
+    traits.reader_traits.emplace_back(lookup);
+    if (!infos[i].empty()) {
+      for (auto& task : ChunkTask::Build({0, 1, 2, 3}, lookup)) {
+        natural.push_back({i, std::move(task)});
+      }
+    }
   }
+  ASSERT_EQ(natural.size(), 2);
 
   // Both groups use file 0 and identical chunk indices but different row and byte sizes.
-  const auto natural = ChunkTask::Build({{0, 1, 2, 3}, {}, {0, 1, 2, 3}}, lookup);
-  ASSERT_EQ(natural.size(), 2);
   auto tasks = natural;
   SplitAsyncTasks(tasks, 4, traits, AsyncTaskSplitStrategy::kSplitToParallelism);
   ASSERT_EQ(tasks.size(), 4);
-  for (const auto& task : tasks) {
+  for (const auto& [reader, task] : tasks) {
     EXPECT_EQ(task.chunk_indices.size(), 2);
-    EXPECT_EQ(task.range_end - task.range_start, task.reader_index == 0 ? 20 : 14);
+    EXPECT_EQ(task.range_end - task.range_start, reader == 0 ? 20 : 14);
   }
 
   tasks = natural;
   SplitAsyncTasks(tasks, 4, traits, AsyncTaskSplitStrategy::kSplitByBytes, 8);
   ASSERT_EQ(tasks.size(), 3);
   EXPECT_EQ(tasks[0].reader_index, 0);
-  EXPECT_EQ(tasks[0].range_end, 40);
+  EXPECT_EQ(tasks[0].task.range_end, 40);
   EXPECT_EQ(tasks[1].reader_index, 2);
-  EXPECT_EQ(tasks[1].range_end, 14);
+  EXPECT_EQ(tasks[1].task.range_end, 14);
   EXPECT_EQ(tasks[2].reader_index, 2);
-  EXPECT_EQ(tasks[2].range_start, 14);
-  EXPECT_EQ(tasks[2].range_end, 28);
+  EXPECT_EQ(tasks[2].task.range_start, 14);
+  EXPECT_EQ(tasks[2].task.range_end, 28);
+
+  // The first group has already split by bytes when the second runs out of
+  // metadata. The parallelism fallback must see both original ranges.
+  infos[2][3].read_size.reset();
+  tasks = natural;
+  SplitAsyncTasks(tasks, 2, traits, AsyncTaskSplitStrategy::kSplitByBytes, 2);
+  ASSERT_EQ(tasks.size(), natural.size());
+  for (size_t i = 0; i < tasks.size(); ++i) {
+    EXPECT_EQ(tasks[i].reader_index, natural[i].reader_index);
+    EXPECT_EQ(tasks[i].task.chunk_indices, natural[i].task.chunk_indices);
+    EXPECT_EQ(tasks[i].task.range_start, natural[i].task.range_start);
+    EXPECT_EQ(tasks[i].task.range_end, natural[i].task.range_end);
+  }
 }
 
 TEST(AsyncTasksTest, TakeTaskBuildGroupsRowsByColumnGroupAndFile) {
@@ -347,9 +357,7 @@ TEST(AsyncTasksTest, ChunkTaskNestedSplitTraitsSplitsChunkRange) {
       {.file_index = 0, .row_offset_in_file = 20, .number_of_rows = 10},
       {.file_index = 0, .row_offset_in_file = 30, .number_of_rows = 10},
   };
-  auto get_chunk_info = [&chunk_infos](size_t, int64_t chunk_index) -> const ChunkInfo& {
-    return chunk_infos[chunk_index];
-  };
+  auto get_chunk_info = [&chunk_infos](int64_t chunk_index) -> const ChunkInfo& { return chunk_infos[chunk_index]; };
   ChunkTask task{
       .file_index = 0,
       .chunk_indices = {0, 1, 2, 3},
@@ -455,8 +463,8 @@ TEST(AsyncTasksTest, SplitByBytesPacksWholeChunksWithinNaturalRanges) {
       {.file_index = 0, .row_offset_in_file = 60, .number_of_rows = 10, .read_size = 1},
       {.file_index = 1, .row_offset_in_file = 0, .number_of_rows = 10, .read_size = 1},
   };
-  auto lookup = [&infos](size_t, int64_t i) -> const ChunkInfo& { return infos[i]; };
-  auto tasks = ChunkTask::Build({{0, 1, 2, 3, 4, 5, 6}}, lookup);
+  auto lookup = [&infos](int64_t i) -> const ChunkInfo& { return infos[i]; };
+  auto tasks = ChunkTask::Build({0, 1, 2, 3, 4, 5, 6}, lookup);
   folly::CancellationSource cancellation;
   for (auto& task : tasks) {
     task.cancellation = cancellation.getToken();
@@ -488,8 +496,8 @@ TEST(AsyncTasksTest, SplitByBytesFallsBackWhenStoredSizesAreUnavailable) {
       {.row_offset_in_file = 20, .number_of_rows = 10, .read_size = 4},
       {.row_offset_in_file = 30, .number_of_rows = 10, .read_size = 4},
   };
-  auto lookup = [&infos](size_t, int64_t i) -> const ChunkInfo& { return infos[i]; };
-  auto tasks = ChunkTask::Build({{0, 1, 2, 3}}, lookup);
+  auto lookup = [&infos](int64_t i) -> const ChunkInfo& { return infos[i]; };
+  auto tasks = ChunkTask::Build({0, 1, 2, 3}, lookup);
   SplitAsyncTasks(tasks, 2, ChunkTask::SplitTraits{lookup}, AsyncTaskSplitStrategy::kSplitByBytes, 1);
   ASSERT_EQ(tasks.size(), 2);
   EXPECT_EQ(tasks[0].chunk_indices, (std::vector<int64_t>{0, 1}));
@@ -502,8 +510,8 @@ TEST(AsyncTasksTest, SplitByBytesHandlesZeroAndMaximumStoredSizes) {
       {.row_offset_in_file = 1, .number_of_rows = 1, .read_size = UINT64_MAX},
       {.row_offset_in_file = 2, .number_of_rows = 1, .read_size = 1},
   };
-  auto lookup = [&infos](size_t, int64_t i) -> const ChunkInfo& { return infos[i]; };
-  auto tasks = ChunkTask::Build({{0, 1, 2}}, lookup);
+  auto lookup = [&infos](int64_t i) -> const ChunkInfo& { return infos[i]; };
+  auto tasks = ChunkTask::Build({0, 1, 2}, lookup);
   SplitAsyncTasks(tasks, 1, ChunkTask::SplitTraits{lookup}, AsyncTaskSplitStrategy::kSplitByBytes, UINT64_MAX);
   ASSERT_EQ(tasks.size(), 2);
   EXPECT_EQ(tasks[0].chunk_indices, (std::vector<int64_t>{0, 1}));

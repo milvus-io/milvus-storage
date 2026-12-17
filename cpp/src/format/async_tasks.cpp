@@ -29,7 +29,8 @@
 
 namespace milvus_storage::api {
 
-ChunkTask::SplitTraits::SplitTraits(ChunkInfoGetter get_chunk_info) : get_chunk_info_(std::move(get_chunk_info)) {}
+ChunkTask::SplitTraits::SplitTraits(std::function<const ChunkInfo&(int64_t)> get_chunk_info)
+    : get_chunk_info_(std::move(get_chunk_info)) {}
 
 size_t ChunkTask::SplitTraits::size(const ChunkTask& task) const { return task.chunk_indices.size(); }
 
@@ -38,10 +39,9 @@ bool ChunkTask::SplitTraits::can_split(const ChunkTask& task) const { return siz
 ChunkTask ChunkTask::SplitTraits::split(ChunkTask& left) const {
   size_t mid = left.chunk_indices.size() / 2;
   // The first chunk in the right half defines both new half-open range boundaries.
-  const auto& mid_info = get_chunk_info_(left.reader_index, left.chunk_indices[mid]);
+  const auto& mid_info = get_chunk_info_(left.chunk_indices[mid]);
 
   ChunkTask right;
-  right.reader_index = left.reader_index;
   right.file_index = left.file_index;
   right.cancellation = left.cancellation;
   right.chunk_indices.assign(left.chunk_indices.begin() + mid, left.chunk_indices.end());
@@ -59,54 +59,111 @@ bool ChunkTask::SplitTraits::split_by_bytes(std::vector<ChunkTask>& tasks, uint6
   }
   std::vector<ChunkTask> result;
   for (const auto& task : tasks) {
-    const auto first = result.size();
-    uint64_t bytes = 0;
-    for (auto index : task.chunk_indices) {
-      const auto& info = get_chunk_info_(task.reader_index, index);
-      if (!info.read_size) {
-        return false;  // Keep the original tasks for the parallelism fallback.
-      }
-      const auto size = *info.read_size;
-      if (result.size() == first || bytes >= target_bytes || size > target_bytes - bytes) {
-        result.push_back(ChunkTask{.file_index = task.file_index,
-                                   .range_start = info.row_offset_in_file,
-                                   .cancellation = task.cancellation,
-                                   .reader_index = task.reader_index});
-        bytes = 0;
-      }
-      result.back().chunk_indices.push_back(index);
-      result.back().range_end = info.row_offset_in_file + info.number_of_rows;
-      bytes += size;
+    if (!split_by_bytes(task, target_bytes, result)) {
+      return false;
     }
   }
   tasks = std::move(result);
   return true;
 }
 
-std::vector<ChunkTask> ChunkTask::Build(const std::vector<std::vector<int64_t>>& chunks_by_reader,
-                                        const ChunkInfoGetter& get_chunk_info) {
+bool ChunkTask::SplitTraits::split_by_bytes(const ChunkTask& task,
+                                            uint64_t target_bytes,
+                                            std::vector<ChunkTask>& out) const {
+  const auto first = out.size();
+  uint64_t bytes = 0;
+  for (auto index : task.chunk_indices) {
+    const auto& info = get_chunk_info_(index);
+    if (!info.read_size) {
+      return false;
+    }
+    const auto size = *info.read_size;
+    if (out.size() == first || bytes >= target_bytes || size > target_bytes - bytes) {
+      out.push_back(ChunkTask{
+          .file_index = task.file_index, .range_start = info.row_offset_in_file, .cancellation = task.cancellation});
+      bytes = 0;
+    }
+    out.back().chunk_indices.push_back(index);
+    out.back().range_end = info.row_offset_in_file + info.number_of_rows;
+    bytes += size;
+  }
+  return true;
+}
+
+std::vector<ChunkTask> ChunkTask::Build(const std::vector<int64_t>& chunk_indices,
+                                        const std::function<const ChunkInfo&(int64_t)>& get_chunk_info) {
+  // Build file-local natural tasks; only physically adjacent chunks are merged
+  // into the same range read.
+  std::map<size_t, std::vector<int64_t>> file_groups;
+  for (auto idx : chunk_indices) {
+    file_groups[get_chunk_info(idx).file_index].push_back(idx);
+  }
+
   std::vector<ChunkTask> tasks;
-  for (size_t reader = 0; reader < chunks_by_reader.size(); ++reader) {
-    std::map<size_t, std::vector<int64_t>> file_groups;
-    for (auto index : chunks_by_reader[reader]) {
-      file_groups[get_chunk_info(reader, index).file_index].push_back(index);
+  for (auto& [file_idx, chunks] : file_groups) {
+    if (chunks.empty()) {
+      continue;
     }
 
-    for (const auto& [file, chunks] : file_groups) {
-      // Merge only physically adjacent chunks in the same file and reader.
-      const auto first = tasks.size();
-      for (auto index : chunks) {
-        const auto& info = get_chunk_info(reader, index);
-        if (tasks.size() == first || tasks.back().range_end != info.row_offset_in_file) {
-          tasks.push_back(
-              ChunkTask{.file_index = file, .range_start = info.row_offset_in_file, .reader_index = reader});
-        }
-        tasks.back().chunk_indices.push_back(index);
-        tasks.back().range_end = info.row_offset_in_file + info.number_of_rows;
+    const auto& first_info = get_chunk_info(chunks[0]);
+    ChunkTask current;
+    current.file_index = file_idx;
+    current.chunk_indices.push_back(chunks[0]);
+    current.range_start = first_info.row_offset_in_file;
+    current.range_end = first_info.row_offset_in_file + first_info.number_of_rows;
+
+    for (size_t i = 1; i < chunks.size(); ++i) {
+      const auto& prev = get_chunk_info(chunks[i - 1]);
+      const auto& curr = get_chunk_info(chunks[i]);
+
+      if (curr.row_offset_in_file == prev.row_offset_in_file + prev.number_of_rows) {
+        current.chunk_indices.push_back(chunks[i]);
+        current.range_end = curr.row_offset_in_file + curr.number_of_rows;
+      } else {
+        tasks.push_back(std::move(current));
+        current = ChunkTask{
+            .file_index = file_idx,
+            .chunk_indices = {chunks[i]},
+            .range_start = curr.row_offset_in_file,
+            .range_end = curr.row_offset_in_file + curr.number_of_rows,
+        };
       }
     }
+    tasks.push_back(std::move(current));
   }
   return tasks;
+}
+
+size_t GroupedChunkTask::SplitTraits::size(const GroupedChunkTask& task) const {
+  return reader_traits[task.reader_index].size(task.task);
+}
+
+bool GroupedChunkTask::SplitTraits::can_split(const GroupedChunkTask& task) const {
+  return reader_traits[task.reader_index].can_split(task.task);
+}
+
+GroupedChunkTask GroupedChunkTask::SplitTraits::split(GroupedChunkTask& left) const {
+  return {left.reader_index, reader_traits[left.reader_index].split(left.task)};
+}
+
+bool GroupedChunkTask::SplitTraits::split_by_bytes(std::vector<GroupedChunkTask>& tasks, uint64_t target_bytes) const {
+  if (target_bytes == 0) {
+    return false;
+  }
+  // Keep the original ranges for the entire round until every group has sizes.
+  std::vector<GroupedChunkTask> result;
+  std::vector<ChunkTask> splits;
+  for (const auto& [reader, task] : tasks) {
+    splits.clear();
+    if (!reader_traits[reader].split_by_bytes(task, target_bytes, splits)) {
+      return false;
+    }
+    for (auto& split : splits) {
+      result.push_back({reader, std::move(split)});
+    }
+  }
+  tasks = std::move(result);
+  return true;
 }
 
 size_t TakeTask::SplitTraits::size(const TakeTask& task) const { return task.file_offsets.size(); }
@@ -354,6 +411,13 @@ template void SplitAsyncTasks<ChunkTask, ChunkTask::SplitTraits>(std::vector<Chu
                                                                  const ChunkTask::SplitTraits& traits,
                                                                  AsyncTaskSplitStrategy strategy,
                                                                  uint64_t target_bytes);
+
+template void SplitAsyncTasks<GroupedChunkTask, GroupedChunkTask::SplitTraits>(
+    std::vector<GroupedChunkTask>& tasks,
+    size_t target_count,
+    const GroupedChunkTask::SplitTraits& traits,
+    AsyncTaskSplitStrategy strategy,
+    uint64_t target_bytes);
 
 template void SplitAsyncTasks<TakeTask, TakeTask::SplitTraits>(std::vector<TakeTask>& tasks,
                                                                size_t target_count,

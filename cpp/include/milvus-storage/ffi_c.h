@@ -697,11 +697,13 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
  * use to the KMS(key management system) integration.
  *
  * The callback receives key metadata and returns the standard padded Base64
- * encoding of the raw AES key (C++ backend: 16, 24 or 32 bytes; Rust: 16 or 32 bytes). Its returned string is
- * borrowed and must remain valid until this adapter has copied it; storage
- * does not free it. Null or invalid encoding means no usable key and fails
- * encrypted reads. The adapter decodes before passing the key to the native
- * C++ reader, whose callback continues to return raw binary key bytes.
+ * encoding of the raw AES key (C++ backend: 16, 24 or 32 bytes; Rust: 16 or 32 bytes).
+ * The returned string is borrowed; storage does not free it. Parallel file opens
+ * may invoke the callback concurrently, so it must be thread-safe and keep each
+ * returned string valid until its corresponding adapter call has decoded it.
+ * Null or invalid encoding means no usable key and fails encrypted reads.
+ * The adapter decodes before passing the key to the native C++ reader, whose
+ * callback continues to return raw binary key bytes.
  *
  * This is a setup-only API and is not thread-safe with read operations. Call it
  * before creating record batch readers, chunk readers, or calling take.

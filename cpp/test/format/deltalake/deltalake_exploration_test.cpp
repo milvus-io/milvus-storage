@@ -1415,8 +1415,8 @@ TEST_F(DeltaReaderTest, ProjectedReadBytesDriveSchedulingWithoutScalingForDeleti
                      .number_of_rows = group.end_offset - group.start_offset,
                      .read_size = group.read_size});
   }
-  const auto lookup = [&infos](size_t, int64_t index) -> const api::ChunkInfo& { return infos[index]; };
-  auto tasks = api::ChunkTask::Build({{0, 1, 2, 3}}, lookup);
+  const auto lookup = [&infos](int64_t index) -> const api::ChunkInfo& { return infos[index]; };
+  auto tasks = api::ChunkTask::Build({0, 1, 2, 3}, lookup);
   ASSERT_EQ(tasks.size(), 1);
   ASSERT_TRUE(narrow_groups[1].read_size.has_value());
   ASSERT_TRUE(narrow_groups[3].read_size.has_value());
@@ -2041,35 +2041,45 @@ TEST_F(DeltaReaderTest, ColumnGroupDispatchSupportsCachedAndUncachedReads) {
   }
 }
 
-TEST_F(DeltaReaderTest, ParallelChunkReadsDeferFileOpen) {
+TEST_F(DeltaReaderTest, ParallelChunkReadsPreserveSyncSplitStrategy) {
   const auto table = Table();
   const std::string key = "0123456789abcdef0123456789abcdef";
   auto schema = arrow::schema({arrow::field("id", arrow::int64())});
   for (const auto* name : {"a.parquet", "b.parquet"}) {
     ::parquet::FileEncryptionProperties::Builder encryption(key);
     encryption.footer_key_metadata(name);
-    WriteRows(table + "/" + name, schema, {Json{{"id", 0}}}, 1, encryption.build());
+    WriteRows(table + "/" + name, schema, {Json{{"id", 0}}, Json{{"id", 1}}, Json{{"id", 2}}, Json{{"id", 3}}}, 1,
+              encryption.build());
   }
-  Commit(table, 0, {Protocol(), Metadata(Schema()), Add(table, "a.parquet", 1), Add(table, "b.parquet", 1)});
+  Commit(table, 0, {Protocol(), Metadata(Schema()), Add(table, "a.parquet", 4), Add(table, "b.parquet", 4)});
   ASSERT_AND_ASSIGN(auto files, Explore(table));
   auto group = std::make_shared<api::ColumnGroup>(api::ColumnGroup{{"id"}, LOON_FORMAT_DELTALAKE_TABLE, files});
 
   // Each encrypted footer needs a key on reopen, even with metadata cached.
+  // Async task splitting must not change the number of synchronous range reads.
   for (bool enabled : {false, true}) {
-    const auto caller = std::this_thread::get_id();
-    std::atomic<size_t> reopens{0};
-    auto retrieve = [&](const std::string&) {
-      if (std::this_thread::get_id() != caller) {
-        ++reopens;
-      }
-      return key;
-    };
-    ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema, group, {"id"}, properties_, retrieve, "",
-                                                                  MetadataCache(enabled)));
-    reopens = 0;
-    ASSERT_AND_ASSIGN(auto batches, reader->get_chunks({0, 1}, 2));
-    ASSERT_EQ(batches.size(), 2);
-    EXPECT_GE(reopens.load(), 2);
+    std::vector<size_t> counts;
+    for (const auto* strategy : {"none", "all"}) {
+      auto properties = std::make_shared<api::Properties>(*properties_);
+      ASSERT_EQ(api::SetValue(*properties, PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY, strategy), std::nullopt);
+      const auto caller = std::this_thread::get_id();
+      std::atomic<size_t> reopens{0};
+      auto retrieve = [&](const std::string&) {
+        if (std::this_thread::get_id() != caller) {
+          ++reopens;
+        }
+        return key;
+      };
+      ASSERT_AND_ASSIGN(auto reader, api::ColumnGroupReader::create(schema, group, {"id"}, properties, retrieve, "",
+                                                                    MetadataCache(enabled)));
+      ASSERT_EQ(reader->total_number_of_chunks(), 8);
+      reopens = 0;
+      ASSERT_AND_ASSIGN(auto batches, reader->get_chunks({0, 1, 2, 3, 4, 5, 6, 7}, 2));
+      ASSERT_EQ(batches.size(), 8);
+      EXPECT_GE(reopens.load(), 2);
+      counts.push_back(reopens.load());
+    }
+    EXPECT_EQ(counts[0], counts[1]);
   }
 }
 

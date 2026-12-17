@@ -21,7 +21,6 @@
 #include <folly/Try.h>
 #include <glog/raw_logging.h>
 
-#include "async_read.h"
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
 #include "milvus-storage/format/deltalake/deltalake_format_reader.h"
 #include "milvus-storage/format/paimon/paimon_format_reader.h"
@@ -29,6 +28,7 @@
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
 #include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
+#include "read_status.h"
 
 namespace milvus_storage {
 
@@ -95,12 +95,15 @@ arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
 
   // Run the loader outside mutex_ so unrelated cache operations are not serialized
   // behind metadata I/O. The leader publishes both success and failure below.
-  auto result = api::internal::UnwrapReadResult(folly::makeTryWith(load_fn), arrow::StatusCode::UnknownError);
+  auto result =
+      UnwrapReadResult(folly::makeTryWith(load_fn), "Format reader metadata load", arrow::StatusCode::UnknownError);
+  // The sync leader publishes its result to all followers. An independent
+  // sync load must leave the async leader's marker and promise untouched.
   if (owns_in_flight_load) {
     return complete_load(key, in_flight_load, std::move(result));
   }
 
-  // An independent load must not complete the async leader's promise.
+  // Return the independent load's own result without waiting for the async leader.
   ARROW_ASSIGN_OR_RAISE(auto metadata, std::move(result));
   if (!metadata) {
     return arrow::Status::Invalid("Format reader metadata loader returned null metadata");
@@ -122,8 +125,7 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
   // not start until the returned SemiFuture is consumed.
   auto self = this->shared_from_this();
 
-  return folly::makeSemiFuture().deferValue([self = std::move(self), key,
-                                             load_fn](folly::Unit) -> folly::SemiFuture<MetadataResult> {
+  return folly::makeSemiFuture().deferValue([self = std::move(self), key, load_fn](folly::Unit) {
     std::shared_ptr<InFlightLoad> in_flight_load;
     {
       std::lock_guard<std::mutex> lock(self->mutex_);
@@ -164,22 +166,21 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
                   error ? error->what() : "unknown exception");
         }
       });
-      auto pending =
-          std::move(load_future)
-              .defer([self, key, in_flight_load,
-                      cleanup = std::move(cleanup)](folly::Try<MetadataResult>&& load_try) mutable -> MetadataResult {
-                auto result = api::internal::UnwrapReadResult(std::move(load_try), arrow::StatusCode::UnknownError);
-                auto completed = self->complete_load(key, in_flight_load, std::move(result));
-                cleanup.dismiss();
-                return completed;
-              });
+      auto pending = std::move(load_future)
+                         .defer([self, key, in_flight_load, cleanup = std::move(cleanup)](
+                                    folly::Try<MetadataResult>&& load_try) mutable -> MetadataResult {
+                           auto result = UnwrapReadResult(std::move(load_try), "Async format reader metadata load",
+                                                          arrow::StatusCode::UnknownError);
+                           auto completed = self->complete_load(key, in_flight_load, std::move(result));
+                           cleanup.dismiss();
+                           return completed;
+                         });
       // Attachment failures belong to the catch below, not to cancellation.
       in_flight_load->continuation_attached.store(true, std::memory_order_release);
       return pending;
     } catch (...) {
-      auto status = api::internal::ReadExceptionStatus(folly::exception_wrapper(std::current_exception()),
-                                                       arrow::StatusCode::UnknownError);
-      return folly::makeSemiFuture(self->complete_load(key, in_flight_load, std::move(status)));
+      return folly::makeSemiFuture(
+          self->complete_load(key, in_flight_load, CurrentReadExceptionStatus("Async format reader metadata load")));
     }
   });
 }

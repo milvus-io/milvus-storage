@@ -106,11 +106,6 @@ arrow::Status WrapExtendError(ExtendStatusCode code, std::string message, const 
 
 milvus::ErrorCode ToSegcoreErrorCode(ExtendStatusCode code);
 
-milvus::ErrorCode ToSegcoreErrorCode(const arrow::Status& status);
-
-// Preserve a code already assigned by a native callback through Arrow's status boundary.
-arrow::Status MakeSegcoreStatus(milvus::ErrorCode code, std::string message);
-
 milvus::SegcoreError ToSegcoreError(const arrow::Status& status);
 
 }  // namespace milvus_storage

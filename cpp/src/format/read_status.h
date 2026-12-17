@@ -14,21 +14,19 @@
 
 #pragma once
 
+#include <exception>
 #include <new>
+#include <string>
 #include <utility>
 #include <vector>
 
-#include <folly/Function.h>
+#include <arrow/result.h>
 #include <folly/OperationCancelled.h>
 #include <folly/Try.h>
 #include <folly/futures/Future.h>
-
 #include <parquet/exception.h>
 
-#include "milvus-storage/common/extend_status.h"
-#include "milvus-storage/format/column_group_reader.h"
-
-namespace milvus_storage::api::internal {
+namespace milvus_storage {
 
 inline bool IsReadCancellation(const folly::exception_wrapper& error) {
   if (auto* parquet_error = error.get_exception<::parquet::ParquetStatusException>()) {
@@ -38,33 +36,39 @@ inline bool IsReadCancellation(const folly::exception_wrapper& error) {
 }
 
 inline arrow::Status ReadExceptionStatus(const folly::exception_wrapper& error,
+                                         const char* operation = "Storage read",
                                          arrow::StatusCode fallback = arrow::StatusCode::IOError) {
   if (error.is_compatible_with<std::bad_alloc>()) {
-    return arrow::Status::OutOfMemory("Storage read allocation failed");
+    return arrow::Status::OutOfMemory(operation, " allocation failed");
   }
   if (auto* parquet_error = error.get_exception<::parquet::ParquetStatusException>()) {
     return parquet_error->status();
   }
-  if (auto* native = error.get_exception<milvus::SegcoreError>()) {
-    return MakeSegcoreStatus(native->get_error_code(), "Storage read failed");
-  }
   if (IsReadCancellation(error)) {
-    return arrow::Status::Cancelled("Storage read cancelled");
+    return arrow::Status::Cancelled(operation, " cancelled");
   }
-  return arrow::Status(fallback, error.what().toStdString());
+  // Callback diagnostics can contain key material. Preserve the operation context.
+  return arrow::Status(fallback, std::string(operation) + " failed");
+}
+
+inline arrow::Status CurrentReadExceptionStatus(const char* operation) {
+  return ReadExceptionStatus(folly::exception_wrapper(std::current_exception()), operation,
+                             arrow::StatusCode::UnknownError);
 }
 
 // Convert exceptions only where a caller or cache consumes an Arrow result.
 template <typename T>
-T UnwrapReadResult(folly::Try<T>&& result, arrow::StatusCode fallback = arrow::StatusCode::IOError) {
+T UnwrapReadResult(folly::Try<T>&& result,
+                   const char* operation = "Storage read",
+                   arrow::StatusCode fallback = arrow::StatusCode::IOError) {
   if (result.hasException()) {
-    return ReadExceptionStatus(result.exception(), fallback);
+    return ReadExceptionStatus(result.exception(), operation, fallback);
   }
   return std::move(result).value();
 }
 
-// collectAll has drained every child. Keep exceptions intact for async
-// callers and let a real error take precedence over cancellation.
+// collectAll has drained every child. Preserve backend exceptions and
+// their typed errors, and give real read failures precedence over cancellation.
 template <typename T>
 folly::Try<arrow::Status> CollectReadStatus(const std::vector<folly::Try<arrow::Result<T>>>& results) {
   using Status = folly::Try<arrow::Status>;
@@ -89,21 +93,4 @@ folly::Try<arrow::Status> CollectReadStatus(const std::vector<folly::Try<arrow::
   return cancelled;
 }
 
-using ChunkBatches = std::vector<std::shared_ptr<arrow::RecordBatch>>;
-using ChunkPlan = std::vector<std::vector<int64_t>>;
-
-arrow::Result<ChunkPlan> PlanChunks(const std::vector<int64_t>& indices, size_t count);
-ChunkBatches RestoreOrder(const std::vector<int64_t>& indices,
-                          const std::vector<int64_t>& sorted,
-                          ChunkBatches batches);
-
-// Split once across all groups. Only planning and submission borrow reader_at.
-// Each future owns the state needed to complete its read.
-folly::SemiFuture<arrow::Result<std::vector<ChunkBatches>>> ReadChunkGroupsAsync(
-    folly::FunctionRef<ColumnGroupReader*(size_t)> reader_at,
-    const ChunkPlan& plan,
-    const std::shared_ptr<const Properties>& properties,
-    size_t parallelism,
-    folly::CancellationToken cancellation = {});
-
-}  // namespace milvus_storage::api::internal
+}  // namespace milvus_storage
