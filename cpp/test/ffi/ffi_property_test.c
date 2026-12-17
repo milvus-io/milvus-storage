@@ -16,6 +16,7 @@
 #include "test_runner.h"
 #include "ffi_test_env.h"
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
@@ -70,8 +71,12 @@ static void test_basic(void) {
   rc = loon_properties_create(&test_key, &test_val, 1, &rp);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
+  ck_assert_int_eq(rp.count, 1);
   const char* test_val_got = loon_properties_get(&rp, test_key);
   ck_assert(test_val_got != NULL && strcmp(test_val_got, test_val) == 0);
+  loon_properties_free(&rp);
+  ck_assert(rp.properties == NULL);
+  ck_assert(rp.count == 0);
   loon_properties_free(&rp);
 }
 
@@ -181,28 +186,35 @@ static void test_exported_writer_policy_property_keys(void) {
   ck_assert_str_eq(loon_properties_writer_schema_base_formats, "writer.split.schema_based.formats");
 }
 
-static void test_properties_create_dup_kv(void) {
-  const char** test_key;
-  const char** test_val;
-  LoonProperties rp;
-  LoonFFIResult rc;
+static void test_properties_create_rollback(void) {
+  // Fail in the middle so both a copied pair and an untouched tail are present.
+  const LoonProperty invalid[] = {{"first", "two"}, {NULL, "two"}, {"second", NULL}};
+  for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+    const char* keys[] = {"first", invalid[i].key, "last"};
+    const char* values[] = {"one", invalid[i].value, "three"};
+    LoonProperties rp;
+    LoonFFIResult rc = loon_properties_create(keys, values, 3, &rp);
+    ck_assert_int_eq(rc.err_code, loon_errcode_invalid_properties);
+    loon_ffi_free_result(&rc);
+    ck_assert(rp.properties == NULL);
+    ck_assert(rp.count == 0);
+    loon_properties_free(&rp);
+  }
+}
 
-  test_key = (const char**)malloc(sizeof(char*) * 2);
-  test_val = (const char**)malloc(sizeof(char*) * 2);
-  test_key[0] = "key";
-  test_key[1] = "key";  // duplicate key
-
-  test_val[0] = "value1";
-  test_val[1] = "value2";
-
-  rc = loon_properties_create(test_key, test_val, 2, &rp);
-  ck_assert(!loon_ffi_is_success(&rc));
-  // printf("rc message: %s\n", loon_ffi_get_errmsg(&rc));
-  loon_ffi_free_result(&rc);
-  loon_properties_free(&rp);
-
-  free((void*)test_key);
-  free((void*)test_val);
+static void test_properties_create_invalid_count(void) {
+  const char* key = "key";
+  const char* value = "value";
+  const size_t counts[] = {0, SIZE_MAX / sizeof(LoonProperty) + 1};
+  for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+    LoonProperties rp;
+    LoonFFIResult rc = loon_properties_create(&key, &value, counts[i], &rp);
+    ck_assert_int_eq(rc.err_code, loon_errcode_invalid_args);
+    loon_ffi_free_result(&rc);
+    ck_assert(rp.properties == NULL);
+    ck_assert(rp.count == 0);
+    loon_properties_free(&rp);
+  }
 }
 
 static void test_crt_mode_from_environment(void) {
@@ -228,7 +240,8 @@ void run_properties_suite(void) {
   RUN_TEST(test_properties_create_multi_kvs);
   RUN_TEST(test_properties_create_null_kvs);
   RUN_TEST(test_properties_create_null_kv);
-  RUN_TEST(test_properties_create_dup_kv);
+  RUN_TEST(test_properties_create_rollback);
+  RUN_TEST(test_properties_create_invalid_count);
   RUN_TEST(test_properties_get);
   RUN_TEST(test_exported_writer_policy_property_keys);
 }
