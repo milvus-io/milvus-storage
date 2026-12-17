@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use anyhow::Result;
+use once_cell::sync::OnceCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::{Display, Formatter};
@@ -1206,6 +1207,7 @@ pub(crate) struct VortexFile {
     file_size: u64,
     default_window: CoalescingWindowKey,
     views_by_window: Mutex<HashMap<CoalescingWindowKey, vortex::file::VortexFile>>,
+    split_lengths: OnceCell<Box<[u64]>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1342,7 +1344,7 @@ impl VortexFile {
         window: crate::vortex_ffi::CoalescingWindow,
     ) -> Result<Box<VortexScanBuilder>> {
         let file = self.open_with_coalescing_window(window)?;
-        let num_natural_splits = file.splits().map_err(VortexError::from)?.len();
+        let num_natural_splits = self.splits()?.len();
         Ok(Box::new(VortexScanBuilder {
             inner: file.scan()?,
             filter: None,
@@ -1368,7 +1370,7 @@ impl VortexFile {
             .as_ref()
             .map(|conversion| Arc::new(conversion.schema.clone()))
             .unwrap_or_else(|| original_schema.clone());
-        let num_natural_splits = self.inner.splits().map_err(VortexError::from)?.len();
+        let num_natural_splits = self.splits()?.len();
 
         Ok(Box::new(VortexScanBuilder {
             inner: self.inner.scan()?,
@@ -1391,17 +1393,15 @@ impl VortexFile {
         Ok(())
     }
 
-    pub(crate) fn splits(&self) -> Result<Vec<u64>> {
-        // get the Vec<Range<u64>> from the inner file
-        let ranges = self.inner.splits().map_err(|e| VortexError::from(e))?;
-
-        // map each Range<u64> to its end (right-hand side)
-        let ends = ranges
-            .into_iter()
-            .map(|r: Range<u64>| r.end - r.start)
-            .collect::<Vec<u64>>();
-
-        Ok(ends)
+    pub(crate) fn splits(&self) -> Result<&[u64]> {
+        // All coalescing windows share the same footer. Keep the physical lengths
+        // once per file so scan builders can read the count without copying them.
+        self.split_lengths
+            .get_or_try_init(|| {
+                let ranges = self.inner.splits()?;
+                Ok(ranges.into_iter().map(|r| r.end - r.start).collect())
+            })
+            .map(Box::as_ref)
     }
 
     pub(crate) fn uncompressed_sizes(&self) -> Vec<u64> {
@@ -1812,6 +1812,7 @@ async fn open_file_impl(
         file_size,
         default_window: CoalescingWindowKey::from_ffi(&default_window),
         views_by_window: Mutex::new(HashMap::new()),
+        split_lengths: OnceCell::new(),
     }))
 }
 

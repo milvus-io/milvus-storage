@@ -16,6 +16,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <string>
@@ -165,6 +166,9 @@ TEST_F(VortexV2Test, TestV2StatsEnabledUsesRowGroupZoneMapLayout) {
   ASSERT_STATUS_OK(split_reader.open());
   ASSERT_AND_ASSIGN(auto split_chunks, split_reader.get_chunk_metadatas());
   ASSERT_GT(split_chunks.size(), chunks.size());
+  // Logical chunks can be smaller than the physical splits returned by row_ranges().
+  ASSERT_AND_ASSIGN(auto physical_splits, split_reader.row_ranges());
+  EXPECT_EQ(physical_splits, splits);
   ASSERT_NE(split_chunks.front().column_statistics, nullptr);
   const auto& split_id = split_chunks.front().column_statistics->at("id");
   ASSERT_NE(split_id.max, nullptr);
@@ -209,6 +213,24 @@ TEST_F(VortexV2Test, TestV2StatsDisabledUsesPlainRowGroupLayout) {
   ASSERT_TRUE(zone_map_segment_ids.empty());
   ASSERT_AND_ASSIGN(auto splits, vxfile.Splits());
   ASSERT_GT(splits.size(), 1u);
+
+  // Auto mode merges adjacent indices only above the physical split count.
+  std::vector<uint64_t> adjacent(splits.size() + 1);
+  ASSERT_GE(splits.front(), adjacent.size());
+  std::iota(adjacent.begin(), adjacent.end(), uint64_t{0});
+  for (const size_t count : {splits.size(), adjacent.size()}) {
+    ArrowSchema schema{};
+    ASSERT_STATUS_OK(vxfile.GetFileSchema(schema));
+    ASSERT_AND_ASSIGN(auto builder, vxfile.CreateScanBuilderWithSchema(schema));
+    builder.WithIncludeByIndex(adjacent.data(), count);
+    ASSERT_AND_ASSIGN(auto stream, std::move(builder).IntoStream());
+    ASSERT_AND_ASSIGN(auto result, arrow::ImportChunkedArray(&stream));
+    ASSERT_EQ(result->length(), count);
+    EXPECT_EQ(result->num_chunks(), count == splits.size() ? count : 1);
+  }
+
+  ASSERT_AND_ASSIGN(auto repeated_splits, vxfile.Splits());
+  EXPECT_EQ(repeated_splits, splits);
 
   auto vx_reader = vortex::VortexFormatReader(file_system_, schema_, test_file_name_,
                                               std::make_shared<const api::Properties>(properties_), data_columns(),
