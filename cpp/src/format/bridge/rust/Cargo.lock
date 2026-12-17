@@ -7656,6 +7656,7 @@ dependencies = [
  "lance-table",
  "lru 0.16.4",
  "object_store",
+ "once_cell",
  "opendal 0.56.0",
  "opendal-core 0.58.0",
  "paimon",

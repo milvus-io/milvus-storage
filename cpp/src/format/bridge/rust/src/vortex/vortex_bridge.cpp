@@ -272,8 +272,7 @@ arrow::Result<ScanBuilder> VortexFile::CreateScanBuilderWithSchema(ArrowSchema& 
 
 arrow::Result<std::vector<uint64_t>> VortexFile::Splits() const {
   return CatchRustResult<std::vector<uint64_t>>([&]() {
-    ::rust::Vec<::rust::u64> rs_splits = impl_->splits();
-
+    const auto rs_splits = impl_->splits();
     return std::vector<uint64_t>(rs_splits.begin(), rs_splits.end());
   });
 }
