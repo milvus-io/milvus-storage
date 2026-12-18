@@ -23,27 +23,32 @@ namespace milvus_storage::iceberg {
 
 using milvus_storage::ConvertStorageOptions;
 
-arrow::Result<std::vector<IcebergFileInfo>> PlanFiles(
-    const std::string& metadata_location,
-    int64_t snapshot_id,
-    const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
-    const std::unordered_map<std::string, std::string>& read_options) {
+arrow::Result<IcebergPlan> PlanFiles(const std::string& metadata_location,
+                                     int64_t snapshot_id,
+                                     const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
+                                     const std::unordered_map<std::string, std::string>& read_options) {
+  if (snapshot_id < -1) {
+    return arrow::Status::Invalid("Invalid Iceberg snapshot selector: ", snapshot_id);
+  }
   if (!filesystem) {
     return arrow::Status::Invalid("PlanFiles requires a non-null filesystem");
   }
-  return CatchRustResult<std::vector<IcebergFileInfo>>("Failed to plan Iceberg files", [&]() {
+  return CatchRustResult<IcebergPlan>("Failed to plan Iceberg files", [&]() {
     rust::Vec<rust::String> keys, values;
     ConvertStorageOptions(read_options, keys, values);
 
     auto lease = std::make_shared<FileSystemWrapper>(filesystem);
-    auto rust_results =
+    auto plan =
         ffi::iceberg_plan_files(std::move(lease), rust::Str(metadata_location.data(), metadata_location.length()),
                                 snapshot_id, std::move(keys), std::move(values));
 
-    std::vector<IcebergFileInfo> result;
-    result.reserve(rust_results.size());
-    for (const auto& item : rust_results) {
-      result.push_back(IcebergFileInfo{
+    IcebergPlan result;
+    if (plan.has_snapshot_id) {
+      result.snapshot_id = plan.snapshot_id;
+    }
+    result.files.reserve(plan.files.size());
+    for (const auto& item : plan.files) {
+      result.files.push_back(IcebergFileInfo{
           std::string(item.data_file_path.data(), item.data_file_path.size()),
           item.record_count,
           item.num_deleted_rows,

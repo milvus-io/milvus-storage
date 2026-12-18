@@ -164,9 +164,24 @@ static arrow::Result<std::shared_ptr<DeltaTableContext>> GetTable(
   });
 }
 
+static arrow::Result<SnapshotDescriptor> ResolveReadDescriptor(
+    const api::ColumnGroupFile& file, const std::shared_ptr<const api::Properties>& properties) {
+  ARROW_ASSIGN_OR_RAISE(auto descriptor, SnapshotDescriptor::Parse(file));
+  if (properties && properties->contains(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID)) {
+    ARROW_ASSIGN_OR_RAISE(auto id, api::GetValue<int64_t>(properties, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID));
+    if (id < -1) {
+      return arrow::Status::Invalid("Invalid Delta snapshot selector: ", id);
+    }
+    if (id >= 0) {
+      descriptor.snapshot_version = id;
+    }
+  }
+  return descriptor;
+}
+
 std::string DeltaLakeFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file,
                                                         const std::shared_ptr<const api::Properties>& properties) {
-  auto parsed = SnapshotDescriptor::Parse(file);
+  auto parsed = ResolveReadDescriptor(file, properties);
   if (!parsed.ok())
     return "invalid-delta:" + file.path + file.Get<std::string>(api::kPropertyMetadata) +
            parquet::BackendCacheKeySuffix(properties);
@@ -177,7 +192,7 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
     const api::ColumnGroupFile& file,
     const std::shared_ptr<const api::Properties>& properties,
     const KeyRetriever& key_retriever) {
-  ARROW_ASSIGN_OR_RAISE(auto descriptor, SnapshotDescriptor::Parse(file));
+  ARROW_ASSIGN_OR_RAISE(auto descriptor, ResolveReadDescriptor(file, properties));
   ARROW_ASSIGN_OR_RAISE(auto table, GetTable(descriptor, properties));
   ARROW_ASSIGN_OR_RAISE(auto resolved, ResolveDataFile(file.path, table->binding, table->filesystem_key, properties));
   auto source = std::make_shared<DeltaFileMetadata>();

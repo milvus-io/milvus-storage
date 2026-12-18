@@ -152,7 +152,7 @@ pub fn iceberg_plan_files(
     snapshot_id: i64,
     read_option_keys: Vec<String>,
     read_option_values: Vec<String>,
-) -> Result<Vec<IcebergFileInfo>, anyhow::Error> {
+) -> Result<crate::iceberg_ffi::IcebergPlan, anyhow::Error> {
     if filesystem.is_null() {
         anyhow::bail!("iceberg_plan_files requires a non-null filesystem");
     }
@@ -172,12 +172,15 @@ pub fn iceberg_plan_files(
                 .await?;
         let table = table.into_table();
 
-        // A negative snapshot ID selects the current snapshot.
-        let scan_builder = table.scan();
-        let scan_builder = if snapshot_id < 0 {
-            scan_builder
+        // Resolve from this immutable metadata, even when there are no tasks.
+        let selected = if snapshot_id < 0 {
+            table.metadata().current_snapshot_id()
         } else {
-            scan_builder.snapshot_id(snapshot_id)
+            Some(snapshot_id)
+        };
+        let scan_builder = match selected {
+            Some(id) => table.scan().snapshot_id(id),
+            None => table.scan(),
         };
         let scan = scan_builder.build()?;
 
@@ -249,7 +252,11 @@ pub fn iceberg_plan_files(
                 delete_metadata_json,
             });
         }
-        Ok(result)
+        Ok(crate::iceberg_ffi::IcebergPlan {
+            files: result,
+            snapshot_id: selected.unwrap_or_default(),
+            has_snapshot_id: selected.is_some(),
+        })
     })
 }
 

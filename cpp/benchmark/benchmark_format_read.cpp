@@ -371,14 +371,14 @@ class FormatReadBenchmark : public FormatBenchFixtureBase<> {
     ARROW_ASSIGN_OR_RAISE(
         auto table_info,
         iceberg::CreateTestTable(table_uri, static_cast<uint64_t>(GetLoaderNumRows()), false, {}, storage_options));
-    ARROW_ASSIGN_OR_RAISE(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
-                                                              iceberg::ToReaderOptions(fs_config_)));
+    ARROW_ASSIGN_OR_RAISE(auto plan, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
+                                                        iceberg::ToReaderOptions(fs_config_)));
 
-    if (file_infos.empty()) {
+    if (plan.files.empty()) {
       return arrow::Status::Invalid("Iceberg PlanFiles returned no files");
     }
 
-    const auto& file_info = file_infos.front();
+    const auto& file_info = plan.files.front();
     auto data_file_path = file_info.data_file_path;
     if (fs_config_.storage_type == "local") {
       data_file_path = LocalReadablePath(data_file_path);

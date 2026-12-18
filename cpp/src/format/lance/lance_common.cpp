@@ -19,6 +19,29 @@
 
 namespace milvus_storage::lance {
 
+arrow::Result<uint64_t> ResolveReadVersion(const api::ColumnGroupFile& file,
+                                           const std::shared_ptr<const api::Properties>& properties) {
+  if (properties && properties->contains(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID)) {
+    ARROW_ASSIGN_OR_RAISE(auto id, api::GetValue<int64_t>(properties, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID));
+    if (id < -1) {
+      return arrow::Status::Invalid("Invalid Lance snapshot selector: ", id);
+    }
+    if (id > 0) {
+      return static_cast<uint64_t>(id);
+    }
+  }
+  // Absent, -1 and zero preserve the manifest. Legacy files without a version use latest.
+  const auto it = file.properties.find(kDatasetVersionProperty);
+  if (it == file.properties.end()) {
+    return 0;
+  }
+  const auto [valid, version] = api::convert::convertFunc<uint64_t>(it->second);
+  if (!valid) {
+    return arrow::Status::Invalid("Invalid Lance dataset version for file ", file.path, ": ", it->second);
+  }
+  return version;
+}
+
 //------------------------------------------------------------------------------
 // Storage Options
 //------------------------------------------------------------------------------

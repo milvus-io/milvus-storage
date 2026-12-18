@@ -14,6 +14,8 @@
 
 #include "milvus-storage/format/lance/lance_format.h"
 
+#include <limits>
+
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/format/lance/lance_table_reader.h"
 #include "milvus-storage/format/lance/lance_common.h"
@@ -25,8 +27,8 @@
 
 namespace milvus_storage {
 
-arrow::Result<std::vector<api::ColumnGroupFile>> LanceFormat::explore(
-    const std::string& explore_dir, const std::shared_ptr<const api::Properties>& properties) {
+arrow::Result<ExploreResult> LanceFormat::explore(const std::string& explore_dir,
+                                                  const std::shared_ptr<const api::Properties>& properties) {
   ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, explore_dir));
   ARROW_ASSIGN_OR_RAISE(auto fs_config, FilesystemCache::resolve_config(properties, explore_dir.c_str()));
 
@@ -34,6 +36,8 @@ arrow::Result<std::vector<api::ColumnGroupFile>> LanceFormat::explore(
 
   ARROW_ASSIGN_OR_RAISE(auto lance_base_uri, lance::BuildLanceBaseUri(fs_config, explore_uri.key));
   ARROW_ASSIGN_OR_RAISE(auto snapshot_id, api::GetValue<int64_t>(properties, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID));
+  if (snapshot_id < -1)
+    return arrow::Status::Invalid("Invalid Lance snapshot selector");
   const auto requested_version = snapshot_id <= 0 ? uint64_t{0} : static_cast<uint64_t>(snapshot_id);
   // Deliberately bypass the process-wide Dataset cache: explore() establishes
   // the requested snapshot (latest for -1/0) and must not reuse an earlier
@@ -42,6 +46,10 @@ arrow::Result<std::vector<api::ColumnGroupFile>> LanceFormat::explore(
                                           lance_base_uri, fs, lance::ToReaderOptions(fs_config), requested_version));
   ARROW_ASSIGN_OR_RAISE(auto fragment_ids, dataset->GetAllFragmentIds());
   const auto dataset_version = dataset->Version();
+  if (dataset_version == 0 || dataset_version > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+      (requested_version != 0 && requested_version != dataset_version)) {
+    return arrow::Status::Invalid("Invalid resolved Lance dataset version: ", dataset_version);
+  }
 
   std::vector<api::ColumnGroupFile> files;
   for (auto frag_id : fragment_ids) {
@@ -59,7 +67,7 @@ arrow::Result<std::vector<api::ColumnGroupFile>> LanceFormat::explore(
     files.emplace_back(std::move(file));
   }
 
-  return files;
+  return ExploreResult{std::move(files), static_cast<int64_t>(dataset_version)};
 }
 
 arrow::Result<std::shared_ptr<FormatReader>> LanceFormat::create_reader(
@@ -68,20 +76,11 @@ arrow::Result<std::shared_ptr<FormatReader>> LanceFormat::create_reader(
     const std::shared_ptr<const api::Properties>& properties,
     const std::vector<std::string>& needed_columns,
     const std::function<std::string(const std::string&)>& /*key_retriever*/) {
+  ARROW_ASSIGN_OR_RAISE(auto dataset_version, lance::ResolveReadVersion(file, properties));
   std::string base_path;
   uint64_t fragment_id;
   ARROW_ASSIGN_OR_RAISE(std::tie(base_path, fragment_id), lance::ParseLanceUri(file.path));
   ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, base_path));
-
-  uint64_t dataset_version = 0;
-  const auto version_it = file.properties.find(lance::kDatasetVersionProperty);
-  if (version_it != file.properties.end()) {
-    const auto [valid, version] = api::convert::convertFunc<uint64_t>(version_it->second);
-    if (!valid) {
-      return arrow::Status::Invalid("Invalid Lance dataset version for file ", file.path, ": ", version_it->second);
-    }
-    dataset_version = version;
-  }
 
   auto reader = std::make_shared<lance::LanceTableReader>(fs, base_path, fragment_id, read_schema, properties,
                                                           needed_columns, dataset_version);
@@ -95,23 +94,13 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> LanceFormat::cre
     const std::shared_ptr<const api::Properties>& properties,
     const std::vector<std::string>& needed_columns,
     const std::function<std::string(const std::string&)>& /*key_retriever*/) {
-  // Match PlainFormat's async factory: prepare the reader on the caller's
-  // executor, then let the native Rust runtime perform the open I/O.
+  // Capture the selection at submission. Defer filesystem and dataset I/O.
+  FOLLY_ARROW_ASSIGN_OR_RAISE(auto dataset_version, lance::ResolveReadVersion(file, properties));
   return folly::makeSemiFuture().deferValue(
-      [read_schema, file, properties,
-       needed_columns](folly::Unit) -> folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> {
+      [read_schema, file, dataset_version, properties,
+       needed_columns](folly::Unit) mutable -> folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> {
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto parsed_uri, lance::ParseLanceUri(file.path));
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, parsed_uri.first));
-        uint64_t dataset_version = 0;
-        const auto version_it = file.properties.find(lance::kDatasetVersionProperty);
-        if (version_it != file.properties.end()) {
-          const auto [valid, version] = api::convert::convertFunc<uint64_t>(version_it->second);
-          if (!valid) {
-            return folly::makeSemiFuture(arrow::Result<std::shared_ptr<FormatReader>>(arrow::Status::Invalid(
-                "Invalid Lance dataset version for file ", file.path, ": ", version_it->second)));
-          }
-          dataset_version = version;
-        }
         auto reader = std::make_shared<lance::LanceTableReader>(fs, parsed_uri.first, parsed_uri.second, read_schema,
                                                                 properties, needed_columns, dataset_version);
         return reader->open_async().deferValue(
