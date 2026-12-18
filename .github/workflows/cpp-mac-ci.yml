@@ -1,7 +1,11 @@
 name: cpp-macos-optional
 
 on:
+  # The push trigger is restricted to the integration branches so same-repo PR
+  # head branches do not run the whole workflow twice (once for `push`, once for
+  # `pull_request`). Fork PRs are unaffected.
   push:
+    branches: [main, '2.6', '3.0']
     paths:
       - 'cpp/conanfile.py'
       - '.github/workflows/cpp-ci.yml'
@@ -26,7 +30,7 @@ jobs:
       - name: Install dependencies
         uses: aminya/setup-cpp@v1
         with:
-          conan: 2.25.1
+          conan: 2.33.0
           cmake: 3.31.10
 
       - name: Install LLVM 18
@@ -53,13 +57,25 @@ jobs:
           restore-keys: |
             storage-bridge-rust-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-toolchain.outputs.cachekey }}-
 
+      - name: Resolve compiler version
+        id: compiler
+        run: echo "version=$(clang -dumpversion)" >> "$GITHUB_OUTPUT"
+
       - name: Restore conan package cache
         id: conan-cache
         uses: actions/cache/restore@v4
         with:
           path: ~/.conan2
-          key: conan-cpp-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('./cpp/conanfile.py') }}
+          # The toolchain is part of the Conan package id, so the cache must be
+          # keyed on the compiler version too. Otherwise a runner image compiler
+          # bump restores a stale cache whose packages no longer match, forcing
+          # a full rebuild that is never re-saved because the restore still hits.
+          key: conan-cpp-${{ runner.os }}-${{ runner.arch }}-clang${{ steps.compiler.outputs.version }}-${{ hashFiles('./cpp/conanfile.py') }}
           restore-keys: |
+            conan-cpp-${{ runner.os }}-${{ runner.arch }}-clang${{ steps.compiler.outputs.version }}-
+            # Fallback to the toolchain-agnostic cache so a key-format change or
+            # a conanfile-only edit does not force a full dependency rebuild when
+            # the toolchain still matches.
             conan-cpp-${{ runner.os }}-${{ runner.arch }}-
 
       - name: setup conan
@@ -148,7 +164,22 @@ jobs:
             cpp/build/Release/cargo/build
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
+      - name: Trim conan cache before save
+        # Only the installed package binaries are needed for reuse; drop the
+        # per-package build trees, sources, download and temp folders so the
+        # multi-GB conan cache stays within GitHub's cache quota and the
+        # rarely-used macOS cache is not evicted. conan recreates/redownloads
+        # them on a from-source rebuild.
+        if: github.ref == 'refs/heads/main' && steps.conan-cache.outputs.cache-hit != 'true'
+        run: conan cache clean "*" -b -s -d -t
+
       - name: Save conan package cache
+        # The toolchain-keyed primary key is what makes a compiler bump self-heal:
+        # the bumped compiler misses the primary key, so main rebuilds once and
+        # saves the fresh cache under the new key. On a fallback restore or a miss
+        # this also saves so main always leaves the current-toolchain cache behind
+        # (`cache-hit` is true only on an exact primary-key match in
+        # actions/cache@v4).
         if: github.ref == 'refs/heads/main' && steps.conan-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         continue-on-error: true

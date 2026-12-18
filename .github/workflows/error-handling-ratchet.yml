@@ -3,8 +3,11 @@ name: error-handling-ratchet
 # No `paths` filter on purpose: the script runs in seconds, and a path-filtered
 # workflow marked as a required check would leave non-cpp PRs permanently
 # pending (the workflow never runs, so the required status never reports).
+# The push trigger is restricted to the integration branches so same-repo PR
+# head branches do not run the workflow twice.
 on:
   push:
+    branches: [main, '2.6', '3.0']
   pull_request:
 
 permissions:
