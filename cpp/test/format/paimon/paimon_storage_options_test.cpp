@@ -125,6 +125,25 @@ TEST(PaimonStorageOptionsTest, AliyunStaticCredentials) {
   EXPECT_EQ(options.at("fs.oss.accessKeySecret"), config.access_key_value);
 }
 
+TEST(PaimonStorageOptionsTest, TencentStaticCredentials) {
+  auto config = MakeAwsConfig();
+  config.cloud_provider = kCloudProviderTencent;
+  config.address = "cos.ap-shanghai.myqcloud.com";
+  ASSERT_AND_ASSIGN(const auto options, ToStorageOptions(config));
+  EXPECT_EQ(options.at("fs.cosn.endpoint"), "https://cos.ap-shanghai.myqcloud.com");
+  EXPECT_EQ(options.at("fs.cosn.userinfo.secretId"), config.access_key_id);
+  EXPECT_EQ(options.at("fs.cosn.userinfo.secretKey"), config.access_key_value);
+
+  config.use_iam = true;
+  EXPECT_TRUE(ToStorageOptions(config).status().IsNotImplemented());
+  config.use_iam = false;
+  config.credential_endpoint = "https://broker/credentials";
+  EXPECT_TRUE(ToStorageOptions(config).status().IsNotImplemented());
+  config.credential_endpoint.clear();
+  config.access_key_value.clear();
+  EXPECT_TRUE(ToStorageOptions(config).status().IsNotImplemented());
+}
+
 TEST(PaimonStorageOptionsTest, AzureAccountKey) {
   ArrowFileSystemConfig config;
   config.storage_type = "remote";
@@ -195,7 +214,7 @@ TEST(PaimonStorageOptionsTest, WriterRejectsGcpAndAzureBrokerCredentials) {
 
 TEST(PaimonStorageOptionsTest, UnsupportedProviderFailsClosed) {
   auto config = MakeAwsConfig();
-  config.cloud_provider = kCloudProviderTencent;
+  config.cloud_provider = kCloudProviderHuawei;
   EXPECT_TRUE(ToStorageOptions(config).status().IsNotImplemented());
 }
 
@@ -209,8 +228,8 @@ TEST(PaimonStorageOptionsTest, MilvusUriConversion) {
 
 TEST(PaimonStorageOptionsTest, RawObjectKeysSurviveMilvusUriRoundTrip) {
   const std::string key = "table/p=a%2Fb%25c%3Dd%252Fe/中文 空格/data.parquet";
-  for (const auto& prefix : {"s3://bucket/", "s3a://bucket/", "oss://bucket/", "gs://bucket/", "gcs://bucket/",
-                             "abfss://bucket@account.dfs.core.windows.net/",
+  for (const auto& prefix : {"s3://bucket/", "s3a://bucket/", "oss://bucket/", "cos://bucket/", "gs://bucket/",
+                             "gcs://bucket/", "abfss://bucket@account.dfs.core.windows.net/",
                              "abfss://account.dfs.core.windows.net/bucket/", "az://bucket/"}) {
     for (const auto& address : {"endpoint:9000", ""}) {
       SCOPED_TRACE(std::string(prefix) + address);

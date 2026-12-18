@@ -243,13 +243,30 @@ TEST_F(IcebergStorageOptionsTest, WriterRejectsAliyunRole) {
   EXPECT_TRUE(result.status().IsNotImplemented()) << result.status().ToString();
 }
 
-TEST_F(IcebergStorageOptionsTest, WriterRejectsUnsupportedProvider) {
-  ArrowFileSystemConfig config;
-  config.storage_type = "remote";
+TEST_F(IcebergStorageOptionsTest, TencentTestWriterUsesS3WithStaticKeysOnly) {
+  auto config = MakeAwsConfig();
   config.cloud_provider = kCloudProviderTencent;
+  config.region = "ap-beijing";
+  config.address = "cos.ap-beijing.myqcloud.com";
 
-  auto result = ToWriterOptions(config);
-  EXPECT_TRUE(result.status().IsNotImplemented()) << result.status().ToString();
+  ASSERT_AND_ASSIGN(const auto options, ToWriterOptions(config));
+  EXPECT_EQ(options.at("s3.access-key-id"), config.access_key_id);
+  EXPECT_EQ(options.at("s3.secret-access-key"), config.access_key_value);
+  EXPECT_EQ(options.at("s3.region"), config.region);
+  EXPECT_EQ(options.at("s3.endpoint"), "https://cos.ap-beijing.myqcloud.com");
+  EXPECT_EQ(options.at("s3.path-style-access"), "false");
+
+  config.use_iam = true;
+  EXPECT_TRUE(ToWriterOptions(config).status().IsNotImplemented());
+  config.use_iam = false;
+  config.role_arn = "qcs::cam::uin/123456:roleName/reader";
+  EXPECT_TRUE(ToWriterOptions(config).status().IsNotImplemented());
+  config.role_arn.clear();
+  config.credential_endpoint = "https://broker/credentials";
+  EXPECT_TRUE(ToWriterOptions(config).status().IsNotImplemented());
+  config.credential_endpoint.clear();
+  config.access_key_value.clear();
+  EXPECT_TRUE(ToWriterOptions(config).status().IsNotImplemented());
 }
 
 TEST_F(IcebergStorageOptionsTest, WriterRejectsUnknownProvider) {

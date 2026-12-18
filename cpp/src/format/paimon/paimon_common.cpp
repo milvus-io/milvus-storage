@@ -63,6 +63,17 @@ arrow::Result<std::unordered_map<std::string, std::string>> ToStorageOptions(con
     set("fs.oss.accessKeySecret", config.access_key_value);
     return options;
   }
+  if (config.cloud_provider == kCloudProviderTencent) {
+    if (config.use_iam || !config.credential_endpoint.empty() || config.access_key_id.empty() ||
+        config.access_key_value.empty()) {
+      return arrow::Status::NotImplemented("Paimon COS test writer requires static credentials");
+    }
+    // Paimon's native COS writer uses fs.cosn.* properties for cos:// paths.
+    set("fs.cosn.endpoint", endpoint());
+    set("fs.cosn.userinfo.secretId", config.access_key_id);
+    set("fs.cosn.userinfo.secretKey", config.access_key_value);
+    return options;
+  }
   if (config.cloud_provider == kCloudProviderAzure) {
     set("azure.endpoint", endpoint());
     set("azure.account-name", config.access_key_id);

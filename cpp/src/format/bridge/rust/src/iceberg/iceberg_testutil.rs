@@ -64,6 +64,12 @@ fn upstream_opendal_factory(scheme: &str) -> anyhow::Result<Arc<dyn StorageFacto
         })),
         "gs" => Ok(Arc::new(OpenDalStorageFactory::Gcs)),
         "oss" => Ok(Arc::new(OpenDalStorageFactory::Oss)),
+        // iceberg-storage-opendal 0.9 has no COS factory. Use the S3-compatible
+        // writer with a COS prefix so every recorded Iceberg URI uses cos://.
+        "cos" => Ok(Arc::new(OpenDalStorageFactory::S3 {
+            configured_scheme: "cos".to_string(),
+            customized_credential_load: None,
+        })),
         "abfs" | "abfss" | "wasb" | "wasbs" => Ok(Arc::new(azdls_factory(scheme)?)),
         "file" => Ok(Arc::new(LocalFsStorageFactory)),
         "memory" => Ok(Arc::new(MemoryStorageFactory)),

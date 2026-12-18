@@ -104,9 +104,9 @@ arrow::Result<std::unordered_map<std::string, std::string>> ToWriterOptions(cons
   // S3 broker credentials cannot be reconstructed by the native writer.
   const bool use_supported_credentials = (config.use_iam || use_ak_sk) && !config.IsAwsCredentialBrokerEnabled();
   const auto& provider = config.cloud_provider;
-  if (provider == kCloudProviderAWS) {
-    // role_arn selects AssumeRole, which intentionally falls through to the
-    // common NotImplemented result below.
+  // The S3 test writer can sign COS requests with static keys. Tencent workload
+  // identity and role credentials are available only through the C++ reader.
+  if (provider == kCloudProviderAWS || (provider == kCloudProviderTencent && use_ak_sk)) {
     if (use_supported_credentials && config.role_arn.empty()) {
       if (use_ak_sk) {
         set("s3.access-key-id", config.access_key_id);
@@ -114,6 +114,11 @@ arrow::Result<std::unordered_map<std::string, std::string>> ToWriterOptions(cons
       }
       set("s3.region", config.region);
       set_endpoint("s3.endpoint", config.address);
+      if (provider == kCloudProviderTencent) {
+        // Keep AWS session tokens from the environment or profile out of COS requests.
+        options["s3.disable-config-load"] = "true";
+        options["s3.path-style-access"] = "false";
+      }
       return options;
     }
   }
