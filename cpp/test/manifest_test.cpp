@@ -16,6 +16,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -619,6 +620,97 @@ TEST_F(ManifestTest, ReadFromCachesResult) {
   ASSERT_AND_ASSIGN(auto m1, Manifest::ReadFrom(fs_, path));
   ASSERT_AND_ASSIGN(auto m2, Manifest::ReadFrom(fs_, path));
   EXPECT_EQ(m1.get(), m2.get());  // same pointer from cache
+}
+
+// ---------- Cache Identity Tests ----------
+
+class ManifestCacheIdentityTest : public ::testing::Test {
+  protected:
+  void SetUp() override {
+    Manifest::CleanCache();
+    root_ = ::testing::TempDir() + "manifest-cache-identity-" +
+            ::testing::UnitTest::GetInstance()->current_test_info()->name();
+    std::filesystem::remove_all(root_);
+  }
+
+  void TearDown() override {
+    Manifest::CleanCache();
+    std::filesystem::remove_all(root_);
+  }
+
+  // Stands in for one storage endpoint. Each endpoint has its own directory and serves a
+  // bucket named kBucket; a filesystem for it has the bucket name as root, as remote ones do.
+  std::shared_ptr<arrow::fs::FileSystem> MakeEndpoint(const std::string& name) {
+    const std::string dir = root_ + "/" + name;
+    std::filesystem::create_directories(dir + "/" + kBucket + "/segment/_metadata");
+    return std::make_shared<arrow::fs::SubTreeFileSystem>(dir, std::make_shared<arrow::fs::LocalFileSystem>());
+  }
+
+  // Writes a manifest whose "owner" stat names the endpoint it was written to.
+  static void WriteOwnedManifest(const ArrowFileSystemPtr& fs, const std::string& path, const std::string& owner) {
+    std::map<std::string, Statistics> stats;
+    stats["owner"] = Statistics{{}, {{"owner", owner}}};
+    ASSERT_STATUS_OK(Manifest::WriteTo(fs, path, Manifest({}, {}, stats)));
+  }
+
+  static std::string OwnerOf(const std::shared_ptr<Manifest>& manifest) {
+    return manifest->stats().at("owner").metadata.at("owner");
+  }
+
+  static constexpr const char* kBucket = "bucket";
+  const std::string path_ = get_manifest_filepath("segment", 1);
+  std::string root_;
+};
+
+// Filesystems for different endpoints or credentials can have the same bucket name as root.
+// Each must read its own manifest at the same path, and the cache must keep both entries.
+TEST_F(ManifestCacheIdentityTest, FilesystemsWithSameRootReadOwnManifests) {
+  ArrowFileSystemPtr fs_a = std::make_shared<FileSystemProxy>(kBucket, MakeEndpoint("a"));
+  ArrowFileSystemPtr fs_b = std::make_shared<FileSystemProxy>(kBucket, MakeEndpoint("b"));
+  ASSERT_NO_FATAL_FAILURE(WriteOwnedManifest(fs_a, path_, "a"));
+  ASSERT_NO_FATAL_FAILURE(WriteOwnedManifest(fs_b, path_, "b"));
+
+  ASSERT_AND_ASSIGN(auto read_a, Manifest::ReadFrom(fs_a, path_));
+  ASSERT_AND_ASSIGN(auto read_b, Manifest::ReadFrom(fs_b, path_));
+  EXPECT_EQ(OwnerOf(read_a), "a");
+  EXPECT_EQ(OwnerOf(read_b), "b");
+
+  // With the files removed, each filesystem is still served its own cached manifest.
+  ASSERT_STATUS_OK(fs_a->DeleteFile(path_));
+  ASSERT_STATUS_OK(fs_b->DeleteFile(path_));
+  ASSERT_AND_ASSIGN(auto cached_a, Manifest::ReadFrom(fs_a, path_));
+  ASSERT_AND_ASSIGN(auto cached_b, Manifest::ReadFrom(fs_b, path_));
+  EXPECT_EQ(cached_a.get(), read_a.get());
+  EXPECT_EQ(cached_b.get(), read_b.get());
+}
+
+// A filesystem created after another one is destroyed can get the same address. It must
+// not be served the manifest that the destroyed filesystem read.
+TEST_F(ManifestCacheIdentityTest, FilesystemAtReusedAddressReadsOwnManifest) {
+  auto endpoint_a = MakeEndpoint("a");
+  auto endpoint_b = MakeEndpoint("b");
+  ASSERT_NO_FATAL_FAILURE(WriteOwnedManifest(std::make_shared<FileSystemProxy>(kBucket, endpoint_a), path_, "a"));
+  ASSERT_NO_FATAL_FAILURE(WriteOwnedManifest(std::make_shared<FileSystemProxy>(kBucket, endpoint_b), path_, "b"));
+
+  // Construct both filesystems in the same storage: the second one gets the address of the first
+  // after the first is destroyed, while the cache entry still refers to the first one's control block.
+  alignas(FileSystemProxy) unsigned char storage[sizeof(FileSystemProxy)];
+  auto make_fs = [&storage](const std::shared_ptr<arrow::fs::FileSystem>& endpoint) -> ArrowFileSystemPtr {
+    return std::shared_ptr<FileSystemProxy>(new (storage) FileSystemProxy(kBucket, endpoint),
+                                            [](FileSystemProxy* fs) { fs->~FileSystemProxy(); });
+  };
+
+  auto fs_a = make_fs(endpoint_a);
+  ASSERT_AND_ASSIGN(auto read_a, Manifest::ReadFrom(fs_a, path_));
+  ASSERT_EQ(OwnerOf(read_a), "a");
+  std::weak_ptr<arrow::fs::FileSystem> weak_a = fs_a;
+  fs_a.reset();
+  // Building fs_b in the same storage is valid only if nothing else keeps fs_a alive.
+  ASSERT_TRUE(weak_a.expired());
+
+  auto fs_b = make_fs(endpoint_b);
+  ASSERT_AND_ASSIGN(auto read_b, Manifest::ReadFrom(fs_b, path_));
+  EXPECT_EQ(OwnerOf(read_b), "b");
 }
 
 TEST_F(ManifestTest, ManifestVersion) {
