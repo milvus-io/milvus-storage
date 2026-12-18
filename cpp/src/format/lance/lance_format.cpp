@@ -76,20 +76,11 @@ arrow::Result<std::shared_ptr<FormatReader>> LanceFormat::create_reader(
     const std::shared_ptr<const api::Properties>& properties,
     const std::vector<std::string>& needed_columns,
     const std::function<std::string(const std::string&)>& /*key_retriever*/) {
+  ARROW_ASSIGN_OR_RAISE(auto dataset_version, lance::ResolveReadVersion(file, properties));
   std::string base_path;
   uint64_t fragment_id;
   ARROW_ASSIGN_OR_RAISE(std::tie(base_path, fragment_id), lance::ParseLanceUri(file.path));
   ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, base_path));
-
-  uint64_t dataset_version = 0;
-  const auto version_it = file.properties.find(lance::kDatasetVersionProperty);
-  if (version_it != file.properties.end()) {
-    const auto [valid, version] = api::convert::convertFunc<uint64_t>(version_it->second);
-    if (!valid) {
-      return arrow::Status::Invalid("Invalid Lance dataset version for file ", file.path, ": ", version_it->second);
-    }
-    dataset_version = version;
-  }
 
   auto reader = std::make_shared<lance::LanceTableReader>(fs, base_path, fragment_id, read_schema, properties,
                                                           needed_columns, dataset_version);
@@ -103,23 +94,13 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> LanceFormat::cre
     const std::shared_ptr<const api::Properties>& properties,
     const std::vector<std::string>& needed_columns,
     const std::function<std::string(const std::string&)>& /*key_retriever*/) {
-  // Match PlainFormat's async factory: prepare the reader on the caller's
-  // executor, then let the native Rust runtime perform the open I/O.
+  // Capture the selection at submission. Defer filesystem and dataset I/O.
+  FOLLY_ARROW_ASSIGN_OR_RAISE(auto dataset_version, lance::ResolveReadVersion(file, properties));
   return folly::makeSemiFuture().deferValue(
-      [read_schema, file, properties,
-       needed_columns](folly::Unit) -> folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> {
+      [read_schema, file, dataset_version, properties,
+       needed_columns](folly::Unit) mutable -> folly::SemiFuture<arrow::Result<std::shared_ptr<FormatReader>>> {
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto parsed_uri, lance::ParseLanceUri(file.path));
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, parsed_uri.first));
-        uint64_t dataset_version = 0;
-        const auto version_it = file.properties.find(lance::kDatasetVersionProperty);
-        if (version_it != file.properties.end()) {
-          const auto [valid, version] = api::convert::convertFunc<uint64_t>(version_it->second);
-          if (!valid) {
-            return folly::makeSemiFuture(arrow::Result<std::shared_ptr<FormatReader>>(arrow::Status::Invalid(
-                "Invalid Lance dataset version for file ", file.path, ": ", version_it->second)));
-          }
-          dataset_version = version;
-        }
         auto reader = std::make_shared<lance::LanceTableReader>(fs, parsed_uri.first, parsed_uri.second, read_schema,
                                                                 properties, needed_columns, dataset_version);
         return reader->open_async().deferValue(
