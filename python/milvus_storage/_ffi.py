@@ -430,14 +430,17 @@ _ffi.cdef(
                                                size_t metadata_len);
 
     // ==================== External Table C Interface (ffi_exttable_c.h) ====================
-    LoonFFIResult loon_exttable_explore(const char** columns,
-                                        size_t col_lens,
-                                        const char* format,
-                                        const char* base_dir,
-                                        const char* explore_dir,
-                                        const LoonProperties* properties,
-                                        uint64_t* out_num_of_files,
-                                        char** out_column_groups_file_path);
+    typedef struct LoonExploreResult {
+        uint64_t num_of_files;
+        char* column_groups_file_path;
+        int64_t snapshot_id;
+        bool has_snapshot_id;
+    } LoonExploreResult;
+
+    LoonFFIResult loon_exttable_explore(
+        const char** columns, size_t col_lens, const char* format,
+        const char* base_dir, const char* explore_dir,
+        const LoonProperties* properties, LoonExploreResult* out_result);
 
     LoonFFIResult loon_exttable_get_file_info(const char* format,
                                               const char* file_path,

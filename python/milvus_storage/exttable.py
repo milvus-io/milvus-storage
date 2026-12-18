@@ -90,8 +90,7 @@ class ExternalTable:
         base_dir_bytes = base_dir.encode("utf-8")
         explore_dir_bytes = explore_dir.encode("utf-8")
 
-        num_files = ffi.new("uint64_t*")
-        manifest_path = ffi.new("char**")
+        output = ffi.new("LoonExploreResult*")
 
         result = lib.loon_exttable_explore(
             columns_array,
@@ -100,18 +99,14 @@ class ExternalTable:
             base_dir_bytes,
             explore_dir_bytes,
             props._get_c_properties(),
-            num_files,
-            manifest_path,
+            output,
         )
         check_result(result)
 
-        # Convert result
-        path_str = ffi.string(manifest_path[0]).decode("utf-8")
-
-        # Free the C string
-        lib.loon_free_cstr(manifest_path[0])
-
-        return num_files[0], path_str
+        try:
+            return output.num_of_files, ffi.string(output.column_groups_file_path).decode("utf-8")
+        finally:
+            lib.loon_free_cstr(output.column_groups_file_path)
 
     @staticmethod
     def get_file_info(

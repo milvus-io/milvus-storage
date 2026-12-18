@@ -68,12 +68,17 @@ class PaimonIntegrationTest : public ::testing::Test {
     FilesystemCache::getInstance().clean();
   }
 
-  arrow::Result<std::vector<api::ColumnGroupFile>> Explore(const std::string& mode) {
+  arrow::Result<ExploreResult> ExplorePlan(const std::string& mode) {
     if (auto error = api::SetValue(properties_, PROPERTY_PAIMON_SCAN_MODE, mode.c_str()); error) {
       return arrow::Status::Invalid(*error);
     }
     ARROW_ASSIGN_OR_RAISE(auto* format, Format::get(LOON_FORMAT_PAIMON_TABLE));
     return format->explore(table_dir_, std::make_shared<const api::Properties>(properties_));
+  }
+
+  arrow::Result<std::vector<api::ColumnGroupFile>> Explore(const std::string& mode) {
+    ARROW_ASSIGN_OR_RAISE(auto exploration, ExplorePlan(mode));
+    return std::move(exploration.files);
   }
 
   api::Properties properties_;
@@ -338,15 +343,29 @@ TEST_F(PaimonIntegrationTest, VortexDeletionVectorUsesDirectFile) {
   }
 }
 
+TEST_F(PaimonIntegrationTest, ExploreWithoutCommittedSnapshot) {
+  ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 1, "append").status());
+  std::filesystem::remove_all(table_dir_ + "/snapshot");
+  ASSERT_AND_ASSIGN(auto plan, ExplorePlan("auto"));
+  EXPECT_TRUE(plan.files.empty());
+  EXPECT_FALSE(plan.snapshot_id.has_value());
+}
+
 TEST_F(PaimonIntegrationTest, ReadsSpecifiedSnapshot) {
   constexpr uint64_t kRows = 9;
   ASSERT_AND_ASSIGN(auto snapshot_id, paimon::CreateTestTable(table_dir_, kRows, "append"));
+  properties_[PROPERTY_READER_EXTTABLE_SNAPSHOT_ID] = int64_t{-2};
+  EXPECT_TRUE(ExplorePlan("auto").status().IsInvalid());
+  properties_[PROPERTY_READER_EXTTABLE_SNAPSHOT_ID] = int64_t{-1};
+  ASSERT_AND_ASSIGN(auto latest, ExplorePlan("auto"));
+  EXPECT_EQ(latest.snapshot_id, snapshot_id);
   ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, std::to_string(snapshot_id).c_str()),
             std::nullopt);
 
-  ASSERT_AND_ASSIGN(auto files, Explore("auto"));
-  ASSERT_FALSE(files.empty());
-  EXPECT_EQ(files.front().end_index, static_cast<int64_t>(kRows));
+  ASSERT_AND_ASSIGN(auto pinned, ExplorePlan("auto"));
+  EXPECT_EQ(pinned.snapshot_id, snapshot_id);
+  ASSERT_FALSE(pinned.files.empty());
+  EXPECT_EQ(pinned.files.front().end_index, static_cast<int64_t>(kRows));
 }
 
 TEST_F(PaimonIntegrationTest, ScanOptionsAreValidatedForLatestAndPinnedSnapshots) {
@@ -958,9 +977,16 @@ TEST_F(PaimonIntegrationTest, ZeroRowDataSplitDescriptorFailsAsInvalid) {
 
 TEST_F(PaimonIntegrationTest, FullyDeletedTableProducesNoEntries) {
   constexpr uint64_t kRows = 6;
-  ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, kRows, "deletion-vector", {0, 1, 2, 3, 4, 5}).status());
-  ASSERT_AND_ASSIGN(auto files, Explore("auto"));
-  EXPECT_TRUE(files.empty());
+  ASSERT_AND_ASSIGN(auto table, paimon::CreateTestTableInfo(table_dir_, kRows, "deletion-vector", {0, 1, 2, 3, 4, 5}));
+  ASSERT_EQ(table.snapshot_ids.size(), 2);
+  ASSERT_AND_ASSIGN(auto plan, ExplorePlan("auto"));
+  EXPECT_EQ(plan.snapshot_id, table.snapshot_ids.back());
+  EXPECT_TRUE(plan.files.empty());
+
+  properties_[PROPERTY_READER_EXTTABLE_SNAPSHOT_ID] = table.snapshot_ids.front();
+  ASSERT_AND_ASSIGN(auto earlier, ExplorePlan("auto"));
+  EXPECT_EQ(earlier.snapshot_id, table.snapshot_ids.front());
+  EXPECT_FALSE(earlier.files.empty());
 }
 
 TEST_F(PaimonIntegrationTest, FullyDeletedTrailingRowGroupIsNotExposedAsChunk) {
@@ -1034,7 +1060,8 @@ TEST_F(PaimonIntegrationTest, EscapedPathsSurvivePlanningAndReads) {
             ? paimon::StorageOptions{{"milvus_fs_is_local", "true"}, {"milvus_fs_root_path", "/"}}
             : paimon::StorageOptions{{"milvus_fs_is_local", "false"}, {"milvus_fs_bucket", "bucket"}};
     const auto location = std::string(prefix) + table_path;
-    ASSERT_AND_ASSIGN(auto files, paimon::PlanFiles(location, -1, "direct-file", filesystem, options));
+    ASSERT_AND_ASSIGN(auto plan, paimon::PlanFiles(location, -1, "direct-file", filesystem, options));
+    auto& files = plan.files;
     ASSERT_EQ(files.size(), 1);
     auto descriptor = folly::parseJson(files.front().metadata_json);
     EXPECT_EQ(descriptor["record_count"].asInt(), 9);
@@ -1046,10 +1073,10 @@ TEST_F(PaimonIntegrationTest, EscapedPathsSurvivePlanningAndReads) {
     EXPECT_EQ(positions, (std::vector<uint64_t>{1, 5, 9}));
     EXPECT_GT(filesystem->opens.load(), before);
 
-    ASSERT_AND_ASSIGN(files, paimon::PlanFiles(location, -1, "data-split", filesystem, options));
-    ASSERT_EQ(files.size(), 1);
-    ASSERT_AND_ASSIGN(auto reader, paimon::BlockingPaimonDataSplitReader::Open(files.front().metadata_json, location,
-                                                                               filesystem, options));
+    ASSERT_AND_ASSIGN(auto split_plan, paimon::PlanFiles(location, -1, "data-split", filesystem, options));
+    ASSERT_EQ(split_plan.files.size(), 1);
+    ASSERT_AND_ASSIGN(auto reader, paimon::BlockingPaimonDataSplitReader::Open(split_plan.files.front().metadata_json,
+                                                                               location, filesystem, options));
     ASSERT_AND_ASSIGN(auto stream, reader->OpenStream({"id"}));
     ASSERT_AND_ASSIGN(auto batches, arrow::ImportRecordBatchReader(&stream));
     ASSERT_AND_ASSIGN(auto table, arrow::Table::FromRecordBatchReader(batches.get()));
@@ -1061,7 +1088,8 @@ TEST_F(PaimonIntegrationTest, DeletionVectorCannotChangeDataFileBinding) {
   ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 12, "deletion-vector", {1, 5, 9}).status());
   auto filesystem = std::make_shared<PaimonTestFileSystem>();
   const paimon::StorageOptions options{{"milvus_fs_is_local", "false"}, {"milvus_fs_bucket", "bucket"}};
-  ASSERT_AND_ASSIGN(auto files, paimon::PlanFiles("s3://bucket" + table_dir_, -1, "direct-file", filesystem, options));
+  ASSERT_AND_ASSIGN(auto plan, paimon::PlanFiles("s3://bucket" + table_dir_, -1, "direct-file", filesystem, options));
+  auto& files = plan.files;
   ASSERT_EQ(files.size(), 1);
   const auto descriptor = folly::parseJson(files.front().metadata_json);
   const auto& deletion = descriptor["deletion_file"];
@@ -1094,7 +1122,9 @@ TEST_F(PaimonIntegrationTest, EscapedPathsSurviveFormatExploreAndReads) {
       for (const auto& mode : {"direct-file", "data-split"}) {
         SCOPED_TRACE(location + ": " + mode);
         ASSERT_EQ(api::SetValue(properties_, PROPERTY_PAIMON_SCAN_MODE, mode), std::nullopt);
-        ASSERT_AND_ASSIGN(auto files, format->explore(location, std::make_shared<const api::Properties>(properties_)));
+        ASSERT_AND_ASSIGN(auto exploration,
+                          format->explore(location, std::make_shared<const api::Properties>(properties_)));
+        auto& files = exploration.files;
         ASSERT_EQ(files.size(), 1);
         EXPECT_EQ(ReadPath(files.front()), mode);
         ASSERT_AND_ASSIGN(auto reader,
@@ -1134,8 +1164,8 @@ TEST_F(PaimonIntegrationTest, CloudManifestPathsSurviveDirectFileReaderResolutio
        {"s3://bucket", "oss://bucket", "cos://bucket", "gs://bucket", "abfss://bucket@account.dfs.core.windows.net"}) {
     SCOPED_TRACE(prefix);
     auto before = filesystem->opens.load();
-    ASSERT_AND_ASSIGN(auto files,
-                      paimon::PlanFiles(std::string(prefix) + path, -1, "direct-file", filesystem, options));
+    ASSERT_AND_ASSIGN(auto plan, paimon::PlanFiles(std::string(prefix) + path, -1, "direct-file", filesystem, options));
+    auto& files = plan.files;
     ASSERT_EQ(files.size(), 1);
     EXPECT_GT(filesystem->opens.load(), before);
     EXPECT_EQ(folly::parseJson(files.front().metadata_json)["record_count"].asInt(), 12);
@@ -1175,7 +1205,8 @@ TEST_F(PaimonIntegrationTest, DataSplitStreamRetainsSuppliedFilesystem) {
   std::weak_ptr<PaimonTestFileSystem> lease = filesystem;
   const paimon::StorageOptions options{{"milvus_fs_is_local", "false"}, {"milvus_fs_bucket", "bucket"}};
   auto location = "oss://bucket" + table_dir_;
-  ASSERT_AND_ASSIGN(auto files, paimon::PlanFiles(location, -1, "auto", filesystem, options));
+  ASSERT_AND_ASSIGN(auto plan, paimon::PlanFiles(location, -1, "auto", filesystem, options));
+  auto& files = plan.files;
   ASSERT_EQ(files.size(), 1);
   ASSERT_AND_ASSIGN(auto reader, paimon::BlockingPaimonDataSplitReader::Open(files.front().metadata_json, location,
                                                                              filesystem, options));
@@ -1205,11 +1236,13 @@ TEST_F(PaimonIntegrationTest, DataSplitStreamDisablesTalonAfterTableMetadataOpen
   config.talon_coordinator = "127.0.0.1:0";
   ASSERT_AND_ASSIGN(auto talon, TalonFileSystemProducer(config, raw_origin).Make());
   auto filesystem = std::make_shared<FileSystemProxy>(bucket, std::move(talon));
-  ASSERT_AND_ASSIGN(auto files, paimon::PlanFiles(location, -1, "auto", filesystem, options));
+  ASSERT_AND_ASSIGN(auto plan, paimon::PlanFiles(location, -1, "auto", filesystem, options));
+  auto& files = plan.files;
   ASSERT_EQ(files.size(), 1);
 
   ASSERT_STATUS_OK(paimon::CreateTestTable(local_table + "-dv", 10, "deletion-vector", {1, 5, 9}).status());
-  ASSERT_AND_ASSIGN(auto direct_files, paimon::PlanFiles(location + "-dv", -1, "direct-file", filesystem, options));
+  ASSERT_AND_ASSIGN(auto direct_plan, paimon::PlanFiles(location + "-dv", -1, "direct-file", filesystem, options));
+  auto& direct_files = direct_plan.files;
   ASSERT_EQ(direct_files.size(), 1);
   const auto deletion = folly::parseJson(direct_files.front().metadata_json)["deletion_file"];
 

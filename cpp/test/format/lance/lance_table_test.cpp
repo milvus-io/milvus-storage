@@ -1140,7 +1140,8 @@ TEST_F(LanceBasicTest, AsyncMetadataReadersSurviveCacheReleaseAcrossFragments) {
     EXPECT_EQ(file.end_index, test_batch_->num_rows());
   }
   LanceFormat format;
-  ASSERT_AND_ASSIGN(auto files, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  ASSERT_AND_ASSIGN(auto exploration, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  auto& files = exploration.files;
   ASSERT_EQ(files.size(), 2);
 
   auto cache = FormatReaderMetadataCache<LanceTableReader>::Make();
@@ -1184,7 +1185,8 @@ TEST_F(LanceBasicTest, ConcurrentAsyncMetadataCachesShareDatasetAcrossFragments)
     EXPECT_EQ(file.end_index, test_batch_->num_rows());
   }
   LanceFormat format;
-  ASSERT_AND_ASSIGN(auto files, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  ASSERT_AND_ASSIGN(auto exploration, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  auto& files = exploration.files;
   ASSERT_EQ(files.size(), 2);
   const auto key = LanceTableReader::MetaTrait::cache_key(files[0]);
   ASSERT_EQ(key, LanceTableReader::MetaTrait::cache_key(files[1]));
@@ -1238,7 +1240,8 @@ TEST_F(LanceBasicTest, PublicAsyncReadersPreserveProjectionAndChunkOrderWithAndW
     EXPECT_EQ(file.end_index, rows);
   }
   LanceFormat format;
-  ASSERT_AND_ASSIGN(auto files, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  ASSERT_AND_ASSIGN(auto exploration, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  auto& files = exploration.files;
   ASSERT_EQ(files.size(), 2);
   auto column_group = std::make_shared<api::ColumnGroup>();
   for (const auto& field : schema_->fields()) {
@@ -1541,8 +1544,13 @@ TEST_F(LanceBasicTest, ExploreCarriesDatasetSnapshotVersion) {
   ASSERT_AND_ASSIGN(auto first_file, first_writer.Close());
 
   LanceFormat format;
-  ASSERT_AND_ASSIGN(auto first_snapshot_files,
-                    format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  auto selectors = std::make_shared<api::Properties>(properties_);
+  (*selectors)[PROPERTY_READER_EXTTABLE_SNAPSHOT_ID] = int64_t{-2};
+  EXPECT_TRUE(format.explore(base_path_, selectors).status().IsInvalid());
+  (*selectors)[PROPERTY_READER_EXTTABLE_SNAPSHOT_ID] = int64_t{-1};
+  ASSERT_AND_ASSIGN(auto first_plan, format.explore(base_path_, selectors));
+  auto& first_snapshot_files = first_plan.files;
+  EXPECT_EQ(first_plan.snapshot_id, 1);
   ASSERT_EQ(first_snapshot_files.size(), 1);
   auto first_version = first_snapshot_files[0].properties.find(kDatasetVersionProperty);
   ASSERT_NE(first_version, first_snapshot_files[0].properties.end());
@@ -1550,10 +1558,24 @@ TEST_F(LanceBasicTest, ExploreCarriesDatasetSnapshotVersion) {
 
   LanceTableWriter second_writer(base_path_, schema_, std::make_shared<const api::Properties>(properties_));
   ASSERT_STATUS_OK(second_writer.Write(test_batch_));
-  ASSERT_AND_ASSIGN(auto second_file, second_writer.Close());
+  std::barrier start(2);
+  auto append = std::async(std::launch::async, [&] {
+    start.arrive_and_wait();
+    return second_writer.Close();
+  });
+  start.arrive_and_wait();
+  ASSERT_AND_ASSIGN(auto racing_plan, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  auto& racing = racing_plan.files;
+  ASSERT_AND_ASSIGN(auto second_file, append.get());
+  ASSERT_TRUE(racing_plan.snapshot_id == 1 || racing_plan.snapshot_id == 2);
+  ASSERT_EQ(racing.size(), *racing_plan.snapshot_id);
+  for (const auto& file : racing) {
+    EXPECT_EQ(file.properties.at(kDatasetVersionProperty), std::to_string(*racing_plan.snapshot_id));
+  }
 
-  ASSERT_AND_ASSIGN(auto second_snapshot_files,
-                    format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  ASSERT_AND_ASSIGN(auto second_plan, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  auto& second_snapshot_files = second_plan.files;
+  EXPECT_EQ(second_plan.snapshot_id, 2);
   ASSERT_EQ(second_snapshot_files.size(), 2);
   for (const auto& file : second_snapshot_files) {
     auto version = file.properties.find(kDatasetVersionProperty);
@@ -1563,8 +1585,10 @@ TEST_F(LanceBasicTest, ExploreCarriesDatasetSnapshotVersion) {
 
   auto pinned_properties = properties_;
   ASSERT_EQ(api::SetValue(pinned_properties, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, "1"), std::nullopt);
-  ASSERT_AND_ASSIGN(auto pinned_snapshot_files,
+  ASSERT_AND_ASSIGN(auto pinned_plan,
                     format.explore(base_path_, std::make_shared<const api::Properties>(pinned_properties)));
+  auto& pinned_snapshot_files = pinned_plan.files;
+  EXPECT_EQ(pinned_plan.snapshot_id, 1);
   ASSERT_EQ(pinned_snapshot_files.size(), 1);
   auto pinned_version = pinned_snapshot_files[0].properties.find(kDatasetVersionProperty);
   ASSERT_NE(pinned_version, pinned_snapshot_files[0].properties.end());
@@ -1581,7 +1605,8 @@ TEST_F(LanceBasicTest, SeparateTopLevelReaderCachesShareSameDatasetSnapshot) {
   ASSERT_AND_ASSIGN(auto written_file, writer.Close());
 
   LanceFormat format;
-  ASSERT_AND_ASSIGN(auto files, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  ASSERT_AND_ASSIGN(auto exploration, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  auto& files = exploration.files;
   ASSERT_EQ(files.size(), 1);
 
   MetadataCache first_reader_cache;
@@ -1609,7 +1634,8 @@ TEST_F(LanceBasicTest, ConcurrentMetadataLoadsShareSameDatasetSnapshot) {
   ASSERT_AND_ASSIGN(auto written_file, writer.Close());
 
   LanceFormat format;
-  ASSERT_AND_ASSIGN(auto files, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  ASSERT_AND_ASSIGN(auto exploration, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  auto& files = exploration.files;
   ASSERT_EQ(files.size(), 1);
 
   constexpr size_t kReaderCount = 8;
@@ -1704,9 +1730,9 @@ TEST_F(LanceBasicTest, CorruptFileFailsOnlyTheCall) {
   const auto type_name_distance = static_cast<int64_t>(manifest.size() - type_name - 5);
   for (const bool async : {false, true}) {
     const auto open = [&]() -> arrow::Status {
-      ARROW_ASSIGN_OR_RAISE(auto files, format.explore(base_path_, properties));
-      return async ? format.create_reader_async(schema_, files[0], properties, {}, nullptr).get().status()
-                   : format.create_reader(schema_, files[0], properties, {}, nullptr).status();
+      ARROW_ASSIGN_OR_RAISE(auto result, format.explore(base_path_, properties));
+      return async ? format.create_reader_async(schema_, result.files[0], properties, {}, nullptr).get().status()
+                   : format.create_reader(schema_, result.files[0], properties, {}, nullptr).status();
     };
     const auto opened = with_corruption(manifest_path, type_name_distance, "int65", open);
     EXPECT_TRUE(is_panic(opened) && opened.IsInvalid()) << opened.ToString();
@@ -1876,8 +1902,8 @@ TEST_F(LanceBasicTest, VersionedFileOpensExploredSnapshot) {
   ASSERT_AND_ASSIGN(auto first_file, first_writer.Close());
 
   LanceFormat format;
-  ASSERT_AND_ASSIGN(auto first_snapshot_files,
-                    format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  ASSERT_AND_ASSIGN(auto first_plan, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  auto& first_snapshot_files = first_plan.files;
   ASSERT_EQ(first_snapshot_files.size(), 1);
 
   ArrowFileSystemConfig fs_config;
@@ -2063,7 +2089,8 @@ TEST_F(LanceBasicTest, DifferentFilesystemCacheKeysDoNotShareDataset) {
   ASSERT_AND_ASSIGN(auto written_file, writer.Close());
 
   LanceFormat format;
-  ASSERT_AND_ASSIGN(auto files, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  ASSERT_AND_ASSIGN(auto exploration, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  auto& files = exploration.files;
   ASSERT_EQ(files.size(), 1);
 
   auto alternate_properties = properties_;

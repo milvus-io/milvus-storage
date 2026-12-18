@@ -147,8 +147,9 @@ static arrow::Result<ArnWriteResult> WriteIcebergTable(const uint64_t num_rows,
     // Avoid constructing an AWS filesystem before the native GCP read path.
     cgfile = {iceberg::ToMilvusUri(table_info.data_file_uri, address), 0, static_cast<int64_t>(num_rows), {}};
   } else {
-    ARROW_ASSIGN_OR_RAISE(auto files, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, write_fs,
-                                                         iceberg::ToReaderOptions(write_config)));
+    ARROW_ASSIGN_OR_RAISE(auto plan, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, write_fs,
+                                                        iceberg::ToReaderOptions(write_config)));
+    auto& files = plan.files;
     if (files.empty()) {
       return arrow::Status::Invalid("PlanFiles returned no files");
     }
@@ -217,7 +218,7 @@ class ExternalTableReadScenario {
     if (manifest_) {
       loon_manifest_destroy(manifest_);
     }
-    std::free(manifest_path_);
+    loon_free_cstr(manifest_path_);
     loon_properties_free(&properties_);
   }
 
@@ -236,9 +237,11 @@ class ExternalTableReadScenario {
     loon_ffi_free_result(&rc);
 
     const char* columns[] = {"id", "name", "value"};
-    uint64_t num_files = 0;
+    LoonExploreResult result{};
     rc = loon_exttable_explore(columns, 3, format_.c_str(), manifest_base.c_str(), data.explore_dir.c_str(),
-                               &properties_, &num_files, &manifest_path_);
+                               &properties_, &result);
+    manifest_path_ = result.column_groups_file_path;
+    const auto num_files = result.num_of_files;
     ASSERT_TRUE(loon_ffi_is_success(&rc)) << loon_ffi_get_errmsg(&rc);
     ASSERT_GT(num_files, 0u);
     ASSERT_NE(manifest_path_, nullptr);
@@ -1049,8 +1052,10 @@ TEST_P(ExternalTableAzureArnTest, CachedReadsFetchBrokeredSasOnce) {
     ASSERT_AND_ASSIGN(auto* table_format, Format::get(format));
     for (size_t iteration = 0; iteration < cache_hit_iterations; ++iteration) {
       SCOPED_TRACE(::testing::Message() << "cache hit iteration " << iteration);
-      ASSERT_AND_ASSIGN(auto files, table_format->explore(result.explore_dir,
-                                                          std::make_shared<const api::Properties>(cache_read_props)));
+      ASSERT_AND_ASSIGN(
+          auto exploration,
+          table_format->explore(result.explore_dir, std::make_shared<const api::Properties>(cache_read_props)));
+      auto& files = exploration.files;
       ASSERT_FALSE(files.empty());
     }
   }
@@ -1207,8 +1212,9 @@ TEST_P(ExternalTableS3BrokerTest, CachedReadsFetchBrokerCredentialsOnce) {
     ASSERT_AND_ASSIGN(auto fs, FilesystemCache::getInstance().get(std::make_shared<const api::Properties>(read_props_),
                                                                   result.explore_dir));
     EXPECT_EQ(fs.get(), cached_fs.get());
-    ASSERT_AND_ASSIGN(auto files,
+    ASSERT_AND_ASSIGN(auto exploration,
                       format_impl->explore(result.explore_dir, std::make_shared<const api::Properties>(read_props_)));
+    auto& files = exploration.files;
     ASSERT_FALSE(files.empty());
     ExternalTableReadScenario data(format);
     ASSERT_NO_FATAL_FAILURE(
@@ -1875,8 +1881,10 @@ TEST_F(ExternalTableAliyunOIDCArnTest, IcebergFilesystemCacheHitDoesNotReloadOid
               << std::endl;
     for (size_t iteration = 0; iteration < cache_hit_iterations; ++iteration) {
       SCOPED_TRACE(::testing::Message() << "cache hit iteration " << iteration);
-      ASSERT_AND_ASSIGN(auto files, iceberg_format->explore(result.explore_dir,
-                                                            std::make_shared<const api::Properties>(cache_read_props)));
+      ASSERT_AND_ASSIGN(
+          auto exploration,
+          iceberg_format->explore(result.explore_dir, std::make_shared<const api::Properties>(cache_read_props)));
+      auto& files = exploration.files;
       ASSERT_EQ(files.size(), data.files().size());
     }
     std::cout << "[Aliyun OIDC Cache Test] Iceberg: completed " << cache_hit_iterations << " cache-hit explores"

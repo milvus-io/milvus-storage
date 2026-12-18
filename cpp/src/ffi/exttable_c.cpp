@@ -38,13 +38,13 @@ LoonFFIResult loon_exttable_explore(const char** columns,
                                     const char* base_path,
                                     const char* explore_dir,
                                     const ::LoonProperties* properties,
-                                    uint64_t* out_num_of_files,
-                                    char** out_column_groups_file_path) {
-  if (!columns || !format || !base_path || !explore_dir || !properties || !out_num_of_files ||
-      !out_column_groups_file_path) {
+                                    LoonExploreResult* out_result) {
+  if (out_result) {
+    *out_result = {};
+  }
+  if (!columns || !format || !base_path || !explore_dir || !properties || !out_result) {
     RETURN_ERROR(LOON_INVALID_ARGS,
-                 "Invalid arguments, columns, format, base_path, explore_dir, properties, out_num_of_files, "
-                 "out_column_groups_file_path must not be null");
+                 "Invalid arguments, columns, format, base_path, explore_dir, properties, out_result must not be null");
   }
 
   if (col_lens == 0) {
@@ -63,9 +63,10 @@ LoonFFIResult loon_exttable_explore(const char** columns,
     auto fmt_res = milvus_storage::Format::get(format_str);
     RETURN_ARROW_ERROR_IF(fmt_res.status(), LOON_INVALID_ARGS, fmt_res.status().ToString());
 
-    auto files_result = fmt_res.ValueOrDie()->explore(explore_dir, properties_map);
-    RETURN_ARROW_ERROR_IF(files_result.status(), LOON_ARROW_ERROR, files_result.status().ToString());
-    auto files = files_result.ValueOrDie();
+    auto explored = fmt_res.ValueOrDie()->explore(explore_dir, properties_map);
+    RETURN_ARROW_ERROR_IF(explored.status(), LOON_ARROW_ERROR, explored.status().ToString());
+    auto plan = std::move(explored).ValueOrDie();
+    const auto count = plan.files.size();
 
     std::vector<std::string> columns_cpp;
     for (size_t i = 0; i < col_lens; i++) {
@@ -74,8 +75,8 @@ LoonFFIResult loon_exttable_explore(const char** columns,
 
     // construct the column groups
     ColumnGroups cgs;
-    cgs.push_back(
-        std::make_shared<ColumnGroup>(ColumnGroup{.columns = columns_cpp, .format = format_str, .files = files}));
+    cgs.push_back(std::make_shared<ColumnGroup>(
+        ColumnGroup{.columns = columns_cpp, .format = format_str, .files = std::move(plan.files)}));
 
     // commit the column groups
     auto fs_result = milvus_storage::FilesystemCache::getInstance().get(properties_map);
@@ -92,9 +93,12 @@ LoonFFIResult loon_exttable_explore(const char** columns,
 
     auto committed_version = commit_result.ValueOrDie();
 
-    *out_num_of_files = files.size();
-    *out_column_groups_file_path = strdup(milvus_storage::get_manifest_filepath(base_path, committed_version).c_str());
-
+    auto path = milvus_storage::get_manifest_filepath(base_path, committed_version);
+    auto* owned_path = strdup(path.c_str());
+    if (!owned_path) {
+      RETURN_ERROR(LOON_MEMORY_ERROR, "Cannot allocate Explore manifest path");
+    }
+    *out_result = LoonExploreResult{count, owned_path, plan.snapshot_id.value_or(0), plan.snapshot_id.has_value()};
     RETURN_SUCCESS();
   } catch (std::exception& e) {
     RETURN_EXCEPTION(e.what());

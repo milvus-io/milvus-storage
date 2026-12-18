@@ -266,7 +266,8 @@ class ExternalTableTest : public ::testing::TestWithParam<std::string> {
     ARROW_ASSIGN_OR_RAISE(auto schema, deltalake::test::WriteTable(fs_, path, num_rows, 1, deleted_ids));
     ARROW_ASSIGN_OR_RAISE(auto uri, deltalake::test::ExploreUri(fs_config_, path));
     ARROW_ASSIGN_OR_RAISE(auto* format, Format::get(LOON_FORMAT_DELTALAKE_TABLE));
-    ARROW_ASSIGN_OR_RAISE(auto files, format->explore(uri, std::make_shared<const api::Properties>(properties_)));
+    ARROW_ASSIGN_OR_RAISE(auto exploration, format->explore(uri, std::make_shared<const api::Properties>(properties_)));
+    auto& files = exploration.files;
     if (files.size() != 1) {
       return arrow::Status::Invalid("Expected exactly one Delta data file, got ", files.size());
     }
@@ -321,8 +322,9 @@ class ExternalTableTest : public ::testing::TestWithParam<std::string> {
     ARROW_ASSIGN_OR_RAISE(auto storage_options, iceberg::ToWriterOptions(fs_config_));
 
     ARROW_ASSIGN_OR_RAISE(auto table_info, iceberg::CreateTestTable(table_uri, num_rows, false, {}, storage_options));
-    ARROW_ASSIGN_OR_RAISE(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
-                                                              iceberg::ToReaderOptions(fs_config_)));
+    ARROW_ASSIGN_OR_RAISE(auto plan, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
+                                                        iceberg::ToReaderOptions(fs_config_)));
+    auto& file_infos = plan.files;
     if (file_infos.empty()) {
       return arrow::Status::Invalid("PlanFiles returned no files");
     }
@@ -343,8 +345,9 @@ class ExternalTableTest : public ::testing::TestWithParam<std::string> {
 
     ARROW_ASSIGN_OR_RAISE(auto table_info,
                           iceberg::CreateTestTable(table_uri, num_rows, true, deleted_ids, storage_options));
-    ARROW_ASSIGN_OR_RAISE(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
-                                                              iceberg::ToReaderOptions(fs_config_)));
+    ARROW_ASSIGN_OR_RAISE(auto plan, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
+                                                        iceberg::ToReaderOptions(fs_config_)));
+    auto& file_infos = plan.files;
     if (file_infos.empty()) {
       return arrow::Status::Invalid("PlanFiles returned no files");
     }
@@ -551,7 +554,8 @@ class ExternalSplitColumnGroupTest : public ::testing::TestWithParam<std::string
     ARROW_RETURN_NOT_OK(deltalake::test::WriteTable(fs_, path, kSplitExternalRowsPerFile, 2).status());
     ARROW_ASSIGN_OR_RAISE(auto uri, deltalake::test::ExploreUri(fs_config_, path));
     ARROW_ASSIGN_OR_RAISE(auto* format, Format::get(LOON_FORMAT_DELTALAKE_TABLE));
-    return format->explore(uri, std::make_shared<const api::Properties>(properties_));
+    ARROW_ASSIGN_OR_RAISE(auto exploration, format->explore(uri, std::make_shared<const api::Properties>(properties_)));
+    return std::move(exploration.files);
   }
 
   arrow::Result<api::ColumnGroupFile> WriteIcebergFile() {
@@ -560,8 +564,9 @@ class ExternalSplitColumnGroupTest : public ::testing::TestWithParam<std::string
 
     ARROW_ASSIGN_OR_RAISE(auto table_info,
                           iceberg::CreateTestTable(table_uri, kSplitExternalTotalRows, false, {}, storage_options));
-    ARROW_ASSIGN_OR_RAISE(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
-                                                              iceberg::ToReaderOptions(fs_config_)));
+    ARROW_ASSIGN_OR_RAISE(auto plan, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
+                                                        iceberg::ToReaderOptions(fs_config_)));
+    auto& file_infos = plan.files;
     if (file_infos.size() != 1) {
       return arrow::Status::Invalid("Expected exactly one Iceberg data file, got ", file_infos.size());
     }
@@ -1451,8 +1456,9 @@ TEST_F(GcpS3CompatWriteTest, IcebergWriteAndPlanFiles) {
 
   ASSERT_AND_ASSIGN(auto table_info, iceberg::CreateTestTable(table_uri, num_rows, false, {}, storage_options));
 
-  ASSERT_AND_ASSIGN(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
-                                                        iceberg::ToReaderOptions(config)));
+  ASSERT_AND_ASSIGN(auto plan, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
+                                                  iceberg::ToReaderOptions(config)));
+  auto& file_infos = plan.files;
   ASSERT_FALSE(file_infos.empty()) << "PlanFiles returned no files";
   ASSERT_EQ(file_infos[0].record_count, num_rows);
   std::cout << "[GCP S3-compat] iceberg-table write+PlanFiles OK: " << file_infos[0].data_file_path << " ("

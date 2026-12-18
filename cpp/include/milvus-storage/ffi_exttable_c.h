@@ -24,18 +24,27 @@ extern "C" {
 #include <stdint.h>
 #include "milvus-storage/ffi_c.h"
 
+typedef struct LoonExploreResult {
+  uint64_t num_of_files;
+  char* column_groups_file_path;
+  int64_t snapshot_id;
+  bool has_snapshot_id;
+} LoonExploreResult;
+
 /**
- * @brief Import external files into a dataset
+ * @brief Explore external files and commit the resulting manifest
  *
  * @param columns Array of column names
- * @param col_lens Array of column names sizes
- * @param format The file format type (currently only "parquet" is supported)
- * @param base_dir base directory path
- * @param dir_path directory path
- * @param properties Configuration properties for filesystem access (e.g., S3 credentials, Azure config)
- * @param out_num_of_files output number of files
- * @param out_column_groups_file_path output column groups file path, need call `loon_free_cstr` to free memory
- * @return LoonFFIResult
+ * @param col_lens Number of column names
+ * @param format External file or table format
+ * @param base_dir Base directory for the committed manifest
+ * @param explore_dir Source directory or table metadata location
+ * @param properties Filesystem and snapshot selection properties
+ * @param out_result Caller-provided, zero-initialized result. On success, free
+ *        column_groups_file_path once with `loon_free_cstr`. Check has_snapshot_id
+ *        before using snapshot_id because zero is a valid Delta version.
+ * @return LoonFFIResult. On error, a non-null out_result is cleared, even if
+ *         path allocation fails after the manifest is committed.
  */
 FFI_EXPORT LoonFFIResult loon_exttable_explore(const char** columns,
                                                size_t col_lens,
@@ -43,8 +52,7 @@ FFI_EXPORT LoonFFIResult loon_exttable_explore(const char** columns,
                                                const char* base_dir,
                                                const char* explore_dir,
                                                const LoonProperties* properties,
-                                               uint64_t* out_num_of_files,
-                                               char** out_column_groups_file_path);
+                                               LoonExploreResult* out_result);
 
 /**
  * @brief Get file info
