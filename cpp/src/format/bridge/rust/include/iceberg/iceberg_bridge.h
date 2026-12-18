@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -36,6 +38,11 @@ struct IcebergFileInfo {
   std::vector<uint8_t> delete_metadata_json;  ///< JSON delete file refs (empty if no deletes)
 };
 
+struct IcebergPlan {
+  std::vector<IcebergFileInfo> files;
+  std::optional<int64_t> snapshot_id;
+};
+
 /// Plan files for an Iceberg table snapshot.
 /// Returns one IcebergFileInfo per data file.
 ///
@@ -43,11 +50,10 @@ struct IcebergFileInfo {
 /// @param snapshot_id Which snapshot to scan
 /// @param filesystem Cached filesystem used for all planning reads
 /// @param read_options Credential-free filesystem identity options
-/// @return Vector of file info, one per data file in the snapshot
-arrow::Result<std::vector<IcebergFileInfo>> PlanFiles(const std::string& metadata_location,
-                                                      int64_t snapshot_id,
-                                                      const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
-                                                      const std::unordered_map<std::string, std::string>& read_options);
+arrow::Result<IcebergPlan> PlanFiles(const std::string& metadata_location,
+                                     int64_t snapshot_id,
+                                     const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
+                                     const std::unordered_map<std::string, std::string>& read_options);
 
 /// Info returned after creating a test Iceberg table.
 struct IcebergTestTableInfo {

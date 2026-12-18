@@ -22,8 +22,8 @@
 
 namespace milvus_storage {
 
-arrow::Result<std::vector<api::ColumnGroupFile>> PaimonFormat::explore(
-    const std::string& explore_dir, const std::shared_ptr<const api::Properties>& properties) {
+arrow::Result<ExploreResult> PaimonFormat::explore(const std::string& explore_dir,
+                                                   const std::shared_ptr<const api::Properties>& properties) {
   auto table_location = paimon::ToStandardUri(explore_dir);
   const auto& filesystem_path = explore_dir.rfind("file:", 0) == 0 ? table_location : explore_dir;
   ARROW_ASSIGN_OR_RAISE(auto fs_config, FilesystemCache::resolve_config(properties, filesystem_path));
@@ -31,12 +31,11 @@ arrow::Result<std::vector<api::ColumnGroupFile>> PaimonFormat::explore(
   ARROW_ASSIGN_OR_RAISE(auto snapshot_id, api::GetValue<int64_t>(properties, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID));
   ARROW_ASSIGN_OR_RAISE(auto filesystem, FilesystemCache::getInstance().get(properties, filesystem_path));
   auto read_options = iceberg::ToReaderOptions(fs_config);
-  ARROW_ASSIGN_OR_RAISE(auto planned,
-                        paimon::PlanFiles(table_location, snapshot_id, scan_mode, filesystem, read_options));
+  ARROW_ASSIGN_OR_RAISE(auto plan, paimon::PlanFiles(table_location, snapshot_id, scan_mode, filesystem, read_options));
 
   std::vector<api::ColumnGroupFile> files;
-  files.reserve(planned.size());
-  for (const auto& info : planned) {
+  files.reserve(plan.files.size());
+  for (const auto& info : plan.files) {
     int64_t record_count = -1;
     std::string read_path;
     try {
@@ -65,7 +64,7 @@ arrow::Result<std::vector<api::ColumnGroupFile>> PaimonFormat::explore(
     }
     files.push_back(std::move(file));
   }
-  return files;
+  return ExploreResult{std::move(files), plan.snapshot_id};
 }
 
 arrow::Result<std::shared_ptr<FormatReader>> PaimonFormat::create_reader(

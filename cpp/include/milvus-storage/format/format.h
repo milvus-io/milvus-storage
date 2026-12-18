@@ -16,6 +16,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,12 @@ namespace milvus_storage {
 
 class FormatReader;
 
+// Report an ID only when the scan exposes it, even if it returns no files.
+struct ExploreResult {
+  std::vector<api::ColumnGroupFile> files;
+  std::optional<int64_t> snapshot_id;
+};
+
 // Format is the abstract factory for a storage format.
 // Every supported format (parquet, vortex, lance, iceberg) must implement all
 // three operations so that nothing can be missed.
@@ -45,8 +52,7 @@ class Format {
   public:
   virtual ~Format() = default;
 
-  // Explore a directory to discover data files of this format.
-  [[nodiscard]] virtual arrow::Result<std::vector<api::ColumnGroupFile>> explore(
+  [[nodiscard]] virtual arrow::Result<ExploreResult> explore(
       const std::string& explore_dir, const std::shared_ptr<const api::Properties>& properties) = 0;
 
   // Create and open a reader for a specific file.
@@ -85,8 +91,8 @@ class Format {
 // Subclasses only need to implement make_reader() and make_writer().
 class PlainFormat : public Format {
   public:
-  [[nodiscard]] arrow::Result<std::vector<api::ColumnGroupFile>> explore(
-      const std::string& explore_dir, const std::shared_ptr<const api::Properties>& properties) override;
+  [[nodiscard]] arrow::Result<ExploreResult> explore(const std::string& explore_dir,
+                                                     const std::shared_ptr<const api::Properties>& properties) override;
 
   [[nodiscard]] arrow::Result<std::shared_ptr<FormatReader>> create_reader(
       const std::shared_ptr<arrow::Schema>& read_schema,

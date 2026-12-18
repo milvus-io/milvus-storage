@@ -720,7 +720,7 @@ pub fn paimon_plan_files(
     scan_mode: &str,
     storage_options_keys: Vec<String>,
     storage_options_values: Vec<String>,
-) -> Result<Vec<PaimonFileInfo>> {
+) -> Result<crate::paimon_ffi::PaimonPlan> {
     let mode = ScanMode::parse(scan_mode).map_err(classify_bridge_error)?;
     let options = options_from_vecs(storage_options_keys, storage_options_values)
         .map_err(classify_bridge_error)?;
@@ -731,6 +731,11 @@ pub fn paimon_plan_files(
         let table = load_table(table_location, file_io, snapshot_id).await?;
         let table_read_semantics = TableReadSemantics::from_table(&table)?;
         let plan = table.new_read_builder().new_scan().plan().await?;
+        let selected = plan.snapshot_id();
+        ensure!(
+            snapshot_id.is_none() || snapshot_id == selected,
+            "Paimon scan selected {selected:?} instead of requested snapshot {snapshot_id:?}"
+        );
         let mut result = Vec::new();
         for split in plan.splits() {
             let route = decide_route(
@@ -801,7 +806,11 @@ pub fn paimon_plan_files(
                 }
             }
         }
-        Ok(result)
+        Ok(crate::paimon_ffi::PaimonPlan {
+            files: result,
+            snapshot_id: selected.unwrap_or_default(),
+            has_snapshot_id: selected.is_some(),
+        })
     })
     .map_err(classify_bridge_error)
 }
