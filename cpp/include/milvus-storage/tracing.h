@@ -30,9 +30,13 @@ enum class TraceConfigResult { kOk, kOutOfMemory, kError };
 // callbacks and Folly RequestContext watchers must return normally without
 // reentering Storage. Processors that block on synchronous export are unsupported.
 //
-// Replacing or clearing the provider affects new spans. Outstanding spans keep
-// their original provider. The host must retain each provider until its Storage
-// work and callbacks are quiescent, then flush and shut down the provider.
+// Storage retains only the tracer from GetTracer("milvus-storage", MILVUS_STORAGE_VERSION).
+// Replacing or clearing the provider affects new Storage spans and Talon requests.
+// In-flight spans and submitted Talon requests keep their original tracer.
+// Destroying the SDK provider shuts down its BatchSpanProcessor on the host
+// thread. Later completions are dropped without joining the worker again.
+// If custom tracers or spans depend on their provider, the host must keep it
+// alive until all work and callbacks using it are quiescent.
 // Clear the provider and quiesce all Storage work before unloading the library.
 // To collect filesystem spans, configure the provider and enable I/O spans
 // before creating or caching filesystems. Existing undecorated filesystems

@@ -27,6 +27,7 @@
 #include <parquet/arrow/writer.h>
 #include <parquet/metadata.h>
 
+#include "batch_provider.h"
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/filesystem/async_random_access_file.h"
@@ -388,6 +389,47 @@ void DrainFilesystemTracing(const arrow::io::IOContext& io) {
   arrow::internal::GetCpuThreadPool()->WaitForIdle();
 }
 
+TEST_F(StorageTracingTest, HostDestroysBatchProviderBeforeStorageAndArrowCompletions) {
+  for (bool replace : {false, true}) {
+    SCOPED_TRACE(replace);
+    auto events = std::make_shared<test::BatchExport>();
+    auto old = test::BatchProvider(events);
+    ASSERT_EQ(SetTracerProvider(old), TraceConfigResult::kOk);
+    EXPECT_EQ(old.use_count(), 1);
+    auto backend = std::make_shared<AsyncFileSystem>();
+    auto fs = WrapFileSystem(std::make_shared<FileSystemProxy>("root", backend));
+    ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile(arrow::fs::FileInfo("file", arrow::fs::FileType::File)));
+    auto parent = AttachParent(Parent(1));
+    OperationTrace sync("storage.read");
+    folly::Promise<arrow::Status> promise;
+    auto pending = RunAsync(
+        "storage.read_task",
+        [&](const OperationTrace& trace) {
+          return promise.getSemiFuture().defer(CompleteAsync(trace, [](arrow::Status status) { return status; }));
+        },
+        "read");
+    auto& io = arrow::io::default_io_context();
+    auto read = file->ReadAsync(io, 0, 3);
+    ASSERT_EQ(events->started.load(), 3);
+
+    ASSERT_EQ(SetTracerProvider(replace ? provider : nullptr), TraceConfigResult::kOk);
+    ASSERT_NO_FATAL_FAILURE(events->AssertHostShutdown(old));
+
+    sync.Finish(arrow::Status::OK());
+    folly::CPUThreadPoolExecutor pool(1);
+    auto result = std::move(pending).via(&pool);
+    promise.setValue(arrow::Status::OK());
+    EXPECT_TRUE(std::move(result).get(std::chrono::seconds(5)).ok());
+    backend->async->read.MarkFinished(arrow::Buffer::FromString("abc"));
+    ASSERT_TRUE(read.Wait(5));
+    ASSERT_TRUE(read.status().ok());
+    DrainFilesystemTracing(io);
+    EXPECT_EQ(events->exported.load(), 0);
+    ASSERT_STATUS_OK(Work());
+    EXPECT_EQ(Spans().size(), replace ? 1 : 0);
+  }
+}
+
 struct CompletedSpans {
   struct Entry {
     std::unique_ptr<sdk::Recordable> span;
@@ -418,8 +460,8 @@ TEST_F(StorageTracingTest, PendingArrowCompletionsKeepProducerTimeAndEndOnThePoo
   using Clock = std::chrono::steady_clock;
   CompletedSpans completed;
   auto reset_provider = folly::makeGuard([] { SetTracerProvider(nullptr); });
-  ASSERT_EQ(SetTracerProvider(ProviderPtr(new sdk::TracerProvider(std::make_unique<CompletionProcessor>(completed)))),
-            TraceConfigResult::kOk);
+  auto completion_provider = std::make_shared<sdk::TracerProvider>(std::make_unique<CompletionProcessor>(completed));
+  ASSERT_EQ(SetTracerProvider(completion_provider), TraceConfigResult::kOk);
   auto backend = std::make_shared<AsyncFileSystem>();
   auto fs = WrapFileSystem(std::make_shared<FileSystemProxy>("root", backend));
   ASSERT_AND_ASSIGN(auto file, fs->OpenInputFile(arrow::fs::FileInfo("file", arrow::fs::FileType::File)));
