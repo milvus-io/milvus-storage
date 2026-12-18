@@ -1179,13 +1179,14 @@ TEST_P(FormatReaderMetadataCacheParamTest, FailedLoadsDoNotPoisonCacheAndAllowRe
                                                     }))
               .get();
         }();
-        if (failure == Failure::kStatus || failure == Failure::kNullMetadata) {
+        if (failure == Failure::kStatus) {
+          EXPECT_EQ(failed.status(), arrow::Status::Invalid("original metadata loader failure"));
+        } else if (failure == Failure::kNullMetadata) {
           EXPECT_TRUE(failed.status().IsInvalid()) << failed.status().ToString();
         } else {
-          EXPECT_TRUE(failed.status().IsUnknownError()) << failed.status().ToString();
-        }
-        if (failure != Failure::kNullMetadata) {
-          EXPECT_NE(failed.status().message().find("original metadata loader failure"), std::string::npos);
+          EXPECT_EQ(failed.status(),
+                    arrow::Status::UnknownError(asynchronous ? "Async format reader metadata load failed"
+                                                             : "Format reader metadata load failed"));
         }
         EXPECT_FALSE(cache->get(key).has_value());
         auto retry = [&]() -> MetadataResult {
@@ -1267,8 +1268,7 @@ TEST_P(FormatReaderMetadataCacheParamTest, InvalidAsyncFuturePreservesErrorForWa
     });
 
     const auto leader_result = std::move(leader).get(std::chrono::seconds(1));
-    EXPECT_TRUE(leader_result.status().IsUnknownError()) << leader_result.status().ToString();
-    EXPECT_NE(leader_result.status().message().find(folly::FutureInvalid().what()), std::string::npos);
+    EXPECT_EQ(leader_result.status(), arrow::Status::UnknownError("Async format reader metadata load failed"));
     if (!follower) {
       return arrow::Status::Invalid("invalid future loader did not subscribe its follower");
     }

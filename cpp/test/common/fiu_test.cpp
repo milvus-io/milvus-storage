@@ -291,6 +291,40 @@ TEST_F(FaultInjectionTest, RecoveryAfterReaderFault) {
   EXPECT_EQ(chunk->num_rows(), test_batch_->num_rows());
 }
 
+TEST_F(FaultInjectionTest, PackedReadRetryKeepsAllColumnGroups) {
+  ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy("id|name,value|vector", LOON_FORMAT_PARQUET, schema_));
+  auto writer =
+      Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const api::Properties>(properties_));
+  ASSERT_AND_ASSIGN(auto input, CreateTestData(schema_, 0, false, 4096, 128));
+  ASSERT_STATUS_OK(writer->write(input));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 2);
+  ASSERT_AND_ASSIGN(auto expected, arrow::Table::FromRecordBatches({input}));
+
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_RECORD_BATCH_MAX_SIZE, "1"), std::nullopt);
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_RECORD_BATCH_MAX_ROWS, "4096"), std::nullopt);
+  auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
+  ASSERT_AND_ASSIGN(auto scan, reader->get_record_batch_reader());
+  std::shared_ptr<arrow::RecordBatch> batch;
+  FIU_ENABLE_FAULT_ONETIME(FIUKEY_COLUMN_GROUP_READ_FAIL);
+  ASSERT_TRUE(scan->ReadNext(&batch).IsIOError());
+  ASSERT_STATUS_OK(scan->ReadNext(&batch));
+  ASSERT_NE(batch, nullptr);
+  const auto rows = batch->num_rows();
+  ASSERT_GT(rows, 0);
+  ASSERT_LT(rows, input->num_rows());
+  EXPECT_TRUE(batch->Equals(*input->Slice(0, rows)));
+
+  // Fail a refill with the first group's remaining rows already queued.
+  FIU_DISABLE_FAULT(FIUKEY_COLUMN_GROUP_READ_FAIL);
+  FIU_ENABLE_FAULT_ONETIME(FIUKEY_COLUMN_GROUP_READ_FAIL);
+  ASSERT_TRUE(scan->ReadNext(&batch).IsIOError());
+  ASSERT_AND_ASSIGN(auto actual, scan->ToTable());
+  EXPECT_TRUE(actual->Equals(*expected->Slice(rows)));
+  ASSERT_STATUS_OK(scan->ReadNext(&batch));
+  EXPECT_EQ(batch, nullptr);
+}
+
 TEST_F(FaultInjectionTest, GetChunksFail) {
   // First write valid data
   ASSERT_AND_ASSIGN(auto cgs, WriteTestData());

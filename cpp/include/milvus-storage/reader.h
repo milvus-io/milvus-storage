@@ -19,6 +19,7 @@
 #include <arrow/table.h>
 #include <arrow/type.h>
 #include <folly/CancellationToken.h>
+#include <folly/Executor.h>
 #include <folly/futures/Future.h>
 
 #include "milvus-storage/column_groups.h"
@@ -307,15 +308,23 @@ class Reader {
    * The reader automatically handles column group coordination and provides
    * efficient streaming access to large datasets.
    *
+   * The supplied executor runs group opens and read rounds. It must make
+   * progress while the caller waits. A scan without a supplied executor
+   * uses the configured storage reader pool and its worker count at scan creation.
+   * With at most one worker, the calling thread drives the read.
+   * Destroy scans before stopping their executor or releasing the storage pool.
+   *
    * @param predicate Filter expression string for row-level filtering
    *                  (empty string disables filtering)
+   * @param executor Optional keep-alive token for the caller's executor.
+   * @param parallelism Task split target when an executor is supplied.
    * @return Result containing a RecordBatchReader for sequential data access, or error status
    *
    * @note The predicate filtering may not be fully pushed down to storage level.
    *       Additional client-side filtering may be required for complete accuracy.
    */
   [[nodiscard]] virtual arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> get_record_batch_reader(
-      const std::string& predicate) const = 0;
+      const std::string& predicate, folly::Executor::KeepAlive<> executor = {}, size_t parallelism = 1) const = 0;
 
   /**
    * @brief Get a chunk reader for a specific column group
@@ -399,6 +408,8 @@ class Reader {
    *
    * This is a setup-only API and is not thread-safe with read operations. Call it
    * before creating record batch readers, chunk readers, or calling take().
+   * Parallel file opens may invoke the callback concurrently, so the callback
+   * must be safe to call from multiple threads.
    *
    * @param callback Function that takes metadata string and returns the corresponding encryption key.
    */

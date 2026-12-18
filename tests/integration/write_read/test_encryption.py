@@ -4,7 +4,7 @@ import base64
 
 import pyarrow as pa
 import pytest
-from milvus_storage import Reader, Transaction, Writer
+from milvus_storage import Reader, ThreadPool, Transaction, Writer
 from milvus_storage.exceptions import FFIError
 from milvus_storage.manifest import ColumnGroups
 
@@ -90,6 +90,46 @@ def test_rust_writer_rejects_unsupported_encryption(
         with Writer(temp_case_path, batch.schema, props) as writer:
             writer.write(batch)
     assert encoded not in str(error.value)
+
+
+@pytest.mark.e2e_smoke
+def test_parallel_encrypted_groups_share_one_key_callback(
+    temp_case_path, simple_schema, batch_generator, default_properties
+):
+    keys = {"first": bytes(range(16)), "second": bytes(range(16, 32))}
+    batch = batch_generator(10)
+    column_groups = []
+    for metadata, columns in [("first", ["id"]), ("second", ["name", "value"])]:
+        group_batch = batch.select(columns)
+        properties = {
+            **default_properties,
+            "writer.format": "parquet",
+            "parquet.backend": "cpp",
+            "writer.enc.enable": "true",
+            "writer.enc.key": base64.b64encode(keys[metadata]).decode("ascii"),
+            "writer.enc.meta": metadata,
+        }
+        with Writer(temp_case_path, group_batch.schema, properties) as writer:
+            writer.write(group_batch)
+            with writer.close() as written:
+                column_groups.extend(written.to_list())
+
+    read_properties = {**default_properties, "parquet.backend": "cpp"}
+    ThreadPool.init(2)
+    try:
+        with ColumnGroups.from_list(column_groups) as groups, Reader(
+            groups, simple_schema, properties=read_properties
+        ) as reader:
+            assert len(groups) == 2
+            reader.set_key_retriever(keys.get)
+            scan = reader.scan()
+            try:
+                assert scan.read_all().equals(pa.Table.from_batches([batch]))
+            finally:
+                scan.close()
+                del scan
+    finally:
+        ThreadPool.release()
 
 
 @pytest.mark.parametrize("cache_enabled", ["true", "false"])
