@@ -15,6 +15,7 @@
 #include <folly/ScopeGuard.h>
 #include <folly/futures/Future.h>
 #include <folly/io/async/Request.h>
+#include <opentelemetry/trace/tracer.h>
 
 namespace milvus_storage::tracing {
 
@@ -23,6 +24,16 @@ bool ShouldWrapFileSystem() noexcept;
 struct Context;
 using ContextPtr = std::shared_ptr<const Context>;
 ContextPtr Capture() noexcept;
+
+// A Talon request owns its provider snapshot independently of Folly context.
+struct TalonTrace;
+std::shared_ptr<TalonTrace> CaptureTalonTrace() noexcept;
+const opentelemetry::trace::SpanContext& TalonParent(const TalonTrace& trace) noexcept;
+opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> StartTalonSpan(
+    const TalonTrace& trace,
+    opentelemetry::nostd::string_view name,
+    const opentelemetry::common::KeyValueIterable& attributes,
+    const opentelemetry::trace::StartSpanOptions& options) noexcept;
 
 class ContextScope {
   public:

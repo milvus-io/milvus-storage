@@ -10,10 +10,15 @@ crate-type = ["staticlib"]
 
 [features]
 io-trace = []
-talon = ["dep:talon"]
+talon = ["dep:talon", "dep:talon-telemetry", "dep:opentelemetry", "dep:tracing", "dep:tracing-opentelemetry", "dep:tracing-subscriber"]
 
 [dependencies]
-talon = { package = "talon-rust-client", git = "https://github.com/milvus-io/talon.git", rev = "e9ceaf494f44478f3a40d94953acae1d179d5de1", optional = true }
+talon = { package = "talon-rust-client", git = "https://github.com/milvus-io/talon.git", rev = "da3aaf641e163d6272cf927e59e072e4fce4fdc1", optional = true }
+talon-telemetry = { git = "https://github.com/milvus-io/talon.git", rev = "da3aaf641e163d6272cf927e59e072e4fce4fdc1", features = ["recording"], optional = true }
+opentelemetry = { version = "=0.28.0", default-features = false, features = ["trace"], optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-opentelemetry = { version = "=0.29.0", default-features = false, optional = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"], optional = true }
 
 # common dependencies
 anyhow = "1.0.99"

@@ -14,6 +14,7 @@ endif()
 set(CMAKE_CXX_FLAGS_DEBUG_INIT "-Wall")
 
 file(GLOB_RECURSE BUSTUB_TEST_SOURCES "${PROJECT_SOURCE_DIR}/test/*.cpp")
+list(FILTER BUSTUB_TEST_SOURCES EXCLUDE REGEX "/talon_tracing_test\\.cpp$")
 # This executable owns its AWS SDK lifecycle and runs without a storage service.
 list(FILTER BUSTUB_TEST_SOURCES EXCLUDE REGEX "/aliyun_credentials/")
 add_subdirectory(aliyun_credentials)
@@ -41,6 +42,14 @@ endif()
 target_link_libraries(
   milvus_test PRIVATE milvus-storage GTest::gtest opentelemetry-cpp::opentelemetry_trace
 )
+
+# Separate process: Talon's protocol capability policy is initialized once.
+add_executable(TalonTracingTest tracing/talon_tracing_test.cpp)
+target_link_libraries(TalonTracingTest PRIVATE milvus-storage GTest::gtest_main opentelemetry-cpp::opentelemetry_trace)
+if (NOT APPLE)
+  target_link_options(TalonTracingTest PRIVATE "LINKER:--disable-new-dtags")
+endif()
+add_test(NAME TalonTracingTest COMMAND TalonTracingTest)
 
 #CTest for the FFI
 file(GLOB_RECURSE FFI_TEST_FILES ffi/*.c)
