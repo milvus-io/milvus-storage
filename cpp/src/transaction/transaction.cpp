@@ -14,6 +14,7 @@
 
 #include "milvus-storage/transaction/transaction.h"
 
+#include <algorithm>
 #include <cassert>
 #include <charconv>
 #include <chrono>
@@ -42,7 +43,7 @@ Updates::~Updates() = default;
 bool Updates::hasChanges() const {
   return !dropped_columns_.empty() || !added_column_groups_.empty() || !appended_files_.empty() ||
          !added_delta_logs_.empty() || !added_stats_.empty() || !added_indexes_.empty() || !dropped_indexes_.empty() ||
-         !added_lob_files_.empty();
+         !added_lob_files_.empty() || !added_voe_groups_.empty() || !dropped_voe_fields_.empty();
 }
 
 void Updates::DropColumn(const std::string& column_name) { dropped_columns_.push_back(column_name); }
@@ -54,6 +55,10 @@ void Updates::AppendFiles(const ColumnGroups& cgs) { appended_files_.push_back(c
 void Updates::AddDeltaLog(const DeltaLog& delta_log) { added_delta_logs_.push_back(delta_log); }
 
 void Updates::UpdateStat(const std::string& key, const Statistics& stat) { added_stats_[key] = stat; }
+
+void Updates::DropVoeField(int64_t field_id) { dropped_voe_fields_.insert(field_id); }
+
+void Updates::AddVoeGroup(VoeGroup group) { added_voe_groups_.push_back(std::move(group)); }
 
 void Updates::AddLobFile(const LobFileInfo& lob_file) { added_lob_files_.push_back(lob_file); }
 
@@ -76,6 +81,10 @@ const std::vector<Index>& Updates::GetAddedIndexes() const { return added_indexe
 const std::vector<int64_t>& Updates::GetDroppedIndexes() const { return dropped_indexes_; }
 
 const std::vector<LobFileInfo>& Updates::GetAddedLobFiles() const { return added_lob_files_; }
+
+const std::unordered_set<int64_t>& Updates::GetDroppedVoeFields() const { return dropped_voe_fields_; }
+
+const std::vector<VoeGroup>& Updates::GetAddedVoeGroups() const { return added_voe_groups_; }
 
 // ==================== Helper Functions ====================
 
@@ -239,6 +248,35 @@ arrow::Result<std::shared_ptr<Manifest>> applyUpdates(const std::shared_ptr<Mani
   // Apply stats (new values override)
   for (const auto& [key, stat] : updates.GetAddedStats()) {
     stats[key] = stat;
+  }
+
+  // Only explicit VOE operations change coverage. A replacement drops the old owner first.
+  auto& groups = base->voeGroups();
+  const auto& dropped = updates.GetDroppedVoeFields();
+  if (!dropped.empty()) {
+    for (auto& group : groups) {
+      std::erase_if(group.fields, [&](int64_t field) { return dropped.contains(field); });
+      if (group.fields.empty()) {
+        group = {group.group_id, {}, {}};
+      }
+    }
+  }
+  if (!updates.GetAddedVoeGroups().empty()) {
+    std::unordered_set<int64_t> covered;
+    for (const auto& group : groups) {
+      covered.insert(group.fields.begin(), group.fields.end());
+    }
+    for (const auto& group : updates.GetAddedVoeGroups()) {
+      if (group.fields.empty() || group.files.empty()) {
+        return arrow::Status::Invalid("VOE group requires fields and files");
+      }
+      for (auto field : group.fields) {
+        if (!covered.insert(field).second) {
+          return arrow::Status::Invalid("Duplicate VOE field ID: ", field);
+        }
+      }
+      groups.push_back({static_cast<int64_t>(groups.size()), group.fields, group.files});
+    }
   }
 
   // Apply LOB files
@@ -528,6 +566,16 @@ Transaction& Transaction::AddIndexInfo(const Index& index) {
 
 Transaction& Transaction::DropIndex(int64_t index_id) {
   updates_.DropIndex(index_id);
+  return *this;
+}
+
+Transaction& Transaction::DropVoeField(int64_t field_id) {
+  updates_.DropVoeField(field_id);
+  return *this;
+}
+
+Transaction& Transaction::AddVoeGroup(std::vector<int64_t> fields, std::vector<std::string> files) {
+  updates_.AddVoeGroup({0, std::move(fields), std::move(files)});
   return *this;
 }
 

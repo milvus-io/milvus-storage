@@ -415,6 +415,35 @@ LoonFFIResult loon_transaction_drop_index(LoonTransactionHandle handle, int64_t 
   RETURN_UNREACHABLE();
 }
 
+LoonFFIResult loon_transaction_drop_voe_field(LoonTransactionHandle handle, int64_t field_id) {
+  if (!handle) {
+    RETURN_ERROR(LOON_INVALID_ARGS, "Missing transaction handle");
+  }
+  try {
+    auto* cpp_transaction = reinterpret_cast<Transaction*>(handle);
+    cpp_transaction->DropVoeField(field_id);
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
+}
+
+LoonFFIResult loon_transaction_add_voe_group(LoonTransactionHandle handle, LoonVoeGroup group) {
+  if (!handle) {
+    RETURN_ERROR(LOON_INVALID_ARGS, "Missing transaction handle");
+  }
+  try {
+    auto* cpp_transaction = reinterpret_cast<Transaction*>(handle);
+    VoeGroup cpp_group;
+    const auto import_status = milvus_storage::voe_group_import(group, &cpp_group);
+    RETURN_ARROW_ERROR_IF(import_status, LOON_INVALID_ARGS, import_status.ToString());
+    cpp_transaction->AddVoeGroup(std::move(cpp_group.fields), std::move(cpp_group.files));
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
+}
+
 LoonFFIResult loon_transaction_add_lob_file(LoonTransactionHandle handle, const LoonLobFileInfo* lob_file) {
   if (!handle || !lob_file) {
     RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments: handle and lob_file must not be null");
@@ -514,6 +543,17 @@ void loon_manifest_destroy(LoonManifest* cmanifest) {
 
   // Destroy LOB files
   milvus_storage::lob_files_destroy(cmanifest->lob_files.files, cmanifest->lob_files.num_files);
+
+  // Destroy VOE groups
+  for (size_t i = 0; i < cmanifest->num_voe_groups; ++i) {
+    const auto& group = cmanifest->voe_groups[i];
+    delete[] group.fields;
+    for (size_t j = 0; j < group.num_files; ++j) {
+      delete[] group.files[j];
+    }
+    delete[] group.files;
+  }
+  delete[] cmanifest->voe_groups;
 
   // Destroy indexes
   if (cmanifest->indexes.indexes) {

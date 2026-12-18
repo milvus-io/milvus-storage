@@ -311,8 +311,18 @@ typedef struct LoonIndexes {
   uint32_t num_indexes;
 } LoonIndexes;
 
+// Retired groups keep their ordinal with zero fields and files.
+typedef struct LoonVoeGroup {
+  int64_t group_id;
+  const int64_t* fields;
+  size_t num_fields;
+  const char* const* files;
+  size_t num_files;
+} LoonVoeGroup;
+
 /**
  * @brief C structure representing a Manifest
+ * Use matching headers and library. Zero-initialize caller-built manifests.
  */
 typedef struct LoonManifest {
   // Embedded ColumnGroups
@@ -330,6 +340,8 @@ typedef struct LoonManifest {
   // Index metadata. Appended to retain the layout of the existing prefix for
   // older consumers.
   LoonIndexes indexes;
+  LoonVoeGroup* voe_groups;
+  size_t num_voe_groups;
 } LoonManifest;
 
 /**
@@ -338,8 +350,10 @@ typedef struct LoonManifest {
  * @warning This low-level interface bypasses transaction-safe reads and commits.
  * Do not use it in normal read/write paths; use the transaction APIs instead.
  * It performs no filesystem I/O or path normalization. Paths are serialized as-is.
+ * Restore only matching data and row order. Use raw _voe/ filenames from
+ * loon_manifest_deserialize. Transaction reads return full paths.
  *
- * @param manifest Manifest to serialize, borrowed for this call
+ * @param manifest Fully initialized manifest, borrowed for this call
  * @param out_data Output binary buffer (not a C string); release with loon_manifest_free_buffer
  * @param out_size Output buffer size in bytes
  * @return FFI result; on failure, supplied outputs are set to NULL and zero
@@ -992,6 +1006,12 @@ FFI_EXPORT LoonFFIResult loon_transaction_drop_index(LoonTransactionHandle handl
  * @return result of FFI
  */
 FFI_EXPORT LoonFFIResult loon_transaction_add_lob_file(LoonTransactionHandle handle, const LoonLobFileInfo* lob_file);
+
+// Explicitly revoke coverage. Appending files or changing columns leaves VOE untouched.
+FFI_EXPORT LoonFFIResult loon_transaction_drop_voe_field(LoonTransactionHandle handle, int64_t field_id);
+
+// Commit assigns group_id. Supply all final rows and either filenames or full segment/_voe/ paths.
+FFI_EXPORT LoonFFIResult loon_transaction_add_voe_group(LoonTransactionHandle handle, LoonVoeGroup group);
 
 // ==================== End of Manifest C Interface ====================
 
