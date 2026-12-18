@@ -73,6 +73,8 @@
 #include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/lance/lance_common.h"
 #include "milvus-storage/reader.h"
+#include "milvus-storage/common/layout.h"
+#include "milvus-storage/transaction/transaction.h"
 #include "test_env.h"
 
 namespace milvus_storage {
@@ -1532,6 +1534,116 @@ TEST_F(LanceBasicTest, InvalidUriCacheKeyDoesNotCollideWithBaseUri) {
   valid_file.path = MakeLanceUri(base_path_, 0);
 
   EXPECT_NE(LanceTableReader::MetaTrait::cache_key(invalid_file), LanceTableReader::MetaTrait::cache_key(valid_file));
+}
+
+TEST_F(LanceBasicTest, ManagedSnapshotIsolatedAcrossAppendAndExpiry) {
+  if (IsCloudEnv())
+    GTEST_SKIP();
+  auto properties = std::make_shared<api::Properties>(properties_);
+  const auto columns = schema_->field_names();
+  const auto base = base_path_ + "/old-plan";
+  auto append = [&]() {
+    LanceTableWriter writer(base_path_, schema_, properties);
+    ASSERT_STATUS_OK(writer.Write(test_batch_));
+    ASSERT_AND_ASSIGN(auto file, writer.Close());
+  };
+  ASSERT_NO_FATAL_FAILURE(append());
+  constexpr auto pin = PROPERTY_READER_EXTTABLE_SNAPSHOT_ID;
+  (*properties)[pin] = int64_t{0};
+  LanceFormat format;
+  ASSERT_AND_ASSIGN(auto first, format.explore(base_path_, properties));
+  ASSERT_EQ(first.snapshot_id, 1);
+  ASSERT_EQ(first.files.size(), 1);
+  ASSERT_AND_ASSIGN(auto writer, api::transaction::Transaction::Open(fs_, base));
+  writer->AppendFiles(
+      {std::make_shared<api::ColumnGroup>(api::ColumnGroup{columns, LOON_FORMAT_LANCE_TABLE, std::move(first.files)})});
+  ASSERT_AND_ASSIGN(auto revision, writer->Commit());
+  const auto path = get_manifest_filepath(base, revision);
+  ASSERT_AND_ASSIGN(auto manifest, api::Manifest::ReadFrom(fs_, path));
+  const auto& groups = manifest->columnGroups();
+  const auto& file = groups.at(0)->files.at(0);
+  ASSERT_AND_ASSIGN(auto before, fs_->OpenInputFile(path));
+  ASSERT_AND_ASSIGN(auto size, before->GetSize());
+  ASSERT_AND_ASSIGN(auto bytes, before->Read(size));
+  arrow::fs::FileSelector selector;
+  selector.base_dir = base_path_ + "/_versions";
+  ASSERT_AND_ASSIGN(auto versions, fs_->GetFileInfo(selector));
+  auto open = [&](const std::shared_ptr<api::Properties>& props) {
+    return api::Reader::create(std::make_shared<api::ColumnGroups>(groups), schema_, nullptr, props);
+  };
+  auto historical_properties = std::make_shared<api::Properties>(properties_);
+  (*historical_properties)[pin] = *first.snapshot_id;
+  auto historical = open(historical_properties);
+  auto pending = historical->get_chunk_reader_async(0);
+  ASSERT_NO_FATAL_FAILURE(append());
+  properties->erase(pin);
+  ASSERT_AND_ASSIGN(auto second, format.explore(base_path_, properties));
+  ASSERT_EQ(second.snapshot_id, 2);
+  ASSERT_EQ(second.files.size(), 2);
+  // A warm cache must not hide an invalid selector.
+  {
+    MetadataCache cache(true);
+    (*properties)[PROPERTY_READER_METADATA_CACHE_ENABLE] = true;
+    ASSERT_STATUS_OK(
+        api::ColumnGroupReader::create(schema_, groups[0], columns, properties, nullptr, "", cache).status());
+    ASSERT_TRUE(cache.get<LanceTableReader>()->get(LanceTableReader::MetaTrait::cache_key(file)).has_value());
+    auto invalid = std::make_shared<api::Properties>(*properties);
+    (*invalid)[pin] = int64_t{-2};
+    EXPECT_FALSE(api::ColumnGroupReader::create(schema_, groups[0], columns, invalid, nullptr, "", cache).ok());
+    auto rejected = api::ColumnGroupReader::create_async(schema_, groups[0], columns, invalid, nullptr, "", cache);
+    EXPECT_FALSE(std::move(rejected).get().ok());
+    EXPECT_FALSE(FormatReader::create(schema_, LOON_FORMAT_LANCE_TABLE, file, invalid, columns, nullptr).ok());
+    auto direct = FormatReader::create_async(schema_, LOON_FORMAT_LANCE_TABLE, file, invalid, columns, nullptr);
+    EXPECT_FALSE(std::move(direct).get().ok());
+  }
+  for (const auto* invalid : {"2x", "9223372036854775808"}) {
+    EXPECT_TRUE(api::SetValue(*properties, pin, invalid).has_value()) << invalid;
+  }
+  (*properties)[pin] = int64_t{999};
+  EXPECT_FALSE(open(properties)->get_chunk_reader(0).ok());
+  (*properties)[pin] = *second.snapshot_id;
+  ASSERT_STATUS_OK(open(properties)->get_chunk_reader(0).status());
+  ASSERT_AND_ASSIGN(auto original, std::move(pending).get());
+  ASSERT_AND_ASSIGN(auto old_batch, original->get_chunk(0));
+  EXPECT_TRUE(old_batch->Equals(*test_batch_));
+  original.reset();
+  historical.reset();
+  for (const auto& version : versions) {
+    if (version.extension() == "manifest") {
+      ASSERT_STATUS_OK(fs_->DeleteFile(version.path()));
+    }
+  }
+  EXPECT_FALSE(LanceFormat().explore(base_path_, historical_properties).ok());
+  FilesystemCache::getInstance().clean();
+  // Only version 2 is available now. Exercise direct and cached opens against the old manifest.
+  for (bool cache_enabled : {false, true}) {
+    (*properties)[PROPERTY_READER_METADATA_CACHE_ENABLE] = cache_enabled;
+    auto current = open(properties);
+    ASSERT_AND_ASSIGN(auto chunks, current->get_chunk_reader(0));
+    ASSERT_AND_ASSIGN(auto batch, chunks->get_chunk(0));
+    EXPECT_TRUE(batch->Equals(*test_batch_));
+    ASSERT_AND_ASSIGN(auto taken, current->take({0, 2, 4}, 2));
+    ASSERT_AND_ASSIGN(auto async_taken, std::move(current->take_async({0, 2, 4}, 2)).get());
+    EXPECT_TRUE(taken->Equals(*async_taken));
+    ASSERT_AND_ASSIGN(auto stream, current->get_record_batch_reader());
+    ASSERT_AND_ASSIGN(auto rows, arrow::Table::FromRecordBatchReader(stream.get()));
+    ASSERT_AND_ASSIGN(auto combined, rows->CombineChunksToBatch());
+    EXPECT_TRUE(combined->Equals(*test_batch_));
+  }
+  EXPECT_EQ(file.properties.at(kDatasetVersionProperty), "1");
+  properties->erase(pin);
+  EXPECT_FALSE(open(properties)->get_chunk_reader(0).ok());
+  for (int64_t fallback : {-1, 0}) {
+    (*properties)[pin] = fallback;
+    EXPECT_FALSE(open(properties)->get_chunk_reader(0).ok());
+    EXPECT_FALSE(std::move(open(properties)->get_chunk_reader_async(0)).get().ok());
+  }
+  ASSERT_AND_ASSIGN(auto after, fs_->OpenInputFile(path));
+  ASSERT_AND_ASSIGN(auto length, after->GetSize());
+  ASSERT_AND_ASSIGN(auto reread, after->Read(length));
+  EXPECT_TRUE(bytes->Equals(*reread));
+  ASSERT_AND_ASSIGN(auto txn, api::transaction::Transaction::Open(fs_, base));
+  EXPECT_EQ(txn->GetReadVersion(), revision);
 }
 
 TEST_F(LanceBasicTest, ExploreCarriesDatasetSnapshotVersion) {

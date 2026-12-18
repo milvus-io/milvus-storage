@@ -259,7 +259,10 @@ def test_remote_deltalake_import_stays_pinned(
         assert pa.Table.from_batches(list(old_reader.scan())).equals(old_expected)
     # Reopen persisted imports after their Reader objects have been released.
     override = {**properties, "reader.exttable.snapshot_id": "1"}
-    _assert_projected_reads(old_target, table, override, old_expected)
+    with pytest.raises((FFIError, pa.ArrowException), match="not active"):
+        _assert_projected_reads(old_target, table, override, old_expected)
+    fallback = {**properties, "reader.exttable.snapshot_id": "-1"}
+    _assert_projected_reads(old_target, table, fallback, old_expected)
     explicit = _import_snapshot(table, f"{temp_case_path}/explicit-zero", properties, 0)
     assert sorted(_file_descriptors(explicit)) == sorted(_file_descriptors(old_groups))
 
