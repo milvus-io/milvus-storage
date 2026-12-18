@@ -283,6 +283,9 @@ class ARROW_EXPORT AzureFileSystem : public FileSystem,
   public:
   ~AzureFileSystem() override = default;
 
+  /// GetSizeAsync and ReadAtAsyncInto submit blocking Azure SDK calls to the IOContext executor.
+  /// Callers must keep the CPU and IO thread pools separate. Running synchronous Parquet opens
+  /// on the IO pool can deadlock if every worker waits for a footer read queued on that same pool.
   static Result<std::shared_ptr<AzureFileSystem>> Make(const AzureOptions& options,
                                                        const io::IOContext& = io::default_io_context());
 

@@ -143,13 +143,13 @@ ReaderImpl::take_async()
   for each task
       |
   format-specific reader acquisition
-      +-- metadata cache hit: synchronous create_from_metadata()
-      +-- Parquet cold/no-cache: deferred blocking open on consumed Folly chain
+      +-- metadata cache hit: reconstruct reader from cached metadata
+      +-- Parquet cold/no-cache: Arrow async open (C++) or Tokio open (Rust)
       +-- Vortex cold/no-cache: deferred loader wrapping a native Tokio open
       `-- Lance/Iceberg: synchronous fallback
       |
   format-specific read
-      +-- Parquet: Arrow generator on caller Folly executor
+      +-- Parquet: Arrow generator on caller Folly executor (C++) or Tokio scan (Rust)
       +-- Vortex: Tokio scan/collection; filesystem-owned physical I/O
       `-- Lance/Iceberg: inline synchronous fallback
       |
@@ -170,9 +170,9 @@ the task runs.
 
 - **Cross-column-group fan-out:** take tasks from all required column groups are
   represented in the same future set before `collectAll()`. On metadata-cache
-  hits, a stateful reader is reconstructed synchronously from cached metadata.
-  On cold or cache-disabled paths, Parquet defers blocking open work to the
-  consumed Folly chain, Vortex wraps a native Tokio open, and Lance/Iceberg may
+  hits, each task reconstructs a stateful reader from cached metadata.
+  On cold or cache-disabled paths, C++ Parquet opens asynchronously through
+  Arrow, Rust Parquet and Vortex open on Tokio, and Lance/Iceberg may
   still block while task futures are constructed. Native async data reads can
   overlap after each task reader is ready.
 - **No nested async storage scheduling:** a planned async storage task is executed
@@ -244,18 +244,16 @@ ReaderImpl::get_chunk_reader_async()
             Parquet/Vortex -> deferred get_or_open_async()
                               -> hit: cached metadata
                               -> miss leader: load_metadata_async()
-                              -> synchronous create_from_metadata()
+                              -> create_from_metadata_async()
             Lance/Iceberg  -> synchronous metadata-cache path
        -> cache disabled:
             FormatReader::create_async()
 ```
 
-This chain has mixed execution semantics. On cache-disabled or cache-miss paths,
-Parquet defers a blocking open to the inherited Folly context, while Vortex wraps
-a native Tokio open. On a cache hit, neither format runs its metadata loader or
-calls `FormatReader::open_async()`; `create_from_metadata()` reconstructs reader
-state synchronously and may still open backend state. Lance and Iceberg retain
-the synchronous compatibility fallback. See "Open and Metadata Loading" below.
+On cache-disabled or cache-miss paths, C++ Parquet uses Arrow futures, while
+Rust Parquet and Vortex submit their opens to Tokio. A cache hit skips the
+metadata loader but may still require opening a file handle. See
+[Open and Metadata Loading](#open-and-metadata-loading).
 
 ### Chunk Reads
 
@@ -495,15 +493,11 @@ behavior is:
 When metadata caching is enabled, both hits and misses bypass the format factory
 shown in the table. A miss runs the format's metadata loader: Parquet and Vortex
 use deferred `load_metadata_async()`, while Lance and Iceberg use synchronous
-`load_metadata()`. A hit skips that metadata load. Both outcomes then call
-`create_from_metadata()` synchronously to construct stateful reader state.
+`load_metadata()`. A hit skips that metadata load. Parquet and Vortex then
+call `create_from_metadata_async()` to construct an independent reader.
 
-Skipping the metadata load and `FormatReader::open_async()` does not mean that no
-backend object is opened. Vortex reuses the cached `VortexFile` directly. Parquet
-opens a file handle and constructs a new Arrow `FileReader`; that work can block,
-and readers configured with a key retriever may need to load their footer again
-because Parquet metadata is not cached in that configuration. Lance and Iceberg
-can also synchronously open their stateful backend readers from cached metadata.
+Vortex reuses the cached `VortexFile` directly. Parquet opens a new file handle
+and may need to read the footer again when a key retriever is configured.
 
 For Lance and Iceberg, calling an async-shaped method can block before it returns
 the `SemiFuture`. Splitting tasks does not make these format calls concurrent,
@@ -570,12 +564,12 @@ The C++ async generator path does not use `arrow::internal::GetCpuThreadPool()`.
 
 ### Rust Backend (`reader.parquet.backend=rust`)
 
-When `reader.parquet.backend=rust` is configured, `ParquetFormatReader` delegates async
+When `reader.parquet.backend=rust` is configured, `ParquetRustFormatReader` delegates async
 open and row-group reads to the Rust bridge (`RustReaderBridge`), using the same
 process-wide Tokio runtime (`TOKIO_RT`) shared with Vortex:
 
 ```text
-ParquetFormatReader::{open_async,read_with_range_async,take_async}
+ParquetRustFormatReader::{open_async,read_with_range_async,take_async}
   -> folly::makeSemiFuture().deferValue(...)   (preserves lazy startup)
   -> RustReaderBridge::{OpenAsync,ReadRowGroupsAsync}
   -> TOKIO_RT.spawn(AssertUnwindSafe(async open / prebuffered read).catch_unwind())
@@ -589,11 +583,10 @@ Key differences from the C++ backend:
   `.via(&executor)` schedules downstream Folly continuations on the caller
   executor, and `folly::InlineExecutor` is supported because Tokio owns the async
   read task.
-- **Physical I/O**: `FilesystemParquetReader` inspects filesystem capabilities. For
-  CRT/native-async readers it calls `loon_filesystem_reader_read_at_async` and
-  `loon_filesystem_reader_get_size_async` without blocking Tokio worker threads;
-  otherwise it offloads synchronous `ReadAt`/`GetSize` to Tokio's blocking pool
-  (sized by `ConfigureStorageRuntime(cpu_threads, io_threads)`).
+- **Physical I/O** follows the same [range-read dispatch as Vortex](#vortex-execution-model).
+  For an unknown size, `FilesystemParquetReader` calls
+  `loon_filesystem_reader_get_size_async`. Only `LOON_NOT_SUPPORT` triggers
+  a synchronous `GetSize()` on Tokio's blocking pool.
 - **Pre-buffering and batch boundaries**: `PrebufferedReader` plans coalesced
   column-chunk byte spans across all requested row groups (honoring
   `hole_size_limit` and `range_size_limit`). With `lazy == false`, all planned
@@ -645,10 +638,21 @@ synchronous path. The first range read can synchronously create and cache an
 alternate Vortex view because the file was initially opened with the default
 1 MiB window. This opens another filesystem reader handle but reuses the loaded
 footer without issuing footer or data reads while the view is created. Scan
-orchestration and collection then run on Tokio. Physical reads follow the
-filesystem backend: a CRT-capable async reader uses CRT requests and callbacks;
-otherwise Vortex offloads synchronous `ReadAt()` calls to the Tokio blocking
-pool.
+orchestration and collection then run on Tokio.
+
+Vortex and Rust Parquet select the range-read path at runtime.
+`loon_filesystem_reader_supports_async` checks whether the opened file implements
+`NonBlockingRandomAccessFile`. If it does, the Rust bridge calls
+`loon_filesystem_reader_readat_async` and awaits the completion callback.
+
+| Opened reader | Where the range read runs |
+|---|---|
+| Azure | The file's Arrow `IOContext` executor runs the blocking Azure SDK call, independently of S3 CRT. |
+| CRT-backed S3 | The CRT client submits `GetObjectAsync` and completes the read from its callback. |
+| Reader without async support | Tokio's blocking pool runs synchronous `ReadAt()` through `loon_filesystem_reader_readat`. |
+
+With Talon in `open_only` mode, the bridge checks the origin reader's async
+support when switching from footer reads to data reads.
 
 The current Vortex async range implementation collects all batches before
 fulfilling the future, then exposes them through an Arrow reader. It is async with
@@ -685,19 +689,30 @@ With metadata caching enabled, reader acquisition takes a different path:
   returned Folly chain is consumed. A hit returns cached immutable metadata; a
   miss leader runs `load_metadata_async()`, and same-key followers wait on the
   shared result without blocking a thread.
-- After either a hit or a successful miss, `create_from_metadata()` runs
-  synchronously to create independent stateful reader state.
+- After either a hit or a successful miss, Parquet and Vortex call
+  `create_from_metadata_async()` to construct an independent reader.
 - Lance and Iceberg use their synchronous metadata-cache loaders and synchronous
   `create_from_metadata()` implementations.
 
-On a Parquet cache miss or cache-disabled path, `open_async()` is lazy but
-internally calls blocking `open()`. Its one-read footer fast path uses
-`ReadAtAsyncInto()` only when the build enables CRT, the opened file implements
-`NonBlockingReadAtFile`, no encryption key retriever is active, and valid manifest
-`file_size` and `footer_size` values are available. `open()` then waits on
-`.result()`: CRT drives the network request, but the Folly executor or waiting
-thread consuming the deferred operation remains blocked. Other cases use
-synchronous `ReadAt()` or Arrow's normal footer path.
+C++ Parquet can read a plaintext footer in one request when `file_size` is
+known, the `footer_size` hint covers the metadata and trailer within the file,
+and no key retriever is configured. The reader checks for
+`NonBlockingRandomAccessFile` at runtime. Azure and CRT-backed S3 both expose
+`ReadAtAsyncInto()`. Azure runs the blocking download on the file's `IOContext`
+executor, while S3 CRT completes the request through a callback. Talon files
+use `ReadExactAtAsync()` according to their routing policy.
+
+- **`open()`** waits on `.result()` for the hinted footer read on async-capable
+  files and calls `ReadAt()` directly for other files. Keep synchronous opens
+  off the Azure I/O pool so workers can service the queued downloads.
+- **`open_async()`** starts when the caller consumes the Folly future. If the
+  file size is unknown, it uses `GetSizeAsync()` when available or submits
+  `GetSize()` to the file's I/O executor. Azure returns cached sizes immediately
+  and runs uncached lookups on that executor. Files without the async interface
+  use Arrow's `ReadAsync()` for footer ranges. The reader passes any decoded
+  metadata to `ParquetFileReader::OpenAsync()` and transfers continuations to
+  the caller's Folly executor. Arrow reads the footer itself when the hint
+  is unusable or a key retriever is configured.
 
 On a Vortex cache miss or cache-disabled path, filesystem lookup and URI parsing
 run in the consumed Folly continuation. `open_async()` then submits the native
@@ -705,9 +720,8 @@ file open to the shared Tokio runtime, and immutable metadata is snapshotted aft
 that open succeeds. On a cache hit, `create_from_metadata()` reuses the cached
 `VortexFile` and does not submit another Tokio open.
 
-Parquet cache hits also bypass `open_async()`, and synchronous
-`create_from_metadata()` constructs a new backend reader matching the cached
-entry:
+Parquet cache hits also bypass `open_async()`. Each task constructs a new
+reader for the backend associated with the cached entry.
 
 - Metadata cache keys include an explicit backend suffix (`;backend=cpp` for
   omitted or `"cpp"`, `;backend=rust` for `"rust"`) in `ParquetFormatReader` and
@@ -721,13 +735,6 @@ entry:
   immediately disables Talon for `open_only`).
 - When a key retriever is configured, footer metadata is intentionally not cached
   on either backend, so reader construction re-opens and re-verifies the footer.
-
-Consequently, `Reader::get_chunk_reader_async()` has cache- and format-dependent
-behavior. Cold/no-cache Vortex opens natively on Tokio; cold/no-cache Parquet
-defers a blocking open to the consumed Folly context. Warm cache hits skip
-metadata loading and `FormatReader::open_async()` but still reconstruct reader
-state synchronously, which may include opening a file handle or backend reader.
-Lance and Iceberg may block before the composed future is returned.
 
 ## ThreadPoolHolder and Full Scans
 
@@ -782,11 +789,10 @@ There is no end-to-end cancellation bridge from the public Folly future:
 
 ## Current Limitations
 
-1. On cache-miss or cache-disabled paths, only Vortex has a native non-blocking
-   metadata/file open. Parquet defers a blocking open, while Lance and Iceberg
-   retain synchronous create/open and metadata loading. Cache hits skip metadata
-   loading and `FormatReader::open_async()` but may still synchronously open a
-   file handle or backend reader while reconstructing stateful reader state.
+1. Async footer reads can still involve synchronous work. C++ Parquet opens
+   the file handle on the caller's executor, and enabling Bloom filters can
+   trigger synchronous reads during `finish_open()`. Cache hits may also
+   require opening a file handle or backend reader.
 2. Lance and Iceberg do not have native async range/take implementations.
 3. On the task-based async APIs, `parallelism` is only a task-count target; it
    does not guarantee CPU concurrency or cap the number of in-flight backend
