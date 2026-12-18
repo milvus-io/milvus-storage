@@ -1006,8 +1006,10 @@ TEST_F(PaimonIntegrationTest, PlanningRejectsInvalidFilesystemOptions) {
   auto filesystem = std::make_shared<PaimonTestFileSystem>();
   const paimon::StorageOptions options{{"milvus_fs_is_local", "false"}, {"milvus_fs_bucket", "bucket"}};
   auto before = filesystem->opens.load();
-  auto wrong_bucket = paimon::PlanFiles("s3://other" + table_dir_, -1, "auto", filesystem, options);
-  EXPECT_TRUE(wrong_bucket.status().IsInvalid()) << wrong_bucket.status().ToString();
+  for (const auto* prefix : {"s3://other", "cos://other", "cosn://bucket", "tc://bucket"}) {
+    const auto result = paimon::PlanFiles(std::string(prefix) + table_dir_, -1, "auto", filesystem, options);
+    EXPECT_TRUE(result.status().IsInvalid()) << prefix << ": " << result.status().ToString();
+  }
   EXPECT_EQ(filesystem->opens.load(), before);
   auto secret_options = options;
   secret_options["s3.secret-key"] = "must-not-be-logged";
@@ -1021,8 +1023,8 @@ TEST_F(PaimonIntegrationTest, EscapedPathsSurvivePlanningAndReads) {
   const auto table_path = table_dir_ + "/p=a%2Fb%25c%3Dd%252Fe/中文 空格";
   ASSERT_STATUS_OK(paimon::CreateTestTable(table_path, 12, "deletion-vector", {1, 5, 9}).status());
   auto filesystem = std::make_shared<PaimonTestFileSystem>();
-  for (const auto& prefix :
-       {"file://", "s3://bucket", "oss://bucket", "gs://bucket", "abfss://bucket@account.dfs.core.windows.net"}) {
+  for (const auto& prefix : {"file://", "s3://bucket", "oss://bucket", "cos://bucket", "gs://bucket",
+                             "abfss://bucket@account.dfs.core.windows.net"}) {
     SCOPED_TRACE(prefix);
     const paimon::StorageOptions options =
         std::string(prefix) == "file://"
@@ -1064,7 +1066,7 @@ TEST_F(PaimonIntegrationTest, DeletionVectorCannotChangeDataFileBinding) {
   ASSERT_EQ(path.rfind("s3://bucket/", 0), 0);
   const auto key = path.substr(std::string("s3://bucket").size());
   // These URIs address the same local fixture if the binding is not checked.
-  for (const auto& prefix : {"gs://bucket", "oss://bucket", "s3://other", "file://"}) {
+  for (const auto& prefix : {"gs://bucket", "oss://bucket", "cos://bucket", "s3://other", "file://"}) {
     SCOPED_TRACE(prefix);
     const auto before = filesystem->opens.load();
     const auto result =
@@ -1126,7 +1128,7 @@ TEST_F(PaimonIntegrationTest, CloudManifestPathsSurviveDirectFileReaderResolutio
   properties_["extfs.test.bucket_name"] = std::string("bucket");
   int manifest_id = 0;
   for (const auto& prefix :
-       {"s3://bucket", "oss://bucket", "gs://bucket", "abfss://bucket@account.dfs.core.windows.net"}) {
+       {"s3://bucket", "oss://bucket", "cos://bucket", "gs://bucket", "abfss://bucket@account.dfs.core.windows.net"}) {
     SCOPED_TRACE(prefix);
     auto before = filesystem->opens.load();
     ASSERT_AND_ASSIGN(auto files,

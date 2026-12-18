@@ -100,7 +100,7 @@ roaring = "0.11"
 
 # Apache Paimon planner and test writer. Keep the exact release and Cargo.lock
 # together. Paimon uses the Arrow 58 already present for Lance.
-paimon = { version = "=0.4.0", default-features = false, features = ["storage-fs", "storage-s3", "storage-oss", "storage-azdls", "storage-gcs", "vortex"] }
+paimon = { version = "=0.4.0", default-features = false, features = ["storage-fs", "storage-s3", "storage-oss", "storage-cos", "storage-azdls", "storage-gcs", "vortex"] }
 
 # SQL predicate parsing
 sqlparser = "0.55"

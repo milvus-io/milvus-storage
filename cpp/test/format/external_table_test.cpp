@@ -195,10 +195,11 @@ class ExternalTableTest : public ::testing::TestWithParam<std::string> {
     }
     FilesystemCache::getInstance().clean();
 
-    // External table tests support S3-compatible (AWS, MinIO), Azure, and GCP storage.
+    const bool cos_iceberg = fs_config_.cloud_provider == kCloudProviderTencent &&
+                             GetParam() == LOON_FORMAT_ICEBERG_TABLE && !fs_config_.use_iam;
     if (fs_config_.cloud_provider != kCloudProviderAWS && fs_config_.cloud_provider != kCloudProviderAzure &&
-        fs_config_.cloud_provider != kCloudProviderGCP) {
-      GTEST_SKIP() << "External table tests require S3, Azure, or GCP storage";
+        fs_config_.cloud_provider != kCloudProviderGCP && !cos_iceberg) {
+      GTEST_SKIP() << "Unsupported external table test configuration for " << fs_config_.cloud_provider;
     }
 
     auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -248,6 +249,8 @@ class ExternalTableTest : public ::testing::TestWithParam<std::string> {
       return "abfss://" + bucket + "/" + path;
     } else if (provider == kCloudProviderGCP) {
       return "gs://" + bucket + "/" + path;
+    } else if (provider == kCloudProviderTencent) {
+      return "cos://" + bucket + "/" + path;
     }
     return "s3://" + bucket + "/" + path;
   }
@@ -466,6 +469,9 @@ class ExternalSplitColumnGroupTest : public ::testing::TestWithParam<std::string
     }
     if (fs_config_.cloud_provider == kCloudProviderGCP) {
       return "gs://" + fs_config_.bucket_name + "/" + relative_path;
+    }
+    if (fs_config_.cloud_provider == kCloudProviderTencent) {
+      return "cos://" + fs_config_.bucket_name + "/" + relative_path;
     }
     return "s3://" + fs_config_.bucket_name + "/" + relative_path;
   }

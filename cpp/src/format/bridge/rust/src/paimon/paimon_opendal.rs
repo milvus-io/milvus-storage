@@ -260,6 +260,7 @@ fn remote_path(uri: &str) -> paimon::Result<(SchemeFamily, &str, &str)> {
         "s3" | "s3a" => SchemeFamily::S3,
         "gs" | "gcs" => SchemeFamily::Gcs,
         "oss" => SchemeFamily::Oss,
+        "cos" => SchemeFamily::Cos,
         "azure" | "az" | "azdfs" | "azdls" | "abfs" | "abfss" | "wasb" | "wasbs" => {
             SchemeFamily::Azure
         }
@@ -407,6 +408,7 @@ mod tests {
             "s3://bucket",
             "s3a://bucket",
             "oss://bucket",
+            "cos://bucket",
             "gs://bucket",
             "gcs://bucket",
             "azure://bucket",
