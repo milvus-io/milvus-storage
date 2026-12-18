@@ -603,23 +603,23 @@ void Manifest::ToAbsolutePaths(const std::string& base_path) {
 static constexpr size_t kManifestCacheCapacity = 1024;
 
 // Static cache accessor
-LRUCache<std::string, std::shared_ptr<Manifest>>& Manifest::getCache() {
-  static milvus_storage::LRUCache<std::string, std::shared_ptr<Manifest>> cache(kManifestCacheCapacity);
+LRUCache<std::string, Manifest::CacheEntry>& Manifest::getCache() {
+  static milvus_storage::LRUCache<std::string, CacheEntry> cache(kManifestCacheCapacity);
   return cache;
 }
 
 void Manifest::CleanCache() { getCache().clean(); }
 
-// Build a globally unique cache key from the filesystem's root path and the file path.
-// All our filesystems are SubTreeFileSystem (via FileSystemProxy), so base_path() gives
-// the root (local absolute path, or S3 bucket name, etc.).
+// Cache entries belong to the filesystem object that read them. A root path such as a
+// bucket name does not identify the storage: filesystems with different endpoints or
+// credentials can have the same root and read the same path. FilesystemCache already
+// shares one filesystem object among callers with the same configuration.
+//
+// The key holds the filesystem's address so that live filesystems keep separate entries.
+// ReadFrom also checks the entry's filesystem, because a new filesystem can be allocated
+// at the address of a destroyed one.
 static std::string MakeCacheKey(const milvus_storage::ArrowFileSystemPtr& fs, const std::string& path) {
-  auto* subtree = dynamic_cast<arrow::fs::SubTreeFileSystem*>(fs.get());
-  if (subtree) {
-    return subtree->base_path() + "/" + path;
-  }
-  // Fallback for non-SubTreeFileSystem (shouldn't happen in practice)
-  return fs->type_name() + "://" + path;
+  return fmt::format("{}#{}", static_cast<const void*>(fs.get()), path);
 }
 
 arrow::Result<std::shared_ptr<Manifest>> Manifest::ReadFrom(const milvus_storage::ArrowFileSystemPtr& fs,
@@ -628,8 +628,8 @@ arrow::Result<std::shared_ptr<Manifest>> Manifest::ReadFrom(const milvus_storage
 
   auto& cache = getCache();
   auto cached = cache.get(cache_key);
-  if (cached.has_value()) {
-    return std::move(cached.value());
+  if (cached.has_value() && cached->filesystem.lock() == fs) {
+    return std::move(cached->manifest);
   }
 
   // Read file into string (single allocation, avro needs std::istream)
@@ -650,7 +650,7 @@ arrow::Result<std::shared_ptr<Manifest>> Manifest::ReadFrom(const milvus_storage
   std::string base_path = milvus_storage::base_path_for_manifest(path);
   manifest->ToAbsolutePaths(base_path);
 
-  cache.put(cache_key, manifest);
+  cache.put(cache_key, CacheEntry{fs, manifest});
   return manifest;
 }
 
