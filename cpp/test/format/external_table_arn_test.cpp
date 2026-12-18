@@ -292,6 +292,7 @@ class ExternalTableArnTest : public ::testing::TestWithParam<std::string> {
   std::string our_region_;
   std::string our_cloud_provider_;
   // Customer-side
+  std::string cloud_provider_ = kCloudProviderAWS;
   std::string address_;
   std::string region_;
   std::string arn_bucket_;
@@ -320,7 +321,10 @@ class ExternalTableArnTest : public ::testing::TestWithParam<std::string> {
 
   arrow::Result<ArnWriteResult> CreateIcebergTable(uint64_t num_rows) {
     auto path = test_base_ + "/iceberg";
-    auto table_uri = "s3://" + arn_bucket_ + "/" + path;
+    const std::string scheme = cloud_provider_ == kCloudProviderAliyun    ? "oss://"
+                               : cloud_provider_ == kCloudProviderTencent ? "cos://"
+                                                                          : "s3://";
+    const auto table_uri = scheme + arn_bucket_ + "/" + path;
 
     ArrowFileSystemConfig write_config;
     ARROW_RETURN_NOT_OK(ArrowFileSystemConfig::create_file_system_config(write_props_, write_config));
@@ -1295,7 +1299,7 @@ INSTANTIATE_TEST_SUITE_P(
 // them here — the dispatch in s3_filesystem_producer.cpp fails fast if they're
 // missing, which is the intended safety net.
 
-// Shared role-ARN fixture. Tencent runs the Parquet case; the other formats
+// Shared role-ARN fixture. Tencent runs the Parquet and Iceberg cases; the other formats
 // below retain their existing Aliyun-only coverage.
 // Both providers use S3_COMP_ARN_TEST_ENV_* for the customer-side bucket and
 // OUR_TEST_ENV_* for the manifest bucket. Select the fixture's provider with
@@ -1446,13 +1450,11 @@ class ExternalTableRoleArnTest : public ::testing::Test {
   // the AssumeRole path). Returns the metadata.json URI in Milvus-URI shape
   // for loon_exttable_explore, plus the snapshot id needed as a prop.
   //
-  // Shape-matches the AWS ExternalTableArnTest iceberg helper, minus the
-  // cloud-provider hard-code — CreateTestTable takes whatever storage options
-  // we hand it, and the Rust bridge picks the factory off the `oss://` scheme
-  // baked into the metadata_location.
+  // Record the provider scheme in the metadata and every referenced file.
   arrow::Result<ArnWriteResult> CreateIcebergTable(uint64_t num_rows) {
     auto path = test_base_ + "/iceberg";
-    auto table_uri = "oss://" + arn_bucket_ + "/" + path;
+    const std::string scheme = cloud_provider_ == kCloudProviderTencent ? "cos://" : "oss://";
+    const auto table_uri = scheme + arn_bucket_ + "/" + path;
 
     ArrowFileSystemConfig write_config;
     ARROW_RETURN_NOT_OK(ArrowFileSystemConfig::create_file_system_config(write_props_, write_config));
@@ -1467,7 +1469,7 @@ class ExternalTableRoleArnTest : public ::testing::Test {
 
     auto milvus_path = iceberg::ToMilvusUri(file_infos[0].data_file_path, address_);
     api::ColumnGroupFile cg_file{milvus_path, 0, static_cast<int64_t>(file_infos[0].record_count), {}};
-    std::cout << "[Aliyun ARN Test] Iceberg cgfile: " << cg_file.ToString() << std::endl;
+    std::cout << "[" << cloud_provider_ << " ARN Test] Iceberg cgfile: " << cg_file.ToString() << std::endl;
     auto explore_dir = iceberg::ToMilvusUri(table_info.metadata_location, address_);
     return ArnWriteResult{std::move(cg_file), nullptr, num_rows, explore_dir, table_info.snapshot_id};
   }
@@ -1860,6 +1862,14 @@ void ExternalTableRoleArnTest::ReadTwoParquetFilesWithArnRole() {
 TEST_F(ExternalTableAliyunArnTest, ReadTwoParquetFilesWithArnRole) { ReadTwoParquetFilesWithArnRole(); }
 
 TEST_F(ExternalTableTencentArnTest, ReadTwoParquetFilesWithArnRole) { ReadTwoParquetFilesWithArnRole(); }
+
+TEST_F(ExternalTableTencentArnTest, ReadIcebergWithArnRole) {
+  constexpr uint64_t num_rows = 100;
+  ASSERT_AND_ASSIGN(auto result, CreateIcebergTable(num_rows));
+  ExternalTableReadScenario data(LOON_FORMAT_ICEBERG_TABLE);
+  ASSERT_NO_FATAL_FAILURE(data.Explore(result, test_base_ + "/manifest", BaseProps()));
+  ASSERT_NO_FATAL_FAILURE(data.ReadAndCheck(result.schema, data.files(), read_props_, num_rows));
+}
 
 // Vortex follows the same plain-format path as Parquet. This verifies that
 // discovery, metadata loading, and data reads all use the customer role ARN.
@@ -2654,8 +2664,12 @@ class ExternalTableS3BrokerTest : public ExternalTableArnTest {
     const auto manifest_root = (std::filesystem::temp_directory_path() / "milvus-storage-s3-broker-test").string();
     FilesystemCache::getInstance().clean();
 
+    // The COS test writer supports static keys. Keep the AWS default chain for IAM setup.
+    const bool cos_iam =
+        cloud_provider_ == kCloudProviderTencent && GetParam() == LOON_FORMAT_ICEBERG_TABLE && use_iam == "true";
+    const auto& write_provider = cos_iam ? kCloudProviderAWS : cloud_provider_;
     const std::vector<std::pair<std::string, std::string>> write_properties = {
-        {PROPERTY_FS_STORAGE_TYPE, "remote"},    {PROPERTY_FS_CLOUD_PROVIDER, cloud_provider_},
+        {PROPERTY_FS_STORAGE_TYPE, "remote"},    {PROPERTY_FS_CLOUD_PROVIDER, write_provider},
         {PROPERTY_FS_ADDRESS, address_},         {PROPERTY_FS_REGION, region_},
         {PROPERTY_FS_BUCKET_NAME, arn_bucket_},  {PROPERTY_FS_ACCESS_KEY_ID, arn_ak_},
         {PROPERTY_FS_ACCESS_KEY_VALUE, arn_sk_}, {PROPERTY_FS_USE_SSL, use_ssl},
@@ -2699,7 +2713,6 @@ class ExternalTableS3BrokerTest : public ExternalTableArnTest {
     ExternalTableArnTest::TearDown();
   }
 
-  std::string cloud_provider_;
   std::vector<std::pair<std::string, std::string>> property_pairs_;
   std::unique_ptr<OneShotHttpPostRelay> broker_relay_;
   ArrowFileSystemPtr manifest_fs_;
@@ -2745,6 +2758,6 @@ TEST_P(ExternalTableS3BrokerTest, CachedReadsFetchBrokerCredentialsOnce) {
 
 INSTANTIATE_TEST_SUITE_P(S3BrokerFormats,
                          ExternalTableS3BrokerTest,
-                         ::testing::Values(LOON_FORMAT_PARQUET, LOON_FORMAT_VORTEX));
+                         ::testing::Values(LOON_FORMAT_PARQUET, LOON_FORMAT_VORTEX, LOON_FORMAT_ICEBERG_TABLE));
 
 }  // namespace milvus_storage
