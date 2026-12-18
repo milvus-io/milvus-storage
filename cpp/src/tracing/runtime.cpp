@@ -19,7 +19,6 @@ namespace ot = opentelemetry::trace;
 namespace {
 
 struct Configuration {
-  ProviderPtr provider;
   opentelemetry::nostd::shared_ptr<ot::Tracer> tracer;
 };
 
@@ -56,6 +55,7 @@ struct SpanState {
               bool short_read = false,
               bool unobserved = false,
               std::chrono::steady_clock::time_point end_time = {}) noexcept {
+    // Keep the tracer alive through End() even for spans that borrow it.
     std::shared_ptr<const Configuration> retained;
     opentelemetry::nostd::shared_ptr<ot::Span> completed;
     {
@@ -205,7 +205,7 @@ TraceConfigResult SetTracerProvider(ProviderPtr provider) noexcept {
       auto tracer = provider->GetTracer("milvus-storage", MILVUS_STORAGE_VERSION);
       if (!tracer)
         return TraceConfigResult::kError;
-      next = std::make_shared<Configuration>(Configuration{std::move(provider), std::move(tracer)});
+      next = std::make_shared<Configuration>(Configuration{std::move(tracer)});
     }
     std::shared_ptr<const Configuration> previous;
     {

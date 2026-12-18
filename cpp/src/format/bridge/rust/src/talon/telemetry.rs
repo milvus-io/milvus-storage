@@ -1,6 +1,6 @@
 // Copyright 2026 Zilliz
 // SPDX-License-Identifier: Apache-2.0
-//! Talon SDK spans use the Storage request's C++ provider. There is no Rust
+//! Talon SDK spans use the Storage request's C++ tracer. There is no Rust
 //! exporter, global subscriber, or second host initialization API.
 use super::ffi;
 use opentelemetry::trace::{
@@ -15,7 +15,7 @@ use tracing::instrument::WithSubscriber;
 use tracing_opentelemetry::{OtelData, PreSampledTracer};
 use tracing_subscriber::{Layer, layer::SubscriberExt};
 
-// These C++ snapshots are immutable, own their provider, and expose only
+// These C++ snapshots are immutable, retain their tracer, and expose only
 // thread-safe OTel span operations. No thread-local attachment crosses Rust.
 unsafe impl Send for ffi::TalonTrace {}
 unsafe impl Sync for ffi::TalonTrace {}
@@ -44,7 +44,7 @@ fn initialize_storage_talon_tracing() -> bool {
     })
 }
 
-// Register the filtered subscriber once. Only the request owns a provider.
+// Register the filtered subscriber once. The tracer snapshot is request-scoped.
 static DISPATCH: LazyLock<tracing::Dispatch> = LazyLock::new(|| {
     tracing::Dispatch::new(
         tracing_subscriber::registry().with(
@@ -217,7 +217,7 @@ impl Tracer for StorageTracer {
     type Span = NoopSpan;
     fn build_with_context(&self, builder: SpanBuilder, parent: &Context) -> Self::Span {
         // Talon calls span.context() at creation to get its wire ID. Close
-        // only that native span, which owns its original provider even on drop.
+        // only that native span, which keeps its original tracer through drop.
         if let Some(span) = self.cached(&builder, parent).and_then(|s| s.span.as_ref()) {
             let status = match builder.status {
                 Status::Unset => 0,

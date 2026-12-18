@@ -25,7 +25,7 @@ struct Context;
 using ContextPtr = std::shared_ptr<const Context>;
 ContextPtr Capture() noexcept;
 
-// A Talon request owns its provider snapshot independently of Folly context.
+// A Talon request keeps its parent and tracer independently of the provider and Folly context.
 struct TalonTrace;
 std::shared_ptr<TalonTrace> CaptureTalonTrace() noexcept;
 const opentelemetry::trace::SpanContext& TalonParent(const TalonTrace& trace) noexcept;

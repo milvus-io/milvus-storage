@@ -50,7 +50,7 @@ control requires its concrete identity. Its filesystem opens and stats can
 still produce spans.
 
 Talon SDK stat, read, load, and batch load capture the current Storage parent
-and provider before submission to Tokio. Shared clients and readers keep no
+and tracer before submission to Tokio. Shared clients and readers keep no
 request trace state. Each read retains its own parent while waiting for shared
 file metadata. The host provider samples SDK spans under the
 `milvus-storage` scope, and Talon uses the resulting span IDs and sampling
@@ -69,14 +69,35 @@ have Folly request-context watchers return normally without reentering
 Storage. Pending async filesystem reads, metadata, and size operations use
 the Arrow callback time as the span end time and hand span finalization off to
 an existing Arrow pool when available.
-`SetTracerProvider(nullptr)` stops new spans. Submitted Talon requests retain
-their provider snapshot through completion. Keep a previous provider alive
-until its outstanding work and callbacks finish, then flush and shut it down.
 
 The Rust bridge and the Talon SDK share the upstream `talon-telemetry` crate
 in request-scoped mode. Recording requests share one filtered subscriber.
-The bridge scopes the provider snapshot to each future's polls and drop.
-The host provider times and exports the spans, including cancelled RPCs.
+The bridge scopes the tracer snapshot to each future's polls and drop.
+The host's tracing pipeline handles these spans, including cancelled RPCs.
+
+## Provider lifetime
+
+`SetTracerProvider` retains only the tracer returned by
+`provider->GetTracer("milvus-storage", MILVUS_STORAGE_VERSION)`. The host owns
+the provider. Replacing it or clearing it with `SetTracerProvider(nullptr)`
+affects new Storage spans and new Talon requests. Outstanding spans and
+submitted Talon requests keep their original tracer, including for child
+spans started later in the same Talon request.
+
+The host can shut down or destroy an OpenTelemetry C++ SDK provider while
+these operations are still running. The SDK tracer keeps the processor alive.
+Shutdown joins the `BatchSpanProcessor` export worker on the thread that
+initiates shutdown. Spans ending afterward are silently dropped. Completion
+callbacks neither wait for that worker nor access the destroyed provider.
+To export outstanding spans, wait for completion before flushing and shutting
+down the provider.
+
+If a custom tracer or span needs its provider to stay alive, the host must
+retain that provider until all work and callbacks using it have finished.
+Always clear the provider and quiesce all Storage work and callbacks before
+unloading the library.
+
+## Installed consumers
 
 Conan targets `storage::storage` and `storage::libstorage` and the
 `libstorage.pc` package carry the selected OpenTelemetry STL ABI. Build the
