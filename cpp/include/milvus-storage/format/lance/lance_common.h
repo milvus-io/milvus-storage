@@ -19,13 +19,18 @@
 
 #include <arrow/result.h>
 
+#include "milvus-storage/column_groups.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/properties.h"
 #include "lance/lance_bridge.h"
 
 namespace milvus_storage::lance {
 
 // Lance-private ColumnGroupFile property written by LanceFormat::explore().
 inline constexpr const char* kDatasetVersionProperty = "dataset_version";
+
+arrow::Result<uint64_t> ResolveReadVersion(const api::ColumnGroupFile& file,
+                                           const std::shared_ptr<const api::Properties>& properties);
 
 /// Convert ArrowFileSystemConfig to credential-free Lance read options.
 /// Authentication and credential refresh remain owned by the bound C++ filesystem.

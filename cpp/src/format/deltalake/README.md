@@ -10,8 +10,10 @@ including multiple vectors at distinct offsets in one file.
 - Set `reader.exttable.snapshot_id` to `-1` to resolve the latest snapshot during exploration,
   or to a nonnegative version, including `0`, to select an exact snapshot.
 - Exploration records a versioned descriptor with the table URI and snapshot version alongside
-  each file's path, size, and live row count. Readers always reopen the pinned version. Source
-  owners must retain its immutable logs, checkpoints, data files, and deletion vectors.
+  each file's path, size, and live row count. Readers reopen that version when the property
+  is absent or `-1`. An explicit nonnegative version overrides it for the read without changing
+  the manifest. Verify file equivalence before supplying an override. Source owners must retain
+  the selected version's immutable logs, checkpoints, data files, and deletion vectors.
 - Select top-level logical fields with `read_schema` or `needed_columns`. An explicit
   `read_schema` controls field order and must use compatible types. An empty `read_schema`
   requests zero columns. An empty `needed_columns` with no `read_schema` requests all fields.
