@@ -26,12 +26,14 @@ The benchmark executable is located at `build/Release/benchmark/benchmark`.
 # Exclude patterns (use - prefix)
 ./build/Release/benchmark/benchmark --benchmark_filter="-Typical/"
 
-# Run Parquet dual-backend comparison benchmarks (select backend via TEST_ENV_PARQUET_BACKEND=cpp|rust;
+# Run Parquet dual-backend comparison benchmarks (select reader via TEST_ENV_PARQUET_READ_BACKEND=cpp|rust;
 # pin shared read corpus writer via TEST_ENV_PARQUET_WRITE_BACKEND=cpp|rust)
-TEST_ENV_PARQUET_BACKEND=cpp TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
+TEST_ENV_PARQUET_READ_BACKEND=cpp TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
   ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/"
-TEST_ENV_PARQUET_BACKEND=rust TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
-  ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/"
+TEST_ENV_PARQUET_WRITE_BACKEND=rust \
+  ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/Write"
+TEST_ENV_PARQUET_READ_BACKEND=rust TEST_ENV_PARQUET_WRITE_BACKEND=cpp \
+  ./build/Release/benchmark/benchmark --benchmark_filter="ParquetBackendBench/(Read|Crt)"
 
 # Exclude Parquet dual-backend comparison benchmarks
 ./build/Release/benchmark/benchmark --benchmark_filter="-ParquetBackendBench/"

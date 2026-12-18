@@ -8,7 +8,7 @@ Phase 1 为 V3 Format 层增加可选的 Rust Parquet 后端（`parquet-rs` 59.x
 
 ### 1.1 后端选择与兼容范围
 
-`parquet.backend` 是 V3 读写共用的字符串枚举属性，接受 `cpp` 和 `rust`，省略时取 `cpp`，其他值返回属性错误。创建实例时确定后端，同一进程的不同实例可以选不同值。该属性无需写入文件或 manifest，读取已有文件时由读方独立选择后端。
+V3 读写分别使用 `reader.parquet.backend` 和 `writer.parquet.backend`。两项都只接受 `cpp` 和 `rust`，默认均为 `cpp`。调用方在创建读写实例前确定各自的后端。同一份 Properties 可同时供读写使用，后端选择无需写入文件或 manifest。
 
 | 场景 | 默认或显式 `cpp` | 显式 `rust` |
 |---|---|---|
@@ -23,12 +23,12 @@ Phase 1 为 V3 Format 层增加可选的 Rust Parquet 后端（`parquet-rs` 59.x
 
 ```mermaid
 flowchart LR
-    W["V3 writer / Properties"] --> WB{"parquet.backend"}
+    W["V3 writer / Properties"] --> WB{"writer.parquet.backend"}
     WB -->|cpp 默认| CW["C++ Parquet writer"]
     WB -->|rust| RW["Rust Parquet writer"]
     V2["V2 packed writer"] --> CW
     Ext["Iceberg / DeltaLake / Paimon 的 Parquet 文件"] --> RB
-    R["V3 Parquet reader"] --> RB{"parquet.backend"}
+    R["V3 Parquet reader"] --> RB{"reader.parquet.backend"}
     RB -->|cpp 默认| CR["C++ reader / Arrow + Folly"]
     RB -->|rust| RR["Rust reader / Tokio"]
     RW --> FS["现有 C++ filesystem / loon_filesystem_*"]
@@ -76,7 +76,7 @@ extern "C" LoonFFIResult loon_filesystem_reader_get_size_async(
 
 #### 1.2 属性注册与加密校验边界
 
-- 在 `properties.h`、`properties.cpp` 中注册 `parquet.backend`，沿用现有 Properties / FFI 键值入口。在 V3 创建路径统一解析，向后端传递确定的选择。
+- 在 `properties.h`、`properties.cpp` 中注册 `reader.parquet.backend` 和 `writer.parquet.backend`，沿用现有 Properties / FFI 键值入口。在 V3 创建路径统一解析，向后端传递确定的选择。
 - 公共 `PROPERTY_WRITER_ENC_ALGORITHM` 枚举保留两种算法。`DecodeBase64EncryptionKey` 继续校验标准 padded Base64，解码后接受 16、24、32 字节。FFI reader 的 key retriever 也使用该解码函数。公共属性及 `ffi_c.h` 文档分别列出两个后端的支持范围。
 - Rust writer 在启用加密时校验算法和解码后的密钥长度。Rust reader 从文件读取算法并校验每次回调取得的原始密钥。报错指明后端以及不支持的算法或长度，不输出密钥内容。明文读取无需取密钥。
 
@@ -142,7 +142,7 @@ cpp/src/format/bridge/rust/
    - **历史 Footer 兼容边界（`parquet-rs` 59 上游限制）**：
      - 含非 UTF-8 二进制 KV metadata value 的 C++ 历史文件会被 `parquet-rs` Thrift UTF-8 校验拒绝；
      - 0-based `i16` row-group ordinal 最多容纳 32,768 个 row group（最大合法 ordinal 为 32,767），第 32,769 个 row group 起在 `parquet-rs` 59 中会触发 `i16` 溢出（写端在大规模切分时同样受此上限约束）。
-     - 上述场景统一由默认 `parquet.backend=cpp` 承接。
+     - 读取这类文件时使用 `reader.parquet.backend=cpp`。如需写入超出上述限制的文件，使用 `writer.parquet.backend=cpp`。
 
 3. **`filesystem_c::FilesystemWriter`（实现 `std::io::Write`）**：
    - 构造时通过 `filesystem_c::FilesystemWriter::open(fs, path)` 直接调用 `loon_filesystem_open_writer` 打开输出流，供 `ArrowWriter<FilesystemWriter>` 直接使用。原始 writer 句柄和打开、写入、刷新、关闭、释放的 Rust FFI 声明均封装在 `filesystem_c` 模块内。
@@ -205,19 +205,19 @@ cpp/src/format/bridge/rust/
 - `parquet_writer.{h,cpp}` 中的 `ParquetFileWriter` 保持纯 C++ 实现（无 Rust bridge 状态），保留两个 `ParquetFileWriter::Make` 签名以兼容 V2 packed 路径。
 - 新增 `parquet_rust_writer.{h,cpp}` 中的 `ParquetRustFileWriter`（头文件仅前向声明 `RustWriterBridge`），按 Step 2.5 配置打开 Rust writer，并用 `WriteBatch` / `FlushRowGroup` 保持物理 row group 边界，关闭时用返回的 `{file_size, footer_size}` 构建 `api::ColumnGroupFile`。
 - 两者共用 `cpp/src/format/parquet/parquet_common.{h,cpp}` 中的属性转换、codec 校验、本地父目录创建与 `cached_batches_` / `DEFAULT_MAX_ROW_GROUP_SIZE` 行组切分辅助逻辑。
-- `ParquetFormat::make_writer` 根据 `parquet::GetBackend(properties)` 分派至 `ParquetRustFileWriter::Make` 或 `ParquetFileWriter::Make`。
+- `ParquetFormat::make_writer` 根据 `parquet::GetWriterBackend(properties)` 分派至 `ParquetRustFileWriter::Make` 或 `ParquetFileWriter::Make`。
 
 ### Step 4：V3 读端独立拆分与元数据缓存
 
 将 C++ 与 Rust Parquet 读端解耦为独立的 `FormatReader` 实现：
 - `parquet_format_reader.{h,cpp}` 中的 `ParquetFormatReader` 保持纯 C++ 实现（无 Rust 状态），`MetaTrait::Payload` 仅持有 `::parquet::FileMetaData`。
 - 新增 `parquet_rust_format_reader.{h,cpp}` 中的 `ParquetRustFormatReader`（头文件仅前向声明 `RustParquetMetadataHandle` / `RustReaderBridge`），满足 `FormatReaderWithAsyncMetadata<ParquetRustFormatReader>`，`MetaTrait::Payload` 仅持有 `RustParquetMetadataHandle`。同步与异步 open、chunk / range / take、列投影、统计信息 / Bloom Filter、row group 大小查询及 clone 均独立实现，共用 `parquet_common.{h,cpp}` 中的行组元信息反序列化、叶列索引展开、区间切片与 `ParquetChunkBloomFilter` 等无状态辅助逻辑。两个类均支持 `disable_talon_before_open`。
-- `ParquetFormat::make_reader`（返回 `arrow::Result<std::shared_ptr<FormatReader>>`）与 `MetadataCache::dispatch(..., properties)` 在创建 reader 或访问缓存前校验并按 `parquet::GetBackend(properties)` 分派至 `ParquetRustFormatReader` 或 `ParquetFormatReader`。由于两者为不同 C++ 类型，`MetadataCache::get<ParquetFormatReader>()` 与 `MetadataCache::get<ParquetRustFormatReader>()` 按类型天然隔离；非法 `parquet.backend` 值在访问缓存前即返回 `Status::Invalid`。
+- `ParquetFormat::make_reader`（返回 `arrow::Result<std::shared_ptr<FormatReader>>`）与 `MetadataCache::dispatch(..., properties)` 在创建 reader 或访问缓存前校验并按 `parquet::GetReaderBackend(properties)` 分派至 `ParquetRustFormatReader` 或 `ParquetFormatReader`。由于两者为不同 C++ 类型，`MetadataCache::get<ParquetFormatReader>()` 与 `MetadataCache::get<ParquetRustFormatReader>()` 按类型天然隔离；非法 `reader.parquet.backend` 值在访问缓存前即返回 `Status::Invalid`。
 - Iceberg、DeltaLake、Paimon 外层缓存为单一类型，继续通过 `BackendCacheKeySuffix(properties)` 隔离两个后端的外层缓存键，并在各自 `MetaTrait::Payload` 中以 `std::variant` 分别持有 `ParquetFormatReader::MetaTrait::MetadataPtr` 或 `ParquetRustFormatReader::MetaTrait::MetadataPtr`。
 
 ### Step 5：外部表接入与执行模型文档
 
-Iceberg 将底层 reader 抽象为 `std::shared_ptr<FormatReader>`，并在数据文件、`MetaTrait` 与 `ReadPositionalDeleteFile()` 中统一按 `parquet::GetBackend(properties)` 分派至 `ParquetRustFormatReader` 或 `ParquetFormatReader`（positional delete 文件设置 `disable_talon_before_open = true`，投影 `file_path`、`pos` 并执行路径过滤与行号删除）。DeltaLake 和 Paimon 的 Parquet 分支同样持有 `std::shared_ptr<FormatReader>`，并在 `load_metadata`、`create_from_metadata` 与 `clone_reader` 中保持同一后端分派。
+Iceberg 将底层 reader 抽象为 `std::shared_ptr<FormatReader>`，并在数据文件、`MetaTrait` 与 `ReadPositionalDeleteFile()` 中统一按 `parquet::GetReaderBackend(properties)` 分派至 `ParquetRustFormatReader` 或 `ParquetFormatReader`（positional delete 文件设置 `disable_talon_before_open = true`，投影 `file_path`、`pos` 并执行路径过滤与行号删除）。DeltaLake 和 Paimon 的 Parquet 分支同样持有 `std::shared_ptr<FormatReader>`，并在 `load_metadata`、`create_from_metadata` 与 `clone_reader` 中保持同一后端分派。
 
 更新 `docs/async-read-design.md`，分别说明 C++ 的 Arrow/Folly 调度和 Rust 的 Tokio 调度。C++ 后端继续使用 `FollyArrowExecutor` 及其现有测试。
 
@@ -229,7 +229,7 @@ Iceberg 将底层 reader 抽象为 `std::shared_ptr<FormatReader>`，并在数�
 
 | 里程碑 | 交付范围 | 独立验收 |
 |---|---|---|
-| **PR 1 配置与 Rust I/O 基础** | 注册 backend，保留公共加密校验，补齐两个内部 filesystem 接口，启用 Cargo features，实现 Rust I/O 和加密辅助模块。在对应 Rust 入口交付前，显式请求该入口返回未实现错误 | 属性测试覆盖缺省、两个有效值和非法值；默认 C++ 加密用例继续通过；Rust 单测覆盖 range 合并、footer hint、计数写入、算法及密钥长度；C++ 编译和现有 UT 通过 |
+| **PR 1 配置与 Rust I/O 基础** | 注册 backend，保留公共加密校验，补齐两个内部 filesystem 接口，启用 Cargo features，实现 Rust I/O 和加密辅助模块。在对应 Rust 入口交付前，显式请求该入口返回未实现错误 | 属性测试覆盖缺省、四种读写组合和非法值；默认 C++ 加密用例继续通过；Rust 单测覆盖 range 合并、footer hint、计数写入、算法及密钥长度；C++ 编译和现有 UT 通过 |
 | **PR 2 V3 writer** | 接入 Rust writer，保留默认 C++ writer 和 V2 packed 路径，逐后端验证 writer 配置 | 运行 file writer、FFI、API 和 Python 写读测试。默认和显式 C++ 保留原加密组合；Rust 写入支持的文件可由 C++ 读取；分别验证 Rust 写 CTR 和 24 字节密钥在打开流前失败 |
 | **PR 3 reader 与外部表** | 接入 Rust 同步/异步 reader，隔离元数据缓存，将选择贯穿外部表与 Iceberg positional deletes | 运行 format reader、cache、column groups、外部表及 Python E2E。验证历史加密文件、双向互操作、跨后端缓存隔离与两套执行器语义，详见 §5 |
 | **PR 4 文档、CI 与性能对比** | 完成双后端配置与异步文档，在同一构建显式切换后端对比性能 | Linux / macOS、Python wheel、JNI 及全量 CI 通过；按后端归档 §5 的 benchmark 结果，复核默认 C++ 回归 |

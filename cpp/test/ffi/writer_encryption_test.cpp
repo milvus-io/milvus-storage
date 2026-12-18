@@ -105,9 +105,15 @@ TEST_P(FFIParquetWriterBackend, Base64KeyWritesParquetReadableWithOriginalBinary
       auto dir = std::move(dir_result).ValueOrDie();
       const auto root = dir->path().ToString();
       WriterResources r;
-      const char* names[] = {"fs.storage_type",   "fs.root_path",   "writer.policy",   "writer.format",
-                             "writer.enc.enable", "writer.enc.key", "writer.enc.meta", "reader.metadata_cache.enable",
-                             "parquet.backend"};
+      const char* names[] = {"fs.storage_type",
+                             "fs.root_path",
+                             "writer.policy",
+                             "writer.format",
+                             "writer.enc.enable",
+                             "writer.enc.key",
+                             "writer.enc.meta",
+                             "reader.metadata_cache.enable",
+                             loon_properties_writer_parquet_backend};
       const char* values[] = {"local",         root.c_str(), "single", "parquet",      "true",
                               encoded.c_str(), "key-id",     "false",  backend.c_str()};
       ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(names, values, backend.empty() ? 8 : 9, &r.props)));

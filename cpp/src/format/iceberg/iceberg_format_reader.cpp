@@ -127,7 +127,7 @@ arrow::Status ReadPositionalDeleteFile(const std::string& delete_file_path,
 
   // Position deletes are data, even when loaded as part of metadata preparation:
   // disable Talon before reading even the footer (`disable_talon_before_open=true`).
-  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetReaderBackend(properties));
   std::shared_ptr<FormatReader> reader;
   if (backend == parquet::Backend::Rust) {
     reader = std::make_shared<parquet::ParquetRustFormatReader>(fs, uri.key, properties,
@@ -228,7 +228,7 @@ arrow::Result<IcebergFormatReader::MetaTrait::MetadataPtr> IcebergFormatReader::
     const api::ColumnGroupFile& file,
     const std::shared_ptr<const api::Properties>& properties,
     const milvus_storage::KeyRetriever& key_retriever) {
-  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties));
+  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetReaderBackend(properties));
   std::string data_path;
   std::shared_ptr<arrow::Schema> file_schema;
   std::vector<ChunkMetadata> physical_row_groups;
@@ -361,7 +361,7 @@ IcebergFormatReader::IcebergFormatReader(std::shared_ptr<FormatReader> inner,
 
 arrow::Status IcebergFormatReader::open() {
   if (!inner_reader_) {
-    ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(properties_));
+    ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetReaderBackend(properties_));
     if (backend == parquet::Backend::Rust) {
       inner_reader_ = std::make_shared<parquet::ParquetRustFormatReader>(fs_, resolved_path_, properties_,
                                                                          needed_columns_, key_retriever_);

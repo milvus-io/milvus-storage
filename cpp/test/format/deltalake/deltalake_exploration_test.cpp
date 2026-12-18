@@ -2107,9 +2107,9 @@ TEST_F(DeltaReaderTest, RustParquetBackendReadsDeltaTableAndIsolatesCache) {
   ASSERT_EQ(files.size(), 1u);
 
   auto cpp_props = std::make_shared<api::Properties>(*properties_);
-  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
   auto rust_props = std::make_shared<api::Properties>(*properties_);
-  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
 
   using Trait = deltalake::DeltaLakeFormatReader::MetaTrait;
   EXPECT_EQ(Trait::cache_key(files[0]), Trait::cache_key(files[0], cpp_props));

@@ -71,6 +71,7 @@
     loon_properties_fs_iops_initial_rate;
     loon_properties_fs_iops_max_rate;
     loon_properties_writer_policy;
+    loon_properties_writer_parquet_backend;
     loon_properties_writer_format;
     loon_properties_writer_schema_base_patterns;
     loon_properties_writer_schema_base_formats;
@@ -90,6 +91,7 @@
     loon_properties_reader_record_batch_max_size;
     loon_properties_reader_logical_chunk_rows;
     loon_properties_reader_metadata_cache_enable;
+    loon_properties_reader_parquet_backend;
     loon_properties_reader_parquet_prebuffer_hole_size_limit;
     loon_properties_reader_parquet_prebuffer_range_size_limit;
     loon_properties_reader_vortex_split_row_indices;

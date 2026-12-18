@@ -24,6 +24,9 @@
 #include <charconv>
 #include <functional>
 #include <iostream>
+#include <cstring>
+#include <limits>
+#include <new>
 
 #include "milvus-storage/properties.h"
 #include "milvus-storage/ffi_internal/result.h"
@@ -70,6 +73,7 @@ const char* loon_properties_fs_iops_max_rate = PROPERTY_FS_IOPS_MAX_RATE;
 
 // --- Define Writer property keys ---
 const char* loon_properties_writer_policy = PROPERTY_WRITER_POLICY;
+const char* loon_properties_writer_parquet_backend = PROPERTY_WRITER_PARQUET_BACKEND;
 const char* loon_properties_writer_format = PROPERTY_WRITER_FORMAT;
 const char* loon_properties_writer_schema_base_patterns = PROPERTY_WRITER_SCHEMA_BASE_PATTERNS;
 const char* loon_properties_writer_schema_base_formats = PROPERTY_WRITER_SCHEMA_BASE_FORMATS;
@@ -91,6 +95,7 @@ const char* loon_properties_reader_record_batch_max_rows = PROPERTY_READER_RECOR
 const char* loon_properties_reader_record_batch_max_size = PROPERTY_READER_RECORD_BATCH_MAX_SIZE;
 const char* loon_properties_reader_logical_chunk_rows = PROPERTY_READER_LOGICAL_CHUNK_ROWS;
 const char* loon_properties_reader_metadata_cache_enable = PROPERTY_READER_METADATA_CACHE_ENABLE;
+const char* loon_properties_reader_parquet_backend = PROPERTY_READER_PARQUET_BACKEND;
 const char* loon_properties_reader_parquet_prebuffer_hole_size_limit =
     PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT;
 const char* loon_properties_reader_parquet_prebuffer_range_size_limit =
@@ -112,8 +117,6 @@ LoonFFIResult loon_properties_create(const char* const* keys,
                                      const char* const* values,
                                      size_t count,
                                      ::LoonProperties* properties) {
-  // used to make sure no duplicate keys
-  std::unordered_set<std::string_view> key_set;
   if (!properties) {
     RETURN_ERROR(LOON_INVALID_ARGS, "properties should not be empty");
   }
@@ -126,47 +129,45 @@ LoonFFIResult loon_properties_create(const char* const* keys,
       RETURN_ERROR(LOON_INVALID_ARGS, "Invalid keys/values");
     }
 
+    if (count > std::numeric_limits<size_t>::max() / sizeof(LoonProperty)) {
+      RETURN_ERROR(LOON_INVALID_ARGS, "Property count is too large: ", count);
+    }
+
+    std::unordered_set<std::string_view> key_set;
     properties->properties = static_cast<LoonProperty*>(malloc(sizeof(LoonProperty) * count));
     if (!properties->properties) {
       RETURN_ERROR(LOON_MEMORY_ERROR, "Failed to malloc [size=", sizeof(LoonProperty) * count, "]");
     }
-    properties->count = count;
 
     for (size_t i = 0; i < count; ++i) {
-      properties->properties[i].key = nullptr;
-      properties->properties[i].value = nullptr;
-
-      if (keys[i] && key_set.find(keys[i]) == key_set.end()) {
-        size_t key_len = strlen(keys[i]) + 1;
-        properties->properties[i].key = static_cast<char*>(malloc(key_len));
-        if (properties->properties[i].key) {
-          strcpy(properties->properties[i].key, keys[i]);
-        }
-
-        key_set.insert(keys[i]);
-      } else {
+      if (!keys[i] || !key_set.insert(keys[i]).second) {
         loon_properties_free(properties);
         if (keys[i]) {
           RETURN_ERROR(LOON_INVALID_PROPERTIES, "Duplicate key: ", keys[i], " at index: ", i);
-        } else {
-          RETURN_ERROR(LOON_INVALID_PROPERTIES, "The key index: ", i, " is invalid");
         }
+        RETURN_ERROR(LOON_INVALID_PROPERTIES, "The key index: ", i, " is invalid");
       }
-
-      if (values[i]) {
-        size_t value_len = strlen(values[i]) + 1;
-        properties->properties[i].value = static_cast<char*>(malloc(value_len));
-        if (properties->properties[i].value) {
-          strcpy(properties->properties[i].value, values[i]);
-        }
-      } else {
+      if (!values[i]) {
         loon_properties_free(properties);
         RETURN_ERROR(LOON_INVALID_PROPERTIES, "The value index: ", i, " is invalid, key: ", keys[i]);
+      }
+
+      auto& property = properties->properties[i];
+      property = {strdup(keys[i]), strdup(values[i])};
+      // Include a partially copied pair in rollback, but never the untouched tail.
+      ++properties->count;
+      if (!property.key || !property.value) {
+        loon_properties_free(properties);
+        RETURN_ERROR(LOON_MEMORY_ERROR, "Failed to copy property at index: ", i);
       }
     }
 
     RETURN_SUCCESS();
-  } catch (std::exception& e) {
+  } catch (const std::bad_alloc&) {
+    loon_properties_free(properties);
+    return {LOON_MEMORY_ERROR, nullptr};
+  } catch (const std::exception& e) {
+    loon_properties_free(properties);
     RETURN_EXCEPTION(e.what());
   }
 

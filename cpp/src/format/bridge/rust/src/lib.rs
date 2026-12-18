@@ -825,7 +825,7 @@ pub mod vortex_ffi {
             self: &VortexFile,
             in_schema: *mut u8,
         ) -> Result<Box<VortexScanBuilder>>;
-        fn splits(self: &VortexFile) -> Result<Vec<u64>>;
+        fn splits(self: &VortexFile) -> Result<&[u64]>;
         fn uncompressed_sizes(self: &VortexFile) -> Vec<u64>;
         fn root_layout_encoding(self: &VortexFile) -> String;
         fn row_group_zone_map_count(self: &VortexFile) -> Result<u64>;

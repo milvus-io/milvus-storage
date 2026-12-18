@@ -99,6 +99,11 @@ struct Context {
   ot::SpanContext identity;
 };
 
+struct TalonTrace {
+  std::shared_ptr<const Configuration> config;
+  ot::SpanContext parent;
+};
+
 void RecordFailure() noexcept { failures.fetch_add(1, std::memory_order_relaxed); }
 
 uint64_t GetTraceFailures() noexcept { return failures.load(std::memory_order_relaxed); }
@@ -110,6 +115,30 @@ ContextPtr Capture() noexcept {
     RecordFailure();
     return {};
   }
+}
+
+std::shared_ptr<TalonTrace> CaptureTalonTrace() noexcept {
+  auto context = Capture();
+  if (!context || !context->identity.IsValid())
+    return nullptr;
+  auto config = std::atomic_load(&configuration);
+  if (!config)
+    return nullptr;
+  try {
+    return std::make_shared<TalonTrace>(TalonTrace{std::move(config), context->identity});
+  } catch (...) {
+    RecordFailure();
+    return nullptr;
+  }
+}
+
+const ot::SpanContext& TalonParent(const TalonTrace& trace) noexcept { return trace.parent; }
+
+opentelemetry::nostd::shared_ptr<ot::Span> StartTalonSpan(const TalonTrace& trace,
+                                                          opentelemetry::nostd::string_view name,
+                                                          const opentelemetry::common::KeyValueIterable& attributes,
+                                                          const ot::StartSpanOptions& options) noexcept {
+  return trace.config->tracer->StartSpan(name, attributes, options);
 }
 
 ContextScope::ContextScope(ContextPtr context) noexcept {
@@ -242,11 +271,21 @@ OperationTrace::OperationTrace(const char* name, bool io, SpanAttributes attribu
       values[count++] = {"storage.range_count", *attributes.ranges};
     state->span =
         config->tracer->StartSpan(name, opentelemetry::nostd::span<const Attribute>(values.data(), count), options);
-    if (state->span && state->span->GetContext().IsValid()) {
-      child->identity = state->span->GetContext();
-      context_ = std::move(child);
-      state_ = std::move(state);
+    if (!state->span)
+      return;
+    auto identity = state->span->GetContext();
+    if (!identity.IsValid())
+      return;
+    // OTel C++ 1.23 can leave the parent's sampled bit on a dropped child.
+    // Clear it before any continuation can propagate that child as a parent.
+    if (identity.IsSampled() && !state->span->IsRecording()) {
+      const auto flags = ot::TraceFlags(identity.trace_flags().flags() & ~ot::TraceFlags::kIsSampled);
+      identity =
+          ot::SpanContext(identity.trace_id(), identity.span_id(), flags, identity.IsRemote(), identity.trace_state());
     }
+    child->identity = identity;
+    context_ = std::move(child);
+    state_ = std::move(state);
   } catch (...) {
     RecordFailure();
   }

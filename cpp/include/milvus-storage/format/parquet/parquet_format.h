@@ -26,26 +26,32 @@ namespace parquet {
 
 enum class Backend { Cpp, Rust };
 
-inline arrow::Result<Backend> GetBackend(const std::shared_ptr<const api::Properties>& properties) {
-  ARROW_ASSIGN_OR_RAISE(auto backend, api::GetValue<std::string>(properties, PROPERTY_PARQUET_BACKEND));
+inline arrow::Result<Backend> ParseBackend(const std::shared_ptr<const api::Properties>& properties, const char* key) {
+  ARROW_ASSIGN_OR_RAISE(auto backend, api::GetValue<std::string>(properties, key));
   if (backend == "cpp") {
     return Backend::Cpp;
   }
   if (backend == "rust") {
     return Backend::Rust;
   }
-  return arrow::Status::Invalid("Invalid parquet.backend: ", backend);
+  return arrow::Status::Invalid("Invalid ", key, ": ", backend);
 }
 
-// Always appends an explicit ";backend=<value>" suffix derived from the same
-// validated backend used for dispatch: omitted or "cpp" maps to ";backend=cpp",
-// "rust" maps to ";backend=rust", and invalid or non-string values map to
-// ";backend=invalid" so they never collide with a warm valid cache entry.
+inline arrow::Result<Backend> GetReaderBackend(const std::shared_ptr<const api::Properties>& properties) {
+  return ParseBackend(properties, PROPERTY_READER_PARQUET_BACKEND);
+}
+
+inline arrow::Result<Backend> GetWriterBackend(const std::shared_ptr<const api::Properties>& properties) {
+  return ParseBackend(properties, PROPERTY_WRITER_PARQUET_BACKEND);
+}
+
+// Use the same reader backend as dispatch so a cache hit cannot
+// bypass validation or reuse metadata from another backend.
 inline std::string BackendCacheKeySuffix(const std::shared_ptr<const api::Properties>& properties) {
   if (!properties) {
     return ";backend=cpp";
   }
-  auto backend_res = GetBackend(properties);
+  auto backend_res = GetReaderBackend(properties);
   if (!backend_res.ok()) {
     return ";backend=invalid";
   }

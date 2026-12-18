@@ -1,7 +1,11 @@
 name: clang-format
 
 on:
+  # The push trigger is restricted to the integration branches so same-repo PR
+  # head branches do not run the whole workflow twice (once for `push`, once for
+  # `pull_request`). Fork PRs are unaffected.
   push:
+   branches: [main, '2.6', '3.0']
    paths:
     - 'cpp/**'
     - '.github/workflows/clang-format-ci.yml'

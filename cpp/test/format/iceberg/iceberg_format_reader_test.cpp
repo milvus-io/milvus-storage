@@ -499,9 +499,9 @@ TEST_F(IcebergFormatReaderTest, RustBackendReadsDataAndPositionalDeletesWithIsol
   ColumnGroupFile file{data_file_path_, 0, data_num_rows_, delete_meta};
 
   auto cpp_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
   auto rust_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
 
   EXPECT_EQ(IcebergFormatReader::MetaTrait::cache_key(file),
             IcebergFormatReader::MetaTrait::cache_key(file, cpp_props));
@@ -670,7 +670,7 @@ TEST_F(IcebergFormatReaderTest, PositionalDeletesRejectStalePrivateMetadataAndMa
   for (const std::string backend : {"cpp", "rust"}) {
     SCOPED_TRACE(backend);
     auto props = std::make_shared<api::Properties>(properties_);
-    ASSERT_EQ(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, backend.c_str()), std::nullopt);
+    ASSERT_EQ(api::SetValue(*props, PROPERTY_READER_PARQUET_BACKEND, backend.c_str()), std::nullopt);
 
     // Stale private metadata must fail on both direct create and metadata load.
     auto stale_reader = FormatReader::create(nullptr, LOON_FORMAT_ICEBERG_TABLE, stale_file, props, {"id"}, nullptr);
@@ -757,7 +757,7 @@ TEST_F(IcebergFormatReaderTest, EncryptedParquetMetadataLoadAndCreateFromMetadat
   for (const std::string backend : {"cpp", "rust"}) {
     SCOPED_TRACE(backend);
     auto props = std::make_shared<api::Properties>(properties_);
-    ASSERT_EQ(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, backend.c_str()), std::nullopt);
+    ASSERT_EQ(api::SetValue(*props, PROPERTY_READER_PARQUET_BACKEND, backend.c_str()), std::nullopt);
 
     ASSERT_AND_ASSIGN(auto meta, IcebergFormatReader::MetaTrait::load_metadata(file, props, key_retriever));
     ASSERT_NE(meta, nullptr);

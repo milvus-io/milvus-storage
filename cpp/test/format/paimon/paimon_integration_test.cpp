@@ -1395,9 +1395,9 @@ TEST_F(PaimonIntegrationTest, RustParquetBackendReadsDirectParquetAndIsolatesCac
   ASSERT_EQ(ReadPath(files.front()), "direct-file");
 
   auto cpp_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(api::SetValue(*cpp_props, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
   auto rust_props = std::make_shared<api::Properties>(properties_);
-  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
 
   using Trait = paimon::PaimonFormatReader::MetaTrait;
   EXPECT_EQ(Trait::cache_key(files.front()), Trait::cache_key(files.front(), cpp_props));

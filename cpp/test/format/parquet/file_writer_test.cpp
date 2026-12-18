@@ -907,7 +907,7 @@ TEST_F(ParquetFileWriterTest, V3BackendsProduceCompatibleCodecsAndRowGroups) {
     for (const std::string backend : {"cpp", "rust"}) {
       SCOPED_TRACE(backend + "/" + name);
       auto props = std::make_shared<api::Properties>(properties_);
-      ASSERT_FALSE(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, backend.c_str()));
+      ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_PARQUET_BACKEND, backend.c_str()));
       ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_COMPRESSION, name));
       if (codec == ::parquet::Compression::SNAPPY) {
         ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_COMPRESSION_LEVEL, "-1"));
@@ -979,7 +979,7 @@ TEST_F(ParquetFileWriterTest, SnappyCompressionLevelValidationMatchesAcrossBacke
 
     // Omitting writer.compression_level uses the registry default (3), which Snappy rejects on both backends.
     auto default_level_props = std::make_shared<api::Properties>(properties_);
-    ASSERT_FALSE(api::SetValue(*default_level_props, PROPERTY_PARQUET_BACKEND, backend.c_str()));
+    ASSERT_FALSE(api::SetValue(*default_level_props, PROPERTY_WRITER_PARQUET_BACKEND, backend.c_str()));
     ASSERT_FALSE(api::SetValue(*default_level_props, PROPERTY_WRITER_COMPRESSION, "snappy"));
     auto rejected_path = base_path_ + "/data/" + backend + "_snappy_default_level.parquet";
     ASSERT_AND_ASSIGN(auto parquet_fmt, Format::get(LOON_FORMAT_PARQUET));
@@ -1009,7 +1009,7 @@ TEST_F(ParquetFileWriterTest, SnappyCompressionLevelValidationMatchesAcrossBacke
 
 TEST_F(ParquetFileWriterTest, RustRewriteWithStaleSchemaMetadataPrefersFreshKvEntries) {
   auto props = std::make_shared<api::Properties>(properties_);
-  ASSERT_FALSE(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, "rust"));
+  ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_PARQUET_BACKEND, "rust"));
 
   ASSERT_AND_ASSIGN(auto base_schema, CreateTestSchema());
   auto initial_schema = base_schema->WithMetadata(arrow::key_value_metadata({"application", "keep"}, {"old", "yes"}));
@@ -1086,7 +1086,7 @@ TEST_F(ParquetFileWriterTest, RustRewriteWithStaleSchemaMetadataPrefersFreshKvEn
 
 TEST_F(ParquetFileWriterTest, RustEmptyParquetAndEncryptionRejectionBeforeOpen) {
   auto props = std::make_shared<api::Properties>(properties_);
-  ASSERT_FALSE(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, "rust"));
+  ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_PARQUET_BACKEND, "rust"));
   const auto path = base_path_ + "/data/empty.parquet";
   ASSERT_AND_ASSIGN(auto empty, parquet::ParquetRustFileWriter::Make(fs_, schema_, path, props));
   ASSERT_AND_ASSIGN(auto file, empty->Close());
@@ -1119,7 +1119,7 @@ TEST_F(ParquetFileWriterTest, RustCloseFailureIsSticky) {
   if (!IsLocalFileSystem(fs_))
     GTEST_SKIP() << "Requires local filesystem close fault";
   auto props = std::make_shared<api::Properties>(properties_);
-  ASSERT_FALSE(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, "rust"));
+  ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_PARQUET_BACKEND, "rust"));
   ASSERT_AND_ASSIGN(auto writer,
                     parquet::ParquetRustFileWriter::Make(fs_, schema_, base_path_ + "/data/fail.parquet", props));
   {
@@ -1147,7 +1147,7 @@ TEST_F(ParquetFileWriterTest, VectorOnlySchemaSkipsUnusedDefaultCodecWhileMixedV
   for (const std::string backend : {"cpp", "rust"}) {
     SCOPED_TRACE(backend);
     auto props = std::make_shared<api::Properties>(properties_);
-    ASSERT_FALSE(api::SetValue(*props, PROPERTY_PARQUET_BACKEND, backend.c_str()));
+    ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_PARQUET_BACKEND, backend.c_str()));
     ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_COMPRESSION, "gzip"));
     ASSERT_FALSE(api::SetValue(*props, PROPERTY_WRITER_COMPRESSION_LEVEL, "10"));
 

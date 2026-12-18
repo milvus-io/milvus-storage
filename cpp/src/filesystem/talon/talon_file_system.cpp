@@ -41,6 +41,7 @@
 #include "milvus-storage/filesystem/s3/s3_filesystem.h"
 #include "milvus-storage/filesystem/util_internal.h"
 #include "talon/talon_bridge.h"
+#include "tracing/runtime.h"
 
 namespace milvus_storage::talon {
 namespace {
@@ -142,7 +143,7 @@ class TalonInputFileImpl final : public internal::TalonInputFile {
     }
 
     const bool use_exact = should_exact_read && ShouldUseExactRead(requested_bytes);
-    return EnsureReaderAsync().Then([position, nbytes, out, use_exact, state = state_,
+    return EnsureReaderAsync().Then([position, nbytes, out, use_exact, state = state_, context = tracing::Capture(),
                                      metrics =
                                          state_->filesystem->metrics](const Reader& reader) -> arrow::Future<int64_t> {
       auto read_size = GetReadSize(position, nbytes, reader->KnownSize());
@@ -157,7 +158,7 @@ class TalonInputFileImpl final : public internal::TalonInputFile {
       metrics->IncrementReadCount();
       // A failed Talon read can have written a prefix. Retry the entire range.
       return WithOriginFallback(
-          ReadFromTalon(reader, use_exact, position, length, out), state, metrics,
+          ReadFromTalon(reader, context, use_exact, position, length, out), state, metrics,
           [position, length, out](NonBlockingRandomAccessFile& file) {
             return file.ReadAtAsyncInto(position, length, out);
           },
@@ -213,7 +214,7 @@ class TalonInputFileImpl final : public internal::TalonInputFile {
       return state_->origin_file->ReadAsync(io_context, position, nbytes);
     }
     return EnsureReaderAsync().Then(
-        [position, nbytes, pool = io_context.pool(), state = state_,
+        [position, nbytes, pool = io_context.pool(), state = state_, context = tracing::Capture(),
          metrics = state_->filesystem->metrics](const Reader& reader) -> arrow::Future<std::shared_ptr<arrow::Buffer>> {
           // A cold open has no size yet. Resolve and clamp before allocating,
           // including when the caller supplies a large read extending past EOF.
@@ -234,7 +235,7 @@ class TalonInputFileImpl final : public internal::TalonInputFile {
           auto* const out = buffer->mutable_data();
           metrics->IncrementReadCount();
           return WithOriginFallback(
-                     reader->ReadAtAsync(position, length, out), state, metrics,
+                     ReadFromTalon(reader, context, false, position, length, out), state, metrics,
                      [position, length, out](NonBlockingRandomAccessFile& file) {
                        return file.ReadAtAsyncInto(position, length, out);
                      },
@@ -327,8 +328,15 @@ class TalonInputFileImpl final : public internal::TalonInputFile {
            static_cast<uint64_t>(requested_bytes) < TalonMaxExactReadBytes();
   }
 
-  static arrow::Future<int64_t> ReadFromTalon(
-      const Reader& reader, bool use_exact, int64_t position, int64_t length, uint8_t* out) {
+  static arrow::Future<int64_t> ReadFromTalon(const Reader& reader,
+                                              const tracing::ContextPtr& context,
+                                              bool use_exact,
+                                              int64_t position,
+                                              int64_t length,
+                                              uint8_t* out) {
+    // A shared HEAD can resume every waiter on the same thread. Restore even
+    // an empty caller context, and only for the SDK submission.
+    tracing::ContextScope scope(context);
     const auto offset = static_cast<uint64_t>(position);
     const auto nbytes = static_cast<uint64_t>(length);
     if (use_exact) {

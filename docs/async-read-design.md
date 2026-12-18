@@ -507,9 +507,9 @@ path instead runs when the Folly chain is consumed.
 
 ## Parquet Execution Model
 
-Parquet supports two selectable V3 backends via `parquet.backend` (`"cpp"` default, `"rust"` opt-in). Both preserve lazy `SemiFuture` startup and cache-key isolation, but they use distinct async execution models.
+Parquet supports two selectable V3 backends via `reader.parquet.backend` (`cpp` by default or `rust`). Both preserve lazy `SemiFuture` startup and cache-key isolation, but they use distinct async execution models.
 
-### C++ Backend (`parquet.backend=cpp`, default)
+### C++ Backend (`reader.parquet.backend=cpp`, default)
 
 The C++ Parquet backend defers generator startup until its `SemiFuture` is consumed:
 
@@ -562,9 +562,9 @@ filesystems use their own Arrow/file implementation behavior.
 
 The C++ async generator path does not use `arrow::internal::GetCpuThreadPool()`.
 
-### Rust Backend (`parquet.backend=rust`)
+### Rust Backend (`reader.parquet.backend=rust`)
 
-When `parquet.backend=rust` is configured, `ParquetRustFormatReader` delegates async
+When `reader.parquet.backend=rust` is configured, `ParquetRustFormatReader` delegates async
 open and row-group reads to the Rust bridge (`RustReaderBridge`), using the same
 process-wide Tokio runtime (`TOKIO_RT`) shared with Vortex:
 

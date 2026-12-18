@@ -53,10 +53,12 @@ arrow::Status InitTestProperties(api::Properties& properties) {
       return arrow::Status::Invalid(ENV_VAR_S3_USE_CRT, ": ", *error);
     }
   }
-  if (const auto parquet_backend = GetEnvVar(ENV_VAR_PARQUET_BACKEND);
-      parquet_backend.ok() && !parquet_backend->empty()) {
-    if (const auto error = api::SetValue(properties, PROPERTY_PARQUET_BACKEND, parquet_backend->c_str()); error) {
-      return arrow::Status::Invalid(ENV_VAR_PARQUET_BACKEND, ": ", *error);
+  for (const auto& [env, key] : {std::pair{ENV_VAR_PARQUET_READ_BACKEND, PROPERTY_READER_PARQUET_BACKEND},
+                                 std::pair{ENV_VAR_PARQUET_WRITE_BACKEND, PROPERTY_WRITER_PARQUET_BACKEND}}) {
+    if (const auto backend = GetEnvVar(env); backend.ok() && !backend->empty()) {
+      if (const auto error = api::SetValue(properties, key, backend->c_str()); error) {
+        return arrow::Status::Invalid(env, ": ", *error);
+      }
     }
   }
   const auto storage_type = GetEnvVar(ENV_VAR_STORAGE_TYPE).ValueOr("");
