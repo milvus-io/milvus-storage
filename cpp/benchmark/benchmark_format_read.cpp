@@ -424,6 +424,9 @@ class FormatReadBenchmark : public FormatBenchFixtureBase<> {
     if (fs_config_.cloud_provider == kCloudProviderAliyun) {
       return "oss://" + fs_config_.bucket_name + "/" + relative_path;
     }
+    if (fs_config_.cloud_provider == kCloudProviderTencent) {
+      return "cos://" + fs_config_.bucket_name + "/" + relative_path;
+    }
     return "s3://" + fs_config_.bucket_name + "/" + relative_path;
   }
 

@@ -41,10 +41,10 @@ def _make_table(table_type, path, rows, scenario=None, deletes=None, properties=
     return result.stdout
 
 
-def _source_location(test_config, relative):
+def _source_location(test_config, relative, scheme="s3"):
     assert test_config.is_s3_compatible
     address = test_config.backend_config["address"].split("://", 1)[-1]
-    return f"s3://{address}/{test_config.bucket_name}/{relative}"
+    return f"{scheme}://{address}/{test_config.bucket_name}/{relative}"
 
 
 def _source_properties(default_properties, test_config):
@@ -211,7 +211,10 @@ def _check_remote_table_import(
 ):
     if not test_config.is_s3_compatible:
         pytest.skip("Remote table fixture needs an S3-compatible endpoint")
-    location = _source_location(test_config, f"{temp_case_path}/{table_type}")
+    is_cos = test_config.storage_backend == "tencent"
+    location = _source_location(
+        test_config, f"{temp_case_path}/{table_type}", scheme="cos" if is_cos else "s3"
+    )
     properties = _source_properties(default_properties, test_config)
     _make_table(table_type, location, 9, properties=properties)
     metadata_key = (

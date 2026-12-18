@@ -6096,6 +6096,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "opendal-service-cos"
+version = "0.58.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d2466f1da8abaccc5ef26a19bf0bcc3d9429a45803dbab72ee62ba37e6c1f42"
+dependencies = [
+ "bytes",
+ "http",
+ "log",
+ "opendal-core 0.58.0",
+ "quick-xml 0.41.0",
+ "reqsign-core",
+ "reqsign-file-read-tokio",
+ "reqsign-tencent-cos",
+ "serde",
+]
+
+[[package]]
 name = "opendal-service-fs"
 version = "0.58.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6428,6 +6445,7 @@ dependencies = [
  "opendal-http-transport-reqwest",
  "opendal-layer-retry 0.58.0",
  "opendal-service-azdls 0.58.0",
+ "opendal-service-cos",
  "opendal-service-fs",
  "opendal-service-gcs 0.58.0",
  "opendal-service-oss 0.58.0",
@@ -7512,6 +7530,21 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "reqsign-tencent-cos"
+version = "3.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f5c353c69bdbd6e3deb8b067a5547504cc155b7f024998fef005e37d65d646c"
+dependencies = [
+ "anyhow",
+ "http",
+ "log",
+ "percent-encoding",
+ "reqsign-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
