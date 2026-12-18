@@ -207,7 +207,7 @@ class DeltaExplorationTest : public testing::Test {
     ASSERT_STATUS_OK(sink->Close());
   }
 
-  void Checkpoint(const std::string& table, const std::vector<Json>& actions, bool parsed_stats) {
+  void Checkpoint(const std::string& table, const std::vector<Json>& actions, bool parsed_stats, int version = 0) {
     const auto strings = arrow::map(arrow::utf8(), arrow::utf8());
     const auto protocol = arrow::struct_({arrow::field("minReaderVersion", arrow::int32()),
                                           arrow::field("minWriterVersion", arrow::int32()),
@@ -243,19 +243,21 @@ class DeltaExplorationTest : public testing::Test {
       columns.push_back(std::move(column));
     }
     auto batch = arrow::RecordBatch::Make(schema, actions.size(), std::move(columns));
-    ASSERT_AND_ASSIGN(auto sink,
-                      arrow::io::FileOutputStream::Open(table + "/_delta_log/00000000000000000000.checkpoint.parquet"));
+    std::ostringstream name;
+    name << table << "/_delta_log/" << std::setw(20) << std::setfill('0') << version << ".checkpoint.parquet";
+    ASSERT_AND_ASSIGN(auto sink, arrow::io::FileOutputStream::Open(name.str()));
     ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink));
     ASSERT_STATUS_OK(writer->WriteRecordBatch(*batch));
     ASSERT_STATUS_OK(writer->Close());
     ASSERT_STATUS_OK(sink->Close());
     std::ofstream marker(table + "/_delta_log/_last_checkpoint");
-    marker << Json{{"version", 0}, {"size", actions.size()}}.dump();
+    marker << Json{{"version", version}, {"size", actions.size()}}.dump();
   }
 
   arrow::Result<std::vector<api::ColumnGroupFile>> Explore(const std::string& table) {
     ARROW_ASSIGN_OR_RAISE(auto* format, Format::get(LOON_FORMAT_DELTALAKE_TABLE));
-    return format->explore(table, properties_);
+    ARROW_ASSIGN_OR_RAISE(auto result, format->explore(table, properties_));
+    return std::move(result.files);
   }
 
   void SelectVersion(int64_t version) {
@@ -712,10 +714,14 @@ TEST_F(DeltaExplorationTest, ExplicitFileUrlCannotBeRebasedToRemoteStorage) {
 TEST_F(DeltaExplorationTest, EmptyAndMissingTablesAndStageBoundaries) {
   auto table = Table();
   Commit(table, 0, {Protocol(), Metadata(Schema())});
-  ASSERT_AND_ASSIGN(auto files, Explore(table));
-  EXPECT_TRUE(files.empty());
-  EXPECT_FALSE(Explore(root_ + "/missing").ok());
   ASSERT_AND_ASSIGN(auto* format, Format::get(LOON_FORMAT_DELTALAKE_TABLE));
+  SelectVersion(-2);
+  EXPECT_TRUE(format->explore(table, properties_).status().IsInvalid());
+  SelectVersion(-1);
+  ASSERT_AND_ASSIGN(auto empty, format->explore(table, properties_));
+  EXPECT_TRUE(empty.files.empty());
+  EXPECT_EQ(empty.snapshot_id, 0);
+  EXPECT_FALSE(Explore(root_ + "/missing").ok());
   EXPECT_TRUE(format->create_reader(nullptr, {}, properties_, {}, nullptr).status().IsInvalid());
   EXPECT_TRUE(format->create_writer(nullptr, nullptr, "", "", properties_).status().IsNotImplemented());
 }

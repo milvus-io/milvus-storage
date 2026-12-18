@@ -28,6 +28,8 @@
 #include "iceberg/iceberg_bridge.h"
 #include "test_env.h"
 
+#include "milvus-storage/reader.h"
+
 namespace milvus_storage::iceberg {
 namespace {
 
@@ -81,7 +83,9 @@ class IcebergIntegrationTest : public ::testing::Test {
     ARROW_ASSIGN_OR_RAISE(auto config,
                           FilesystemCache::resolve_config(std::make_shared<const api::Properties>(properties_),
                                                           table_info.metadata_location));
-    return PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_, ToReaderOptions(config));
+    ARROW_ASSIGN_OR_RAISE(
+        auto plan, PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_, ToReaderOptions(config)));
+    return std::move(plan.files);
   }
 
   Properties properties_;
@@ -150,14 +154,23 @@ TEST_F(IcebergIntegrationTest, ExploreAndReadBasic) {
 TEST_F(IcebergIntegrationTest, ExploreThroughFormatUsesFilesystemPlanner) {
   const uint64_t num_rows = 12;
   ASSERT_AND_ASSIGN(auto table_info, CreateTestTable(abs_table_dir_, num_rows, false, {}));
-  api::SetValue(properties_, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, std::to_string(table_info.snapshot_id).c_str());
 
   ASSERT_AND_ASSIGN(auto* format, Format::get(LOON_FORMAT_ICEBERG_TABLE));
-  ASSERT_AND_ASSIGN(
-      auto files, format->explore(table_info.metadata_location, std::make_shared<const api::Properties>(properties_)));
+  ASSERT_AND_ASSIGN(auto exploration, format->explore(table_info.metadata_location,
+                                                      std::make_shared<const api::Properties>(properties_)));
+  auto& files = exploration.files;
+  EXPECT_EQ(exploration.snapshot_id, table_info.snapshot_id);
 
   ASSERT_EQ(files.size(), 1);
   EXPECT_EQ(files.front().end_index, static_cast<int64_t>(num_rows));
+
+  properties_[PROPERTY_READER_EXTTABLE_SNAPSHOT_ID] = int64_t{-2};
+  EXPECT_TRUE(format->explore(table_info.metadata_location, std::make_shared<const api::Properties>(properties_))
+                  .status()
+                  .IsInvalid());
+  properties_[PROPERTY_READER_EXTTABLE_SNAPSHOT_ID] = table_info.snapshot_id + 1;
+  EXPECT_FALSE(
+      format->explore(table_info.metadata_location, std::make_shared<const api::Properties>(properties_)).ok());
 }
 
 TEST_F(IcebergIntegrationTest, PlanningUpdatesBoundFilesystemMetrics) {
@@ -170,13 +183,45 @@ TEST_F(IcebergIntegrationTest, PlanningUpdatesBoundFilesystemMetrics) {
   ASSERT_NE(metrics, nullptr);
   metrics->Reset();
 
-  ASSERT_AND_ASSIGN(auto files,
+  ASSERT_AND_ASSIGN(auto plan,
                     PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_, ToReaderOptions(config)));
 
-  ASSERT_FALSE(files.empty());
+  ASSERT_FALSE(plan.files.empty());
   EXPECT_GT(metrics->GetGetFileInfoCount(), 0);
   EXPECT_GT(metrics->GetReadCount(), 0);
   EXPECT_GT(metrics->GetReadBytes(), 0);
+}
+
+TEST_F(IcebergIntegrationTest, ManagedReadKeepsPhysicalDeletes) {
+  ASSERT_AND_ASSIGN(auto table, CreateTestTable(abs_table_dir_, 20, true, {3, 7, 15}));
+  ASSERT_AND_ASSIGN(auto* format, Format::get(LOON_FORMAT_ICEBERG_TABLE));
+  auto selected = std::make_shared<api::Properties>(properties_);
+  (*selected)[PROPERTY_READER_EXTTABLE_SNAPSHOT_ID] = table.snapshot_id;
+  ASSERT_AND_ASSIGN(auto plan, format->explore(table.metadata_location, selected));
+  EXPECT_EQ(plan.snapshot_id, table.snapshot_id);
+  auto group =
+      std::make_shared<api::ColumnGroup>(api::ColumnGroup{{"id"}, LOON_FORMAT_ICEBERG_TABLE, std::move(plan.files)});
+  const auto metadata = group->files.at(0).properties.at(api::kPropertyMetadata);
+  ASSERT_STATUS_OK(fs_->DeleteFile(table.metadata_location));
+  auto props = std::make_shared<api::Properties>(properties_);
+  (*props)[PROPERTY_READER_EXTTABLE_SNAPSHOT_ID] = table.snapshot_id + 1;
+  auto schema = arrow::schema({arrow::field("id", arrow::int64())});
+  // The reader follows the planned data and deletes, even with a different selector.
+  for (bool cache_enabled : {false, true}) {
+    SCOPED_TRACE(cache_enabled);
+    (*props)[PROPERTY_READER_METADATA_CACHE_ENABLE] = cache_enabled;
+    auto reader =
+        api::Reader::create(std::make_shared<api::ColumnGroups>(api::ColumnGroups{group}), schema, nullptr, props);
+    ASSERT_AND_ASSIGN(auto rows, reader->take({2, 3, 6, 13, 16}, 2));
+    ASSERT_AND_ASSIGN(auto batch, rows->CombineChunksToBatch());
+    auto ids = std::static_pointer_cast<arrow::Int64Array>(batch->column(0));
+    const std::vector<int64_t> expected{2, 4, 8, 16, 19};
+    ASSERT_EQ(ids->length(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) EXPECT_EQ(ids->Value(i), expected[i]);
+    ASSERT_AND_ASSIGN(auto warm, std::move(reader->take_async({2, 3, 6, 13, 16}, 2)).get());
+    EXPECT_TRUE(rows->Equals(*warm));
+    EXPECT_EQ(reader->get_column_groups()->at(0)->files[0].properties.at(api::kPropertyMetadata), metadata);
+  }
 }
 
 // End-to-end: create Iceberg table with positional deletes → explore → read with filtering
@@ -380,8 +425,10 @@ TEST_F(IcebergIntegrationTest, ExploreAndReadPositionalDeletesWithUtf8ViewFilePa
   // exercises Rust's `count_positional_deletes` on the Utf8View delete file.
   api::SetValue(properties_, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID, std::to_string(table_info.snapshot_id).c_str());
   ASSERT_AND_ASSIGN(auto* format, Format::get(LOON_FORMAT_ICEBERG_TABLE));
-  ASSERT_AND_ASSIGN(auto explored_files, format->explore(table_info.metadata_location,
-                                                         std::make_shared<const api::Properties>(properties_)));
+  ASSERT_AND_ASSIGN(auto exploration, format->explore(table_info.metadata_location,
+                                                      std::make_shared<const api::Properties>(properties_)));
+  EXPECT_EQ(exploration.snapshot_id, table_info.snapshot_id);
+  auto& explored_files = exploration.files;
   ASSERT_EQ(explored_files.size(), 1u);
   EXPECT_EQ(explored_files.front().end_index, static_cast<int64_t>(num_rows - deleted_positions.size()));
 
