@@ -245,6 +245,19 @@ concept FormatReaderWithMetadata =
       { metadata->file_schema } -> std::same_as<const std::shared_ptr<arrow::Schema>&>;
     };
 
+struct FooterBytes;
+
+template <typename ReaderT>
+concept FormatReaderWithFooterBundle =
+    FormatReaderWithMetadata<ReaderT> && requires(const api::ColumnGroupFile& file,
+                                                  const FooterBytes& footer,
+                                                  const std::shared_ptr<const api::Properties>& properties,
+                                                  const KeyRetriever& key_retriever) {
+      {
+        ReaderT::MetaTrait::load_metadata_from_footer(file, footer, properties, key_retriever)
+      } -> std::same_as<arrow::Result<typename ReaderT::MetaTrait::MetadataPtr>>;
+    };
+
 // Identifies formats whose immutable metadata load and reader reconstruction
 // both return futures; other formats use the synchronous cache fallback.
 template <typename ReaderT>

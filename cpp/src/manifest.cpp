@@ -14,6 +14,7 @@
 
 #include "milvus-storage/manifest.h"
 
+#include <algorithm>
 #include <sstream>
 #include <cstring>
 #include <filesystem>
@@ -86,17 +87,35 @@ struct codec_traits<milvus_storage::api::ColumnGroupFile> {
 };
 
 template <>
+struct codec_traits<milvus_storage::api::FooterBundleInfo> {
+  static void encode(Encoder& e, const milvus_storage::api::FooterBundleInfo& bundle) {
+    avro::encode(e, bundle.path);
+    avro::encode(e, bundle.file_size);
+    avro::encode(e, bundle.min_path);
+    avro::encode(e, bundle.max_path);
+  }
+  static void decode(Decoder& d, milvus_storage::api::FooterBundleInfo& bundle) {
+    avro::decode(d, bundle.path);
+    avro::decode(d, bundle.file_size);
+    avro::decode(d, bundle.min_path);
+    avro::decode(d, bundle.max_path);
+  }
+};
+
+template <>
 struct codec_traits<milvus_storage::api::ColumnGroup> {
   static void encode(Encoder& e, const milvus_storage::api::ColumnGroup& group) {
     avro::encode(e, group.columns);
     avro::encode(e, group.files);
     avro::encode(e, group.format);
+    avro::encode(e, group.footer_bundles);
   }
 
   static void decode(Decoder& d, milvus_storage::api::ColumnGroup& group) {
     avro::decode(d, group.columns);
     avro::decode(d, group.files);
     avro::decode(d, group.format);
+    avro::decode(d, group.footer_bundles);
   }
 };
 
@@ -263,7 +282,15 @@ static const char* const MANIFEST_SCHEMA_JSON = R"({
             {"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
           ]
         }}},
-        {"name": "format", "type": "string"}
+        {"name": "format", "type": "string"},
+        {"name": "footer_bundles", "type": {"type": "array", "items": {
+          "type": "record", "name": "FooterBundleInfo", "fields": [
+            {"name": "path", "type": "string"},
+            {"name": "file_size", "type": "long", "default": 0},
+            {"name": "min_path", "type": "string", "default": ""},
+            {"name": "max_path", "type": "string", "default": ""}
+          ]
+        }}, "default": []}
       ]
     }}},
     {"name": "delta_logs", "type": {"type": "array", "items": {
@@ -547,10 +574,23 @@ const Index* Manifest::getIndex(const std::string& column_name, const std::strin
   return nullptr;
 }
 
+static void normalize_footer_bundles(std::vector<FooterBundleInfo>& bundles,
+                                     const std::string& base_path,
+                                     decltype(ToAbsolute) convert) {
+  std::erase_if(bundles, [](const auto& b) {
+    return b.path.empty() || b.file_size <= 0 || b.min_path.empty() || b.max_path.empty() || b.min_path > b.max_path;
+  });
+  for (auto& bundle : bundles) {
+    bundle.path = convert(bundle.path, base_path, kMetadataPath);
+  }
+  std::ranges::stable_sort(bundles, {}, &FooterBundleInfo::min_path);
+}
+
 Manifest Manifest::toRelativePaths(const std::string& base_path) const {
   Manifest copy_manifest(*this);
 
   for (auto& column_group : copy_manifest.column_groups_) {
+    normalize_footer_bundles(column_group->footer_bundles, base_path, ToRelative);
     for (auto& file : column_group->files) {
       file.path = ToRelative(file.path, std::optional<std::string>(base_path), milvus_storage::kDataPath);
     }
@@ -584,6 +624,7 @@ Manifest Manifest::toRelativePaths(const std::string& base_path) const {
 
 void Manifest::ToAbsolutePaths(const std::string& base_path) {
   for (auto& column_group : column_groups_) {
+    normalize_footer_bundles(column_group->footer_bundles, base_path, ToAbsolute);
     for (auto& file : column_group->files) {
       file.path = ToAbsolute(file.path, std::optional<std::string>(base_path), milvus_storage::kDataPath);
     }
