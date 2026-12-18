@@ -389,6 +389,10 @@ pub mod lance_ffi {
             fragment_id: u64,
         ) -> Result<u64>;
         pub fn get_fragment_row_count(dataset: &BlockingDataset, fragment_id: u64) -> Result<u64>;
+        pub fn get_fragment_data_file_size(
+            dataset: &BlockingDataset,
+            fragment_id: u64,
+        ) -> Result<u64>;
         pub unsafe fn get_fragment_row_count_async(
             dataset: &BlockingDataset,
             fragment_id: u64,

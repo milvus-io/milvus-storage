@@ -208,6 +208,11 @@ arrow::Result<uint64_t> BlockingDataset::GetFragmentRowCount(uint64_t fragment_i
                                    [&]() { return ffi::get_fragment_row_count(*impl_, fragment_id); });
 }
 
+arrow::Result<uint64_t> BlockingDataset::GetFragmentDataFileSize(uint64_t fragment_id) const {
+  return CatchRustResult<uint64_t>("Failed to get Lance fragment data file size",
+                                   [&]() { return ffi::get_fragment_data_file_size(*impl_, fragment_id); });
+}
+
 arrow::Status BlockingDataset::GetFragmentRowCountAsync(uint64_t fragment_id,
                                                         LanceAsyncCallback callback,
                                                         void* context) const {

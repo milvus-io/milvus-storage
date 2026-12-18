@@ -46,6 +46,7 @@ arrow::Result<std::vector<api::ColumnGroupFile>> LanceFormat::explore(
   std::vector<api::ColumnGroupFile> files;
   for (auto frag_id : fragment_ids) {
     ARROW_ASSIGN_OR_RAISE(auto row_count, dataset->GetFragmentRowCount(frag_id));
+    ARROW_ASSIGN_OR_RAISE(auto data_file_size, dataset->GetFragmentDataFileSize(frag_id));
     // Store Milvus-format URI (scheme://address/bucket/key) so the reader
     // can resolve the right extfs.<alias>.* by address+bucket. The reader
     // strips address back to standard form before handing to Lance.
@@ -56,6 +57,12 @@ arrow::Result<std::vector<api::ColumnGroupFile>> LanceFormat::explore(
         {},
     };
     file.Set(lance::kDatasetVersionProperty, dataset_version);
+    // The bytes of the fragment's data files from the Lance manifest, deleted
+    // rows included, so a caller can size the fragment without reading it.
+    // Left unset when the manifest does not record them.
+    if (data_file_size > 0) {
+      file.Set(api::kPropertyFileSize, data_file_size);
+    }
     files.emplace_back(std::move(file));
   }
 
