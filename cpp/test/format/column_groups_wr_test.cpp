@@ -573,7 +573,7 @@ TEST_P(ColumnGroupsWRTest, TestGetChunksAsync) {
     chunk_indices.push_back(i);
   }
 
-  auto tasks = ChunkTask::Build(chunk_indices, [&chunk_reader](int64_t chunk_index) -> const ChunkInfo& {
+  auto tasks = ChunkTask::Build({chunk_indices}, [&chunk_reader](size_t, int64_t chunk_index) -> const ChunkInfo& {
     return chunk_reader->get_chunk_info(chunk_index);
   });
   ASSERT_GT(tasks.size(), 0);

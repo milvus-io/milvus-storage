@@ -350,6 +350,7 @@ static arrow::Result<std::shared_ptr<::parquet::arrow::FileReader>> create_parqu
         PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT, PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT,
         cache_options.range_size_limit, cache_options.hole_size_limit));
   }
+  cache_options.lazy = milvus_storage::api::GetValueNoError<bool>(properties, PROPERTY_READER_PARQUET_PREBUFFER_LAZY);
   arrow_reader_props.set_cache_options(cache_options);
 
   std::shared_ptr<arrow::io::RandomAccessFile> parquet_file;

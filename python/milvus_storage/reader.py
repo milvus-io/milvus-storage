@@ -3,6 +3,7 @@ Reader classes for milvus-storage.
 """
 
 import base64
+import threading
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 import numpy as np
@@ -634,7 +635,8 @@ class Reader:
         Set a key retriever callback for dynamic key retrieval.
 
         This is used for KMS (Key Management System) integration to dynamically
-        retrieve encryption keys based on metadata.
+        retrieve encryption keys based on metadata. Parallel file reads may
+        invoke the callback concurrently.
 
         Args:
             key_retriever: A callable that takes metadata (str) and returns the
@@ -660,7 +662,9 @@ class Reader:
         if not callable(key_retriever):
             raise InvalidArgumentError("key_retriever must be callable")
 
-        # Create C callback wrapper
+        # Keep each thread's buffer alive until the C caller decodes it.
+        local = threading.local()
+
         @self._ffi.callback("const char* (const char*)")
         def c_key_retriever(metadata_ptr):
             try:
@@ -671,10 +675,8 @@ class Reader:
                 # The C callback carries text; encode raw keys before crossing
                 # it so embedded NUL bytes are preserved.
                 result_bytes = result if isinstance(result, bytes) else result.encode("utf-8")
-                c_str = self._ffi.new("char[]", base64.b64encode(result_bytes))
-                # Store reference to prevent GC
-                self._key_result = c_str
-                return c_str
+                local.buffer = self._ffi.new("char[]", base64.b64encode(result_bytes))
+                return local.buffer
             except Exception:
                 return self._ffi.NULL
 
