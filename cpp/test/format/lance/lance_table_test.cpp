@@ -1568,6 +1568,45 @@ TEST_F(LanceBasicTest, ExploreCarriesDatasetSnapshotVersion) {
   EXPECT_EQ(pinned_version->second, "1");
 }
 
+TEST_F(LanceBasicTest, ExploreRecordsFragmentDataFileSize) {
+  if (IsCloudEnv()) {
+    GTEST_SKIP() << "Focused explore test uses the local Lance fixture.";
+  }
+
+  for (int fragment = 0; fragment < 2; ++fragment) {
+    LanceTableWriter writer(base_path_, schema_, std::make_shared<const api::Properties>(properties_));
+    ASSERT_STATUS_OK(writer.Write(test_batch_));
+    ASSERT_AND_ASSIGN(auto file, writer.Close());
+  }
+
+  LanceFormat format;
+  ASSERT_AND_ASSIGN(auto files, format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
+  ASSERT_EQ(files.size(), 2);
+  uint64_t explored_bytes = 0;
+  for (const auto& file : files) {
+    ASSERT_NE(file.properties.find(api::kPropertyFileSize), file.properties.end()) << file.ToString();
+    const auto bytes = file.Get<uint64_t>(api::kPropertyFileSize);
+    EXPECT_GT(bytes, 0) << file.ToString();
+    explored_bytes += bytes;
+  }
+
+  // Each fragment has one data file, so the sizes add up to the data files on disk.
+  arrow::fs::FileSelector selector;
+  selector.base_dir = arrow_base_path_ + "/data";
+  selector.recursive = true;
+  ASSERT_AND_ASSIGN(auto infos, fs_->GetFileInfo(selector));
+  uint64_t data_bytes = 0;
+  size_t data_files = 0;
+  for (const auto& info : infos) {
+    if (info.IsFile() && info.path().ends_with(".lance")) {
+      data_bytes += static_cast<uint64_t>(info.size());
+      ++data_files;
+    }
+  }
+  EXPECT_EQ(data_files, 2);
+  EXPECT_EQ(explored_bytes, data_bytes);
+}
+
 TEST_F(LanceBasicTest, SeparateTopLevelReaderCachesShareSameDatasetSnapshot) {
   if (IsCloudEnv()) {
     GTEST_SKIP() << "Focused dataset-cache test uses the local Lance fixture.";

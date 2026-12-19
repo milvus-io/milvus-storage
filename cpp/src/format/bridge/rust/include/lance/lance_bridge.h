@@ -161,6 +161,10 @@ class BlockingDataset {
 
   arrow::Result<uint64_t> GetFragmentRowCount(uint64_t fragment_id) const;
 
+  // Bytes of the fragment's data files as the manifest records them, deleted
+  // rows included, or 0 when the manifest does not record every file's size.
+  arrow::Result<uint64_t> GetFragmentDataFileSize(uint64_t fragment_id) const;
+
   arrow::Status GetFragmentRowCountAsync(uint64_t fragment_id, LanceAsyncCallback callback, void* context) const;
 
   // Lance 7 exposes the current dataset schema through FileFragment::schema().

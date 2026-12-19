@@ -1666,6 +1666,30 @@ pub fn get_fragment_physical_row_count(dataset: &BlockingDataset, fragment_id: u
         })
 }
 
+/// Returns the bytes of the fragment's data files as the manifest records them
+/// (`DataFile::file_size_bytes`), or 0 when the size of any of them is unknown.
+/// The files hold every physical row, deleted rows included; the deletion file
+/// is not counted. Reads no data.
+pub fn get_fragment_data_file_size(dataset: &BlockingDataset, fragment_id: u64) -> Result<u64> {
+    let manifest = dataset.inner.manifest();
+    let fragment = manifest
+        .fragments
+        .iter()
+        .find(|f| f.id == fragment_id)
+        .ok_or_else(|| LanceError::InvalidInput {
+            source: format!("Fragment {} not found", fragment_id).into(),
+            location: snafu::location!(),
+        })?;
+    let mut total: u64 = 0;
+    for file in fragment.files.iter() {
+        match file.file_size_bytes.get() {
+            Some(size) => total = total.saturating_add(size.get()),
+            None => return Ok(0),
+        }
+    }
+    Ok(total)
+}
+
 pub fn get_fragment_row_count(dataset: &BlockingDataset, fragment_id: u64) -> Result<u64> {
     let fragment = dataset
         .get_fragment(fragment_id)
