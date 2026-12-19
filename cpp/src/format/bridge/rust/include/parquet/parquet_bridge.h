@@ -102,6 +102,12 @@ class RustReaderBridge {
   folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> ReadRowGroupsAsync(
       const std::vector<int>& rg_indices, const std::vector<int>& root_col_indices) const;
 
+  arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> TakeRows(const std::vector<int64_t>& row_indices,
+                                                                    const std::vector<int>& root_col_indices) const;
+
+  folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> TakeRowsAsync(
+      const std::vector<int64_t>& row_indices, const std::vector<int>& root_col_indices) const;
+
   private:
   explicit RustReaderBridge(rust::Box<ffi::RustParquetReader> reader) : reader_(std::move(reader)) {}
   rust::Box<ffi::RustParquetReader> reader_;

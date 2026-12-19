@@ -162,6 +162,7 @@ pub mod parquet_ffi {
         range_size_limit: u64,
         lazy_prebuffer: bool,
         disable_talon_before_open: bool,
+        prune_pages: bool,
         key_retriever_ctx: usize,
         key_retrieve_fn: usize,
         key_free_fn: usize,
@@ -233,6 +234,20 @@ pub mod parquet_ffi {
         unsafe fn read_row_groups_async(
             self: &RustParquetReader,
             rg_indices: &[i32],
+            root_col_indices: &[i32],
+            out_stream: *mut u8,
+            callback: usize,
+            context: usize,
+        ) -> Result<()>;
+        unsafe fn take_rows(
+            self: &RustParquetReader,
+            row_indices: &[i64],
+            root_col_indices: &[i32],
+            out_stream: *mut u8,
+        ) -> Result<()>;
+        unsafe fn take_rows_async(
+            self: &RustParquetReader,
+            row_indices: &[i64],
             root_col_indices: &[i32],
             out_stream: *mut u8,
             callback: usize,

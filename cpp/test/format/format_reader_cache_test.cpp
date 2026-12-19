@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -37,12 +38,14 @@
 #include <arrow/c/bridge.h>
 #include <arrow/compute/api.h>
 #include <arrow/io/file.h>
+#include <arrow/util/io_util.h>
 #include <arrow/util/uri.h>
 #include <nlohmann/json.hpp>
 #include <parquet/arrow/writer.h>
 
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/filesystem/talon/talon_file_system_producer.h"
 #include "milvus-storage/format/column_group_lazy_reader.h"
 #include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/format.h"
@@ -1501,6 +1504,145 @@ INSTANTIATE_TEST_SUITE_P(Formats,
                                            LOON_FORMAT_LANCE_TABLE,
                                            LOON_FORMAT_ICEBERG_TABLE,
                                            LOON_FORMAT_DELTALAKE_TABLE));
+
+TEST_P(FormatReaderMetadataCacheIOTest, RustParquetTakePrunesPagesAndSharesOffsetIndex) {
+  if (GetParam() != LOON_FORMAT_PARQUET || fs_config_.storage_type != "local") {
+    GTEST_SKIP() << "Test local parquet only.";
+  }
+
+  ASSERT_AND_ASSIGN(auto dir, arrow::internal::TemporaryDir::Make("loon-rust-take-talon-"));
+  const auto root = dir->path().ToString();
+  api::Properties root_properties;
+  ASSERT_EQ(api::SetValue(root_properties, PROPERTY_FS_STORAGE_TYPE, "local"), std::nullopt);
+  ASSERT_EQ(api::SetValue(root_properties, PROPERTY_FS_ROOT_PATH, root.c_str()), std::nullopt);
+  ASSERT_AND_ASSIGN(auto root_fs, GetFileSystem(std::make_shared<const api::Properties>(root_properties)));
+  auto root_observable = std::dynamic_pointer_cast<Observable>(root_fs);
+  ASSERT_NE(root_observable, nullptr);
+  ASSERT_AND_ASSIGN(auto metrics, root_observable->GetMetrics(kOriginMetricsSource));
+  ASSERT_NE(metrics, nullptr);
+
+  constexpr int kRows = 512;
+  auto vector_type = arrow::fixed_size_binary(3072);
+  auto schema = arrow::schema({arrow::field("vector", vector_type), arrow::field("tag", arrow::utf8())});
+  arrow::FixedSizeBinaryBuilder vectors(vector_type);
+  arrow::StringBuilder tags;
+  for (int i = 0; i < kRows; ++i) {
+    std::string bytes(3072, 'x');
+    std::memcpy(bytes.data(), &i, sizeof(i));
+    ASSERT_STATUS_OK(vectors.Append(bytes));
+    ASSERT_STATUS_OK(tags.Append(std::to_string(i % 7)));
+  }
+  ASSERT_AND_ASSIGN(auto values, vectors.Finish());
+  ASSERT_AND_ASSIGN(auto labels, tags.Finish());
+  auto batch = arrow::RecordBatch::Make(schema, kRows, {values, labels});
+  ASSERT_AND_ASSIGN(auto projected, batch->SelectColumns({1, 0}));
+  const std::vector<int64_t> rows{19, 490};
+  ASSERT_AND_ASSIGN(auto expected,
+                    arrow::Table::FromRecordBatches({projected->Slice(rows[0], 1), projected->Slice(rows[1], 1)}));
+
+  ArrowFileSystemConfig talon_config;
+  talon_config.storage_type = "remote";
+  talon_config.cloud_provider = kCloudProviderAWS;
+  talon_config.bucket_name = "test-bucket";
+  talon_config.talon_coordinator = "127.0.0.1:0";
+
+  api::Properties reader_properties = root_properties;
+  const auto bucket_root = root + "/" + talon_config.bucket_name;
+  ASSERT_EQ(api::SetValue(reader_properties, PROPERTY_FS_ROOT_PATH, bucket_root.c_str()), std::nullopt);
+  ASSERT_EQ(api::SetValue(reader_properties, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  auto props = std::make_shared<const api::Properties>(reader_properties);
+  ASSERT_AND_ASSIGN(auto bucket_fs, GetFileSystem(props));
+  ASSERT_STATUS_OK(bucket_fs->CreateDir("data"));
+
+  struct Case {
+    const char* name;
+    TalonMode talon_mode;
+    bool open_only;
+    bool indexed;
+    bool expect_pruning;
+  };
+  const std::vector<Case> cases{
+      {"non_talon_indexed", TalonMode::Disabled, false, true, false},
+      {"talon_open_only_indexed", TalonMode::Full, true, true, false},
+      {"talon_full_unindexed", TalonMode::Full, false, false, false},
+      {"talon_full_indexed", TalonMode::Full, false, true, true},
+      {"talon_small_reads_indexed", TalonMode::SmallReads, false, true, false},
+  };
+
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    const std::string key = std::string("data/") + tc.name + ".parquet";
+    ::parquet::WriterProperties::Builder options;
+    options.disable_dictionary("vector")->write_batch_size(8)->data_pagesize(8192);
+    if (tc.indexed) {
+      options.enable_write_page_index();
+    } else {
+      options.disable_write_page_index();
+    }
+    ASSERT_AND_ASSIGN(auto sink, bucket_fs->OpenOutputStream(key));
+    ASSERT_AND_ASSIGN(auto writer,
+                      ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink, options.build()));
+    ASSERT_STATUS_OK(writer->WriteRecordBatch(*batch));
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+    ASSERT_AND_ASSIGN(auto info, bucket_fs->GetFileInfo(key));
+    const auto file_size = static_cast<uint64_t>(info.size());
+
+    ArrowFileSystemPtr read_fs;
+    if (tc.talon_mode == TalonMode::Disabled) {
+      read_fs = std::make_shared<FileSystemProxy>(talon_config.bucket_name, root_fs);
+    } else {
+      talon_config.talon_mode = tc.talon_mode;
+      talon_config.talon_open_only = tc.open_only;
+      ASSERT_AND_ASSIGN(auto talon_fs, TalonFileSystemProducer(talon_config, root_fs).Make());
+      read_fs = std::make_shared<FileSystemProxy>(talon_config.bucket_name, std::move(talon_fs));
+    }
+
+    using Reader = parquet::ParquetRustFormatReader;
+    std::vector<std::shared_ptr<FormatReader>> readers;
+    metrics->Reset();
+    auto primary =
+        std::make_shared<Reader>(read_fs, key, props, std::vector<std::string>{"tag", "vector"}, nullptr, file_size);
+    ASSERT_STATUS_OK(primary->open());
+    readers.push_back(primary);
+    for (int i = 1; i < 4; ++i) {
+      ASSERT_AND_ASSIGN(auto cloned, primary->clone_reader());
+      readers.push_back(std::move(cloned));
+    }
+    EXPECT_EQ(metrics->GetReadCount(), 1);
+
+    metrics->Reset();
+    ASSERT_AND_ASSIGN(auto full, readers[0]->get_chunk(0));
+    ASSERT_TRUE(full->Equals(*projected));
+    const auto full_bytes = metrics->GetReadBytes();
+    ASSERT_GE(full_bytes, kRows * 3072);
+
+    metrics->Reset();
+    std::vector<folly::Future<arrow::Result<std::shared_ptr<arrow::Table>>>> pending;
+    for (const auto& reader : readers) {
+      pending.push_back(reader->take_async(rows).toUnsafeFuture());
+    }
+    for (auto& future : pending) {
+      ASSERT_AND_ASSIGN(auto result, std::move(future).get());
+      EXPECT_TRUE(result->Equals(*expected));
+    }
+    const auto cold_reads = metrics->GetReadCount();
+    const auto cold_bytes = metrics->GetReadBytes();
+
+    metrics->Reset();
+    ASSERT_AND_ASSIGN(auto result, readers[0]->take(rows));
+    EXPECT_TRUE(result->Equals(*expected));
+    EXPECT_EQ(cold_reads, readers.size() * metrics->GetReadCount() + (tc.expect_pruning ? 1 : 0));
+    if (tc.expect_pruning) {
+      RecordProperty(std::string(tc.name) + "_full_read_bytes", std::to_string(full_bytes));
+      RecordProperty(std::string(tc.name) + "_take_read_bytes", std::to_string(metrics->GetReadBytes()));
+      EXPECT_LT(metrics->GetReadBytes(), full_bytes / 8);
+      EXPECT_LT(cold_bytes, readers.size() * full_bytes / 8);
+    } else {
+      EXPECT_EQ(metrics->GetReadBytes(), full_bytes);
+    }
+  }
+}
 
 TEST_P(FormatReaderMetadataCacheIOTest, ParquetMetadataCacheIsolatesCppAndRustBackends) {
   if (GetParam() != LOON_FORMAT_PARQUET || fs_config_.storage_type != "local") {
