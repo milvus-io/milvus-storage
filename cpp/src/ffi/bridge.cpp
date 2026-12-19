@@ -260,8 +260,18 @@ void lob_files_destroy(LoonLobFileInfo* files, size_t num_files) {
 arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifest>& manifest,
                               LoonManifest** out_cmanifest) {
   assert(manifest != nullptr && out_cmanifest != nullptr);
+  *out_cmanifest = nullptr;
 
   try {
+    // Read the optional size before allocating the FFI result.
+    std::vector<std::pair<const DeltaLog*, int64_t>> pk_delta_logs;
+    for (const auto& delta_log : manifest->deltaLogs()) {
+      if (delta_log.type == DeltaLogType::PRIMARY_KEY) {
+        ARROW_ASSIGN_OR_RAISE(const auto file_size, delta_log.GetFileSizeBytes());
+        pk_delta_logs.emplace_back(&delta_log, file_size);
+      }
+    }
+
     // Value-initialize to ensure all pointers are nullptr
     *out_cmanifest = new LoonManifest{};
     (*out_cmanifest)->column_groups.column_group_array = nullptr;
@@ -286,24 +296,19 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
     ARROW_RETURN_NOT_OK(column_groups_export_internal(cgs, &(*out_cmanifest)->column_groups));
 
     // Export delta logs (only PRIMARY_KEY type for FFI)
-    const auto& delta_logs = manifest->deltaLogs();
-    std::vector<std::string> delta_log_paths;
-    std::vector<uint32_t> delta_log_num_entries;
-    for (const auto& delta_log : delta_logs) {
-      if (delta_log.type == DeltaLogType::PRIMARY_KEY) {
-        delta_log_paths.push_back(delta_log.path);
-        delta_log_num_entries.push_back(static_cast<uint32_t>(delta_log.num_entries));
-      }
-    }
-    if (!delta_log_paths.empty()) {
+    if (!pk_delta_logs.empty()) {
       // Assign arrays immediately so destroy functions can clean up on exception
-      (*out_cmanifest)->delta_logs.delta_log_paths = new const char* [delta_log_paths.size()] {};
-      (*out_cmanifest)->delta_logs.delta_log_num_entries = new uint32_t[delta_log_paths.size()];
-      (*out_cmanifest)->delta_logs.num_delta_logs = static_cast<uint32_t>(delta_log_paths.size());
+      auto& logs = (*out_cmanifest)->delta_logs;
+      logs.delta_log_paths = new const char* [pk_delta_logs.size()] {};
+      logs.delta_log_num_entries = new uint32_t[pk_delta_logs.size()];
+      logs.delta_log_file_sizes = new int64_t[pk_delta_logs.size()];
+      logs.num_delta_logs = static_cast<uint32_t>(pk_delta_logs.size());
 
-      for (size_t i = 0; i < delta_log_paths.size(); i++) {
-        (*out_cmanifest)->delta_logs.delta_log_paths[i] = copy_string(delta_log_paths[i]);
-        (*out_cmanifest)->delta_logs.delta_log_num_entries[i] = delta_log_num_entries[i];
+      for (size_t i = 0; i < pk_delta_logs.size(); i++) {
+        const auto& [delta_log, file_size] = pk_delta_logs[i];
+        logs.delta_log_paths[i] = copy_string(delta_log->path);
+        logs.delta_log_num_entries[i] = static_cast<uint32_t>(delta_log->num_entries);
+        logs.delta_log_file_sizes[i] = file_size;
       }
     }
 
@@ -438,12 +443,16 @@ arrow::Status manifest_import(const LoonManifest* cmanifest,
   // Import delta logs (only PRIMARY_KEY type supported in FFI)
   std::vector<DeltaLog> delta_logs;
   delta_logs.reserve(cmanifest->delta_logs.num_delta_logs);
+  const auto* file_sizes = cmanifest->delta_logs.delta_log_file_sizes;
   for (uint32_t i = 0; i < cmanifest->delta_logs.num_delta_logs; i++) {
     DeltaLog delta_log;
     delta_log.path = std::string(cmanifest->delta_logs.delta_log_paths[i]);
     delta_log.type = DeltaLogType::PRIMARY_KEY;
     delta_log.num_entries = cmanifest->delta_logs.delta_log_num_entries[i];
-    delta_logs.push_back(delta_log);
+    if (file_sizes && file_sizes[i] != 0) {
+      delta_log.properties.emplace(kPropertyFileSize, std::to_string(file_sizes[i]));
+    }
+    delta_logs.push_back(std::move(delta_log));
   }
 
   // Import stats
@@ -578,9 +587,10 @@ std::string manifest_debug_string(const LoonManifest* cmanifest) {
   result += fmt::format("  DeltaLogs(num_delta_logs={}):\n", cmanifest->delta_logs.num_delta_logs);
   for (uint32_t i = 0; i < cmanifest->delta_logs.num_delta_logs; i++) {
     result +=
-        fmt::format("    DeltaLog[{}]: path={}, num_entries={}\n", i,
+        fmt::format("    DeltaLog[{}]: path={}, num_entries={}, file_size_bytes={}\n", i,
                     cmanifest->delta_logs.delta_log_paths[i] ? cmanifest->delta_logs.delta_log_paths[i] : "(null)",
-                    cmanifest->delta_logs.delta_log_num_entries[i]);
+                    cmanifest->delta_logs.delta_log_num_entries[i],
+                    cmanifest->delta_logs.delta_log_file_sizes ? cmanifest->delta_logs.delta_log_file_sizes[i] : 0);
   }
 
   // Stats

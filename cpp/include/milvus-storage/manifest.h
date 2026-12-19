@@ -22,6 +22,7 @@
 #include <optional>
 #include <unordered_map>
 
+#include <arrow/result.h>
 #include <arrow/status.h>
 #include <istream>
 #include <ostream>
@@ -40,7 +41,8 @@ namespace milvus_storage::api {
 // - Version 5: Added lob_files field for LOB (Large Object) file metadata
 // - Version 6: Bumped to supplement Index metadata for transaction publication
 // - Version 7: Added total_bytes and properties to Avro LOB file metadata
-constexpr int32_t MANIFEST_VERSION = 7;
+// - Version 8: Added delta log properties, including optional file sizes
+constexpr int32_t MANIFEST_VERSION = 8;
 
 /**
  * @brief Metadata for a single LOB (Large Object) file
@@ -91,6 +93,10 @@ struct DeltaLog {
   std::string path;     ///< Relative path to the delta log file
   DeltaLogType type;    ///< Type of delta log
   int64_t num_entries;  ///< Number of entries in the delta log
+  std::unordered_map<std::string, std::string> properties{};
+
+  /// Read the optional kPropertyFileSize value in bytes, or return zero if absent.
+  [[nodiscard]] arrow::Result<int64_t> GetFileSizeBytes() const;
 };
 
 /**
