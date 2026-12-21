@@ -876,7 +876,7 @@ TEST_F(SegmentLobEncryptionTest, CompactionRewriteKeyRotationUtf8BoundaryAndPois
 TEST_F(SegmentLobEncryptionTest, StreamErrorLatchAndCppParquetExceptionSafety) {
   const std::string key = MakeKey(16, 0x42);
 
-  // 1. C++ Parquet KeyRetriever returning empty key fails cleanly with controlled Status.
+  // 1. C++ Parquet KeyRetriever throwing std::runtime_error converts to sanitized Status (no leak, no deadlock).
   {
     api::Properties pq_props = MakeBaseProps(LOON_FORMAT_PARQUET, "cpp");
     ApplyEncryption(pq_props, key, "pq-exc");
@@ -897,13 +897,16 @@ TEST_F(SegmentLobEncryptionTest, StreamErrorLatchAndCppParquetExceptionSafety) {
     r_cfg.properties = std::make_shared<const api::Properties>(MakeBaseProps(LOON_FORMAT_PARQUET, "cpp"));
     r_cfg.lob_columns[101] = MakeLobConfig(101, lob_column::LobDataType::kText, "seg_pq_exc", r_cfg.properties);
     r_cfg.lob_columns[102] = MakeLobConfig(102, lob_column::LobDataType::kBinary, "seg_pq_exc", r_cfg.properties);
-    r_cfg.key_retriever = [](const std::string&) -> std::string { return ""; };
+    r_cfg.key_retriever = [](const std::string&) -> std::string { throw std::runtime_error("user kms boom"); };
 
     auto open_res = SegmentReader::Open(fs_, manifest, schema_, {}, r_cfg);
+    arrow::Status err = open_res.status();
     if (open_res.ok()) {
       std::shared_ptr<arrow::RecordBatch> rb;
-      EXPECT_FALSE((*open_res)->ReadNext(&rb).ok());
+      err = (*open_res)->ReadNext(&rb);
     }
+    EXPECT_FALSE(err.ok());
+    EXPECT_EQ(err.ToString().find("user kms boom"), std::string::npos) << err;
   }
 
   // 2. Sequential ReadNext & GetStream error latch on BOTH main-table chunk reopen KMS failure (no-LOB & with-LOB)

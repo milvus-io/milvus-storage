@@ -2429,16 +2429,13 @@ TEST_P(APIWriterReaderTest, GetChucksTest) {
 }
 
 TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
+#ifndef BUILD_WITH_FIU
+  GTEST_SKIP() << "Requires BUILD_WITH_FIU to inject exceptions into Parquet async reopens.";
+#else
   if (format != LOON_FORMAT_PARQUET) {
-    GTEST_SKIP() << "Encrypted Parquet reopens exercise exceptions inside backend futures.";
+    GTEST_SKIP() << "Parquet reopens exercise exceptions inside backend futures.";
   }
 
-  const std::string key(32, 'k');
-  const auto encoded_key = arrow::util::base64_encode(key);
-  ASSERT_EQ(SetValue(properties_, PROPERTY_WRITER_ENC_ENABLE, "true"), std::nullopt);
-  ASSERT_EQ(SetValue(properties_, PROPERTY_WRITER_ENC_KEY, encoded_key.c_str()), std::nullopt);
-  ASSERT_EQ(SetValue(properties_, PROPERTY_WRITER_ENC_META, "async-exception-test"), std::nullopt);
-  ASSERT_EQ(SetValue(properties_, PROPERTY_WRITER_ENC_ALGORITHM, ENCRYPTION_ALGORITHM_AES_GCM_V1), std::nullopt);
   const auto properties = std::make_shared<const api::Properties>(properties_);
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
   auto writer = Writer::create(base_path_, schema_, std::move(policy), properties);
@@ -2446,49 +2443,47 @@ TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
 
   // A second file gives each public API two independently completing tasks.
-  auto second_properties = properties_;
-  ASSERT_EQ(SetValue(second_properties, PROPERTY_WRITER_ENC_META, "async-exception-second"), std::nullopt);
   ASSERT_AND_ASSIGN(auto second_policy, CreateSinglePolicy(format, schema_));
-  auto second_writer = Writer::create(base_path_, schema_, std::move(second_policy),
-                                      std::make_shared<const api::Properties>(second_properties));
+  auto second_writer = Writer::create(base_path_, schema_, std::move(second_policy), properties);
   ASSERT_STATUS_OK(second_writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto second_cgs, second_writer->close());
   ASSERT_EQ(cgs->front()->files.size(), 1);
   ASSERT_EQ(second_cgs->front()->files.size(), 1);
   cgs->front()->files.push_back(second_cgs->front()->files.front());
+  const std::string second_file_path = second_cgs->front()->files.front().path;
 
-  std::exception_ptr failure;
-  bool hold_reopen = false;
-  bool multiple_children = false;
-  folly::Baton<> reopen_started;
-  folly::Baton<> allow_reopen;
-  folly::Baton<> second_reopen_started;
-  folly::Baton<> allow_second_reopen;
   auto reader = Reader::create(cgs, schema_, nullptr, properties);
-  reader->set_keyretriever([&](const std::string& metadata) {
-    if (multiple_children && metadata == "async-exception-second") {
-      second_reopen_started.post();
-      allow_second_reopen.wait();
-      // A bad key produces a real Arrow decryption error after the other
-      // child has been cancelled; aggregation must retain that read error.
-      return std::string(32, 'x');
-    }
-    if (hold_reopen) {
-      reopen_started.post();
-      allow_reopen.wait();
-    }
-    if (failure) {
-      std::rethrow_exception(failure);
-    }
-    return key;
-  });
   ASSERT_AND_ASSIGN(auto chunk_reader, reader->get_chunk_reader(0));
   // Populate metadata before injecting failures in each task's independent reopen.
   ASSERT_EQ(chunk_reader->total_number_of_chunks(), 2);
   ASSERT_AND_ASSIGN(auto warm_table, std::move(reader->take_async({0, test_batch_->num_rows()}, parallelism_)).get());
   ASSERT_EQ(warm_table->num_rows(), 2);
 
-  hold_reopen = true;
+  std::exception_ptr failure;
+  bool multiple_children = false;
+  folly::Baton<> reopen_started;
+  folly::Baton<> allow_reopen;
+  folly::Baton<> second_reopen_started;
+  folly::Baton<> allow_second_reopen;
+  std::function<arrow::Status(const std::string&)> on_reopen = [&](const std::string& path) -> arrow::Status {
+    if (multiple_children && path == second_file_path) {
+      second_reopen_started.post();
+      allow_second_reopen.wait();
+      // A real Arrow I/O error after the other child has been cancelled;
+      // aggregation must retain that read error.
+      return arrow::Status::IOError("injected second file read error");
+    }
+    reopen_started.post();
+    allow_reopen.wait();
+    if (failure) {
+      std::rethrow_exception(failure);
+    }
+    return arrow::Status::OK();
+  };
+  ASSERT_EQ(InitFiuOnce(), 0);
+  ASSERT_EQ(fiu_enable("parquet.reopen.fail", -1, &on_reopen, 0), 0);
+  const auto disable_fault = folly::makeGuard([] { FIU_DISABLE_FAULT("parquet.reopen.fail"); });
+
   folly::CPUThreadPoolExecutor executor(2);
   const auto storage_error = ToSegcoreError(arrow::Status::Invalid("corrupt backend data"));
   for (const auto& injected :
@@ -2570,6 +2565,7 @@ TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
   verify_multiple_children([&](folly::CancellationToken cancellation) {
     return reader->take_async({0, test_batch_->num_rows()}, parallelism_, nullptr, std::move(cancellation));
   });
+#endif
 }
 
 TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
