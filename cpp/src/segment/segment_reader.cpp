@@ -324,8 +324,7 @@ BuildSchemasForExtraction(const std::shared_ptr<arrow::Schema>& original_schema,
       // LOB column: extracted schema keeps original type (utf8 for TEXT, binary for BINARY LOB),
       // storage schema always uses binary for LOBReferences
       extracted_fields.push_back(field);  // keep original type
-      auto storage_field = arrow::field(field->name(), arrow::binary(), field->nullable(), field->metadata()->Copy());
-      storage_fields.push_back(storage_field);
+      storage_fields.push_back(field->WithType(arrow::binary()));
       lob_column_indices.push_back(extracted_idx);
     } else {
       // regular column: same in both schemas

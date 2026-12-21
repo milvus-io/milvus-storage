@@ -3,6 +3,7 @@ find_package(benchmark REQUIRED)
 # Core benchmark sources (always included)
 set(BENCHMARK_SOURCES
   ${PROJECT_SOURCE_DIR}/benchmark/benchmark_main.cpp
+  ${PROJECT_SOURCE_DIR}/benchmark/benchmark_logical_reader.cpp
   ${PROJECT_SOURCE_DIR}/benchmark/benchmark_wr.cpp
   ${PROJECT_SOURCE_DIR}/benchmark/benchmark_footer_size.cpp
   ${PROJECT_SOURCE_DIR}/benchmark/benchmark_compression_levels.cpp
@@ -37,7 +38,7 @@ add_executable(
 )
 
 target_link_libraries(
-  benchmark milvus-storage benchmark::benchmark
+  benchmark milvus-storage storage_logical_proto benchmark::benchmark
 )
 
 # Include directories for benchmark headers and test helpers
