@@ -90,6 +90,7 @@ arrow::Status ReadPositionalDeleteFile(const std::string& delete_file_path,
   // to the same scheme://bucket/key form.
   auto normalized_data_uri = MilvusURIToIcebergURI(data_file_uri);
 
+  // Filter rows where file_path matches our data file and collect pos values
   auto collect_from_arrays = [&](const std::shared_ptr<arrow::Array>& file_path_array,
                                  const std::shared_ptr<arrow::Int64Array>& pos_array) -> arrow::Status {
     auto process_string_array = [&](const auto& arr) {
@@ -125,6 +126,7 @@ arrow::Status ReadPositionalDeleteFile(const std::string& delete_file_path,
                     delete_file_path));
   };
 
+  // Open the delete file as Parquet
   // Position deletes are data, even when loaded as part of metadata preparation:
   // disable Talon before reading even the footer (`disable_talon_before_open=true`).
   ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetReaderBackend(properties));
@@ -147,6 +149,9 @@ arrow::Status ReadPositionalDeleteFile(const std::string& delete_file_path,
     return open_status;
   }
 
+  // Read all row groups into batches with columns:
+  //   file_path (first in our projection)
+  //   pos (second in our projection)
   ARROW_ASSIGN_OR_RAISE(auto rg_infos, reader->get_chunk_metadatas());
   if (rg_infos.empty()) {
     return arrow::Status::OK();

@@ -144,10 +144,21 @@ arrow::Result<std::vector<int>> get_leaf_column_indices(const arrow::Schema& fil
                                                         const std::vector<std::string>& needed_columns,
                                                         const std::string& path,
                                                         std::vector<int>* root_indices) {
+  // Build the start offset of each top-level Arrow field in the Parquet leaf-column list.
+  // ReadRowGroup expects Parquet leaf-column indices, but needed_columns contains
+  // top-level Arrow field names. Nested fields therefore need to expand to all
+  // leaf columns under that top-level field, while preserving needed_columns order.
+  // ex.
+  //   schema fields: [id, user struct<age: int32, name: string>, score]
+  //   Parquet leaf columns: [id, user.age, user.name, score]
+  //   leaf_column_offsets_by_field: [0, 1, 3, 4]
+  //   needed columns: [score, user]
+  //   leaf column indices: [3, 1, 2]
   const auto leaf_column_offsets_by_field = get_leaf_column_offsets_by_field(file_schema);
 
   const int leaf_column_count = leaf_column_offsets_by_field.back();
   if (needed_columns.empty()) {
+    // No projection: read every Parquet leaf column.
     std::vector<int> leaf_column_indices(leaf_column_count);
     std::iota(leaf_column_indices.begin(), leaf_column_indices.end(), 0);
     if (root_indices) {
@@ -156,6 +167,11 @@ arrow::Result<std::vector<int>> get_leaf_column_indices(const arrow::Schema& fil
     return leaf_column_indices;
   }
 
+  // Resolve requested top-level fields in projection order and pre-compute output size.
+  // Continue the example above:
+  //   needed columns: [score, user]
+  //   top-level field indices: [2, 1]
+  //   projected leaf column count: 1 + 2 = 3
   std::vector<int> top_level_field_indices;
   top_level_field_indices.reserve(needed_columns.size());
   int projected_leaf_column_count = 0;
@@ -169,6 +185,12 @@ arrow::Result<std::vector<int>> get_leaf_column_indices(const arrow::Schema& fil
         leaf_column_offsets_by_field[top_level_field_index + 1] - leaf_column_offsets_by_field[top_level_field_index];
   }
 
+  // Expand each top-level field to the leaf columns that Parquet ReadRowGroup expects.
+  // The final order follows needed_columns, not file schema order.
+  // ex.
+  //   score -> leaf range [3, 4) -> [3]
+  //   user  -> leaf range [1, 3) -> [1, 2]
+  //   leaf column indices: [3, 1, 2]
   std::vector<int> leaf_column_indices;
   leaf_column_indices.reserve(projected_leaf_column_count);
   for (const int top_level_field_index : top_level_field_indices) {
@@ -190,9 +212,11 @@ arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> slice_batches_to_range_
     uint64_t total_rows,
     std::shared_ptr<arrow::Schema> projected_schema) {
   if (batches.empty()) {
+    // Keep the projected schema even when Arrow produces no batches.
     return arrow::RecordBatchReader::Make({}, std::move(projected_schema));
   }
   if (first_rg_slice_offset > 0) {
+    // Drop rows before start_offset from the first overlapping row group.
     batches[0] = batches[0]->Slice(static_cast<int64_t>(first_rg_slice_offset));
   }
   int64_t total_in_batches = 0;
@@ -200,6 +224,8 @@ arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> slice_batches_to_range_
     total_in_batches += batch->num_rows();
   }
   if (total_in_batches > static_cast<int64_t>(total_rows)) {
+    // The last overlapping row group may extend past end_offset. Trim
+    // only that suffix after accounting for the first-row-group slice.
     auto& last = batches.back();
     last = last->Slice(0, last->num_rows() - (total_in_batches - static_cast<int64_t>(total_rows)));
   }
@@ -239,6 +265,8 @@ arrow::Result<RangeRowGroupPlan> plan_range_row_groups(const std::vector<ChunkMe
                     end_offset, path, row_group_infos.front().start_offset, row_group_infos.back().end_offset));
   }
 
+  // The requested offsets are file-local and half-open. Parquet decodes whole
+  // overlapping row groups, so remember the first row-group boundary for trimming.
   RangeRowGroupPlan plan;
   uint64_t first_rg_start_offset = 0;
   bool first_rg_found = false;
@@ -253,6 +281,8 @@ arrow::Result<RangeRowGroupPlan> plan_range_row_groups(const std::vector<ChunkMe
     }
   }
   assert(end_offset <= row_group_infos[plan.rg_indices.back()].end_offset);
+  // These offsets describe the exact requested window inside the concatenated
+  // row-group output.
   plan.first_rg_slice_offset = start_offset - first_rg_start_offset;
   plan.total_rows = end_offset - start_offset;
   return plan;
@@ -291,17 +321,21 @@ std::vector<int64_t> compute_take_indices(const std::vector<ChunkMetadata>& row_
                                           const std::vector<int64_t>& row_indices,
                                           const std::vector<int>& chunk_indices,
                                           const std::vector<int>& unique_chunk_indices) {
+  // Build a map of chunk_id -> offset in the result table
   std::unordered_map<int, int64_t> chunk_base_offsets;
   int64_t current_accumulated_rows = 0;
   for (int chunk_id : unique_chunk_indices) {
     chunk_base_offsets[chunk_id] = current_accumulated_rows;
     const auto& rg_info = row_group_infos[chunk_id];
+    // Accumulate the number of rows for each chunk (end - start)
     current_accumulated_rows += static_cast<int64_t>(rg_info.end_offset - rg_info.start_offset);
   }
 
+  // Calculate take indices for each target row
   std::vector<int64_t> table_take_indices(row_indices.size());
   for (size_t i = 0; i < row_indices.size(); ++i) {
     int chunk_id = chunk_indices[i];
+    // Formula: base_offset_in_table + (global_row_index - chunk_start_offset)
     table_take_indices[i] =
         chunk_base_offsets[chunk_id] + (row_indices[i] - static_cast<int64_t>(row_group_infos[chunk_id].start_offset));
   }
@@ -392,20 +426,25 @@ arrow::Result<std::shared_ptr<::parquet::WriterProperties>> convert_write_proper
     auto enc_meta = api::GetValueNoError<std::string>(properties, PROPERTY_WRITER_ENC_META);
     auto enc_algorithm = api::GetValueNoError<std::string>(properties, PROPERTY_WRITER_ENC_ALGORITHM);
 
+    // create builder with key
     ::parquet::FileEncryptionProperties::Builder file_encryption_builder(enc_key);
+    // set metadata
     file_encryption_builder.footer_key_metadata(enc_meta);
 
+    // set algorithm
     if (enc_algorithm == ENCRYPTION_ALGORITHM_AES_GCM_V1) {
       file_encryption_builder.algorithm(::parquet::ParquetCipher::AES_GCM_V1);
     } else if (enc_algorithm == ENCRYPTION_ALGORITHM_AES_GCM_CTR_V1) {
       file_encryption_builder.algorithm(::parquet::ParquetCipher::AES_GCM_CTR_V1);
     } else {
+      // impossible case
       assert(false);
     }
 
     builder.encryption(file_encryption_builder.build());
   }
 
+  // Set compression
   auto compression = api::GetValueNoError<std::string>(properties, PROPERTY_WRITER_COMPRESSION);
   builder.compression(convert_compression_type(compression));
 
@@ -536,6 +575,7 @@ arrow::Status flush_cached_batches(
     int64_t offset = 0;
 
     while (offset < total_rows) {
+      // Check if current row group is already full
       if (rg_size >= DEFAULT_MAX_ROW_GROUP_SIZE) {
         ARROW_RETURN_NOT_OK(write_row_group(row_group_batches, rg_size));
         row_group_batches.clear();
@@ -562,6 +602,7 @@ arrow::Status flush_cached_batches(
     }
   }
 
+  // Keep remaining batches for next flush
   cached_batches = std::move(row_group_batches);
   cached_batch_sizes = std::move(row_group_batch_sizes);
   cached_size = rg_size;
