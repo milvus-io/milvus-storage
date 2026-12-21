@@ -24,6 +24,7 @@
 #include <opentelemetry/sdk/trace/samplers/parent.h>
 #include <opentelemetry/sdk/trace/samplers/always_on.h>
 #include <opentelemetry/sdk/trace/samplers/always_off.h>
+#include "batch_provider.h"
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/talon/talon_file_system.h"
@@ -478,6 +479,35 @@ TEST_F(TalonTracingTest, ProviderChangesKeepInflightSnapshotAndRouteNewRequests)
             1);
   EXPECT_TRUE(static_cast<sdk::TracerProvider*>(replacement_provider.get())->ForceFlush(std::chrono::seconds(5)));
   EXPECT_TRUE(replacement_data->GetSpans().empty());
+}
+
+TEST_F(TalonTracingTest, HostDestroysBatchProviderDuringTalonRequest) {
+  for (bool replace : {false, true}) {
+    SCOPED_TRACE(replace);
+    auto events = std::make_shared<test::BatchExport>();
+    auto old = test::BatchProvider(events);
+    ASSERT_EQ(SetTracerProvider(old), TraceConfigResult::kOk);
+    SdkPeer peer(1);
+    auto reader = Reader(peer.address());
+    auto parent = AttachParent(Parent());
+    auto out = std::make_shared<uint8_t>(0);
+    auto pending = KeepAlive(reader.ReadAtAsync(0, 1, out.get()), out);
+    ASSERT_TRUE(peer.Wait());
+    ASSERT_EQ(events->started.load(), 2);
+    ASSERT_EQ(SetTracerProvider(replace ? provider_ : nullptr), TraceConfigResult::kOk);
+    ASSERT_NO_FATAL_FAILURE(events->AssertHostShutdown(old));
+
+    // The read and its RPC start on the original tracer after shutdown.
+    peer.Release();
+    ASSERT_TRUE(peer.WaitForReads());
+    SdkPeer::ReplyToRead(peer.reads[0]);
+    ASSERT_TRUE(pending.Wait(5));
+    ASSERT_TRUE(pending.status().ok()) << pending.status();
+    EXPECT_EQ(*out, 0x5a);
+    EXPECT_EQ(events->started.load(), 4);
+    EXPECT_EQ(events->exported.load(), 0);
+    EXPECT_TRUE(Spans().empty());
+  }
 }
 
 TEST_F(TalonTracingTest, ColdFileRestoresEachReadTaskAfterSharedHead) {
