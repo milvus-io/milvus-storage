@@ -678,6 +678,7 @@ arrow::Result<LanceTableReader::MetaTrait::MetadataPtr> LanceTableReader::MetaTr
   }));
 
   auto metadata = std::make_shared<Metadata>();
+  metadata->cacheable = !has_writer_encryption_key(properties);
   metadata->cache_key = cache_key(file, properties);
   metadata->path = base_uri;
   // FileFragment::schema() is the current Dataset schema in Lance 7, so it is
@@ -733,6 +734,7 @@ LanceTableReader::MetaTrait::load_metadata_async(const api::ColumnGroupFile& fil
                                       -> arrow::Result<MetadataPtr> {
                         ARROW_ASSIGN_OR_RAISE(auto fragment, std::move(fragment_result));
                         auto metadata = std::make_shared<Metadata>();
+                        metadata->cacheable = !has_writer_encryption_key(properties);
                         metadata->cache_key = cache_key(file, properties);
                         metadata->path = base_uri;
                         metadata->file_schema = fragment->file_schema;

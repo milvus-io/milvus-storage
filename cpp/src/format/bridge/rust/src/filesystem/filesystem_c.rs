@@ -930,7 +930,11 @@ impl Drop for ReaderHandle {
     }
 }
 
+/// Includes EOF and any additional bytes requested by the footer deserializer.
+pub(crate) const MAX_UNAUTHENTICATED_FOOTER_BYTES: u64 = 64 * 1024 * 1024;
+
 pub struct ObjectStoreReadSourceCpp {
+    footer_bytes_read: AtomicU64,
     data_read_supports_async: OnceLock<bool>,
     inner: ThreadSafePtr<std::ffi::c_void>,
     reader: Arc<ReaderHandle>,
@@ -979,6 +983,7 @@ impl ObjectStoreReadSourceCpp {
         };
 
         Ok(Self {
+            footer_bytes_read: AtomicU64::new(0),
             data_read_supports_async: OnceLock::new(),
             inner: ThreadSafePtr::new(fs_rawptr),
             reader: Arc::new(ReaderHandle {
@@ -1057,6 +1062,25 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
         // this reader and starts issuing data reads after open returns.
         let data_read_supports_async = self.data_read_supports_async.get().copied();
         let is_footer_read = data_read_supports_async.is_none();
+        // Charge before allocating the read buffer or submitting either kind
+        // of I/O. After start_data_reads the file's data access is unrestricted.
+        if is_footer_read
+            && self
+                .footer_bytes_read
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                    total
+                        .checked_add(u64::try_from(length).ok()?)
+                        .filter(|&n| n <= MAX_UNAUTHENTICATED_FOOTER_BYTES)
+                })
+                .is_err()
+        {
+            return async {
+                Err(vortex_err!(
+                    "Vortex footer read exceeds 64 MiB including EOF"
+                ))
+            }
+            .boxed();
+        }
         let supports_async = data_read_supports_async.unwrap_or(reader.supports_async);
 
         crate::storage_tracing::instrument(async move {

@@ -15,6 +15,7 @@
 #include "milvus-storage/format/vortex/vortex_footer_reader.h"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -127,32 +128,11 @@ namespace {
 // exact-read cutoff. Vortex expands the tail if this probe is insufficient.
 constexpr uint64_t kDefaultFooterReadSize = 256 * 1024;
 
-static arrow::Result<uint64_t> ResolveInitialFooterBodySize(uint64_t file_size,
-                                                            uint64_t footer_size,
-                                                            uint64_t eof_size) {
-  if (file_size == 0) {
-    return 0;
-  }
-
-  if (footer_size != 0) {
-    if (file_size < eof_size || footer_size > file_size - eof_size) {
-      return arrow::Status::Invalid(
-          fmt::format("Vortex footer body size exceeds file size, file_size={}, footer_size={}, eof_size={}", file_size,
-                      footer_size, eof_size));
-    }
-    return footer_size;
-  }
-
-  const auto target_tail_size = std::min<uint64_t>(file_size, kDefaultFooterReadSize);
-  return target_tail_size > eof_size ? target_tail_size - eof_size : 0;
-}
-
-static uint64_t ResolveTailReadSize(uint64_t file_size, uint64_t footer_body_size, uint64_t eof_size) {
-  if (footer_body_size > std::numeric_limits<uint64_t>::max() - eof_size) {
-    return file_size;
-  }
-  return std::min<uint64_t>(file_size, footer_body_size + eof_size);
-}
+// The budget includes the EOF and applies until the physical footer is authenticated.
+constexpr uint64_t kMaxUnauthenticatedFooterBytes = 64 * 1024 * 1024;
+constexpr uint64_t kEofSize = 8;
+constexpr uint64_t kHeaderSize = 4;
+constexpr uint64_t kMaxPostscriptSize = 65527;
 
 struct ParsedFieldUnit {
   uint64_t physical_unit_index = 0;
@@ -247,7 +227,6 @@ static arrow::Result<ParsedFieldUnits> ParseFieldUnits(const VortexFile& vxfile,
 struct VortexFooterReader::Impl {
   arrow::Status ResolveFileSize(const std::shared_ptr<arrow::fs::FileSystem>& fs);
   arrow::Status PrepareRangeFile();
-  arrow::Status OpenSparseVortexFile();
   arrow::Status LoadFooter(const std::shared_ptr<arrow::io::RandomAccessFile>& input_file,
                            uint64_t& loaded_tail_read_size);
   arrow::Status LoadZoneMaps(const std::shared_ptr<arrow::io::RandomAccessFile>& input_file, uint64_t tail_start);
@@ -258,6 +237,7 @@ struct VortexFooterReader::Impl {
   std::shared_ptr<VortexRangeFile> range_file;
   std::string path;
   std::string sparse_path;
+  KeyRetriever key_retriever;
   uint64_t file_size = 0;
   uint64_t footer_size = 0;
   uint64_t rows = 0;
@@ -306,94 +286,62 @@ arrow::Status VortexFooterReader::Impl::PrepareRangeFile() {
   return arrow::Status::OK();
 }
 
-arrow::Status VortexFooterReader::Impl::OpenSparseVortexFile() {
-  auto result =
-      VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder.get()), sparse_path, file_size, footer_size);
+arrow::Status VortexFooterReader::Impl::LoadFooter(const std::shared_ptr<arrow::io::RandomAccessFile>& input_file,
+                                                   uint64_t& loaded_tail_read_size) {
+  // Extend the contiguous tail without rereading any previously materialized bytes.
+  auto fill_tail = [&](uint64_t size) -> arrow::Status {
+    if (size > file_size || size > kMaxUnauthenticatedFooterBytes) {
+      return arrow::Status::Invalid("Vortex footer exceeds file size or 64 MiB read budget");
+    }
+    if (size > loaded_tail_read_size) {
+      ARROW_RETURN_NOT_OK(FillVortexRange(input_file, range_file, file_size - size, size - loaded_tail_read_size,
+                                          /*is_footer_read=*/true));
+      loaded_tail_read_size = size;
+    }
+    return arrow::Status::OK();
+  };
+  const auto initial_size = footer_size != 0 && footer_size <= kMaxUnauthenticatedFooterBytes - kEofSize
+                                ? footer_size + kEofSize
+                                : std::min(file_size, kDefaultFooterReadSize);
+  ARROW_RETURN_NOT_OK(fill_tail(initial_size));
+
+  uint8_t eof[kEofSize];
+  ARROW_ASSIGN_OR_RAISE(auto nbytes, range_file->ReadAt(file_size - kEofSize, kEofSize, eof));
+  if (nbytes != kEofSize) {
+    return arrow::Status::IOError("Short read of Vortex EOF");
+  }
+  // EOF stores two little-endian uint16 values followed by the file magic.
+  if (eof[0] != 1 || eof[1] != 0 || std::memcmp(eof + 4, "VTXF", 4) != 0) {
+    return arrow::Status::Invalid("Invalid Vortex version or EOF magic");
+  }
+  const uint64_t ps_size = eof[2] | (eof[3] << 8);
+  const auto probe_size = ps_size + kEofSize;
+  if (ps_size > kMaxPostscriptSize || kHeaderSize + probe_size > file_size) {
+    return arrow::Status::Invalid("Invalid Vortex postscript size");
+  }
+  ARROW_RETURN_NOT_OK(fill_tail(probe_size));
+  ARROW_ASSIGN_OR_RAISE(auto probe, range_file->ReadAt(file_size - probe_size, probe_size));
+  if (!probe || probe->size() != probe_size) {
+    return arrow::Status::IOError("Short read of Vortex postscript");
+  }
+  // Probe only the public Postscript. Key resolution happens once, in OpenUnique.
+  ARROW_ASSIGN_OR_RAISE(auto footer_start, CatchRustResult<uint64_t>([&] {
+                          return ffi::vortex_probe_footer_offset({probe->data(), probe_size}, file_size,
+                                                                 static_cast<bool>(key_retriever));
+                        }));
+  if (footer_start < kHeaderSize || footer_start > file_size - probe_size) {
+    return arrow::Status::Invalid("Invalid Vortex footer offset");
+  }
+  ARROW_RETURN_NOT_OK(fill_tail(file_size - footer_start));
+  footer_size = file_size - footer_start - kEofSize;
+  auto result = VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder.get()), sparse_path, file_size, footer_size,
+                                       /*cache_initial_read=*/false, std::move(key_retriever));
   if (!result.ok()) {
     return MakeBridgeErrorStatus(fmt::format("Failed to open vortex file {}", path), result.status());
   }
   vxfile = std::move(result).ValueOrDie();
+  rows = vxfile->RowCount();
   return arrow::Status::OK();
-}
-
-arrow::Status VortexFooterReader::Impl::LoadFooter(const std::shared_ptr<arrow::io::RandomAccessFile>& input_file,
-                                                   uint64_t& loaded_tail_read_size) {
-  const auto eof_size = VortexEofSize();
-  auto finish_opened_footer = [&]() -> arrow::Status {
-    ARROW_ASSIGN_OR_RAISE(auto footer_range, vxfile->FooterByteRange(file_size));
-    if (footer_range.size() != 2 || footer_range[0] > file_size || footer_range[1] > file_size - footer_range[0]) {
-      return arrow::Status::Invalid(fmt::format("Invalid vortex footer byte range for {}", path));
-    }
-    footer_size = footer_range[1] > eof_size ? footer_range[1] - eof_size : 0;
-    rows = vxfile->RowCount();
-    return arrow::Status::OK();
-  };
-
-  uint64_t footer_body_size = 0;
-
-  if (footer_size != 0) {
-    ARROW_ASSIGN_OR_RAISE(auto cached_footer_body_size, ResolveInitialFooterBodySize(file_size, footer_size, eof_size));
-    footer_body_size = cached_footer_body_size;
-    const auto tail_read_size = ResolveTailReadSize(file_size, footer_body_size, eof_size);
-    ARROW_RETURN_NOT_OK(
-        FillVortexRange(input_file, range_file, file_size - tail_read_size, tail_read_size, /*is_footer_read=*/true));
-    loaded_tail_read_size = tail_read_size;
-    auto open_result =
-        VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder.get()), sparse_path, file_size, footer_body_size);
-    if (open_result.ok()) {
-      vxfile = std::move(open_result).ValueOrDie();
-    } else {
-      LOG_STORAGE_WARNING_ << fmt::format(
-          "[VortexFooterReader] cached footer body size {} failed for {}, fallback to expanding retry: {}",
-          footer_body_size, path, open_result.status().ToString());
-      ARROW_ASSIGN_OR_RAISE(auto retry_footer_body_size, ResolveInitialFooterBodySize(file_size, 0, eof_size));
-      footer_body_size = std::max<uint64_t>(retry_footer_body_size, footer_body_size);
-    }
-    if (vxfile) {
-      ARROW_RETURN_NOT_OK(finish_opened_footer());
-      if (footer_size <= footer_body_size) {
-        return arrow::Status::OK();
-      }
-      LOG_STORAGE_WARNING_ << fmt::format(
-          "[VortexFooterReader] cached footer body size {} is smaller than actual {} for {}, fallback to expanding "
-          "retry",
-          footer_body_size, footer_size, path);
-      footer_body_size = footer_size;
-    }
-  } else {
-    ARROW_ASSIGN_OR_RAISE(auto initial_footer_body_size,
-                          ResolveInitialFooterBodySize(file_size, footer_size, eof_size));
-    footer_body_size = initial_footer_body_size;
-  }
-
-  const auto max_footer_body_size = file_size > eof_size ? file_size - eof_size : file_size;
-  while (footer_body_size <= max_footer_body_size) {
-    const auto tail_read_size = ResolveTailReadSize(file_size, footer_body_size, eof_size);
-    if (tail_read_size > loaded_tail_read_size) {
-      const uint64_t new_bytes = tail_read_size - loaded_tail_read_size;
-      const uint64_t tail_offset = file_size - tail_read_size;
-      ARROW_RETURN_NOT_OK(FillVortexRange(input_file, range_file, tail_offset, new_bytes, /*is_footer_read=*/true));
-      loaded_tail_read_size = tail_read_size;
-    }
-
-    vxfile.reset();
-    auto open_result =
-        VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder.get()), sparse_path, file_size, footer_body_size);
-    if (open_result.ok()) {
-      vxfile = std::move(open_result).ValueOrDie();
-      return finish_opened_footer();
-    }
-    if (footer_body_size == max_footer_body_size) {
-      return MakeBridgeErrorStatus(fmt::format("Failed to open vortex file {}", path), open_result.status());
-    }
-    const auto doubled = footer_body_size > max_footer_body_size / 2 ? max_footer_body_size : footer_body_size * 2;
-    const auto incremented = footer_body_size == max_footer_body_size ? max_footer_body_size : footer_body_size + 1;
-    footer_body_size = std::min<uint64_t>(max_footer_body_size, std::max<uint64_t>(doubled, incremented));
-  }
-
-  return arrow::Status::Invalid(fmt::format(
-      "Vortex initial footer body size exceeds file size, path={}, footer_body_size={}, max_footer_body_size={}", path,
-      footer_body_size, max_footer_body_size));
 }
 
 arrow::Status VortexFooterReader::Impl::LoadZoneMaps(const std::shared_ptr<arrow::io::RandomAccessFile>& input_file,
@@ -421,10 +369,6 @@ arrow::Status VortexFooterReader::Impl::LoadZoneMaps(const std::shared_ptr<arrow
   }
   LOG_STORAGE_INFO_ << fmt::format("[VortexFooterReader] loaded {} zonemap flat segments for {}", loaded_segments,
                                    path);
-  if (loaded_segments != 0) {
-    // Refresh the initial read cache after materializing missing segments.
-    ARROW_RETURN_NOT_OK(OpenSparseVortexFile());
-  }
   zonemap_loaded = true;
   return arrow::Status::OK();
 }
@@ -441,13 +385,15 @@ VortexFooterReader::VortexFooterReader(std::shared_ptr<arrow::fs::FileSystem> sp
                                        std::string sparse_path,
                                        std::string path,
                                        uint64_t file_size,
-                                       uint64_t footer_size)
+                                       uint64_t footer_size,
+                                       KeyRetriever key_retriever)
     : impl_(std::make_unique<Impl>()) {
   impl_->sparse_fs = std::move(sparse_fs);
   impl_->sparse_path = std::move(sparse_path);
   impl_->path = std::move(path);
   impl_->file_size = file_size;
   impl_->footer_size = footer_size;
+  impl_->key_retriever = std::move(key_retriever);
 }
 
 VortexFooterReader::~VortexFooterReader() = default;
@@ -460,16 +406,30 @@ arrow::Status VortexFooterReader::Open(const std::shared_ptr<arrow::fs::FileSyst
     return arrow::Status::Invalid("VortexFooterReader::Open requires a non-null filesystem");
   }
 
-  ARROW_RETURN_NOT_OK(impl_->ResolveFileSize(fs));
-  ARROW_RETURN_NOT_OK(impl_->PrepareRangeFile());
-  ARROW_ASSIGN_OR_RAISE(auto input_file, fs->OpenInputFile(impl_->path));
-
-  uint64_t loaded_tail_read_size = 0;
-  ARROW_RETURN_NOT_OK(impl_->LoadFooter(input_file, loaded_tail_read_size));
-  if (load_zonemap) {
-    ARROW_RETURN_NOT_OK(impl_->LoadZoneMaps(input_file, impl_->file_size - loaded_tail_read_size));
+  // Publish only an entirely initialized reader. A failed probe, authentication,
+  // ZoneMap load or schema import leaves the original configuration intact.
+  auto pending = std::make_unique<Impl>();
+  pending->sparse_fs = impl_->sparse_fs;
+  pending->sparse_path = impl_->sparse_path;
+  pending->path = impl_->path;
+  pending->file_size = impl_->file_size;
+  pending->footer_size = impl_->footer_size;
+  pending->key_retriever = impl_->key_retriever;
+  ARROW_RETURN_NOT_OK(pending->ResolveFileSize(fs));
+  if (pending->file_size < kHeaderSize + kEofSize ||
+      pending->file_size > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+      pending->footer_size > pending->file_size - kEofSize) {
+    return arrow::Status::Invalid("Invalid Vortex file or footer size");
   }
-  ARROW_RETURN_NOT_OK(impl_->LoadFileSchema());
+  ARROW_RETURN_NOT_OK(pending->PrepareRangeFile());
+  ARROW_ASSIGN_OR_RAISE(auto input_file, fs->OpenInputFile(pending->path));
+  uint64_t loaded_tail_read_size = 0;
+  ARROW_RETURN_NOT_OK(pending->LoadFooter(input_file, loaded_tail_read_size));
+  if (load_zonemap) {
+    ARROW_RETURN_NOT_OK(pending->LoadZoneMaps(input_file, pending->file_size - loaded_tail_read_size));
+  }
+  ARROW_RETURN_NOT_OK(pending->LoadFileSchema());
+  impl_ = std::move(pending);
   return arrow::Status::OK();
 }
 

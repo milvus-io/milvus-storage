@@ -306,8 +306,8 @@ arrow::Result<std::unique_ptr<ColumnGroupLazyReader>> ColumnGroupLazyReader::cre
   if (!column_group) {
     return arrow::Status::Invalid("Column group cannot be null");
   }
-  const bool cache_enabled =
-      cache.enabled() && GetValueNoError<bool>(properties, PROPERTY_READER_METADATA_CACHE_ENABLE);
+  const bool cache_enabled = !key_retriever && !has_writer_encryption_key(properties) && cache.enabled() &&
+                             GetValueNoError<bool>(properties, PROPERTY_READER_METADATA_CACHE_ENABLE);
 
   std::shared_ptr<arrow::Schema> out_schema;
   std::vector<std::string> filtered_columns;

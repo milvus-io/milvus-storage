@@ -470,12 +470,12 @@ typedef uintptr_t LoonWriterHandle;
 /**
  * @brief Creates a new Writer for a milvus storage dataset
  *
- * When writer.enc.enable is true, writer.enc.key must contain the standard
- * padded Base64 encoding of the binary AES key (C++ backend: 16, 24 or 32 bytes; Rust: 16 or 32 bytes), for both
- * C and native C++ writers. Properties retain this text; the Parquet writer
- * decodes the key when creating encryption properties. Invalid keys fail the
- * write/close operation that creates the Parquet writer. writer.enc.meta is
- * passed through unchanged.
+ * When writer.enc.enable is true, supply writer.enc.key as the standard
+ * padded Base64 encoding of a raw AES key. Vortex and C++ Parquet accept
+ * 16, 24 or 32 bytes. Rust Parquet accepts 16 or 32 bytes. AES_GCM_V1 works
+ * with all three. Only C++ Parquet supports AES_GCM_CTR_V1. Use nonempty
+ * writer.enc.meta for Parquet so readers can retrieve the key. C properties
+ * and callbacks use NUL-terminated strings. Native C++ supports binary metadata.
  *
  * @param base_path Base path in the filesystem to write data
  * @param schema Arrow schema handle
@@ -698,12 +698,17 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
  * @brief Sets a key retriever callback for dynamic key retrieval
  * use to the KMS(key management system) integration.
  *
- * The callback receives key metadata and returns the standard padded Base64
- * encoding of the raw AES key (C++ backend: 16, 24 or 32 bytes; Rust: 16 or 32 bytes). Its returned string is
- * borrowed and must remain valid until this adapter has copied it; storage
- * does not free it. Null or invalid encoding means no usable key and fails
- * encrypted reads. The adapter decodes before passing the key to the native
- * C++ reader, whose callback continues to return raw binary key bytes.
+ * The callback receives NUL-terminated metadata and returns a borrowed
+ * standard padded Base64 AES key (16, 24 or 32 raw bytes for Vortex and
+ * C++ Parquet, 16 or 32 for Rust Parquet). Null and invalid keys fail
+ * decryption. Metadata containing NUL is rejected without calling the callback.
+ *
+ * Each registration serializes its callbacks, including reading the borrowed
+ * result, which must remain valid until the next call for that registration.
+ * Synchronize shared buffers across registrations. Never synchronously reenter
+ * the same registration from a callback. Use a bounded timeout and keep the
+ * callback alive until all associated handles and streams have been released.
+ * These rules also apply to the SegmentReader and SegmentWriter entry points.
  *
  * This is a setup-only API and is not thread-safe with read operations. Call it
  * before creating record batch readers, chunk readers, or calling take.
@@ -1011,7 +1016,7 @@ void loon_reset_context(void);
 /// opaque handle for SegmentWriter
 typedef uintptr_t LoonSegmentWriterHandle;
 
-/// configuration for TEXT column
+/// LOB configuration. The schema determines the data type (UTF-8 or binary, 32-bit offsets).
 typedef struct LoonLobColumnConfig {
   const char* lob_base_path;      // base path for LOB files
   int64_t field_id;               // field ID
@@ -1024,8 +1029,8 @@ typedef struct LoonLobColumnConfig {
 /// configuration for SegmentWriter
 typedef struct LoonSegmentWriterConfig {
   const char* segment_path;          // segment path for manifest and data
-  LoonLobColumnConfig* lob_columns;  // TEXT column configurations
-  size_t num_lob_columns;            // number of TEXT columns
+  LoonLobColumnConfig* lob_columns;  // LOB column configurations
+  size_t num_lob_columns;            // number of LOB columns
 } LoonSegmentWriterConfig;
 
 /// Encoder counters for one TEXT column. A failed write can advance the encoder
@@ -1061,8 +1066,22 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_new(struct ArrowSchema* schema,
                                                  LoonSegmentWriterHandle* out_handle);
 
 /**
+ * @brief Creates a writer with a callback for historical LOB keys in rewrite mode.
+ * Follow loon_reader_set_keyretriever callback rules. Keep key_retriever
+ * valid until the writer is closed or destroyed. Use distinct metadata for
+ * each key version and make the old LOB files available at lob_base_path.
+ */
+FFI_EXPORT LoonFFIResult loon_segment_writer_new_with_keyretriever(struct ArrowSchema* schema,
+                                                                   const LoonSegmentWriterConfig* config,
+                                                                   const LoonProperties* properties,
+                                                                   const char* (*key_retriever)(const char* metadata),
+                                                                   LoonSegmentWriterHandle* out_handle);
+
+/**
  * @brief Writes a record batch to the segment
  *
+ * Supply the original schema's physical layout except for rewrite_mode
+ * columns, which must use binary LOB references with 32-bit offsets.
  * Imports top-level columns with independent ownership, without copying buffers.
  * For a valid handle and non-null array, consumes array on success and failure.
  *
@@ -1115,8 +1134,8 @@ typedef uintptr_t LoonSegmentReaderHandle;
 
 /// configuration for SegmentReader
 typedef struct LoonSegmentReaderConfig {
-  LoonLobColumnConfig* lob_columns;  ///< TEXT column configurations (reuses SegmentWriter's struct)
-  size_t num_lob_columns;            ///< number of TEXT columns
+  LoonLobColumnConfig* lob_columns;  ///< LOB column configurations (reuses SegmentWriter's struct)
+  size_t num_lob_columns;            ///< number of LOB columns
   int64_t read_buffer_size;          ///< read buffer size (0 = default 64MB)
 } LoonSegmentReaderConfig;
 
@@ -1146,6 +1165,23 @@ FFI_EXPORT LoonFFIResult loon_segment_reader_open(const char* segment_path,
                                                   const LoonSegmentReaderConfig* config,
                                                   const LoonProperties* properties,
                                                   LoonSegmentReaderHandle* out_handle);
+
+/**
+ * @brief Opens a segment with a shared key retriever for the main table and LOBs.
+ * Follow loon_reader_set_keyretriever callback rules. Keep key_retriever valid
+ * until the reader and all derived ArrowArrayStream and LoonChunkReaderHandle
+ * instances are released, including filtered streams that outlive the reader.
+ */
+FFI_EXPORT LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* segment_path,
+                                                                    int64_t version,
+                                                                    int64_t manifest_size,
+                                                                    struct ArrowSchema* schema,
+                                                                    const char** needed_columns,
+                                                                    int64_t num_columns,
+                                                                    const LoonSegmentReaderConfig* config,
+                                                                    const LoonProperties* properties,
+                                                                    const char* (*key_retriever)(const char* metadata),
+                                                                    LoonSegmentReaderHandle* out_handle);
 
 /**
  * @brief Gets an ArrowArrayStream from the SegmentReader

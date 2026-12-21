@@ -65,6 +65,10 @@ struct VortexCellMeta {
 using VortexCellMetas = std::vector<VortexCellMeta>;
 using VortexCellMetasPtr = std::shared_ptr<const VortexCellMetas>;
 
+// WriteAt and Punch must be immediately visible to handles already open on
+// this range file. Independent VortexFormatReaders on a sparse filesystem must
+// set reader.vortex.cache_initial_read=false and materialize ZoneMap ranges
+// before loading statistics or scanning with a predicate that uses them.
 class VortexRangeFile {
   public:
   virtual ~VortexRangeFile() = default;

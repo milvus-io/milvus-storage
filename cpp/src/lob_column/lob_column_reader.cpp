@@ -19,42 +19,94 @@
 #include <arrow/table.h>
 
 #include <algorithm>
-#include <cstring>
 #include <map>
 #include <mutex>
-#include <utility>
+#include <string_view>
 #include <type_traits>
+#include <unordered_map>
+#include <utility>
 #include <folly/futures/Future.h>
 #include <folly/Synchronized.h>
+
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/common/arrow_util.h"
-#include <unordered_map>
-
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 
 namespace milvus_storage::lob_column {
 
 namespace {
 
-// zero-copy view into an Arrow buffer
-struct DataView {
-  const uint8_t* data = nullptr;
-  size_t size = 0;
-};
+using Offsets = std::vector<std::pair<size_t, int32_t>>;  // (output position, file row)
+using FileGroups = std::map<std::string, Offsets>;
 
-// extract a zero-copy byte view from a BinaryView/StringView or Binary/String chunk
-arrow::Result<std::string_view> GetChunkView(const arrow::Array& chunk, int64_t index) {
-  switch (chunk.type_id()) {
-    case arrow::Type::STRING_VIEW:
-    case arrow::Type::BINARY_VIEW:
-      return static_cast<const arrow::BinaryViewArray&>(chunk).GetView(index);
-    case arrow::Type::STRING:
-    case arrow::Type::BINARY:
-      return static_cast<const arrow::BinaryArray&>(chunk).GetView(index);
-    default:
-      return MakeExtendError(ExtendStatusCode::PackedUnexpected, "LOB take returned an unexpected type");
+// Validate all references before opening any file. Inline values borrow the
+// input until copied by the caller. External references fill their slots later.
+arrow::Result<std::string_view> GroupReference(const EncodedRef& ref, size_t position, FileGroups& files) {
+  if (!ref.data && !ref.size) {
+    return std::string_view{};
   }
+  if (!ref.data || !ref.size) {
+    return arrow::Status::Invalid("invalid encoded reference at index ", position);
+  }
+  if (IsInlineData(ref.data)) {
+    return std::string_view(reinterpret_cast<const char*>(ref.data + 1), ref.size - 1);
+  }
+  if (!IsLOBReference(ref.data) || ref.size != LOB_REFERENCE_SIZE) {
+    return arrow::Status::Invalid("invalid LOB reference flag or size at index ", position);
+  }
+  auto [file_id, offset] = DecodeLOBReference(ref.data);
+  if (offset < 0) {
+    return arrow::Status::Invalid("negative LOB row offset at index ", position);
+  }
+  files[file_id].emplace_back(position, offset);
+  return std::string_view{};
 }
+
+// Vortex requires sorted unique indices. Keep the original positions for
+// scattering the returned rows, including duplicates, on both read paths.
+struct FileTask {
+  std::shared_ptr<vortex::VortexFormatReader> reader;
+  std::vector<int64_t> rows;
+  std::vector<std::vector<size_t>> positions;
+
+  FileTask(std::shared_ptr<vortex::VortexFormatReader> reader, Offsets& offsets) : reader(std::move(reader)) {
+    std::sort(offsets.begin(), offsets.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    for (const auto& [position, offset] : offsets) {
+      if (rows.empty() || rows.back() != offset) {
+        rows.push_back(offset);
+        positions.emplace_back();
+      }
+      positions.back().push_back(position);
+    }
+  }
+
+  template <typename Store>
+  arrow::Status Scatter(const std::shared_ptr<arrow::Table>& table, Store store) const {
+    if (!table || table->num_columns() != 1 || table->num_rows() != static_cast<int64_t>(positions.size())) {
+      return MakeExtendError(ExtendStatusCode::PackedUnexpected, "LOB take returned an unexpected shape");
+    }
+    size_t row = 0;
+    for (const auto& chunk : table->column(0)->chunks()) {
+      const auto type_id = chunk->type_id();
+      const bool byte_view = type_id == arrow::Type::STRING_VIEW || type_id == arrow::Type::BINARY_VIEW;
+      if (!byte_view && type_id != arrow::Type::STRING && type_id != arrow::Type::BINARY) {
+        return MakeExtendError(ExtendStatusCode::PackedUnexpected, "LOB take returned an unexpected type");
+      }
+      const auto* byte_views = byte_view ? static_cast<const arrow::BinaryViewArray*>(chunk.get()) : nullptr;
+      const auto* binary = byte_view ? nullptr : static_cast<const arrow::BinaryArray*>(chunk.get());
+      for (int64_t k = 0; k < chunk->length(); ++k) {
+        if (chunk->IsNull(k)) {
+          return MakeExtendError(ExtendStatusCode::PackedUnexpected, "LOB take returned an unexpected null");
+        }
+        const auto value = byte_views ? byte_views->GetView(k) : binary->GetView(k);
+        for (const auto position : positions[row++]) {
+          store(position, value);
+        }
+      }
+    }
+    return arrow::Status::OK();
+  }
+};
 
 std::vector<uint8_t> CopyToBytes(std::string_view view) {
   if (view.empty()) {
@@ -71,7 +123,6 @@ class LobColumnReaderImpl : public LobColumnReader {
   using BatchResult = arrow::Result<std::vector<std::string>>;
   using TableResult = arrow::Result<std::shared_ptr<arrow::Table>>;
 
-  using FileGroups = std::map<std::string, std::vector<std::pair<size_t, int32_t>>>;
   using ReaderCache =
       folly::Synchronized<std::unordered_map<std::string, std::shared_ptr<vortex::VortexFormatReader>>, std::mutex>;
 
@@ -82,123 +133,28 @@ class LobColumnReaderImpl : public LobColumnReader {
   ~LobColumnReaderImpl() override = default;
 
   arrow::Result<std::vector<uint8_t>> ReadData(const uint8_t* encoded_ref, size_t ref_size) override {
-    ARROW_ASSIGN_OR_RAISE(auto cache, GetReadCache());
-
     if (ref_size == 0 || encoded_ref == nullptr) {
       return arrow::Status::Invalid("invalid encoded reference");
     }
-
-    // check if inline or LOB reference
     if (IsInlineData(encoded_ref)) {
-      const uint8_t* payload;
-      size_t payload_size;
-      DecodeInlineData(encoded_ref, ref_size, &payload, &payload_size);
-      if (payload == nullptr) {
-        return std::vector<uint8_t>{};
-      }
-      return std::vector<uint8_t>(payload, payload + payload_size);
+      ARROW_RETURN_NOT_OK(GetReadCache().status());
+      return std::vector<uint8_t>(encoded_ref + 1, encoded_ref + ref_size);
     }
-
-    if (ref_size != LOB_REFERENCE_SIZE) {
-      return arrow::Status::Invalid("invalid LOB reference size: ", ref_size, ", expected: ", LOB_REFERENCE_SIZE);
-    }
-
-    auto [file_id_str, row_offset] = DecodeLOBReference(encoded_ref);
-
-    // get or open the vortex reader for this file
-    ARROW_ASSIGN_OR_RAISE(auto reader, GetOrOpenReader(fs_, config_, cache, file_id_str));
-
-    // read using take API
-    std::vector<int64_t> indices = {static_cast<int64_t>(row_offset)};
-    ARROW_ASSIGN_OR_RAISE(auto table, reader->take(indices));
-
-    if (table->num_rows() == 0) {
-      return arrow::Status::IndexError("row offset out of range: ", row_offset);
-    }
-
-    auto lob_column = table->column(0);
-    if (lob_column->num_chunks() == 0 || lob_column->chunk(0)->length() == 0) {
-      return arrow::Status::IndexError("no data at row offset: ", row_offset);
-    }
-
-    ARROW_ASSIGN_OR_RAISE(auto view, GetChunkView(*lob_column->chunk(0), 0));
-    return CopyToBytes(view);
+    ARROW_ASSIGN_OR_RAISE(auto results, ReadBatchData({{encoded_ref, ref_size}}));
+    return std::move(results.front());
   }
 
   arrow::Result<std::vector<std::vector<uint8_t>>> ReadBatchData(const std::vector<EncodedRef>& encoded_refs) override {
     ARROW_ASSIGN_OR_RAISE(auto cache, GetReadCache());
-
     std::vector<std::vector<uint8_t>> results(encoded_refs.size());
-
-    // group LOB references by file_id for efficient batch reading
-    // key: file_id (as string), value: vector of (original_index, row_offset)
-    std::map<std::string, std::vector<std::pair<size_t, int32_t>>> file_groups;
-
-    for (size_t i = 0; i < encoded_refs.size(); i++) {
-      const auto& ref = encoded_refs[i];
-
-      if (ref.data == nullptr || ref.size == 0) {
-        results[i] = {};
-        continue;
-      }
-
-      if (IsInlineData(ref.data)) {
-        const uint8_t* payload;
-        size_t payload_size;
-        DecodeInlineData(ref.data, ref.size, &payload, &payload_size);
-        if (payload != nullptr) {
-          results[i] = std::vector<uint8_t>(payload, payload + payload_size);
-        }
-      } else {
-        if (ref.size != LOB_REFERENCE_SIZE) {
-          return arrow::Status::Invalid("invalid LOB reference size at index ", i);
-        }
-
-        auto [file_id_str, row_offset] = DecodeLOBReference(ref.data);
-        file_groups[file_id_str].emplace_back(i, row_offset);
-      }
+    FileGroups files;
+    for (size_t i = 0; i < encoded_refs.size(); ++i) {
+      ARROW_ASSIGN_OR_RAISE(auto value, GroupReference(encoded_refs[i], i, files));
+      results[i] = CopyToBytes(value);
     }
-
-    // process each file group
-    for (auto& [file_id_str, idx_offsets] : file_groups) {
-      ARROW_ASSIGN_OR_RAISE(auto reader, GetOrOpenReader(fs_, config_, cache, file_id_str));
-
-      // collect row indices and sort for efficient access
-      std::vector<std::pair<int32_t, size_t>> sorted_offsets;  // (row_offset, original_group_index)
-      sorted_offsets.reserve(idx_offsets.size());
-      for (size_t j = 0; j < idx_offsets.size(); j++) {
-        sorted_offsets.emplace_back(idx_offsets[j].second, j);
-      }
-      std::sort(sorted_offsets.begin(), sorted_offsets.end());
-
-      // build row indices array for take
-      std::vector<int64_t> row_indices;
-      row_indices.reserve(sorted_offsets.size());
-      for (const auto& [offset, _] : sorted_offsets) {
-        row_indices.push_back(static_cast<int64_t>(offset));
-      }
-
-      // batch read using take API
-      ARROW_ASSIGN_OR_RAISE(auto table, reader->take(row_indices));
-
-      // extract data and map back to original order
-      auto lob_column = table->column(0);
-      size_t data_idx = 0;
-
-      for (int chunk_idx = 0; chunk_idx < lob_column->num_chunks(); chunk_idx++) {
-        const auto& chunk = *lob_column->chunk(chunk_idx);
-        for (int64_t k = 0; k < chunk.length(); k++) {
-          if (data_idx < sorted_offsets.size()) {
-            size_t group_idx = sorted_offsets[data_idx].second;
-            size_t original_idx = idx_offsets[group_idx].first;
-            ARROW_ASSIGN_OR_RAISE(auto view, GetChunkView(chunk, k));
-            results[original_idx] = CopyToBytes(view);
-            data_idx++;
-          }
-        }
-      }
+    for (auto& [file_id, offsets] : files) {
+      ARROW_RETURN_NOT_OK(ReadFile(cache, file_id, offsets, results));
     }
-
     return results;
   }
 
@@ -215,74 +171,37 @@ class LobColumnReaderImpl : public LobColumnReader {
       const std::shared_ptr<arrow::BinaryArray>& encoded_refs) override {
     ARROW_ASSIGN_OR_RAISE(auto cache, GetReadCache());
 
+    if (!encoded_refs) {
+      return arrow::Status::Invalid("LOB references array is null");
+    }
     const int64_t n = encoded_refs->length();
-
-    std::vector<DataView> views(n);
-    // vortex tables must stay alive until the builder copies their data
-    std::vector<std::shared_ptr<arrow::Table>> keep_alive;
-
-    // group LOB references by file_id for batch reading
-    std::map<std::string, std::vector<std::pair<int64_t, int32_t>>> file_groups;
-
+    std::vector<std::string_view> views(n);
+    FileGroups files;
     size_t total_bytes = 0;
-    for (int64_t i = 0; i < n; i++) {
+    for (int64_t i = 0; i < n; ++i) {
       if (encoded_refs->IsNull(i)) {
         continue;
       }
-
       int32_t length;
       const uint8_t* raw = encoded_refs->GetValue(i, &length);
-
-      if (IsInlineData(raw)) {
-        const uint8_t* payload;
-        size_t payload_size;
-        DecodeInlineData(raw, static_cast<size_t>(length), &payload, &payload_size);
-        views[i] = {payload, payload_size};
-        total_bytes += payload_size;
-      } else {
-        if (static_cast<size_t>(length) != LOB_REFERENCE_SIZE) {
-          return arrow::Status::Invalid("invalid LOB reference size at index ", i);
-        }
-        auto ref = DecodeLOBReference(raw);
-        file_groups[ref.file_id].emplace_back(i, ref.row_offset);
+      if (length <= 0 || !raw) {
+        return arrow::Status::Invalid("empty LOB reference at index ", i);
       }
+      ARROW_ASSIGN_OR_RAISE(views[i], GroupReference({raw, static_cast<size_t>(length)}, i, files));
+      total_bytes += views[i].size();
     }
 
-    // batch read each file's LOB entries via vortex take()
-    for (auto& [file_id_str, idx_offsets] : file_groups) {
-      ARROW_ASSIGN_OR_RAISE(auto reader, GetOrOpenReader(fs_, config_, cache, file_id_str));
-
-      // sort by row_offset for sequential I/O
-      std::vector<std::pair<int32_t, size_t>> sorted;
-      sorted.reserve(idx_offsets.size());
-      for (size_t j = 0; j < idx_offsets.size(); j++) {
-        sorted.emplace_back(idx_offsets[j].second, j);
-      }
-      std::sort(sorted.begin(), sorted.end());
-
-      std::vector<int64_t> row_indices;
-      row_indices.reserve(sorted.size());
-      for (const auto& [offset, _] : sorted) {
-        row_indices.push_back(static_cast<int64_t>(offset));
-      }
-
-      ARROW_ASSIGN_OR_RAISE(auto table, reader->take(row_indices));
-      keep_alive.push_back(table);
-
-      // populate views with zero-copy pointers into the table's chunks
-      auto lob_col = table->column(0);
-      size_t data_idx = 0;
-      for (int c = 0; c < lob_col->num_chunks(); c++) {
-        const auto& chunk = *lob_col->chunk(c);
-        for (int64_t k = 0; k < chunk.length() && data_idx < sorted.size(); k++, data_idx++) {
-          size_t group_idx = sorted[data_idx].second;
-          int64_t original_idx = idx_offsets[group_idx].first;
-
-          ARROW_ASSIGN_OR_RAISE(auto view, GetChunkView(chunk, k));
-          views[original_idx] = {reinterpret_cast<const uint8_t*>(view.data()), view.size()};
-          total_bytes += view.size();
-        }
-      }
+    // Vortex tables must stay alive until the builder copies their data.
+    std::vector<std::shared_ptr<arrow::Table>> keep_alive;
+    for (auto& [file_id, offsets] : files) {
+      ARROW_ASSIGN_OR_RAISE(auto reader, GetOrOpenReader(fs_, config_, cache, file_id));
+      FileTask task(std::move(reader), offsets);
+      ARROW_ASSIGN_OR_RAISE(auto table, task.reader->take(task.rows));
+      ARROW_RETURN_NOT_OK(task.Scatter(table, [&](size_t position, std::string_view value) {
+        views[position] = value;
+        total_bytes += value.size();
+      }));
+      keep_alive.push_back(std::move(table));
     }
 
     // single copy: views → BinaryBuilder
@@ -294,7 +213,7 @@ class LobColumnReaderImpl : public LobColumnReader {
       if (encoded_refs->IsNull(i)) {
         ARROW_RETURN_NOT_OK(builder.AppendNull());
       } else {
-        ARROW_RETURN_NOT_OK(builder.Append(views[i].data, views[i].size));
+        ARROW_RETURN_NOT_OK(builder.Append(views[i]));
       }
     }
 
@@ -307,29 +226,19 @@ class LobColumnReaderImpl : public LobColumnReader {
                                                             const std::vector<int32_t>& row_offsets) override {
     ARROW_ASSIGN_OR_RAISE(auto cache, GetReadCache());
 
-    ARROW_ASSIGN_OR_RAISE(auto reader, GetOrOpenReader(fs_, config_, cache, file_id_str));
-
-    // convert to int64_t for take API
-    std::vector<int64_t> indices;
-    indices.reserve(row_offsets.size());
-    for (auto offset : row_offsets) {
-      indices.push_back(static_cast<int64_t>(offset));
+    if (row_offsets.empty()) {
+      return arrow::Status::Invalid("LOB row offsets must not be empty");
     }
-
-    ARROW_ASSIGN_OR_RAISE(auto table, reader->take(indices));
-
-    std::vector<std::vector<uint8_t>> results;
-    results.reserve(row_offsets.size());
-
-    auto lob_column = table->column(0);
-    for (int chunk_idx = 0; chunk_idx < lob_column->num_chunks(); chunk_idx++) {
-      const auto& chunk = *lob_column->chunk(chunk_idx);
-      for (int64_t k = 0; k < chunk.length(); k++) {
-        ARROW_ASSIGN_OR_RAISE(auto view, GetChunkView(chunk, k));
-        results.push_back(CopyToBytes(view));
+    Offsets offsets;
+    offsets.reserve(row_offsets.size());
+    for (size_t i = 0; i < row_offsets.size(); ++i) {
+      if (row_offsets[i] < 0) {
+        return arrow::Status::Invalid("negative LOB row offset at index ", i);
       }
+      offsets.emplace_back(i, row_offsets[i]);
     }
-
+    std::vector<std::vector<uint8_t>> results(row_offsets.size());
+    ARROW_RETURN_NOT_OK(ReadFile(cache, file_id_str, offsets, results));
     return results;
   }
 
@@ -360,6 +269,17 @@ class LobColumnReaderImpl : public LobColumnReader {
   }
 
   private:
+  arrow::Status ReadFile(const std::shared_ptr<ReaderCache>& cache,
+                         const std::string& file_id,
+                         Offsets& offsets,
+                         std::vector<std::vector<uint8_t>>& results) {
+    ARROW_ASSIGN_OR_RAISE(auto reader, GetOrOpenReader(fs_, config_, cache, file_id));
+    FileTask task(std::move(reader), offsets);
+    ARROW_ASSIGN_OR_RAISE(auto table, task.reader->take(task.rows));
+    return task.Scatter(table,
+                        [&](size_t position, std::string_view value) { results[position] = CopyToBytes(value); });
+  }
+
   template <typename Batch>
   folly::SemiFuture<arrow::Result<Batch>> ReadBatchAsyncImpl(const std::vector<EncodedRef>& encoded_refs) {
     FOLLY_ARROW_ASSIGN_OR_RAISE(auto cache, GetReadCache());
@@ -368,24 +288,9 @@ class LobColumnReaderImpl : public LobColumnReader {
     // Copy inline bytes and decode file references before returning. No caller
     // buffers are retained by the deferred work.
     for (size_t i = 0; i < encoded_refs.size(); ++i) {
-      const auto& ref = encoded_refs[i];
-      if (!ref.data || ref.size == 0) {
-        continue;
-      }
-      if (IsInlineData(ref.data)) {
-        const uint8_t* payload;
-        size_t size;
-        DecodeInlineData(ref.data, ref.size, &payload, &size);
-        if (payload) {
-          results[i].assign(reinterpret_cast<const char*>(payload), size);
-        }
-      } else {
-        if (ref.size != LOB_REFERENCE_SIZE) {
-          return folly::makeSemiFuture(
-              arrow::Result<Batch>(arrow::Status::Invalid("invalid LOB reference size at index ", i)));
-        }
-        auto ref_value = DecodeLOBReference(ref.data);
-        files[ref_value.file_id].emplace_back(i, ref_value.row_offset);
+      FOLLY_ARROW_ASSIGN_OR_RAISE(auto value, GroupReference(encoded_refs[i], i, files));
+      if (!value.empty()) {
+        results[i].assign(value);
       }
     }
     Batch batch = [&]() -> Batch {
@@ -413,27 +318,13 @@ class LobColumnReaderImpl : public LobColumnReader {
     if (files.empty()) {
       return folly::makeSemiFuture(arrow::Result<Batch>(std::move(results)));
     }
-    struct FileTask {
-      std::shared_ptr<vortex::VortexFormatReader> reader;
-      std::vector<int64_t> rows;
-      std::vector<std::vector<size_t>> positions;
-    };
     std::vector<FileTask> tasks;
     tasks.reserve(files.size());
     // Open all requested files before any scans are submitted, reusing the same
     // cache as synchronous reads. A failed open cannot abandon a running scan.
     for (auto& [file_id, offsets] : files) {
       FOLLY_ARROW_ASSIGN_OR_RAISE(auto reader, GetOrOpenReader(fs, config, cache, file_id));
-      std::sort(offsets.begin(), offsets.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
-      FileTask task{std::move(reader), {}, {}};
-      for (const auto& [position, offset] : offsets) {
-        if (task.rows.empty() || task.rows.back() != offset) {
-          task.rows.push_back(offset);
-          task.positions.emplace_back();
-        }
-        task.positions.back().push_back(position);
-      }
-      tasks.push_back(std::move(task));
+      tasks.emplace_back(std::move(reader), offsets);
     }
 
     std::vector<folly::SemiFuture<TableResult>> futures;
@@ -451,47 +342,25 @@ class LobColumnReaderImpl : public LobColumnReader {
           }));
     }
     return folly::collectAll(std::move(futures))
-        .deferValue([results = std::move(results),
-                     tasks = std::move(tasks)](auto&& completed) mutable -> arrow::Result<Batch> {
-          // collectAll completes every scan before propagating any Arrow error
-          // or backend exception. Result assembly runs on the caller executor.
-          for (size_t i = 0; i < tasks.size(); ++i) {
-            ARROW_ASSIGN_OR_RAISE(auto table, std::move(completed[i]).value());
-            const auto& positions = tasks[i].positions;
-            if (!table || table->num_columns() != 1 || table->num_rows() != static_cast<int64_t>(positions.size())) {
-              return MakeExtendError(ExtendStatusCode::PackedUnexpected, "LOB take returned an unexpected shape");
-            }
-            if constexpr (std::is_same_v<Batch, LobBatchViews>)
-              results.owners.push_back(table);
-            size_t row = 0;
-            for (const auto& chunk : table->column(0)->chunks()) {
-              const auto type_id = chunk->type_id();
-              const bool byte_view = type_id == arrow::Type::STRING_VIEW || type_id == arrow::Type::BINARY_VIEW;
-              if (!byte_view && type_id != arrow::Type::STRING && type_id != arrow::Type::BINARY) {
-                return MakeExtendError(ExtendStatusCode::PackedUnexpected, "LOB take returned an unexpected type");
-              }
-              const auto* byte_views = byte_view ? static_cast<const arrow::BinaryViewArray*>(chunk.get()) : nullptr;
-              const auto* binary = byte_view ? nullptr : static_cast<const arrow::BinaryArray*>(chunk.get());
-              for (int64_t k = 0; k < chunk->length(); ++k) {
-                if (chunk->IsNull(k)) {
-                  return MakeExtendError(ExtendStatusCode::PackedUnexpected, "LOB take returned an unexpected null");
-                }
-                const auto value = byte_views ? byte_views->GetView(k) : binary->GetView(k);
-                const auto& destinations = positions[row++];
-                if constexpr (std::is_same_v<Batch, LobBatchViews>) {
-                  for (const auto position : destinations) {
+        .deferValue(
+            [results = std::move(results), tasks = std::move(tasks)](auto&& completed) mutable -> arrow::Result<Batch> {
+              // collectAll completes every scan before propagating any Arrow error
+              // or backend exception. Result assembly runs on the caller executor.
+              for (size_t i = 0; i < tasks.size(); ++i) {
+                ARROW_ASSIGN_OR_RAISE(auto table, std::move(completed[i]).value());
+                ARROW_RETURN_NOT_OK(tasks[i].Scatter(table, [&](size_t position, std::string_view value) {
+                  if constexpr (std::is_same_v<Batch, LobBatchViews>) {
                     results.values[position] = value;
+                  } else {
+                    results[position].assign(value);
                   }
-                } else {
-                  for (const auto position : destinations) {
-                    results[position].assign(value.data(), value.size());
-                  }
+                }));
+                if constexpr (std::is_same_v<Batch, LobBatchViews>) {
+                  results.owners.push_back(std::move(table));
                 }
               }
-            }
-          }
-          return std::move(results);
-        });
+              return std::move(results);
+            });
   }
 
   static arrow::Result<std::shared_ptr<vortex::VortexFormatReader>> GetOrOpenReader(
@@ -514,7 +383,8 @@ class LobColumnReaderImpl : public LobColumnReader {
     auto schema = arrow::schema({arrow::field(field_name, text ? arrow::utf8_view() : arrow::binary_view(), false)});
     auto reader =
         std::make_shared<vortex::VortexFormatReader>(fs, schema, BuildLOBFilePath(config.lob_base_path, file_id),
-                                                     config.properties, std::vector<std::string>{field_name});
+                                                     config.properties, std::vector<std::string>{field_name},
+                                                     /*file_size=*/0, /*footer_size=*/0, config.key_retriever);
     ARROW_RETURN_NOT_OK(reader->open());
     {
       auto locked = cache->lock();
@@ -540,7 +410,14 @@ class LobColumnReaderImpl : public LobColumnReader {
 // factory function to create LobColumnReader
 arrow::Result<std::unique_ptr<LobColumnReader>> CreateLobColumnReader(std::shared_ptr<arrow::fs::FileSystem> fs,
                                                                       const LobColumnConfig& config) {
-  return std::make_unique<LobColumnReaderImpl>(std::move(fs), config);
+  if (!fs || config.lob_base_path.empty()) {
+    return arrow::Status::Invalid("LOB reader requires a filesystem and a non-empty lob_base_path");
+  }
+  auto normalized = config;
+  if (!normalized.properties) {
+    normalized.properties = std::make_shared<const api::Properties>();
+  }
+  return std::make_unique<LobColumnReaderImpl>(std::move(fs), normalized);
 }
 
 }  // namespace milvus_storage::lob_column

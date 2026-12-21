@@ -447,6 +447,7 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
   const auto read_options = iceberg::ToReaderOptions(fs_config);
 
   auto metadata = std::make_shared<Metadata>();
+  metadata->cacheable = !key_retriever && !has_writer_encryption_key(properties);
   metadata->cache_key = cache_key(file, properties);
   metadata->path = file.path;
   metadata->payload.read_path = parsed.read_path;
@@ -462,6 +463,7 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
                                                          file, properties, key_retriever));
         metadata->file_schema = parquet_metadata->file_schema;
         metadata->payload.direct_physical_row_groups = parquet_metadata->row_group_infos;
+        metadata->cacheable = metadata->cacheable && parquet_metadata->cacheable;
         direct_cache_size = parquet_metadata->cache_size;
         metadata->payload.direct_file_metadata = std::move(parquet_metadata);
       } else {
@@ -469,6 +471,7 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
                               parquet::ParquetFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
         metadata->file_schema = parquet_metadata->file_schema;
         metadata->payload.direct_physical_row_groups = parquet_metadata->row_group_infos;
+        metadata->cacheable = metadata->cacheable && parquet_metadata->cacheable;
         direct_cache_size = parquet_metadata->cache_size;
         metadata->payload.direct_file_metadata = std::move(parquet_metadata);
       }
@@ -477,6 +480,7 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
                             vortex::VortexFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
       metadata->file_schema = vortex_metadata->file_schema;
       metadata->payload.direct_physical_row_groups = vortex_metadata->row_group_infos;
+      metadata->cacheable = metadata->cacheable && vortex_metadata->cacheable;
       direct_cache_size = vortex_metadata->cache_size;
       metadata->payload.direct_file_metadata = std::move(vortex_metadata);
     } else {

@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "milvus-storage/column_groups.h"
+#include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/lob_column/lob_column_manager.h"
@@ -54,6 +55,9 @@ struct SegmentWriterConfig {
   //   - LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED: group by column name patterns
   //   - LOON_COLUMN_GROUP_POLICY_SIZE_BASED: group by column sizes
   std::shared_ptr<const api::Properties> properties = std::make_shared<const api::Properties>();
+
+  // Default key retriever for historical LOB references in rewrite mode.
+  KeyRetriever key_retriever = nullptr;
 };
 
 // output returned by SegmentWriter::Close()
@@ -136,6 +140,8 @@ class SegmentWriter {
                                                               const SegmentWriterConfig& config);
 
   // write a RecordBatch
+  // Supply GetInputSchema(). Validation errors before processing LOB columns
+  // are recoverable. After column processing starts, failures require Abort().
   // TEXT columns are automatically extracted and written to LOB files
   // the LOBReferences are stored in the Parquet files
   virtual arrow::Status Write(const std::shared_ptr<arrow::RecordBatch>& batch) = 0;
@@ -169,6 +175,9 @@ class SegmentWriter {
 
   // get the original schema
   virtual std::shared_ptr<arrow::Schema> GetOriginalSchema() const = 0;
+
+  // Fields in rewrite mode receive binary LOB references instead of logical values.
+  virtual std::shared_ptr<arrow::Schema> GetInputSchema() const { return GetOriginalSchema(); }
 
   // check if the writer is closed
   virtual bool IsClosed() const = 0;

@@ -51,6 +51,9 @@ arrow::Status FormatReaderMetadataCache<ReaderT>::add(
     return arrow::Status::Invalid("Cannot add null format reader metadata to cache");
   }
 
+  if (!metadata->cacheable) {
+    return arrow::Status::Invalid("Cannot cache credential-bound format reader metadata");
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   entries_[std::move(key)] = Entry{std::move(metadata)};
   return arrow::Status::OK();
@@ -127,6 +130,9 @@ arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
     return status;
   }
 
+  if (!metadata->cacheable) {
+    return arrow::Status::Invalid("Cannot cache credential-bound format reader metadata");
+  }
   // The async leader may have populated the cache while this independent load
   // was running. Preserve the first successful cached value so both paths
   // converge on one immutable metadata instance when both loads succeed.
@@ -221,14 +227,17 @@ typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadata
     const std::string& key,
     const std::shared_ptr<InFlightLoad>& in_flight_load,
     typename FormatReaderMetadataCache<ReaderT>::MetadataResult load_result) {
-  // Normalize a successful-but-null loader result into an error before exposing
-  // it to the cache or any waiter.
+  // Reject invalid or credential-bound metadata before the cache or any
+  // singleflight follower can observe it, even if another load won the race.
   auto status = load_result.status();
   MetadataPtr metadata;
   if (load_result.ok()) {
     metadata = std::move(load_result).ValueOrDie();
     if (!metadata) {
       status = arrow::Status::Invalid("Format reader metadata loader returned null metadata");
+    } else if (!metadata->cacheable) {
+      status = arrow::Status::Invalid("Cannot cache credential-bound format reader metadata");
+      metadata.reset();
     }
   }
 

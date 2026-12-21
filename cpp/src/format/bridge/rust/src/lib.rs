@@ -32,6 +32,8 @@ mod iceberg_bridgeimpl;
 mod iceberg_opendal;
 #[path = "iceberg/iceberg_testutil.rs"]
 mod iceberg_testutil;
+#[path = "common/key_retriever_ffi.rs"]
+mod key_retriever_ffi;
 #[path = "lance/lance_bridgeimpl.rs"]
 mod lance_bridgeimpl;
 #[path = "lance/lance_memory_estimator.rs"]
@@ -804,7 +806,15 @@ pub mod vortex_ffi {
             format_version: u32,
             row_group_size: u64,
             enable_zstd: bool,
+            enc_enable: bool,
+            raw_key: &[u8],
+            enc_meta: &[u8],
         ) -> Result<Box<VortexWriter>>;
+        fn vortex_validate_encryption_options(
+            raw_key: &[u8],
+            enc_meta: &[u8],
+            enable_stats: bool,
+        ) -> Result<()>;
         unsafe fn write(
             self: &mut VortexWriter,
             in_schema: *mut u8,
@@ -815,6 +825,12 @@ pub mod vortex_ffi {
 
         // reader
         type VortexFile;
+        fn vortex_probe_footer_offset(
+            ps_and_eof: &[u8],
+            file_size: u64,
+            has_key_retriever: bool,
+        ) -> Result<u64>;
+        fn is_encrypted(self: &VortexFile) -> bool;
         fn row_count(self: &VortexFile) -> u64;
         unsafe fn get_schema(self: &VortexFile, out_schema: *mut u8) -> Result<()>;
         fn scan_builder(
@@ -853,6 +869,10 @@ pub mod vortex_ffi {
             file_size: u64,
             footer_size: u64,
             cache_initial_read: bool,
+            key_retriever_ctx: usize,
+            key_retrieve_fn: usize,
+            key_free_fn: usize,
+            key_drop_ctx_fn: usize,
         ) -> Result<Box<VortexFile>>;
 
         type VortexScanBuilder;

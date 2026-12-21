@@ -47,7 +47,7 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
       std::shared_ptr<VortexFile> vxfile;
       uint64_t logical_chunk_rows = 0;
       std::shared_ptr<const std::vector<uint64_t>> column_memory_weights;
-      std::shared_ptr<const api::Properties> properties;
+      std::optional<bool> split_row_indices;
     };
 
     using Metadata = FormatReaderMetadata<Payload>;
@@ -92,8 +92,8 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
                      const std::shared_ptr<const milvus_storage::api::Properties>& properties,
                      const std::vector<std::string>& needed_columns,
                      uint64_t file_size = 0,
-                     uint64_t footer_size = 0);
-  // Defined in the cpp because vxfile_ is a unique_ptr to a forward-declared VortexFile.
+                     uint64_t footer_size = 0,
+                     KeyRetriever key_retriever = nullptr);
   ~VortexFormatReader() override;
 
   [[nodiscard]] arrow::Status open() override;
@@ -165,6 +165,7 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
 
   [[nodiscard]] arrow::Status load_statistics();
   [[nodiscard]] folly::SemiFuture<arrow::Status> load_statistics_async();
+  void release_open_credentials();
 
   VortexFormatReader(MetaTrait::MetadataPtr metadata,
                      uint64_t file_size,
@@ -182,6 +183,8 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
   std::string path_;
   std::shared_ptr<arrow::Schema> read_schema_;
   std::shared_ptr<const milvus_storage::api::Properties> properties_;
+  const bool has_key_retriever_ = false;
+  KeyRetriever key_retriever_;
   uint64_t file_size_ = 0;    ///< Pre-known file size to skip S3 HEAD requests
   uint64_t footer_size_ = 0;  ///< Tail read size before EOF, including V2 ZoneMaps when known
   std::optional<bool> split_row_indices_;

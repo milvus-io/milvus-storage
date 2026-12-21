@@ -26,6 +26,10 @@
 
 namespace milvus_storage::vortex {
 
+// Preflight a lazily created file using the same statistics and Postscript
+// settings as VortexFileWriter::Open. Both key and metadata are binary.
+arrow::Status ValidateEncryptionOptions(const std::string& raw_key, const std::string& enc_meta, bool enable_stats);
+
 class VortexFileWriter final : public FormatWriter {
   public:
   static arrow::Result<std::unique_ptr<VortexFileWriter>> Open(
@@ -52,15 +56,13 @@ class VortexFileWriter final : public FormatWriter {
   VortexFileWriter(std::unique_ptr<FileSystemWrapper> fs_holder,
                    VortexWriter vx_writer,
                    std::shared_ptr<arrow::Schema> schema,
-                   std::string file_path,
-                   std::shared_ptr<const api::Properties> properties);
+                   std::string file_path);
 
   bool closed_;
   std::string file_path_;
   std::unique_ptr<FileSystemWrapper> fs_holder_;
   VortexWriter vx_writer_;
   std::shared_ptr<arrow::Schema> schema_;
-  std::shared_ptr<const api::Properties> properties_;
 
   int64_t written_rows_ = 0;
 };

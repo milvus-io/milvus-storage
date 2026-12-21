@@ -16,6 +16,7 @@
 
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/format/vortex/vortex_planner.h"
+#include "common/key_retriever_c.h"
 #include "runtime/bridge_util.h"
 #include "vortex/vortex_bridge.h"
 
@@ -450,7 +451,7 @@ arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr> VortexFormatReader::Me
   }
 
   auto metadata = std::make_shared<Metadata>(Metadata{
-      .cache_key = cache_key(file, reader->properties_),
+      .cache_key = cache_key(file),
       .path = reader->path_,
       .file_schema = reader->file_schema_,
       .row_group_infos = reader->row_group_infos_,
@@ -461,8 +462,9 @@ arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr> VortexFormatReader::Me
               .vxfile = reader->vxfile_,
               .logical_chunk_rows = reader->logical_chunk_rows_,
               .column_memory_weights = reader->column_memory_weights_,
-              .properties = reader->properties_,
+              .split_row_indices = reader->split_row_indices_,
           },
+      .cacheable = !reader->has_key_retriever_ && !reader->vxfile_->IsEncrypted(),
   });
   return std::static_pointer_cast<const Metadata>(metadata);
 }
@@ -471,12 +473,11 @@ arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr> VortexFormatReader::Me
     const api::ColumnGroupFile& file,
     const std::shared_ptr<const api::Properties>& properties,
     const KeyRetriever& key_retriever) {
-  (void)key_retriever;
   ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, file.path));
   ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(file.path));
   auto reader = std::make_shared<VortexFormatReader>(
       std::move(fs), nullptr, uri.key, properties, std::vector<std::string>{},
-      file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize));
+      file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize), key_retriever);
   ARROW_RETURN_NOT_OK(reader->open());
   return create_metadata_from_reader(reader, file);
 }
@@ -485,17 +486,16 @@ folly::SemiFuture<arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr>>
 VortexFormatReader::MetaTrait::load_metadata_async(const api::ColumnGroupFile& file,
                                                    const std::shared_ptr<const api::Properties>& properties,
                                                    const KeyRetriever& key_retriever) {
-  (void)key_retriever;
-
   // Defer reader construction so cache followers can join the same-key
   // singleflight before the Tokio open is submitted.
   return folly::makeSemiFuture().deferValue(
-      [file, properties](folly::Unit) -> folly::SemiFuture<arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr>> {
+      [file, properties,
+       key_retriever](folly::Unit) -> folly::SemiFuture<arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr>> {
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, file.path));
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(file.path));
         auto reader = std::make_shared<VortexFormatReader>(
             std::move(fs), nullptr, uri.key, properties, std::vector<std::string>{},
-            file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize));
+            file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize), key_retriever);
         // Snapshot immutable schema/split metadata only after async open succeeds.
         return reader->open_async().deferValue(
             [reader = std::move(reader), file](arrow::Status status) -> arrow::Result<MetadataPtr> {
@@ -518,11 +518,6 @@ arrow::Result<std::shared_ptr<VortexFormatReader>> VortexFormatReader::MetaTrait
   auto reader = std::shared_ptr<VortexFormatReader>(
       new VortexFormatReader(metadata, file.Get<uint64_t>(api::kPropertyFileSize),
                              file.Get<uint64_t>(api::kPropertyFooterSize), read_schema, needed_columns));
-  ARROW_ASSIGN_OR_RAISE(
-      auto split_row_indices_mode,
-      api::GetValue<std::string>(metadata->payload.properties, PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES));
-  ARROW_ASSIGN_OR_RAISE(reader->split_row_indices_,
-                        VortexFormatReader::parse_split_row_indices_override(split_row_indices_mode));
   ARROW_RETURN_NOT_OK(reader->set_predicate(predicate));
   return reader;
 }
@@ -546,12 +541,15 @@ VortexFormatReader::VortexFormatReader(const std::shared_ptr<arrow::fs::FileSyst
                                        const std::shared_ptr<const milvus_storage::api::Properties>& properties,
                                        const std::vector<std::string>& needed_columns,
                                        uint64_t file_size,
-                                       uint64_t footer_size)
+                                       uint64_t footer_size,
+                                       KeyRetriever key_retriever)
     : fs_holder_(std::make_shared<FileSystemWrapper>(fs)),
       proj_cols_(needed_columns),
       path_(path),
       read_schema_(schema),
       properties_(properties),
+      has_key_retriever_(static_cast<bool>(key_retriever)),
+      key_retriever_(std::move(key_retriever)),
       file_size_(file_size),
       footer_size_(footer_size),
       vxfile_(nullptr) {}
@@ -580,9 +578,10 @@ VortexFormatReader::VortexFormatReader(MetaTrait::MetadataPtr metadata,
       proj_cols_(needed_columns),
       path_(metadata->path),
       read_schema_(read_schema),
-      properties_(metadata->payload.properties),
+      has_key_retriever_(!metadata->cacheable),
       file_size_(file_size),
       footer_size_(footer_size),
+      split_row_indices_(metadata->payload.split_row_indices),
       file_schema_(metadata->file_schema),
       logical_chunk_rows_(metadata->payload.logical_chunk_rows),
       column_memory_weights_(metadata->payload.column_memory_weights),
@@ -590,6 +589,15 @@ VortexFormatReader::VortexFormatReader(MetaTrait::MetadataPtr metadata,
       vxfile_(metadata->payload.vxfile) {
   if (read_schema_ && read_schema_->num_fields() == 0) {
     read_schema_ = nullptr;
+  }
+}
+
+void VortexFormatReader::release_open_credentials() {
+  // Plain factory readers retain their configuration for their lifetime.
+  // Shared metadata stores only the resolved settings, never Properties.
+  key_retriever_ = nullptr;
+  if (has_key_retriever_ || has_writer_encryption_key(properties_)) {
+    properties_.reset();
   }
 }
 
@@ -606,7 +614,7 @@ arrow::Status VortexFormatReader::open() {
   ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
                         api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
   auto vxfile = VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_, file_size_, footer_size_,
-                                       cache_initial_read);
+                                       cache_initial_read, key_retriever_);
   if (!vxfile.ok()) {
     return MakeBridgeErrorStatus("Failed to open vortex file", vxfile.status());
   }
@@ -625,7 +633,9 @@ arrow::Status VortexFormatReader::open() {
           ? std::make_shared<const std::vector<uint64_t>>(std::move(memory_size_estimate->column_sizes))
           : nullptr;
 
-  return load_statistics();
+  ARROW_RETURN_NOT_OK(load_statistics());
+  release_open_credentials();
+  return arrow::Status::OK();
 }
 
 folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
@@ -665,7 +675,7 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
   auto semi_future = ctx->promise.getSemiFuture();
   // The callback imports the owned Rust handle and publishes reader state only
   // after schema and logical chunk metadata have both been derived successfully.
-  ctx->initialize = [self](uintptr_t handle) -> arrow::Status {
+  ctx->initialize = [self, enable_statistics](uintptr_t handle) -> arrow::Status {
     ARROW_ASSIGN_OR_RAISE(auto vxfile_unique, VortexFile::FromRawHandle(handle));
     auto vxfile = std::shared_ptr<VortexFile>(std::move(vxfile_unique));
     ARROW_ASSIGN_OR_RAISE(auto file_schema, import_vortex_file_schema(*vxfile));
@@ -684,14 +694,21 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
     self->file_schema_ = std::move(file_schema);
     self->column_memory_weights_ = std::move(column_memory_weights);
     self->row_group_infos_ = std::move(row_group_infos);
+    if (!enable_statistics) {
+      self->release_open_credentials();
+    }
     return arrow::Status::OK();
   };
   // Validation failures may call back synchronously, so transfer ownership
   // before crossing the FFI boundary.
-  auto* raw_ctx = ctx.release();
-
+  std::unique_ptr<CppKeyRetrieverContext> key_ctx;
+  if (key_retriever_) {
+    key_ctx = std::make_unique<CppKeyRetrieverContext>(CppKeyRetrieverContext{key_retriever_});
+  }
+  auto keys = ReleaseKeyRetriever(std::move(key_ctx));
   vortex_open_file_async(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_.data(), path_.size(), file_size_,
-                         footer_size_, cache_initial_read, vortex_open_async_callback, raw_ctx);
+                         footer_size_, cache_initial_read, keys.ctx, keys.retrieve_fn, keys.free_fn, keys.drop_ctx_fn,
+                         vortex_open_async_callback, ctx.release());
   if (!enable_statistics) {
     return semi_future;
   }
@@ -701,6 +718,8 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
         return self->load_statistics_async().deferValue([self](arrow::Status status) {
           if (!status.ok()) {
             self->vxfile_.reset();
+          } else {
+            self->release_open_credentials();
           }
           return status;
         });

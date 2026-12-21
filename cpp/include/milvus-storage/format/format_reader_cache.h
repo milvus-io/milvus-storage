@@ -155,6 +155,9 @@ class FormatReaderMetadataCaches final {
   std::tuple<std::shared_ptr<FormatReaderMetadataCache<ReaderTs>>...> caches_;
 };
 
+// Share a cache only within a single filesystem/bucket authorization domain.
+// Cache keys identify files, not caller permissions. Credential-bound loads must bypass it.
+//
 // Public cache handle carried by ReaderImpl and passed down to column-group
 // readers. Concrete reader headers are intentionally not included here, so
 // installed consumers can include public reader headers without private bridge

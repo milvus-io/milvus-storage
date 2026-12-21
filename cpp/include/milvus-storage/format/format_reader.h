@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include <arrow/status.h>
@@ -57,7 +58,24 @@ struct ChunkColumnStatistics {
   std::shared_ptr<const ChunkBloomFilter> bloom_filter;
 };
 
+// Metadata and returned raw keys are binary strings. Callbacks may run concurrently
+// and must keep external resources alive for all accepted asynchronous requests.
+// Use bounded timeouts. Do not wait on the storage Tokio runtime or the executor
+// performing a synchronous LOB open from within a callback.
 using KeyRetriever = std::function<std::string(const std::string&)>;
+
+// Check without copying the key. Malformed values also stay out of shared caches.
+inline bool has_writer_encryption_key(const std::shared_ptr<const api::Properties>& properties) {
+  if (!properties) {
+    return false;
+  }
+  const auto it = properties->find(PROPERTY_WRITER_ENC_KEY);
+  if (it == properties->end()) {
+    return false;
+  }
+  const auto* key = std::get_if<std::string>(&it->second);
+  return !key || !key->empty();
+}
 
 struct ChunkMetadata {
   using ColumnStatistics = std::unordered_map<std::string, ChunkColumnStatistics>;
@@ -85,6 +103,8 @@ struct FormatReaderMetadata {
   std::vector<ChunkMetadata> row_group_infos;
   uint64_t cache_size = 0;
   Payload payload;
+  // False for metadata bound to the credentials of its originating reader.
+  bool cacheable = true;
 };
 
 /**
@@ -174,8 +194,8 @@ class FormatReader {
   [[nodiscard]] virtual arrow::Status set_predicate(const std::string& /*predicate*/) { return arrow::Status::OK(); }
 
   // Load reusable file metadata without applying read-time state such as
-  // projection or predicate. The returned metadata is safe to share through
-  // MetadataCache and later reuse to create independent readers.
+  // projection or predicate. Only cacheable metadata may be shared through
+  // MetadataCache, and only within one filesystem/bucket authorization domain.
   template <typename ReaderT>
   static arrow::Result<MetadataPtr<ReaderT>> load_metadata(const api::ColumnGroupFile& file,
                                                            const std::shared_ptr<const api::Properties>& properties,

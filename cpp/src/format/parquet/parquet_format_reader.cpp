@@ -494,6 +494,7 @@ arrow::Result<ParquetFormatReader::MetaTrait::MetadataPtr> ParquetFormatReader::
   }
 
   auto metadata = std::make_shared<Metadata>();
+  metadata->cacheable = !reader->key_retriever_ && !has_writer_encryption_key(reader->properties_);
   metadata->cache_key = cache_key(file, reader->properties_);
   metadata->path = reader->path_;
   metadata->file_schema = reader->schema_;

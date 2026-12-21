@@ -233,6 +233,7 @@ arrow::Result<IcebergFormatReader::MetaTrait::MetadataPtr> IcebergFormatReader::
   std::shared_ptr<arrow::Schema> file_schema;
   std::vector<ChunkMetadata> physical_row_groups;
   uint64_t data_cache_size = 0;
+  bool data_cacheable;
   decltype(Payload::data_metadata) data_metadata_variant;
 
   if (backend == parquet::Backend::Rust) {
@@ -244,6 +245,7 @@ arrow::Result<IcebergFormatReader::MetaTrait::MetadataPtr> IcebergFormatReader::
     data_path = data_metadata->path;
     file_schema = data_metadata->file_schema;
     physical_row_groups = data_metadata->row_group_infos;
+    data_cacheable = data_metadata->cacheable;
     data_cache_size = data_metadata->cache_size;
     data_metadata_variant = std::move(data_metadata);
   } else {
@@ -255,6 +257,7 @@ arrow::Result<IcebergFormatReader::MetaTrait::MetadataPtr> IcebergFormatReader::
     data_path = data_metadata->path;
     file_schema = data_metadata->file_schema;
     physical_row_groups = data_metadata->row_group_infos;
+    data_cacheable = data_metadata->cacheable;
     data_cache_size = data_metadata->cache_size;
     data_metadata_variant = std::move(data_metadata);
   }
@@ -266,6 +269,7 @@ arrow::Result<IcebergFormatReader::MetaTrait::MetadataPtr> IcebergFormatReader::
                         build_logical_row_group_infos(physical_row_groups, *sorted_deletions));
 
   auto metadata = std::make_shared<Metadata>();
+  metadata->cacheable = !key_retriever && !has_writer_encryption_key(properties) && data_cacheable;
   metadata->cache_key = cache_key(file, properties);
   metadata->path = std::move(data_path);
   metadata->file_schema = std::move(file_schema);

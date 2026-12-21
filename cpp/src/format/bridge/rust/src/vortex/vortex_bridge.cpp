@@ -10,6 +10,7 @@
 #include <arrow/c/bridge.h>
 #include <arrow/record_batch.h>
 
+#include "common/key_retriever_c.h"
 #include "runtime/bridge_util.h"
 
 namespace milvus_storage::vortex {
@@ -198,11 +199,20 @@ arrow::Result<VortexWriter> VortexWriter::Open(uint8_t* fs_rawptr,
                                                bool enable_stats,
                                                uint32_t format_version,
                                                uint64_t row_group_size,
-                                               bool enable_zstd) {
-  return CatchRustResult<VortexWriter>([&]() {
-    return VortexWriter(ffi::open_writer(fs_rawptr, rust::Str(path.data(), path.length()), enable_stats, format_version,
-                                         row_group_size, enable_zstd));
-  });
+                                               bool enable_zstd,
+                                               bool enc_enable,
+                                               const std::string& raw_key,
+                                               const std::string& enc_meta) {
+  try {
+    return VortexWriter(ffi::open_writer(fs_rawptr, rust::Str(path), enable_stats, format_version, row_group_size,
+                                         enable_zstd, enc_enable,
+                                         {reinterpret_cast<const uint8_t*>(raw_key.data()), raw_key.size()},
+                                         {reinterpret_cast<const uint8_t*>(enc_meta.data()), enc_meta.size()}));
+  } catch (const std::invalid_argument& e) {
+    return arrow::Status::Invalid("Invalid Vortex path: ", e.what());
+  } catch (const rust::Error& e) {
+    return arrow::Status::Invalid("Invalid Vortex writer options: ", e.what());
+  }
 }
 
 arrow::Status VortexWriter::Write(ArrowSchema& in_schema, ArrowArray& in_array) {
@@ -218,22 +228,33 @@ arrow::Result<ffi::VortexWriteSummary> VortexWriter::Close() {
   return CatchRustResult<ffi::VortexWriteSummary>([&]() { return impl_->close(); });
 }
 
-arrow::Result<VortexFile> VortexFile::Open(uint8_t* fs_rawptr,
-                                           const std::string& path,
-                                           uint64_t file_size,
-                                           uint64_t footer_size) {
-  return CatchRustResult<VortexFile>([&]() {
-    return VortexFile(ffi::open_file(fs_rawptr, rust::Str(path.data(), path.length()), file_size, footer_size,
-                                     /*cache_initial_read=*/true));
-  });
+arrow::Result<VortexFile> VortexFile::Open(
+    uint8_t* fs_rawptr, const std::string& path, uint64_t file_size, uint64_t footer_size, KeyRetriever key_retriever) {
+  ARROW_ASSIGN_OR_RAISE(auto file, OpenUnique(fs_rawptr, path, file_size, footer_size, true, std::move(key_retriever)));
+  return std::move(*file);
 }
 
-arrow::Result<std::unique_ptr<VortexFile>> VortexFile::OpenUnique(
-    uint8_t* fs_rawptr, const std::string& path, uint64_t file_size, uint64_t footer_size, bool cache_initial_read) {
-  return CatchRustResult<std::unique_ptr<VortexFile>>([&]() {
-    return std::unique_ptr<VortexFile>(new VortexFile(
-        ffi::open_file(fs_rawptr, rust::Str(path.data(), path.length()), file_size, footer_size, cache_initial_read)));
-  });
+arrow::Result<std::unique_ptr<VortexFile>> VortexFile::OpenUnique(uint8_t* fs_rawptr,
+                                                                  const std::string& path,
+                                                                  uint64_t file_size,
+                                                                  uint64_t footer_size,
+                                                                  bool cache_initial_read,
+                                                                  KeyRetriever key_retriever) {
+  try {
+    rust::Str rust_path(path);
+    std::unique_ptr<CppKeyRetrieverContext> key_ctx;
+    if (key_retriever) {
+      key_ctx = std::make_unique<CppKeyRetrieverContext>(CppKeyRetrieverContext{std::move(key_retriever)});
+    }
+    auto keys = ReleaseKeyRetriever(std::move(key_ctx));
+    auto file = ffi::open_file(fs_rawptr, rust_path, file_size, footer_size, cache_initial_read, keys.ctx,
+                               keys.retrieve_fn, keys.free_fn, keys.drop_ctx_fn);
+    return std::unique_ptr<VortexFile>(new VortexFile(std::move(file)));
+  } catch (const std::invalid_argument& e) {
+    return arrow::Status::Invalid("Invalid Vortex path: ", e.what());
+  } catch (const rust::Error& e) {
+    return MakeBridgeErrorStatus(e.what());
+  }
 }
 
 arrow::Result<std::unique_ptr<VortexFile>> VortexFile::FromRawHandle(uintptr_t handle) {
@@ -243,8 +264,11 @@ arrow::Result<std::unique_ptr<VortexFile>> VortexFile::FromRawHandle(uintptr_t h
   auto* raw = reinterpret_cast<ffi::VortexFile*>(handle);
   // Reconstructing rust::Box adopts the allocation returned by Rust; the
   // resulting VortexFile must be the only owner of this handle.
-  return std::unique_ptr<VortexFile>(new VortexFile(rust::Box<ffi::VortexFile>::from_raw(raw)));
+  auto file = rust::Box<ffi::VortexFile>::from_raw(raw);
+  return std::unique_ptr<VortexFile>(new VortexFile(std::move(file)));
 }
+
+bool VortexFile::IsEncrypted() const { return impl_->is_encrypted(); }
 
 uint64_t VortexFile::RowCount() const { return impl_->row_count(); }
 

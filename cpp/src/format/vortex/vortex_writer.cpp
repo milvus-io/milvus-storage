@@ -21,41 +21,61 @@
 
 #include "milvus-storage/properties.h"
 #include "milvus-storage/common/arrow_util.h"
+#include "milvus-storage/common/encryption_util.h"
 #include "milvus-storage/filesystem/fs.h"
 
 namespace milvus_storage::vortex {
 
 using namespace milvus_storage::api;
 
+arrow::Status ValidateEncryptionOptions(const std::string& raw_key, const std::string& enc_meta, bool enable_stats) {
+  return CatchRustStatus(
+      [](std::string_view message) { return arrow::Status::Invalid("Invalid Vortex encryption options: ", message); },
+      [&] {
+        ffi::vortex_validate_encryption_options({reinterpret_cast<const uint8_t*>(raw_key.data()), raw_key.size()},
+                                                {reinterpret_cast<const uint8_t*>(enc_meta.data()), enc_meta.size()},
+                                                enable_stats);
+      });
+}
+
 arrow::Result<std::unique_ptr<VortexFileWriter>> VortexFileWriter::Open(
     const std::shared_ptr<arrow::fs::FileSystem>& fs,
     std::shared_ptr<arrow::Schema> schema,
     const std::string& file_path,
     const std::shared_ptr<const api::Properties>& properties) {
+  ARROW_ASSIGN_OR_RAISE(auto enable_stats, GetValue<bool>(properties, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS));
+  ARROW_ASSIGN_OR_RAISE(auto version, GetValue<uint64_t>(properties, PROPERTY_WRITER_VORTEX_FORMAT_VERSION));
+  ARROW_ASSIGN_OR_RAISE(auto group_size, GetValue<uint64_t>(properties, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE));
+  ARROW_ASSIGN_OR_RAISE(auto enable_zstd, GetValue<bool>(properties, PROPERTY_WRITER_VORTEX_ENABLE_ZSTD));
+  ARROW_ASSIGN_OR_RAISE(auto enc_enable, GetValue<bool>(properties, PROPERTY_WRITER_ENC_ENABLE));
+  std::string raw_key;
+  std::string enc_meta;
+  if (enc_enable) {
+    ARROW_ASSIGN_OR_RAISE(auto algorithm, GetValue<std::string>(properties, PROPERTY_WRITER_ENC_ALGORITHM));
+    if (algorithm != ENCRYPTION_ALGORITHM_AES_GCM_V1) {
+      return arrow::Status::Invalid("Vortex encryption requires AES_GCM_V1");
+    }
+    ARROW_ASSIGN_OR_RAISE(auto key, GetValue<std::string>(properties, PROPERTY_WRITER_ENC_KEY));
+    ARROW_ASSIGN_OR_RAISE(enc_meta, GetValue<std::string>(properties, PROPERTY_WRITER_ENC_META));
+    ARROW_ASSIGN_OR_RAISE(raw_key, DecodeBase64EncryptionKey(key));
+  }
   auto fs_holder = std::make_unique<FileSystemWrapper>(fs);
-  ARROW_ASSIGN_OR_RAISE(
-      auto vx_writer,
-      VortexWriter::Open(
-          reinterpret_cast<uint8_t*>(fs_holder.get()), file_path,
-          GetValueNoError<bool>(properties, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS),
-          static_cast<uint32_t>(GetValueNoError<uint64_t>(properties, PROPERTY_WRITER_VORTEX_FORMAT_VERSION)),
-          GetValueNoError<uint64_t>(properties, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE),
-          GetValueNoError<bool>(properties, PROPERTY_WRITER_VORTEX_ENABLE_ZSTD)));
+  ARROW_ASSIGN_OR_RAISE(auto vx_writer, VortexWriter::Open(reinterpret_cast<uint8_t*>(fs_holder.get()), file_path,
+                                                           enable_stats, static_cast<uint32_t>(version), group_size,
+                                                           enable_zstd, enc_enable, raw_key, enc_meta));
   return std::unique_ptr<VortexFileWriter>(
-      new VortexFileWriter(std::move(fs_holder), std::move(vx_writer), std::move(schema), file_path, properties));
+      new VortexFileWriter(std::move(fs_holder), std::move(vx_writer), std::move(schema), file_path));
 }
 
 VortexFileWriter::VortexFileWriter(std::unique_ptr<FileSystemWrapper> fs_holder,
                                    VortexWriter vx_writer,
                                    std::shared_ptr<arrow::Schema> schema,
-                                   std::string file_path,
-                                   std::shared_ptr<const api::Properties> properties)
+                                   std::string file_path)
     : closed_(false),
       file_path_(std::move(file_path)),
       fs_holder_(std::move(fs_holder)),
       vx_writer_(std::move(vx_writer)),
-      schema_(std::move(schema)),
-      properties_(std::move(properties)) {}
+      schema_(std::move(schema)) {}
 
 arrow::Status VortexFileWriter::Write(const std::shared_ptr<arrow::RecordBatch> batch) {
   if (closed_) {

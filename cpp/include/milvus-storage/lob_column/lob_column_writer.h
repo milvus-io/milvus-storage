@@ -50,7 +50,9 @@ struct LobFileResult {
 // handles the decision of inline vs LOB storage and generates LOBReferences
 //
 // the writer outputs encoded references (24 bytes each for LOB, variable for inline)
-// that should be stored in the segment's reference binlog (parquet format)
+// that should be stored in the segment's reference column. Writer encryption
+// covers the external Vortex files. Inline bytes in returned references remain
+// plaintext until the caller writes them into an encrypted main column group.
 //
 // lifecycle:
 //   1. create writer via LobColumnManager::CreateWriter()
