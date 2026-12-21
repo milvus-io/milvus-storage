@@ -49,9 +49,7 @@ use vortex::file::WriteStrategyBuilder;
 use crate::VORTEX_RT;
 use crate::VORTEX_SESSION;
 use crate::filesystem_c::*;
-use crate::key_retriever_ffi::{
-    FfiKeyRetrieverCore, KEY_NOT_FOUND, KEY_PERMISSION_DENIED, KEY_TIMED_OUT,
-};
+use crate::key_retriever_ffi::{FfiKeyRetrieverCore, KEY_NOT_FOUND};
 use crate::vortex_ffi as ffi;
 use crate::vortex_layout_strategy_v2::{LAYOUT_ID, build_row_group_strategy};
 
@@ -1873,10 +1871,6 @@ impl KeyRetriever for TrackingVortexKeyRetriever {
                 core.retrieve_with(&meta, |result| match result {
                     Ok(key) => EncryptionKey::try_from_slice(key),
                     // Never return native diagnostic text through the Vortex bridge.
-                    Err((KEY_TIMED_OUT, _)) => Err(vortex_err!("Vortex key retrieval timed out")),
-                    Err((KEY_PERMISSION_DENIED, _)) => {
-                        Err(vortex_err!("Vortex key retrieval permission denied"))
-                    }
                     Err((KEY_NOT_FOUND, _)) => Err(vortex_err!("Vortex key not found")),
                     Err(_) => Err(vortex_err!("Vortex KeyRetriever callback failed")),
                 })
@@ -1983,9 +1977,6 @@ async fn open_file_impl(
         .map_err(VortexError::from)?;
 
     let resolved_key = tracker.and_then(|retriever| retriever.resolved.get().cloned());
-    if file.footer().encryption_specs().is_empty() != resolved_key.is_none() {
-        bail!("Vortex file encryption and key resolution disagree");
-    }
     read_source.start_data_reads();
 
     Ok(Box::new(VortexFile {

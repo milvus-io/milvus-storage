@@ -329,9 +329,6 @@ arrow::Status VortexFooterReader::Impl::LoadFooter(const std::shared_ptr<arrow::
                           return ffi::vortex_probe_footer_offset({probe->data(), probe_size}, file_size,
                                                                  static_cast<bool>(key_retriever));
                         }));
-  if (footer_start < kHeaderSize || footer_start > file_size - probe_size) {
-    return arrow::Status::Invalid("Invalid Vortex footer offset");
-  }
   ARROW_RETURN_NOT_OK(fill_tail(file_size - footer_start));
   footer_size = file_size - footer_start - kEofSize;
   auto result = VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder.get()), sparse_path, file_size, footer_size,
@@ -406,30 +403,25 @@ arrow::Status VortexFooterReader::Open(const std::shared_ptr<arrow::fs::FileSyst
     return arrow::Status::Invalid("VortexFooterReader::Open requires a non-null filesystem");
   }
 
-  // Publish only an entirely initialized reader. A failed probe, authentication,
-  // ZoneMap load or schema import leaves the original configuration intact.
-  auto pending = std::make_unique<Impl>();
-  pending->sparse_fs = impl_->sparse_fs;
-  pending->sparse_path = impl_->sparse_path;
-  pending->path = impl_->path;
-  pending->file_size = impl_->file_size;
-  pending->footer_size = impl_->footer_size;
-  pending->key_retriever = impl_->key_retriever;
-  ARROW_RETURN_NOT_OK(pending->ResolveFileSize(fs));
-  if (pending->file_size < kHeaderSize + kEofSize ||
-      pending->file_size > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
-      pending->footer_size > pending->file_size - kEofSize) {
+  ARROW_RETURN_NOT_OK(impl_->ResolveFileSize(fs));
+  if (impl_->file_size < kHeaderSize + kEofSize ||
+      impl_->file_size > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+      impl_->footer_size > impl_->file_size - kEofSize) {
     return arrow::Status::Invalid("Invalid Vortex file or footer size");
   }
-  ARROW_RETURN_NOT_OK(pending->PrepareRangeFile());
-  ARROW_ASSIGN_OR_RAISE(auto input_file, fs->OpenInputFile(pending->path));
+  ARROW_RETURN_NOT_OK(impl_->PrepareRangeFile());
+  ARROW_ASSIGN_OR_RAISE(auto input_file, fs->OpenInputFile(impl_->path));
   uint64_t loaded_tail_read_size = 0;
-  ARROW_RETURN_NOT_OK(pending->LoadFooter(input_file, loaded_tail_read_size));
-  if (load_zonemap) {
-    ARROW_RETURN_NOT_OK(pending->LoadZoneMaps(input_file, pending->file_size - loaded_tail_read_size));
+  ARROW_RETURN_NOT_OK(impl_->LoadFooter(input_file, loaded_tail_read_size));
+  auto status = load_zonemap ? impl_->LoadZoneMaps(input_file, impl_->file_size - loaded_tail_read_size)
+                             : arrow::Status::OK();
+  if (status.ok()) {
+    status = impl_->LoadFileSchema();
   }
-  ARROW_RETURN_NOT_OK(pending->LoadFileSchema());
-  impl_ = std::move(pending);
+  if (!status.ok()) {
+    impl_->vxfile.reset();
+    return status;
+  }
   return arrow::Status::OK();
 }
 

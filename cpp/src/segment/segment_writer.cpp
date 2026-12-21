@@ -17,7 +17,6 @@
 #include <arrow/array/array_binary.h>
 #include <arrow/type.h>
 
-#include <regex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -58,12 +57,8 @@ arrow::Status PrepareEncryption(SegmentWriterConfig& config, const api::ColumnGr
     std::unordered_set<std::string> formats;
     ARROW_ASSIGN_OR_RAISE(auto policy_name, api::GetValue<std::string>(props, PROPERTY_WRITER_POLICY));
     if (policy_name == LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED) {
-      try {
-        for (const auto& group : policy.get_column_groups()) {
-          formats.insert(group->format);
-        }
-      } catch (const std::regex_error&) {
-        return arrow::Status::Invalid("invalid schema-based column group pattern");
+      for (const auto& group : policy.get_column_groups()) {
+        formats.insert(group->format);
       }
     } else {
       ARROW_ASSIGN_OR_RAISE(auto format, api::GetValue<std::string>(props, PROPERTY_WRITER_FORMAT));
@@ -253,11 +248,7 @@ class SegmentWriterImpl : public SegmentWriter {
   // row counts. Preserve the first failure and prevent all further writes.
   template <typename Operation>
   arrow::Status RunMutation(Operation operation) {
-    try {
-      poison_status_ = operation();
-    } catch (...) {
-      poison_status_ = arrow::Status::IOError("segment writer operation failed");
-    }
+    poison_status_ = operation();
     return poison_status_;
   }
 

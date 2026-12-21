@@ -66,7 +66,9 @@ impl NativeBuffer {
 
 impl Drop for NativeBuffer {
     fn drop(&mut self) {
-        unsafe { (self.free)(self.ptr, self.len) }
+        if !self.ptr.is_null() {
+            unsafe { (self.free)(self.ptr, self.len) }
+        }
     }
 }
 

@@ -37,14 +37,17 @@ inline arrow::Result<std::optional<int64_t>> TryExtractFieldId(const std::shared
     ARROW_ASSIGN_OR_RAISE(text, metadata->Get(ARROW_FIELD_ID_KEY));
   } else {
     text = field->name();
-    if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos) {
-      return std::nullopt;
+  }
+  if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos) {
+    if (explicit_id) {
+      return arrow::Status::Invalid("invalid field_id for field ", field->name());
     }
+    return std::nullopt;
   }
   int64_t id;
   const auto* end = text.data() + text.size();
   auto [ptr, ec] = std::from_chars(text.data(), end, id);
-  if (ec != std::errc{} || ptr != end || id < 0 || text.front() == '-') {
+  if (ec != std::errc{} || ptr != end) {
     return arrow::Status::Invalid("invalid field_id for field ", field->name());
   }
   return id;

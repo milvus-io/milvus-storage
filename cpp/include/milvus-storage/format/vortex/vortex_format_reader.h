@@ -165,7 +165,6 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
 
   [[nodiscard]] arrow::Status load_statistics();
   [[nodiscard]] folly::SemiFuture<arrow::Status> load_statistics_async();
-  void release_open_credentials();
 
   VortexFormatReader(MetaTrait::MetadataPtr metadata,
                      uint64_t file_size,
@@ -183,7 +182,6 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
   std::string path_;
   std::shared_ptr<arrow::Schema> read_schema_;
   std::shared_ptr<const milvus_storage::api::Properties> properties_;
-  const bool has_key_retriever_ = false;
   KeyRetriever key_retriever_;
   uint64_t file_size_ = 0;    ///< Pre-known file size to skip S3 HEAD requests
   uint64_t footer_size_ = 0;  ///< Tail read size before EOF, including V2 ZoneMaps when known

@@ -17,13 +17,6 @@ constexpr int32_t kKeyOk = 0;
 constexpr int32_t kKeyGenericError = 1;
 constexpr int32_t kKeyNotFound = 4;
 
-void wipe_bytes(void* ptr, size_t len) noexcept {
-  auto* bytes = static_cast<volatile uint8_t*>(ptr);
-  for (size_t i = 0; i < len; ++i) {
-    bytes[i] = 0;
-  }
-}
-
 bool copy_bytes_to_buffer(std::string_view src, uint8_t** out_ptr, size_t* out_len) noexcept {
   if (src.empty()) {
     return true;
@@ -63,9 +56,7 @@ int32_t retrieve_key_trampoline(void* ctx_raw,
     if (key.empty()) {
       return kKeyNotFound;
     }
-    bool copied = copy_bytes_to_buffer(key, out_key, out_len);
-    wipe_bytes(key.data(), key.size());
-    return copied ? kKeyOk : kKeyGenericError;
+    return copy_bytes_to_buffer(key, out_key, out_len) ? kKeyOk : kKeyGenericError;
   } catch (const std::exception& e) {
     auto message = failure;
     if (ctx->include_diagnostic && e.what() && *e.what()) {
@@ -83,12 +74,7 @@ int32_t retrieve_key_trampoline(void* ctx_raw,
   return kKeyGenericError;
 }
 
-void free_key_trampoline(uint8_t* key_ptr, size_t key_len) noexcept {
-  if (key_ptr) {
-    wipe_bytes(key_ptr, key_len);
-    delete[] key_ptr;
-  }
-}
+void free_key_trampoline(uint8_t* key_ptr, size_t /*key_len*/) noexcept { delete[] key_ptr; }
 
 void drop_key_ctx_trampoline(void* ctx_raw) noexcept { delete static_cast<CppKeyRetrieverContext*>(ctx_raw); }
 
