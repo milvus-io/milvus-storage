@@ -28,9 +28,11 @@ namespace milvus_storage::api {
 // Open an unfiltered sequential reader for one fixed V3 snapshot.
 // Supply its column groups, storage properties, segment base path, serialized Milvus
 // CollectionSchema and a nonempty ordered selection of unique top-level IDs.
-// Use the segment directory from the pinned manifest, without the manifest filename.
+// Every projection requires the nonempty segment directory from the pinned manifest.
+// Use the same path and filesystem properties used to open that manifest.
+// Relative paths use fs.* properties. Absolute storage URIs require matching extfs.* properties.
 // TEXT reads resolve inline and external values to UTF-8 using the sibling
-// lobs/<field_id> directories. The path may be empty if TEXT is not projected.
+// lobs/<field_id> directories.
 // Request a struct array by parent ID. All siblings are read together.
 // IDs 0 and 1 select RowID and Timestamp, including when absent from the
 // collection schema. Include any hidden columns needed for filtering.

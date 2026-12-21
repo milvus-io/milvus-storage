@@ -87,19 +87,18 @@ arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> OpenLogicalReader(const
   }
 
   const std::string path(segment_base_path);
+  ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(path));
+  if (uri.key.find_first_not_of('/') == std::string::npos)
+    return arrow::Status::Invalid("segment base path is required");
+
   segment::SegmentReaderConfig config;
   config.properties = properties;
-  if (!plan.text_ids.empty()) {
-    ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(path));
-    if (uri.key.find_first_not_of('/') == std::string::npos)
-      return arrow::Status::Invalid("TEXT projection requires a segment base path");
-    const auto lob_root = (std::filesystem::path(uri.key) / kLobPath).lexically_normal();
-    for (auto id : plan.text_ids) {
-      auto& lob = config.lob_columns[id];
-      lob.field_id = id;
-      lob.lob_base_path = (lob_root / std::to_string(id)).generic_string();
-      lob.properties = properties;
-    }
+  for (auto id : plan.text_ids) {
+    auto& lob = config.lob_columns[id];
+    lob.field_id = id;
+    lob.lob_base_path =
+        (std::filesystem::path(uri.key) / kLobPath / std::to_string(id)).lexically_normal().generic_string();
+    lob.properties = properties;
   }
   ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, path));
   ARROW_ASSIGN_OR_RAISE(auto physical, segment::SegmentReader::Create(fs, groups, plan.physical, {}, config));

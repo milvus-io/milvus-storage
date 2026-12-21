@@ -143,6 +143,7 @@ jobs:
           name: compile-db
           path: |
             cpp/build/Release/compile_commands.json
+            cpp/build/Release/logical-proto/
             cpp/build/Release/src/format/bridge/rust/corrosion_generated/
             cpp/build/Release/_deps/
             cpp/build/Release/milvus-common-src/

@@ -114,10 +114,14 @@ void CheckSplitGroups(const std::string& format, const std::string& sibling_form
 
   auto serialized = collection.SerializeAsString();
   for (auto path : {"", "/", "///"}) {
-    auto missing = OpenLogicalReader(groups, props, path, serialized, {108});
-    ASSERT_TRUE(missing.status().IsInvalid());
+    for (auto id : {107, 108}) {
+      auto missing = OpenLogicalReader(groups, props, path, serialized, {id});
+      ASSERT_TRUE(missing.status().IsInvalid());
+      EXPECT_NE(missing.status().message().find("segment base path"), std::string::npos);
+    }
   }
-  auto without_text = OpenLogicalReader(groups, props, "", serialized, {107});
+  const auto segment = format == LOON_FORMAT_PARQUET ? "partition/segment" : "partition/segment//";
+  auto without_text = OpenLogicalReader(groups, props, segment, serialized, {107});
   ASSERT_TRUE(without_text.ok()) << without_text.status();
   EXPECT_TRUE((*without_text)->Next().ValueOrDie()->column(0)->type()->Equals(utf8()));
   auto names = std::make_shared<std::vector<std::string>>(
@@ -127,7 +131,6 @@ void CheckSplitGroups(const std::string& format, const std::string& sibling_form
   auto physical = Reader::create(groups, nullptr, names, props)->get_record_batch_reader();
   ASSERT_TRUE(physical.ok()) << physical.status();
   auto after = metrics->GetReadCount();
-  const auto segment = format == LOON_FORMAT_PARQUET ? "partition/segment" : "partition/segment//";
   auto stream = OpenLogicalReader(groups, props, segment, serialized, {100, 1, 102, 107, 108});
   ASSERT_TRUE(stream.ok()) << stream.status();
   // Compare metadata I/O before either stream consumes any rows.
@@ -180,7 +183,7 @@ void CheckSplitGroups(const std::string& format, const std::string& sibling_form
     half.set_fieldid(106);
     return parent({half}).SerializeAsString();
   };
-  auto required = OpenLogicalReader(groups, props, "", projection(pb::Float16Vector), {102});
+  auto required = OpenLogicalReader(groups, props, segment, projection(pb::Float16Vector), {102});
   ASSERT_TRUE(required.ok()) << required.status();
   auto first = (*required)->Next().ValueOrDie();
   ASSERT_TRUE(first->ValidateFull().ok());
@@ -189,7 +192,7 @@ void CheckSplitGroups(const std::string& format, const std::string& sibling_form
   EXPECT_EQ(static_cast<FixedSizeBinaryArray&>(*items.field(0)).GetView(0),
             std::string_view(reinterpret_cast<const char*>(pair), sizeof(pair)));
   // Equal-width encodings are interpreted by the connector using CollectionSchema.
-  auto alternate = OpenLogicalReader(groups, props, "", projection(pb::BFloat16Vector), {102});
+  auto alternate = OpenLogicalReader(groups, props, segment, projection(pb::BFloat16Vector), {102});
   ASSERT_TRUE(alternate.ok()) << alternate.status();
   auto batch = (*alternate)->Next();
   ASSERT_TRUE(batch.ok()) << batch.status();
@@ -205,7 +208,7 @@ TEST(LogicalReader, MissingOrAmbiguousSource) {
     auto group = std::make_shared<ColumnGroup>();
     group->columns = {"103"};
     groups->assign(count, group);
-    auto result = OpenLogicalReader(groups, props, "", bytes, {102});
+    auto result = OpenLogicalReader(groups, props, "partition/segment", bytes, {102});
     ASSERT_TRUE(result.status().IsInvalid());
     EXPECT_NE(result.status().message().find("missing or ambiguous source 103"), std::string::npos);
   }
@@ -214,7 +217,7 @@ TEST(LogicalReader, MissingOrAmbiguousSource) {
 TEST(LogicalReader, NullColumnGroup) {
   auto groups = std::make_shared<ColumnGroups>();
   groups->push_back(nullptr);
-  auto result = OpenLogicalReader(groups, std::make_shared<Properties>(), "", "", {});
+  auto result = OpenLogicalReader(groups, std::make_shared<Properties>(), "partition/segment", "", {});
   ASSERT_FALSE(result.ok());
   EXPECT_NE(result.status().message().find("null column group"), std::string::npos);
 }

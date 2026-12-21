@@ -127,7 +127,7 @@ void BM_LogicalParquet(benchmark::State& state) {
     groups->push_back(g);
   }
   for (auto _ : state) {
-    auto stream = (logical ? OpenLogicalReader(groups, props, "", fixture.collection, {100, 102})
+    auto stream = (logical ? OpenLogicalReader(groups, props, ".", fixture.collection, {100, 102})
                            : Reader::create(groups, fixture.full->schema(), nullptr, props)->get_record_batch_reader())
                       .ValueOrDie();
     int pos = 0;

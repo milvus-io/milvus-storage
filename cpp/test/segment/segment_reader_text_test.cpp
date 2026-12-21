@@ -230,10 +230,26 @@ TEST_F(SegmentReaderTextTest, ReadNumericLobColumnWithoutMetadata) {
   auto batch = reader->Next().ValueOrDie();
   ASSERT_NE(batch, nullptr);
   ASSERT_EQ(batch->num_rows(), 3);
-  const auto& content = static_cast<const arrow::BinaryArray&>(*batch->column(0));
+  ASSERT_EQ(batch->column(0)->type_id(), arrow::Type::STRING);
+  ASSERT_STATUS_OK(batch->ValidateFull());
+  const auto& content = static_cast<const arrow::StringArray&>(*batch->column(0));
   EXPECT_EQ(content.GetView(0), "short0");
   EXPECT_EQ(content.GetView(1).size(), 51);
   EXPECT_EQ(content.GetView(2).size(), 52);
+  ASSERT_STATUS_OK(reader->Close());
+}
+
+TEST_F(SegmentReaderTextTest, ReadBinaryLobPreservesType) {
+  auto version = WriteTestData(3);
+  auto manifest = OpenManifest(writer_config_.segment_path, version);
+  auto field = schema_->field(1)->WithType(arrow::binary());
+  auto result = SegmentReader::Open(fs_, manifest, arrow::schema({field}), {"content"}, reader_config_);
+  ASSERT_TRUE(result.ok()) << result.status();
+  auto reader = std::move(result).ValueOrDie();
+  auto batch = reader->Next().ValueOrDie();
+  ASSERT_NE(batch, nullptr);
+  ASSERT_EQ(batch->column(0)->type_id(), arrow::Type::BINARY);
+  ASSERT_STATUS_OK(batch->ValidateFull());
   ASSERT_STATUS_OK(reader->Close());
 }
 
@@ -375,6 +391,10 @@ TEST_F(SegmentReaderTextTest, TakeWithLobColumn) {
   // verify TEXT column
   auto content_column = table->column(1);
   ASSERT_EQ(content_column->type()->id(), arrow::Type::STRING);
+  for (const auto& chunk : content_column->chunks()) {
+    ASSERT_EQ(chunk->type_id(), arrow::Type::STRING);
+  }
+  ASSERT_STATUS_OK(table->ValidateFull());
 
   ASSERT_STATUS_OK(reader->Close());
 }
@@ -936,6 +956,8 @@ TEST_F(SegmentReaderTextTest, GetStreamNoPredicate) {
 
     // verify TEXT column is resolved (utf8 type)
     ASSERT_EQ(batch->schema()->field(1)->type()->id(), arrow::Type::STRING);
+    ASSERT_EQ(batch->column(1)->type_id(), arrow::Type::STRING);
+    ASSERT_STATUS_OK(batch->ValidateFull());
   }
   ASSERT_EQ(total_rows, num_rows);
 

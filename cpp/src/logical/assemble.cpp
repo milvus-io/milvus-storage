@@ -28,12 +28,8 @@ arrow::Result<List> Normalize(const Source& s, const Array& input, int64_t first
 arrow::Result<Array> ReadStandalone(const Column& c, const arrow::RecordBatch& batch, int64_t first_row) {
   const auto& source = c.sources.front();
   auto input = batch.column(source.index);
-  if (source.encoding == Encoding::Pass) {
-    // SegmentReader resolves TEXT into binary buffers under a UTF-8 schema.
-    if (c.field->type()->id() == Type::STRING && input->type_id() == Type::BINARY)
-      return input->View(arrow::utf8());
+  if (source.encoding == Encoding::Pass)
     return input;
-  }
   ARROW_ASSIGN_OR_RAISE(auto list, Normalize(source, input, first_row));
   if (list->type()->Equals(c.field->type(), /*check_metadata=*/true))
     return list;
