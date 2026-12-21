@@ -16,6 +16,12 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable( milvus-common )
 
+# Only milvus-common's tracer uses the gRPC exporter. Keep it on its own
+# link line so consumers don't resolve Abseil symbols through the exporter.
+get_target_property(_common_deps milvus-common INTERFACE_LINK_LIBRARIES)
+list(REMOVE_ITEM _common_deps opentelemetry-cpp::opentelemetry_exporter_otlp_grpc)
+set_property(TARGET milvus-common PROPERTY INTERFACE_LINK_LIBRARIES "${_common_deps}")
+
 # The pinned embedded library hardcodes CXX17 in both its build and interface.
 # Its tracing code calls the same SDK as Storage, so use the SDK target's ABI.
 foreach(_property COMPILE_DEFINITIONS INTERFACE_COMPILE_DEFINITIONS)
