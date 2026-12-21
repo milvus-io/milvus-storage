@@ -37,7 +37,10 @@ typedef struct LoonExploreResult {
  * @param columns Array of column names
  * @param col_lens Number of column names
  * @param format External file or table format
- * @param base_dir Base directory for the committed manifest
+ * @param base_dir Fresh manifest output directory, separate from explore_dir.
+ *        Use a new directory for every attempt, including retries. Reusing a
+ *        directory with a manifest can retain earlier files even though the
+ *        file count and snapshot ID describe only the current scan.
  * @param explore_dir Source directory or table metadata location
  * @param properties Filesystem and snapshot selection properties
  * @param out_result Caller-provided, zero-initialized result. On success, free

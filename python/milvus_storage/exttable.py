@@ -19,13 +19,14 @@ class ExternalTable:
     into a milvus-storage dataset without copying the data.
 
     Example:
+        >>> from uuid import uuid4
         >>> from milvus_storage import ExternalTable
         >>>
         >>> # Explore a directory for parquet files
         >>> num_files, manifest_path = ExternalTable.explore(
         ...     columns=["id", "vector", "text"],
         ...     format="parquet",
-        ...     base_dir="/data/dataset",
+        ...     base_dir=f"/data/manifests/{uuid4()}",
         ...     explore_dir="/data/dataset/files"
         ... )
         >>> print(f"Found {num_files} files, manifest at: {manifest_path}")
@@ -38,7 +39,7 @@ class ExternalTable:
         >>> print(f"File has {num_rows} rows")
         >>>
         >>> # Read manifest from file
-        >>> manifest = ExternalTable.read_manifest("/data/dataset/manifest.json")
+        >>> manifest = ExternalTable.read_manifest(manifest_path)
     """
 
     @staticmethod
@@ -58,7 +59,10 @@ class ExternalTable:
         Args:
             columns: List of column names to include
             format: File format (e.g., "parquet")
-            base_dir: Base directory path for the dataset
+            base_dir: Fresh manifest output directory, separate from explore_dir.
+                Use a new directory for every attempt, including retries. Reusing
+                a directory with a manifest can retain earlier files even though
+                the returned file count describes only the current scan.
             explore_dir: Directory to explore for files
             properties: Optional configuration properties (e.g., S3 credentials)
 
@@ -70,10 +74,11 @@ class ExternalTable:
             FFIError: If operation fails
 
         Example:
+            >>> from uuid import uuid4
             >>> num_files, path = ExternalTable.explore(
             ...     columns=["id", "vector"],
             ...     format="parquet",
-            ...     base_dir="/data",
+            ...     base_dir=f"/data/manifests/{uuid4()}",
             ...     explore_dir="/data/parquet_files"
             ... )
         """
