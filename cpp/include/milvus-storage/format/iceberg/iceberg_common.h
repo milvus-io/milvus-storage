@@ -30,7 +30,7 @@ namespace milvus_storage::iceberg {
 std::unordered_map<std::string, std::string> ToReaderOptions(const ArrowFileSystemConfig& config);
 
 /// Convert ArrowFileSystemConfig to native Iceberg writer options used by tests and benchmarks.
-/// Supports AK/SK and IAM credentials; GCP supports IAM only.
+/// Supports AK/SK and IAM credentials. GCP supports IAM only and Tencent COS supports static keys only.
 arrow::Result<std::unordered_map<std::string, std::string>> ToWriterOptions(const ArrowFileSystemConfig& config);
 
 /// Convert a standard-format URI (s3://bucket/key) to Milvus format (s3://endpoint/bucket/key).

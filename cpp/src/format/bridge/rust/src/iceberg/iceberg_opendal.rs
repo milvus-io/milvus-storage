@@ -123,6 +123,7 @@ pub(crate) enum SchemeFamily {
     Gcs,
     Azure,
     Oss,
+    Cos,
 }
 
 fn scheme_family(scheme: &str) -> Option<SchemeFamily> {
@@ -131,6 +132,7 @@ fn scheme_family(scheme: &str) -> Option<SchemeFamily> {
         "gs" | "gcs" => Some(SchemeFamily::Gcs),
         "azure" | "abfs" | "abfss" | "wasb" | "wasbs" => Some(SchemeFamily::Azure),
         "oss" => Some(SchemeFamily::Oss),
+        "cos" => Some(SchemeFamily::Cos),
         _ => None,
     }
 }
@@ -534,6 +536,7 @@ mod tests {
             &["gs", "gcs"][..],
             &["azure", "abfs", "abfss", "wasb", "wasbs"][..],
             &["oss"][..],
+            &["cos"][..],
         ] {
             let options = FilesystemReadOptions::parse(remote_options("bucket")).unwrap();
             for metadata_scheme in aliases {
@@ -627,6 +630,21 @@ mod tests {
                 .relative_path("s3://other/table/metadata/m.avro")
                 .is_err()
         );
+
+        let cos = IcebergUriBinding::new("cos://bucket/table/metadata/v1.json", &options).unwrap();
+        for uri in [
+            "cos://other/table/metadata/m.avro",
+            "s3://bucket/table/metadata/m.avro",
+            "oss://bucket/table/metadata/m.avro",
+        ] {
+            assert!(cos.relative_path(uri).is_err(), "{uri}");
+        }
+        for uri in [
+            "tc://bucket/table/metadata/v1.json",
+            "cosn://bucket/table/metadata/v1.json",
+        ] {
+            assert!(IcebergUriBinding::new(uri, &options).is_err(), "{uri}");
+        }
     }
 
     #[test]
