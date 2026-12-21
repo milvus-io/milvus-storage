@@ -82,6 +82,29 @@ TEST_F(APIPropertiesTest, basic) {
   EXPECT_STREQ(loon_properties_writer_format, PROPERTY_WRITER_FORMAT);
 }
 
+TEST_F(APIPropertiesTest, ColumnLoaderProperties) {
+  const auto defaults = std::make_shared<const Properties>();
+  EXPECT_TRUE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_ASYNC_READ_ENABLED));
+  EXPECT_FALSE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED));
+  EXPECT_FALSE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_MMAP_ENABLED));
+  EXPECT_TRUE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_MMAP_POPULATE));
+  EXPECT_FALSE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_MMAP_WRITEBACK));
+  EXPECT_FALSE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_MMAP_SCALAR_FIELD));
+  EXPECT_TRUE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_MMAP_VECTOR_FIELD));
+  EXPECT_EQ(GetValueNoError<std::string>(defaults, PROPERTY_LOADER_WARMUP), "sync");
+  EXPECT_EQ(GetValueNoError<std::string>(defaults, PROPERTY_LOADER_WARMUP_SCALAR_FIELD), "sync");
+  EXPECT_EQ(GetValueNoError<std::string>(defaults, PROPERTY_LOADER_WARMUP_VECTOR_FIELD), "disable");
+  EXPECT_EQ(GetValueNoError<std::string>(defaults, PROPERTY_LOADER_WARMUP_VECTOR_INDEX), "sync");
+  EXPECT_EQ(GetValueNoError<uint64_t>(defaults, PROPERTY_LOADER_CELL_TARGET_SIZE), 4ULL << 20);
+  EXPECT_EQ(GetValueNoError<uint64_t>(defaults, PROPERTY_LOADER_READ_WINDOW_SIZE), 16ULL << 20);
+
+  Properties values;
+  EXPECT_EQ(SetValue(values, PROPERTY_LOADER_WARMUP, "async"), std::nullopt);
+  EXPECT_NE(SetValue(values, PROPERTY_LOADER_WARMUP_VECTOR_FIELD, "later"), std::nullopt);
+  EXPECT_NE(SetValue(values, PROPERTY_LOADER_MMAP_POPULATE, "later"), std::nullopt);
+  EXPECT_NE(SetValue(values, PROPERTY_LOADER_READ_WINDOW_SIZE, "bad-size"), std::nullopt);
+}
+
 TEST_F(APIPropertiesTest, SinglePolicyFallsBackToWriterFormat) {
   ASSERT_AND_ASSIGN(auto schema, CreateTestSchema());
   milvus_storage::api::Properties pp{};

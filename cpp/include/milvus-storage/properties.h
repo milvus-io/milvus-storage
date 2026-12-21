@@ -173,6 +173,21 @@ struct PropertyInfo {
 #define PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE "writer.vortex_v2.row_group_max_size"
 #define PROPERTY_WRITER_VORTEX_ENABLE_ZSTD "writer.vortex.enable_zstd"
 
+// --- Column loader ---
+#define PROPERTY_LOADER_ASYNC_READ_ENABLED "loader.async_read_enabled"
+#define PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED "loader.lazy_column_group_enabled"
+#define PROPERTY_LOADER_WARMUP "loader.warmup"
+#define PROPERTY_LOADER_WARMUP_SCALAR_FIELD "loader.warmup.scalar_field"
+#define PROPERTY_LOADER_WARMUP_VECTOR_FIELD "loader.warmup.vector_field"
+#define PROPERTY_LOADER_WARMUP_VECTOR_INDEX "loader.warmup.vector_index"
+#define PROPERTY_LOADER_MMAP_ENABLED "loader.mmap_enabled"
+#define PROPERTY_LOADER_MMAP_SCALAR_FIELD "loader.mmap.scalar_field"
+#define PROPERTY_LOADER_MMAP_VECTOR_FIELD "loader.mmap.vector_field"
+#define PROPERTY_LOADER_MMAP_POPULATE "loader.mmap_populate"
+#define PROPERTY_LOADER_MMAP_WRITEBACK "loader.mmap_writeback"
+#define PROPERTY_LOADER_CELL_TARGET_SIZE "loader.cell_target_size"
+#define PROPERTY_LOADER_READ_WINDOW_SIZE "loader.read_window_size"
+
 // --- Define Reader property keys ---
 #define PROPERTY_READER_RECORD_BATCH_MAX_ROWS "reader.record_batch_max_rows"
 #define PROPERTY_READER_RECORD_BATCH_MAX_SIZE "reader.record_batch_max_size"

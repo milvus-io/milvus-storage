@@ -36,6 +36,7 @@
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/api.h>
 #include <arrow/testing/gtest_util.h>
+#include <folly/coro/BlockingWait.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/ManualExecutor.h>
 #include <folly/OperationCancelled.h>
@@ -53,6 +54,7 @@
 #include "milvus-storage/writer.h"
 #include "milvus-storage/reader.h"
 #include "milvus-storage/column_groups.h"
+#include "milvus-storage/column_loader.h"
 #include "milvus-storage/format/column_group_lazy_reader.h"
 #include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/column_group_writer.h"
@@ -2231,6 +2233,235 @@ TEST_P(APIWriterReaderTest, PublicGetChunksAsyncMultipleRowGroups) {
       EXPECT_TRUE(actual[i]->Equals(*expected[indices[i]]));
     }
   }
+}
+
+TEST(ColumnLoaderTest, DiffUsesPhysicalFilesInOrderAndRowRanges) {
+  auto group = [](std::string name, std::vector<ColumnGroupFile> files) {
+    return std::make_shared<ColumnGroup>(ColumnGroup{{std::move(name)}, LOON_FORMAT_PARQUET, std::move(files)});
+  };
+  const ColumnGroupFile a{"a.parquet", 0, 4, {}};
+  const ColumnGroupFile b{"b.parquet", 0, 4, {}};
+  const ColumnGroupFile c{"c.parquet", 0, 8, {}};
+  const auto previous = std::make_shared<Manifest>(
+      ColumnGroups{group("id", {a, b}), group("name", {c}), group("value", {a, b}), group("old", {c})});
+  // Moving name to another group index is harmless. A different slice of the
+  // same file or a different sequence of files changes the column's contents.
+  const auto target = std::make_shared<Manifest>(ColumnGroups{
+      group("name", {c}), group("id", {a, {"b.parquet", 1, 5, {}}}), group("value", {b, a}), group("vector", {c})});
+  ASSERT_AND_ASSIGN(auto schema, CreateTestSchema());
+  const auto loader = ColumnLoader::create(target, schema, std::make_shared<const Properties>());
+  ASSERT_AND_ASSIGN(auto initial, loader->diff(nullptr));
+  std::sort(initial.added.begin(), initial.added.end());
+  EXPECT_EQ(initial.added, (std::vector<std::string>{"id", "name", "value", "vector"}));
+  EXPECT_TRUE(initial.removed.empty());
+  EXPECT_TRUE(initial.replaced.empty());
+
+  ASSERT_AND_ASSIGN(auto diff, loader->diff(previous));
+  std::sort(diff.replaced.begin(), diff.replaced.end());
+  EXPECT_EQ(diff.added, std::vector<std::string>{"vector"});
+  EXPECT_EQ(diff.replaced, (std::vector<std::string>{"id", "value"}));
+  EXPECT_EQ(diff.removed, std::vector<std::string>{"old"});
+}
+
+TEST(ColumnLoaderTest, EstimatesOnlySelectedPhysicalFootersWithoutOpeningFiles) {
+  ColumnGroupFile file{"missing.parquet", 0, 3, {{kPropertyFooterSize, "23"}, {kPropertyFileSize, "512"}}};
+  auto shared = std::make_shared<ColumnGroup>(ColumnGroup{{"100", "101"}, LOON_FORMAT_PARQUET, {file}});
+  auto unknown =
+      std::make_shared<ColumnGroup>(ColumnGroup{{"102"}, LOON_FORMAT_PARQUET, {{"other.parquet", 0, 3, {}}}});
+  const auto manifest = std::make_shared<Manifest>(ColumnGroups{shared, unknown});
+  const auto schema = arrow::schema(
+      {arrow::field("100", arrow::int64()), arrow::field("101", arrow::int64()), arrow::field("102", arrow::int64())});
+  const auto loader = ColumnLoader::create(manifest, schema, std::make_shared<const Properties>());
+  ASSERT_AND_ASSIGN(auto usage, loader->estimate({"100", "101"}));
+  EXPECT_EQ(usage.resident.memory_bytes, 23);
+  EXPECT_EQ(usage.resident.file_bytes, 0);
+  ASSERT_STATUS_NOT_OK(loader->estimate({"102"}));
+  ASSERT_AND_ASSIGN(auto empty, loader->estimate({}));
+  EXPECT_EQ(empty.resident.memory_bytes, 0);
+  ASSERT_AND_ASSIGN(auto columns, loader->load({}));
+  EXPECT_TRUE(columns.empty());
+}
+
+TEST(ColumnLoaderTest, FieldPoliciesControlLazyMetadata) {
+  const auto group =
+      std::make_shared<ColumnGroup>(ColumnGroup{{"100", "101", "102", "103", "104"},
+                                                LOON_FORMAT_PARQUET,
+                                                {{"missing.parquet", 0, 3, {{kPropertyFooterSize, "23"}}}}});
+  const auto manifest = std::make_shared<Manifest>(ColumnGroups{group});
+  const auto schema = arrow::schema({
+      arrow::field("100", arrow::int64(), false, arrow::key_value_metadata({"warmup", "mmap"}, {"disable", "true"})),
+      arrow::field("101", arrow::int64(), false, arrow::key_value_metadata({"preload"}, {"false"})),
+      arrow::field("102", arrow::int64(), false,
+                   arrow::key_value_metadata({"allow_lazy", "warmup"}, {"false", "disable"})),
+      arrow::field("103", arrow::binary(), false,
+                   arrow::key_value_metadata({"is_vector", "has_index"}, {"true", "true"})),
+      arrow::field("104", arrow::binary(), false,
+                   arrow::key_value_metadata({"is_vector", "has_index"}, {"true", "false"})),
+  });
+  Properties properties;
+  ASSERT_EQ(SetValue(properties, PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED, "true"), std::nullopt);
+  ASSERT_EQ(SetValue(properties, PROPERTY_LOADER_WARMUP_SCALAR_FIELD, "sync"), std::nullopt);
+  const auto loader = ColumnLoader::create(manifest, schema, std::make_shared<const Properties>(properties));
+  // Explicit field warmup, disabled preload and an indexed vector can all defer opening.
+  const std::vector<std::string> deferred{"100", "101", "103"};
+  ASSERT_AND_ASSIGN(auto estimate, loader->estimate(deferred));
+  EXPECT_EQ(estimate.resident.memory_bytes, 0);
+  ASSERT_AND_ASSIGN(auto columns, loader->load(deferred));
+  EXPECT_EQ(columns.size(), 3);
+  EXPECT_EQ(columns.at(100).num_rows, 3);
+  EXPECT_FALSE(columns.at(100).use_mmap);
+
+  // An explicit lazy veto and the unindexed vector's search policy force an open.
+  for (const auto* field : {"102", "104"}) {
+    SCOPED_TRACE(field);
+    ASSERT_AND_ASSIGN(auto eager, loader->estimate({field}));
+    EXPECT_EQ(eager.resident.memory_bytes, 23);
+    ASSERT_STATUS_NOT_OK(loader->load({field}));
+  }
+}
+
+TEST_P(APIWriterReaderTest, ColumnLoaderScansAndTakesIndependentBatches) {
+  const auto schema =
+      arrow::schema({schema_->field(0), arrow::field("value", arrow::int64(), true,
+                                                     arrow::key_value_metadata({"PARQUET:field_id"}, {"102"}))});
+  // Exercise both native I/O paths with the same scan/take assertions.
+  ASSERT_EQ(SetValue(properties_, PROPERTY_LOADER_ASYNC_READ_ENABLED, parallelism_ == 1 ? "false" : "true"),
+            std::nullopt);
+  const auto properties = std::make_shared<const Properties>(properties_);
+  auto manifest = std::make_shared<Manifest>();
+  for (const int64_t start : {0, 4}) {
+    arrow::Int64Builder values;
+    ASSERT_OK(values.Append(10 + start));
+    ASSERT_OK(values.AppendNull());
+    ASSERT_OK(values.Append(12 + start));
+    ASSERT_OK(values.Append(13 + start));
+    ASSERT_AND_ASSIGN(auto array, values.Finish());
+    ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema));
+    auto writer = Writer::create(base_path_, schema, std::move(policy), properties);
+    ASSERT_OK(writer->write(arrow::RecordBatch::Make(schema, 4, {test_batch_->column(0)->Slice(start, 4), array})));
+    ASSERT_AND_ASSIGN(auto groups, writer->close());
+    ASSERT_EQ(groups->size(), 1);
+    ASSERT_EQ(groups->front()->files.size(), 1);
+    if (start == 0) {
+      manifest->columnGroups() = *groups;
+      manifest->columnGroups().front()->files.front().start_index = 1;
+    } else {
+      manifest->columnGroups().front()->files.push_back(groups->front()->files.front());
+    }
+  }
+
+  // The first file exposes [1, 4), the second [0, 4). Logical value rows are
+  // [null, 12, 13, 14, null, 16, 17], with a boundary at row 3.
+  auto loader = ColumnLoader::create(manifest, schema, properties);
+  auto pool = ThreadPoolHolder::GetThreadPool(parallelism_);
+  ASSERT_AND_ASSIGN(auto columns, loader->load_async({"value", "id"}).via(pool.get()).get());
+  loader.reset();
+  manifest.reset();
+  ASSERT_EQ(columns.size(), 2);
+  EXPECT_EQ(columns.at(102).column_name, "value");
+  EXPECT_EQ(columns.at(102).num_rows, 7);
+  EXPECT_FALSE(columns.at(102).use_mmap);
+  ASSERT_NE(columns.at(102).reader, nullptr);
+  EXPECT_EQ(columns.at(100).reader, columns.at(102).reader);
+  ASSERT_NE(columns.at(100).accessor, nullptr);
+  ASSERT_AND_ASSIGN(auto ids, columns.at(100).accessor->scan_async(0, 1).via(pool.get()).get());
+  ASSERT_NE(ids.batch, nullptr);
+  ASSERT_EQ(ids.batch->num_columns(), 1);
+  ExpectStandardTestValue(ids.batch->column(0), "id", 0, 1);
+  auto accessor = columns.at(102).accessor;
+  columns.clear();
+  ASSERT_NE(accessor, nullptr);
+
+  ASSERT_AND_ASSIGN(auto infos, accessor->get_chunk_infos_async().via(pool.get()).get());
+  ASSERT_NE(infos, nullptr);
+  ASSERT_EQ(infos->size(), 2);
+  EXPECT_EQ(infos->at(0).global_row_end, 3);
+  EXPECT_EQ(infos->at(1).global_row_end, 7);
+  ASSERT_AND_ASSIGN(auto first, accessor->scan_async(1, 6).via(pool.get()).get());
+  ASSERT_EQ(first.row_offset, 1);
+  ASSERT_EQ(first.next_row_offset, 3);
+  ASSERT_NE(first.batch, nullptr);
+  ASSERT_EQ(first.batch->num_columns(), 1);
+  ASSERT_EQ(first.batch->num_rows(), 2);
+  EXPECT_EQ(get_batch_pin(*first.batch), nullptr);
+#ifdef BUILD_WITH_FIU
+  // A second scan must still read the source and preserve its error code.
+  FIU_ENABLE_FAULT_ONETIME(FIUKEY_COLUMN_GROUP_READ_FAIL);
+  const auto failed = accessor->scan_async(1, 1).via(pool.get()).get();
+  FIU_DISABLE_FAULT(FIUKEY_COLUMN_GROUP_READ_FAIL);
+  EXPECT_TRUE(failed.status().IsIOError()) << failed.status();
+  EXPECT_NE(failed.status().message().find(FIUKEY_COLUMN_GROUP_READ_FAIL), std::string::npos);
+#endif
+  ASSERT_AND_ASSIGN(auto next, accessor->scan_async(first.next_row_offset, 4).via(pool.get()).get());
+  // Segcore drives the deferred chunk scan on the waiting query thread.
+  ASSERT_AND_ASSIGN(auto chunk, folly::coro::blockingWait(accessor->scan_async(1)));
+  ASSERT_AND_ASSIGN(auto reread, folly::coro::blockingWait(accessor->scan_async(0)));
+  ASSERT_NE(reread.batch, nullptr);
+  EXPECT_TRUE(reread.batch->column(0)->IsNull(0));
+  ASSERT_EQ(chunk.row_offset, 3);
+  ASSERT_EQ(chunk.next_row_offset, 7);
+  ASSERT_NE(chunk.batch, nullptr);
+  ASSERT_NE(next.batch, nullptr);
+  EXPECT_TRUE(chunk.batch->Equals(*next.batch));
+  EXPECT_TRUE(chunk.batch->column(0)->IsNull(1));
+  ASSERT_AND_ASSIGN(auto eof, accessor->scan_async(7, 1).via(pool.get()).get());
+  EXPECT_EQ(eof.batch, nullptr);
+  EXPECT_EQ(eof.row_offset, 7);
+  EXPECT_EQ(eof.next_row_offset, 7);
+
+  ASSERT_AND_ASSIGN(auto empty, accessor->take_async({}).via(pool.get()).get());
+  EXPECT_TRUE(empty.batches.empty());
+  EXPECT_TRUE(empty.rows.empty());
+  const std::vector<int64_t> offsets{6, 0, 6, 2, 4, 1};
+  ASSERT_AND_ASSIGN(auto take, accessor->take_async(offsets).via(pool.get()).get());
+  accessor.reset();
+  ASSERT_EQ(take.rows.size(), offsets.size());
+  for (size_t i = 0; i < offsets.size(); ++i) {
+    const auto& ref = take.rows[i];
+    ASSERT_LT(static_cast<size_t>(ref.batch_index), take.batches.size());
+    const auto& batch = take.batches[ref.batch_index];
+    ASSERT_NE(batch, nullptr);
+    ASSERT_EQ(batch->num_columns(), 1);
+    EXPECT_EQ(get_batch_pin(*batch), nullptr);
+    ASSERT_GE(ref.row_index, 0);
+    ASSERT_LT(ref.row_index, batch->num_rows());
+    const auto values = std::static_pointer_cast<arrow::Int64Array>(batch->column(0));
+    if (offsets[i] == 0 || offsets[i] == 4) {
+      EXPECT_TRUE(values->IsNull(ref.row_index));
+    } else {
+      ASSERT_TRUE(values->IsValid(ref.row_index));
+      EXPECT_EQ(values->Value(ref.row_index), offsets[i] + 11);
+    }
+  }
+  // Prior scans remain usable even after subsequent reads and destruction of the accessor.
+  EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(first.batch->column(0))->Value(0), 12);
+}
+
+TEST_P(APIWriterReaderTest, ColumnLoaderChecksBoundsAndCancellation) {
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
+  auto writer = Writer::create(base_path_, schema_, std::move(policy), std::make_shared<const Properties>(properties_));
+  ASSERT_OK(writer->write(test_batch_));
+  ASSERT_AND_ASSIGN(auto groups, writer->close());
+  auto loader = ColumnLoader::create(std::make_shared<Manifest>(*groups), schema_,
+                                     std::make_shared<const Properties>(properties_));
+  const auto pool = ThreadPoolHolder::GetThreadPool(parallelism_);
+  folly::CancellationSource source;
+  source.requestCancellation();
+  const auto token = source.getToken();
+  EXPECT_TRUE(loader->load_async({"id"}, token).via(pool.get()).get().status().IsCancelled());
+  ASSERT_AND_ASSIGN(auto columns, loader->load({"id"}));
+  const auto& accessor = columns.at(100).accessor;
+  ASSERT_NE(accessor, nullptr);
+  EXPECT_TRUE(accessor->get_chunk_infos_async(token).via(pool.get()).get().status().IsCancelled());
+  EXPECT_TRUE(accessor->scan_async(0, 1, "", token).via(pool.get()).get().status().IsCancelled());
+  EXPECT_TRUE(accessor->take_async({0}, token).via(pool.get()).get().status().IsCancelled());
+  EXPECT_TRUE(accessor->prefetch_async(0, token).via(pool.get()).get().IsCancelled());
+  ASSERT_OK(accessor->prefetch_async(0, 1).via(pool.get()).get());
+  EXPECT_TRUE(accessor->scan_async(0, 1, "id = 1").via(pool.get()).get().status().IsNotImplemented());
+  EXPECT_TRUE(accessor->scan_async(-1, 1).via(pool.get()).get().status().IsInvalid());
+  EXPECT_TRUE(accessor->scan_async(test_batch_->num_rows()).via(pool.get()).get().status().IsInvalid());
+  EXPECT_TRUE(accessor->take_async({-1}).via(pool.get()).get().status().IsInvalid());
+  EXPECT_TRUE(accessor->take_async({test_batch_->num_rows()}).via(pool.get()).get().status().IsInvalid());
 }
 
 TEST_P(APIWriterReaderTest, PublicGetChunkReaderAsync) {
