@@ -978,5 +978,103 @@ TEST_F(SegmentLobEncryptionTest, StreamErrorLatchAndCppParquetExceptionSafety) {
   }
 }
 
+TEST_F(SegmentLobEncryptionTest, RegexFailurePoisonsWriterAndNumericOverflowColumnNameIsAllowed) {
+  // 1. Encrypted schema_based SegmentWriter::Create returns Status::Invalid on malformed regex.
+  {
+    auto props = MakeBaseProps(LOON_FORMAT_VORTEX);
+    ApplyEncryption(props, MakeKey(16, 0x31), "regex-meta");
+    ASSERT_EQ(api::SetValue(props, PROPERTY_WRITER_POLICY, LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED), std::nullopt);
+    ASSERT_EQ(api::SetValue(props, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "["), std::nullopt);
+    auto shared_props = std::make_shared<const api::Properties>(props);
+
+    SegmentWriterConfig cfg;
+    cfg.segment_path = root_ + "/seg_bad_regex_enc";
+    cfg.properties = shared_props;
+    cfg.lob_columns[101] = MakeLobConfig(101, lob_column::LobDataType::kText, "seg_bad_regex_enc", shared_props);
+    cfg.lob_columns[102] = MakeLobConfig(102, lob_column::LobDataType::kBinary, "seg_bad_regex_enc", shared_props);
+
+    auto res = SegmentWriter::Create(fs_, schema_, cfg);
+    ASSERT_FALSE(res.ok());
+    EXPECT_TRUE(res.status().IsInvalid()) << res.status();
+  }
+
+  // 2. Plaintext schema_based writer throwing std::regex_error mid-Write latches poison_status_
+  //    so Close() cannot succeed with orphaned LOB files.
+  {
+    auto props = MakeBaseProps(LOON_FORMAT_VORTEX);
+    ASSERT_EQ(api::SetValue(props, PROPERTY_WRITER_POLICY, LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED), std::nullopt);
+    ASSERT_EQ(api::SetValue(props, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "["), std::nullopt);
+    auto shared_props = std::make_shared<const api::Properties>(props);
+
+    SegmentWriterConfig cfg;
+    cfg.segment_path = root_ + "/seg_bad_regex_plain";
+    cfg.properties = shared_props;
+    cfg.lob_columns[101] = MakeLobConfig(101, lob_column::LobDataType::kText, "seg_bad_regex_plain", shared_props);
+    cfg.lob_columns[102] = MakeLobConfig(102, lob_column::LobDataType::kBinary, "seg_bad_regex_plain", shared_props);
+
+    ASSERT_AND_ASSIGN(auto writer, SegmentWriter::Create(fs_, schema_, cfg));
+    ASSERT_AND_ASSIGN(auto batch, MakeTextBinaryBatch(0, 4, "regex"));
+    auto write_st = writer->Write(batch);
+    ASSERT_FALSE(write_st.ok());
+    auto close_res = writer->Close();
+    ASSERT_FALSE(close_res.ok());
+    EXPECT_EQ(close_res.status().message(), write_st.message());
+    ASSERT_STATUS_OK(writer->Abort());
+  }
+
+  // 3. A non-metadata column whose numeric name overflows int64_t is ignored as non-ID,
+  //    whereas an explicit PARQUET:field_id overflow is still rejected.
+  {
+    auto overflow_schema = arrow::schema({
+        arrow::field("id", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"100"})),
+        arrow::field("99999999999999999999", arrow::int64(), false),
+        arrow::field("text_col", arrow::utf8(), true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"101"})),
+    });
+    auto props = MakeBaseProps(LOON_FORMAT_VORTEX);
+    auto shared_props = std::make_shared<const api::Properties>(props);
+    SegmentWriterConfig cfg;
+    cfg.segment_path = root_ + "/seg_overflow_col_name";
+    cfg.properties = shared_props;
+    cfg.lob_columns[101] = MakeLobConfig(101, lob_column::LobDataType::kText, "seg_overflow_col_name", shared_props);
+
+    ASSERT_AND_ASSIGN(auto writer, SegmentWriter::Create(fs_, overflow_schema, cfg));
+    arrow::Int64Builder id_b;
+    arrow::Int64Builder big_b;
+    arrow::StringBuilder txt_b;
+    ASSERT_STATUS_OK(id_b.Append(1));
+    ASSERT_STATUS_OK(big_b.Append(42));
+    ASSERT_STATUS_OK(txt_b.Append("hello"));
+    std::shared_ptr<arrow::Array> id_a, big_a, txt_a;
+    ASSERT_STATUS_OK(id_b.Finish(&id_a));
+    ASSERT_STATUS_OK(big_b.Finish(&big_a));
+    ASSERT_STATUS_OK(txt_b.Finish(&txt_a));
+    auto batch = arrow::RecordBatch::Make(overflow_schema, 1, {id_a, big_a, txt_a});
+    ASSERT_STATUS_OK(writer->Write(batch));
+    ASSERT_AND_ASSIGN(auto out, writer->Close());
+    EXPECT_EQ(out.rows_written, 1);
+
+    SegmentReaderConfig r_cfg;
+    r_cfg.properties = shared_props;
+    r_cfg.lob_columns[101] = MakeLobConfig(101, lob_column::LobDataType::kText, "seg_overflow_col_name", shared_props);
+    ASSERT_AND_ASSIGN(auto reader, SegmentReader::Create(fs_, out.column_groups, overflow_schema, {}, r_cfg));
+    std::shared_ptr<arrow::RecordBatch> rb;
+    ASSERT_STATUS_OK(reader->ReadNext(&rb));
+    ASSERT_NE(rb, nullptr);
+    EXPECT_EQ(rb->num_rows(), 1);
+
+    auto explicit_overflow_schema = arrow::schema({
+        arrow::field("id", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"100"})),
+        arrow::field("bad", arrow::int64(), false,
+                     arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"99999999999999999999"})),
+    });
+    SegmentWriterConfig bad_cfg;
+    bad_cfg.segment_path = root_ + "/seg_explicit_overflow";
+    bad_cfg.properties = shared_props;
+    auto bad_res = SegmentWriter::Create(fs_, explicit_overflow_schema, bad_cfg);
+    ASSERT_FALSE(bad_res.ok());
+    EXPECT_TRUE(bad_res.status().IsInvalid()) << bad_res.status();
+  }
+}
+
 }  // namespace
 }  // namespace milvus_storage::segment

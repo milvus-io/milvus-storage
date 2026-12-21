@@ -48,7 +48,10 @@ inline arrow::Result<std::optional<int64_t>> TryExtractFieldId(const std::shared
   const auto* end = text.data() + text.size();
   auto [ptr, ec] = std::from_chars(text.data(), end, id);
   if (ec != std::errc{} || ptr != end) {
-    return arrow::Status::Invalid("invalid field_id for field ", field->name());
+    if (explicit_id) {
+      return arrow::Status::Invalid("invalid field_id for field ", field->name());
+    }
+    return std::nullopt;
   }
   return id;
 }
