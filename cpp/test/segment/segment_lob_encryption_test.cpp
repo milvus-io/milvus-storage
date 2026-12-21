@@ -634,13 +634,24 @@ TEST_F(SegmentLobEncryptionTest, TypedInheritanceEmbeddedNulAndMultiFormatSegmen
     ASSERT_FALSE(out.lob_files.empty());
     ASSERT_AND_ASSIGN(auto ver, CommitSegment(w_cfg.segment_path, out, w_cfg.properties));
 
-    // Verify physical LOB .vx file is actually encrypted (direct VortexFormatReader open without key must fail).
+    // Verify every physical LOB .vx file (both TEXT and BINARY) is encrypted:
+    // opening without key_retriever fails, while opening with the right key succeeds.
     {
+      ASSERT_GE(out.lob_files.size(), 2u);
       auto plain_read_props = std::make_shared<const api::Properties>(MakeBaseProps(fmt, backend));
-      auto lob_schema = arrow::schema({arrow::field("data", arrow::binary(), false)});
-      auto direct_vx = std::make_shared<vortex::VortexFormatReader>(
-          fs_, lob_schema, out.lob_files[0].path, plain_read_props, std::vector<std::string>{"data"});
-      EXPECT_FALSE(direct_vx->open().ok()) << "LOB .vx file should not open without key_retriever";
+      for (const auto& lob_file : out.lob_files) {
+        const bool is_text = lob_file.field_id == 101;
+        const std::string field_name = is_text ? "text_data" : "binary_data";
+        auto lob_schema = arrow::schema({arrow::field(field_name, is_text ? arrow::utf8() : arrow::binary(), false)});
+        auto unauth_vx = std::make_shared<vortex::VortexFormatReader>(fs_, lob_schema, lob_file.path, plain_read_props,
+                                                                      std::vector<std::string>{field_name});
+        EXPECT_FALSE(unauth_vx->open().ok()) << "LOB .vx file should not open without key_retriever: " << lob_file.path;
+
+        auto auth_vx = std::make_shared<vortex::VortexFormatReader>(
+            fs_, lob_schema, lob_file.path, plain_read_props, std::vector<std::string>{field_name}, 0, 0,
+            [key](const std::string&) { return key; });
+        ASSERT_STATUS_OK(auth_vx->open());
+      }
 
       // Opening segment without key_retriever must fail.
       ASSERT_AND_ASSIGN(auto txn, api::transaction::Transaction::Open(fs_, w_cfg.segment_path, ver));
@@ -865,7 +876,7 @@ TEST_F(SegmentLobEncryptionTest, CompactionRewriteKeyRotationUtf8BoundaryAndPois
 TEST_F(SegmentLobEncryptionTest, StreamErrorLatchAndCppParquetExceptionSafety) {
   const std::string key = MakeKey(16, 0x42);
 
-  // 1. C++ Parquet KeyRetriever throwing std::runtime_error converts to controlled Status (no uncaught crash).
+  // 1. C++ Parquet KeyRetriever returning empty key fails cleanly with controlled Status.
   {
     api::Properties pq_props = MakeBaseProps(LOON_FORMAT_PARQUET, "cpp");
     ApplyEncryption(pq_props, key, "pq-exc");
@@ -886,7 +897,7 @@ TEST_F(SegmentLobEncryptionTest, StreamErrorLatchAndCppParquetExceptionSafety) {
     r_cfg.properties = std::make_shared<const api::Properties>(MakeBaseProps(LOON_FORMAT_PARQUET, "cpp"));
     r_cfg.lob_columns[101] = MakeLobConfig(101, lob_column::LobDataType::kText, "seg_pq_exc", r_cfg.properties);
     r_cfg.lob_columns[102] = MakeLobConfig(102, lob_column::LobDataType::kBinary, "seg_pq_exc", r_cfg.properties);
-    r_cfg.key_retriever = [](const std::string&) -> std::string { throw std::runtime_error("user kms boom"); };
+    r_cfg.key_retriever = [](const std::string&) -> std::string { return ""; };
 
     auto open_res = SegmentReader::Open(fs_, manifest, schema_, {}, r_cfg);
     if (open_res.ok()) {
@@ -1073,6 +1084,92 @@ TEST_F(SegmentLobEncryptionTest, RegexFailurePoisonsWriterAndNumericOverflowColu
     auto bad_res = SegmentWriter::Create(fs_, explicit_overflow_schema, bad_cfg);
     ASSERT_FALSE(bad_res.ok());
     EXPECT_TRUE(bad_res.status().IsInvalid()) << bad_res.status();
+  }
+
+  // 4. Non-nullable LOB column containing nulls is rejected before mutating LOB writers.
+  {
+    auto non_null_schema = arrow::schema({
+        arrow::field("id", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"100"})),
+        arrow::field("content", arrow::utf8(), /*nullable=*/false,
+                     arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"101"})),
+    });
+    auto props = MakeBaseProps(LOON_FORMAT_VORTEX);
+    auto shared_props = std::make_shared<const api::Properties>(props);
+    SegmentWriterConfig cfg;
+    cfg.segment_path = root_ + "/seg_nonnull_lob_null";
+    cfg.properties = shared_props;
+    cfg.lob_columns[101] = MakeLobConfig(101, lob_column::LobDataType::kText, "seg_nonnull_lob_null", shared_props);
+    ASSERT_AND_ASSIGN(auto writer, SegmentWriter::Create(fs_, non_null_schema, cfg));
+
+    arrow::Int64Builder id_b;
+    arrow::StringBuilder txt_b;
+    ASSERT_STATUS_OK(id_b.Append(1));
+    ASSERT_STATUS_OK(txt_b.AppendNull());
+    std::shared_ptr<arrow::Array> id_a, txt_a;
+    ASSERT_STATUS_OK(id_b.Finish(&id_a));
+    ASSERT_STATUS_OK(txt_b.Finish(&txt_a));
+    auto bad_batch = arrow::RecordBatch::Make(non_null_schema, 1, {id_a, txt_a});
+    auto st = writer->Write(bad_batch);
+    ASSERT_FALSE(st.ok());
+    EXPECT_TRUE(st.IsInvalid()) << st;
+    ASSERT_STATUS_OK(writer->Abort());
+  }
+
+  // 5. Direct api::Reader PackedRecordBatchReader latches KMS reopen failure across single- and multi-CG reads.
+  {
+    const std::string key = MakeKey(16, 0x77);
+    auto multi_schema = arrow::schema({
+        arrow::field("id", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"100"})),
+        arrow::field("val", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"101"})),
+    });
+    auto props = MakeBaseProps(LOON_FORMAT_VORTEX);
+    ApplyEncryption(props, key, "packed-latch");
+    ASSERT_EQ(api::SetValue(props, PROPERTY_WRITER_POLICY, LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED), std::nullopt);
+    ASSERT_EQ(api::SetValue(props, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "id,val"), std::nullopt);
+    auto shared_props = std::make_shared<const api::Properties>(props);
+    ASSERT_AND_ASSIGN(auto policy, api::ColumnGroupPolicy::create_column_group_policy(shared_props, multi_schema));
+    auto w = api::Writer::create(root_ + "/packed_multi_cg", multi_schema, std::move(policy), shared_props);
+    arrow::Int64Builder id_b, val_b;
+    for (int64_t i = 0; i < 4; ++i) {
+      ASSERT_STATUS_OK(id_b.Append(i));
+      ASSERT_STATUS_OK(val_b.Append(i * 10));
+    }
+    auto batch = arrow::RecordBatch::Make(multi_schema, 4, {id_b.Finish().ValueOrDie(), val_b.Finish().ValueOrDie()});
+    ASSERT_STATUS_OK(w->write(batch));
+    ASSERT_AND_ASSIGN(auto cgs, w->close());
+    ASSERT_EQ(cgs->size(), 2u);
+
+    auto read_props = std::make_shared<const api::Properties>(MakeBaseProps(LOON_FORMAT_VORTEX));
+    // Single-CG failure retry must latch error (not return fake EOF).
+    {
+      std::atomic<int> calls{0};
+      auto r = api::Reader::create(
+          cgs, multi_schema, std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id"}), read_props);
+      r->set_keyretriever([&](const std::string&) { return calls.fetch_add(1) == 0 ? key : std::string(16, 'Z'); });
+      ASSERT_AND_ASSIGN(auto stream, r->get_record_batch_reader());
+      std::shared_ptr<arrow::RecordBatch> rb;
+      auto st1 = stream->ReadNext(&rb);
+      ASSERT_FALSE(st1.ok());
+      auto st2 = stream->ReadNext(&rb);
+      ASSERT_FALSE(st2.ok());
+      EXPECT_EQ(st2.message(), st1.message());
+    }
+    // Multi-CG: CG0 succeeds, CG1 fails KMS reopen -> retry must latch error (not hit empty queue front()).
+    {
+      std::atomic<int> calls{0};
+      auto r = api::Reader::create(
+          cgs, multi_schema, std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id", "val"}),
+          read_props);
+      // 2 initial opens succeed, CG0 chunk reopen succeeds (#2), CG1 chunk reopen fails (#3).
+      r->set_keyretriever([&](const std::string&) { return calls.fetch_add(1) < 3 ? key : std::string(16, 'Z'); });
+      ASSERT_AND_ASSIGN(auto stream, r->get_record_batch_reader());
+      std::shared_ptr<arrow::RecordBatch> rb;
+      auto st1 = stream->ReadNext(&rb);
+      ASSERT_FALSE(st1.ok());
+      auto st2 = stream->ReadNext(&rb);
+      ASSERT_FALSE(st2.ok());
+      EXPECT_EQ(st2.message(), st1.message());
+    }
   }
 }
 

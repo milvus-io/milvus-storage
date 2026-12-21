@@ -981,7 +981,31 @@ folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async() {
           fmt::format("Parquet file or footer size exceeds int64 range. [path={}]", self->path_)));
     }
 
-    auto reader_properties = make_reader_properties(self->key_retriever_);
+    // Arrow's ParquetFileReader::OpenAsync only catches ::parquet::ParquetException;
+    // any other C++ exception thrown from KeyRetriever escapes into the executor
+    // and leaves the arrow::Future unfinished. Capture non-Parquet exceptions here
+    // and rethrow the original exception_ptr once back in the Folly SemiFuture.
+    auto captured_exception = std::make_shared<std::pair<std::mutex, std::exception_ptr>>();
+    auto open_key_retriever = self->key_retriever_;
+    if (open_key_retriever) {
+      open_key_retriever = [inner = std::move(open_key_retriever),
+                            captured_exception](const std::string& metadata) -> std::string {
+        try {
+          return inner(metadata);
+        } catch (const ::parquet::ParquetException&) {
+          throw;
+        } catch (...) {
+          {
+            std::lock_guard<std::mutex> lock(captured_exception->first);
+            if (!captured_exception->second) {
+              captured_exception->second = std::current_exception();
+            }
+          }
+          throw ::parquet::ParquetException("KeyRetriever callback failed");
+        }
+      };
+    }
+    auto reader_properties = make_reader_properties(open_key_retriever);
     FOLLY_ARROW_ASSIGN_OR_RAISE(auto arrow_reader_properties, make_arrow_reader_properties(self->properties_));
     FOLLY_ARROW_ASSIGN_OR_RAISE(auto arrow_executor, MakeFollyArrowExecutor(std::move(executor)));
     const auto footer_size = static_cast<int64_t>(self->footer_size_);
@@ -1025,8 +1049,14 @@ folly::SemiFuture<arrow::Status> ParquetFormatReader::open_async() {
 
     return bridge_arrow_future(std::move(file_reader_future), std::move(arrow_executor))
         .deferValue(
-            [self, footer_stream = std::move(footer_stream)](
+            [self, footer_stream = std::move(footer_stream), captured_exception = std::move(captured_exception)](
                 arrow::Result<std::shared_ptr<::parquet::arrow::FileReader>>&& file_reader_result) -> arrow::Status {
+              {
+                std::lock_guard<std::mutex> lock(captured_exception->first);
+                if (captured_exception->second) {
+                  std::rethrow_exception(captured_exception->second);
+                }
+              }
               if (!file_reader_result.ok()) {
                 const auto& status = file_reader_result.status();
                 return status.WithMessage(status.message(), " [path=", self->path_, "]");

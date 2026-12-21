@@ -290,7 +290,7 @@ arrow::Status VortexFooterReader::Impl::LoadFooter(const std::shared_ptr<arrow::
                                                    uint64_t& loaded_tail_read_size) {
   // Extend the contiguous tail without rereading any previously materialized bytes.
   auto fill_tail = [&](uint64_t size) -> arrow::Status {
-    if (size > file_size || size > kMaxUnauthenticatedFooterBytes) {
+    if (size > file_size || (key_retriever && size > kMaxUnauthenticatedFooterBytes)) {
       return arrow::Status::Invalid("Vortex footer exceeds file size or 64 MiB read budget");
     }
     if (size > loaded_tail_read_size) {
@@ -300,9 +300,10 @@ arrow::Status VortexFooterReader::Impl::LoadFooter(const std::shared_ptr<arrow::
     }
     return arrow::Status::OK();
   };
-  const auto initial_size = footer_size != 0 && footer_size <= kMaxUnauthenticatedFooterBytes - kEofSize
-                                ? footer_size + kEofSize
-                                : std::min(file_size, kDefaultFooterReadSize);
+  const auto initial_size =
+      footer_size != 0 && (!key_retriever || footer_size <= kMaxUnauthenticatedFooterBytes - kEofSize)
+          ? footer_size + kEofSize
+          : std::min(file_size, kDefaultFooterReadSize);
   ARROW_RETURN_NOT_OK(fill_tail(initial_size));
 
   uint8_t eof[kEofSize];

@@ -500,6 +500,35 @@ TEST_F(VortexEncryptionTest, KeySizesEmbeddedNulMetadataVersionsAndStatisticsMat
       }
     }
   }
+
+  // Dedicated V2 enable_statistics=false multi-physical-rowgroup test (>128 KiB -> >=2 groups + GetFieldLayout).
+  {
+    const std::string raw_key = MakeBinaryKey(16, 0x55);
+    auto props = MakeEncryptedProps(raw_key, "multi-rg-nostats", 2, /*enable_stats=*/false);
+    ASSERT_EQ(api::SetValue(props, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, std::to_string(128 * 1024).c_str()),
+              std::nullopt);
+    ASSERT_AND_ASSIGN(auto big_batch, CreateTestData(schema_, 0, false, 6000, 4, 48, {true, true, true, false}));
+    const std::string path = root_ + "/enc_v2_multi_rg_nostats.vx";
+    ASSERT_AND_ASSIGN(auto cgfile, WriteVortex(path, props, big_batch));
+
+    KeyRetriever kr = [raw_key](const std::string&) { return raw_key; };
+    auto read_props = std::make_shared<const api::Properties>(MakePlainProps(2, /*enable_stats=*/false));
+    auto reader = std::make_shared<vortex::VortexFormatReader>(
+        fs_, schema_, path, read_props, schema_->field_names(), cgfile.Get<uint64_t>(api::kPropertyFileSize),
+        cgfile.Get<uint64_t>(api::kPropertyFooterSize), kr);
+    ASSERT_STATUS_OK(reader->open());
+    ASSERT_AND_ASSIGN(auto chunk_metas, reader->get_chunk_metadatas());
+    EXPECT_GE(chunk_metas.size(), 2u);
+
+    auto sparse_fs = std::make_shared<InMemorySparseFS>();
+    sparse_fs->EnsureFile("multi_rg.sparse");
+    auto fr = std::make_shared<vortex::VortexFooterReader>(
+        sparse_fs, "multi_rg.sparse", path, cgfile.Get<uint64_t>(api::kPropertyFileSize),
+        cgfile.Get<uint64_t>(api::kPropertyFooterSize), kr);
+    ASSERT_STATUS_OK(fr->Open(fs_, /*load_zonemap=*/false));
+    ASSERT_AND_ASSIGN(auto metas, vortex::BuildVortexCellMetas(fr, "id"));
+    EXPECT_GE(metas->size(), 2u);
+  }
 }
 
 TEST_F(VortexEncryptionTest, RejectsUnsupportedAlgorithmMissingWrongKeyTamperingAndRedactsCallbackException) {
@@ -888,7 +917,8 @@ TEST_F(VortexEncryptionTest, SparseFooterReaderEncryptedV2EdgeCasesAndSingleKmsC
     KeyRetriever kr = [raw_key](const std::string&) { return raw_key; };
     auto sparse_fs = std::make_shared<InMemorySparseFS>();
     sparse_fs->EnsureFile("enc.sparse");
-    auto fr = std::make_shared<vortex::VortexFooterReader>(sparse_fs, "enc.sparse", path, file_size, footer_size, kr);
+    // Use minimal hint (1 byte) + load_zonemap=false so ONLY the physical footer (NOT ZoneMaps) is materialized.
+    auto fr = std::make_shared<vortex::VortexFooterReader>(sparse_fs, "enc.sparse", path, file_size, 1, kr);
     ASSERT_STATUS_OK(fr->Open(fs_, /*load_zonemap=*/false));
     ASSERT_AND_ASSIGN(auto metas, vortex::BuildVortexCellMetas(fr, "id"));
     ASSERT_FALSE(metas->empty());
@@ -901,10 +931,21 @@ TEST_F(VortexEncryptionTest, SparseFooterReaderEncryptedV2EdgeCasesAndSingleKmsC
     auto id_schema = arrow::schema({schema_->field(0)});
     auto reader = std::make_shared<vortex::VortexFormatReader>(
         sparse_fs, id_schema, "enc.sparse", std::make_shared<const api::Properties>(sparse_props),
-        std::vector<std::string>{"id"}, file_size, footer_size, kr);
+        std::vector<std::string>{"id"}, file_size, fr->footer_size(), kr);
     ASSERT_STATUS_OK(reader->open());
 
-    // Verify unmaterialized ZoneMap filtered scan fails before ZoneMaps are materialized.
+    // Materialize data cells FIRST so unfiltered read succeeds and any filtered failure is strictly due to missing ZoneMaps.
+    EXPECT_FALSE(sparse_fs->EnsureFile("enc.sparse")->WriteRanges().empty());
+    std::vector<milvus::cachinglayer::cid_t> all_cell_ids(metas->size());
+    for (size_t i = 0; i < metas->size(); ++i) all_cell_ids[i] = static_cast<milvus::cachinglayer::cid_t>(i);
+    auto loaded = translater->get_cells(nullptr, all_cell_ids);
+    EXPECT_EQ(loaded.size(), metas->size());
+
+    ASSERT_AND_ASSIGN(auto arr_stream, reader->read_with_plan(plan.read_plan));
+    ASSERT_AND_ASSIGN(auto chunked, arrow::ImportChunkedArray(&arr_stream));
+    EXPECT_EQ(chunked->length(), batch_->num_rows());
+
+    // With data materialized but ZoneMaps still unmaterialized, filtered scan using ZoneMaps must fail.
     {
       auto filter_plan = plan.read_plan;
       filter_plan.predicate = "id >= 100";
@@ -915,16 +956,6 @@ TEST_F(VortexEncryptionTest, SparseFooterReaderEncryptedV2EdgeCasesAndSingleKmsC
         EXPECT_FALSE(imported.ok());
       }
     }
-
-    // Materialize cells and read decrypted values cleanly; verify WriteRanges recorded encrypted fills.
-    EXPECT_FALSE(sparse_fs->EnsureFile("enc.sparse")->WriteRanges().empty());
-    std::vector<milvus::cachinglayer::cid_t> all_cell_ids(metas->size());
-    for (size_t i = 0; i < metas->size(); ++i) all_cell_ids[i] = static_cast<milvus::cachinglayer::cid_t>(i);
-    auto loaded = translater->get_cells(nullptr, all_cell_ids);
-    EXPECT_EQ(loaded.size(), metas->size());
-    ASSERT_AND_ASSIGN(auto arr_stream, reader->read_with_plan(plan.read_plan));
-    ASSERT_AND_ASSIGN(auto chunked, arrow::ImportChunkedArray(&arr_stream));
-    EXPECT_EQ(chunked->length(), batch_->num_rows());
   }
 }
 

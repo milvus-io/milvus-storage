@@ -1248,6 +1248,14 @@ impl VortexWriter {
                     file_size
                 )));
             }
+            if !footer.encryption_specs().is_empty()
+                && file_size - footer_start > MAX_UNAUTHENTICATED_FOOTER_BYTES
+            {
+                return Err(Box::new(vortex::error::vortex_err!(
+                    "Encrypted Vortex footer ({} bytes) exceeds 64 MiB reader budget",
+                    file_size - footer_start
+                )));
+            }
 
             // The Milvus V2 writer places the ZoneMap segments before the footer.
             // Include them in the tail read hint so the initial read caches them.
@@ -1382,6 +1390,7 @@ impl VortexFile {
             self.file_size,
             to_vortex_coalesce_window(window),
             VORTEX_RT.handle(),
+            false,
         )
         .map_err(VortexError::from)?;
 
@@ -1919,7 +1928,7 @@ pub(crate) fn vortex_probe_footer_offset(
     if offset < VORTEX_HEADER_SIZE || offset > ps_start {
         bail!("Invalid Vortex footer offset {offset}");
     }
-    if file_size - offset > MAX_UNAUTHENTICATED_FOOTER_BYTES {
+    if has_key_retriever && file_size - offset > MAX_UNAUTHENTICATED_FOOTER_BYTES {
         bail!("Vortex footer read exceeds 64 MiB including EOF");
     }
     Ok(offset)
@@ -1933,6 +1942,7 @@ async fn open_file_impl(
     cache_initial_read: bool,
     key_retriever: Option<FfiKeyRetrieverCore>,
 ) -> Result<Box<VortexFile>> {
+    let enforce_footer_budget = key_retriever.is_some();
     let default_window = default_ffi_coalescing_window();
     let read_source = ObjectStoreReadSourceCpp::new(
         fswrapper_addr as *mut c_void,
@@ -1940,6 +1950,7 @@ async fn open_file_impl(
         file_size,
         to_vortex_coalesce_window(&default_window),
         VORTEX_RT.handle(),
+        enforce_footer_budget,
     )
     .map_err(VortexError::from)?;
     let mut open_options = VORTEX_SESSION
@@ -1950,10 +1961,10 @@ async fn open_file_impl(
         open_options = open_options.with_file_size(file_size);
     }
     if footer_size > 0 {
-        // Hints may cover additional ZoneMap segments. If the hint is too
-        // large, probe a bounded tail and let Vortex request the missing bytes.
+        // Hints may cover additional ZoneMap segments. For keyed opens, keep the
+        // initial speculative read within the unauthenticated footer budget.
         let initial_read_size =
-            if footer_size > MAX_UNAUTHENTICATED_FOOTER_BYTES - vortex_eof_size() {
+            if enforce_footer_budget && footer_size > MAX_UNAUTHENTICATED_FOOTER_BYTES - vortex_eof_size() {
                 256 * 1024
             } else {
                 footer_size as usize + vortex::file::EOF_SIZE

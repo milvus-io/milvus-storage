@@ -180,6 +180,9 @@ class SegmentWriterImpl : public SegmentWriter {
     }
     ARROW_RETURN_NOT_OK(batch->Validate());
     for (const auto& [i, id] : lob_column_indices_) {
+      if (!input_schema_->field(i)->nullable() && batch->column(i)->null_count() > 0) {
+        return arrow::Status::Invalid("non-nullable LOB column contains nulls: ", input_schema_->field(i)->name());
+      }
       ARROW_RETURN_NOT_OK(batch->column(i)->ValidateFull());
     }
     if (batch->num_rows() == 0) {

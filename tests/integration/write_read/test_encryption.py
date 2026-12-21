@@ -379,6 +379,31 @@ def test_scan_native_stream_keepalive_survives_parent_reader_gc(
         assert len(keepalives) == before_count
 
 
+def test_chunk_reader_keepalive_survives_parent_reader_gc(
+    temp_case_path, default_properties
+):
+    schema = pa.schema([pa.field("id", pa.int64())])
+    key = bytes((i * 13 + 3) % 256 for i in range(32))
+    manifest = _write_two_encrypted_vortex_files(
+        temp_case_path, default_properties, schema, key
+    )
+
+    with ColumnGroups.from_list(manifest.column_groups) as groups:
+        reader = Reader(groups, schema, properties=default_properties)
+        reader.set_key_retriever(lambda _meta: key)
+        chunk_reader = reader.get_chunk_reader(0)
+
+        # Destroy parent Reader before chunk_reader triggers callback-dependent reopens.
+        reader.close()
+        del reader
+        gc.collect()
+
+        batches = chunk_reader.get_chunks([0, 1])
+        rows = [row for batch in batches for row in batch.column("id").to_pylist()]
+        assert rows == list(range(8))
+        chunk_reader.close()
+
+
 def test_scan_keepalive_cleans_up_on_early_close_and_import_failure(
     temp_case_path, default_properties
 ):

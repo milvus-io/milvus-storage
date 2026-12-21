@@ -84,6 +84,18 @@ void VerifyAllThreePublicationBoundariesRejectNonCacheable() {
     bool follower_started = false;
     bool release = false;
 
+    auto release_leader = [&]() {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        release = true;
+      }
+      cv.notify_all();
+    };
+    struct ScopeRelease {
+      std::function<void()> fn;
+      ~ScopeRelease() { fn(); }
+    } release_guard{release_leader};
+
     auto leader_fut = std::async(std::launch::async, [&]() -> arrow::Result<MetadataPtr> {
       return cache->get_or_open(key, [&]() -> arrow::Result<MetadataPtr> {
         std::unique_lock<std::mutex> lk(mu);
@@ -96,7 +108,7 @@ void VerifyAllThreePublicationBoundariesRejectNonCacheable() {
 
     {
       std::unique_lock<std::mutex> lk(mu);
-      ASSERT_TRUE(cv.wait_for(lk, std::chrono::seconds(5), [&]() { return leader_in; }));
+      EXPECT_TRUE(cv.wait_for(lk, std::chrono::seconds(5), [&]() { return leader_in; }));
     }
 
     auto follower_fut = std::async(std::launch::async, [&]() -> arrow::Result<MetadataPtr> {
@@ -111,11 +123,11 @@ void VerifyAllThreePublicationBoundariesRejectNonCacheable() {
 
     {
       std::unique_lock<std::mutex> lk(mu);
-      ASSERT_TRUE(cv.wait_for(lk, std::chrono::seconds(5), [&]() { return follower_started; }));
-      std::this_thread::sleep_for(std::chrono::milliseconds(15));
-      release = true;
+      EXPECT_TRUE(cv.wait_for(lk, std::chrono::seconds(5), [&]() { return follower_started; }));
     }
-    cv.notify_all();
+    // Wait briefly until follower enters wait on in_flight_loads_ before releasing leader.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    release_leader();
 
     auto leader_res = leader_fut.get();
     auto follower_res = follower_fut.get();
@@ -243,16 +255,53 @@ TEST(FormatReaderCacheEncryptionTest, SharedPropertiesWithWriterKeyBypassColdAnd
       }
     }
 
-    // 2. Warm MetadataCache populated by clean plain_props, then read with props_with_key -> bypass succeeds cleanly!
+    // 2. Warm MetadataCache populated by clean plain_props, then read with props_with_key ->
+    //    verify cache IS populated and bypass_r does NOT retain the cached metadata/payload handle.
     {
       MetadataCache warm_cache(true);
       ASSERT_AND_ASSIGN(auto warm_r,
                         api::ColumnGroupReader::create(schema, cg, {"id"}, plain_props_ptr, nullptr, "", warm_cache));
       ASSERT_AND_ASSIGN(auto warm_chunk, warm_r->get_chunk(0));
       EXPECT_EQ(warm_chunk->num_rows(), batch->num_rows());
+      warm_r.reset();
+
+      // Confirm warm cache entry exists and record its baseline payload refcount before bypass_r is created.
+      long base_use_count = 0;
+      if (format == LOON_FORMAT_VORTEX) {
+        auto cached =
+            warm_cache.get<vortex::VortexFormatReader>()->get(vortex::VortexFormatReader::MetaTrait::cache_key(file));
+        ASSERT_TRUE(cached.has_value());
+        base_use_count = (*cached)->payload.vxfile.use_count();
+      } else if (format == LOON_FORMAT_PARQUET) {
+        auto cached = warm_cache.get<parquet::ParquetFormatReader>()->get(
+            parquet::ParquetFormatReader::MetaTrait::cache_key(file, plain_props_ptr));
+        ASSERT_TRUE(cached.has_value());
+        base_use_count = (*cached)->payload.parquet_metadata.use_count();
+      } else if (format == LOON_FORMAT_LANCE_TABLE) {
+        auto cached = warm_cache.get<lance::LanceTableReader>()->get(
+            lance::LanceTableReader::MetaTrait::cache_key(file, plain_props_ptr));
+        ASSERT_TRUE(cached.has_value());
+        base_use_count = (*cached)->payload.fragment_metadata_cache.use_count();
+      }
 
       ASSERT_AND_ASSIGN(auto bypass_r, api::ColumnGroupReader::create(schema, cg, {"id"}, props_with_key_ptr, nullptr,
                                                                       "", warm_cache));
+      if (format == LOON_FORMAT_VORTEX) {
+        auto cached =
+            warm_cache.get<vortex::VortexFormatReader>()->get(vortex::VortexFormatReader::MetaTrait::cache_key(file));
+        ASSERT_TRUE(cached.has_value());
+        EXPECT_EQ((*cached)->payload.vxfile.use_count(), base_use_count);
+      } else if (format == LOON_FORMAT_PARQUET) {
+        auto cached = warm_cache.get<parquet::ParquetFormatReader>()->get(
+            parquet::ParquetFormatReader::MetaTrait::cache_key(file, plain_props_ptr));
+        ASSERT_TRUE(cached.has_value());
+        EXPECT_EQ((*cached)->payload.parquet_metadata.use_count(), base_use_count);
+      } else if (format == LOON_FORMAT_LANCE_TABLE) {
+        auto cached = warm_cache.get<lance::LanceTableReader>()->get(
+            lance::LanceTableReader::MetaTrait::cache_key(file, plain_props_ptr));
+        ASSERT_TRUE(cached.has_value());
+        EXPECT_EQ((*cached)->payload.fragment_metadata_cache.use_count(), base_use_count);
+      }
       ASSERT_AND_ASSIGN(auto bypass_chunk, bypass_r->get_chunk(0));
       EXPECT_EQ(bypass_chunk->num_rows(), batch->num_rows());
     }

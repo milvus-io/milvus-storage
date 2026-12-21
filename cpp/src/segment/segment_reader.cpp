@@ -35,9 +35,6 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> ResolveLobColumnsBatch(
     const std::shared_ptr<arrow::RecordBatch>& storage_batch,
     const std::shared_ptr<arrow::Schema>& target_schema,
     const LobReaders& lob_readers) {
-  if (lob_readers.empty()) {
-    return storage_batch;
-  }
   auto columns = storage_batch->columns();
   if (columns.size() != static_cast<size_t>(target_schema->num_fields())) {
     return arrow::Status::Invalid("storage batch column count does not match segment schema");

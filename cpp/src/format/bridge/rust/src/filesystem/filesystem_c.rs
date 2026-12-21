@@ -934,6 +934,7 @@ impl Drop for ReaderHandle {
 pub(crate) const MAX_UNAUTHENTICATED_FOOTER_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct ObjectStoreReadSourceCpp {
+    enforce_footer_budget: bool,
     footer_bytes_read: AtomicU64,
     data_read_supports_async: OnceLock<bool>,
     inner: ThreadSafePtr<std::ffi::c_void>,
@@ -951,6 +952,7 @@ impl ObjectStoreReadSourceCpp {
         file_size: u64,
         coalesce_config: CoalesceConfig,
         handle: Handle,
+        enforce_footer_budget: bool,
     ) -> VortexResult<Self> {
         let mut reader_raw: *mut c_void = std::ptr::null_mut();
         let path_bytes = path.as_bytes();
@@ -983,6 +985,7 @@ impl ObjectStoreReadSourceCpp {
         };
 
         Ok(Self {
+            enforce_footer_budget,
             footer_bytes_read: AtomicU64::new(0),
             data_read_supports_async: OnceLock::new(),
             inner: ThreadSafePtr::new(fs_rawptr),
@@ -1063,8 +1066,9 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
         let data_read_supports_async = self.data_read_supports_async.get().copied();
         let is_footer_read = data_read_supports_async.is_none();
         // Charge before allocating the read buffer or submitting either kind
-        // of I/O. After start_data_reads the file's data access is unrestricted.
+        // of I/O for authenticated opens. Plaintext and post-open reads are unrestricted.
         if is_footer_read
+            && self.enforce_footer_budget
             && self
                 .footer_bytes_read
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {

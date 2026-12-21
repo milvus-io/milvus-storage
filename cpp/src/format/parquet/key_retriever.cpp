@@ -14,8 +14,6 @@
 
 #include "milvus-storage/format/parquet/key_retriever.h"
 #include <cassert>
-#include <exception>
-#include <parquet/exception.h>
 
 namespace milvus_storage::parquet {
 
@@ -24,17 +22,6 @@ KeyRetriever::KeyRetriever(const std::function<std::string(const std::string&)>&
   assert(key_retriever_callback_);
 }
 
-std::string KeyRetriever::GetKey(const std::string& key_metadata) {
-  try {
-    return key_retriever_callback_(key_metadata);
-  } catch (const ::parquet::ParquetException&) {
-    // Preserve ParquetStatusException and KeyAccessDeniedException, including
-    // their dynamic type, for Arrow's Parquet exception boundary.
-    std::rethrow_exception(std::current_exception());
-  } catch (...) {
-    // Arrow converts ParquetException to IOError. Never expose callback text.
-    std::rethrow_exception(std::make_exception_ptr(::parquet::ParquetException("KeyRetriever callback failed")));
-  }
-}
+std::string KeyRetriever::GetKey(const std::string& key_metadata) { return key_retriever_callback_(key_metadata); }
 
 }  // namespace milvus_storage::parquet

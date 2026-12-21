@@ -285,7 +285,11 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
    * @param batch The record batch pointer specified to read.
    */
   arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch>* out_batch) override {
-    return tracing::Run("storage.read", [&] { return read_next(out_batch); }, false, {.operation = "ReadNext"});
+    if (!error_.ok()) {
+      return error_;
+    }
+    error_ = tracing::Run("storage.read", [&] { return read_next(out_batch); }, false, {.operation = "ReadNext"});
+    return error_;
   }
 
   private:
@@ -539,6 +543,7 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
   std::vector<int64_t> current_cg_chunk_indices_;  // current chunk index for each column group
 
   std::vector<std::vector<int64_t>> loaded_chunk_indices_;  // use to cache loaded chunk indices
+  arrow::Status error_ = arrow::Status::OK();               // latched failure prevents false EOF/UB on retry
 };
 
 // ==================== ChunkReaderImpl Implementation ====================
