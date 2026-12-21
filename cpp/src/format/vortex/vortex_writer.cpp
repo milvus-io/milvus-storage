@@ -28,13 +28,50 @@ namespace milvus_storage::vortex {
 
 using namespace milvus_storage::api;
 
-arrow::Status ValidateEncryptionOptions(const std::string& raw_key, const std::string& enc_meta, bool enable_stats) {
+namespace {
+
+struct VortexEncryptionOptions {
+  bool enabled = false;
+  std::string raw_key;
+  std::string enc_meta;
+};
+
+arrow::Result<VortexEncryptionOptions> ResolveEncryptionOptions(
+    const std::shared_ptr<const api::Properties>& properties, bool reject_disabled_params) {
+  ARROW_ASSIGN_OR_RAISE(auto enabled, GetValue<bool>(properties, PROPERTY_WRITER_ENC_ENABLE));
+  if (!enabled) {
+    if (reject_disabled_params && properties &&
+        (properties->contains(PROPERTY_WRITER_ENC_KEY) || properties->contains(PROPERTY_WRITER_ENC_META) ||
+         properties->contains(PROPERTY_WRITER_ENC_ALGORITHM))) {
+      return arrow::Status::Invalid("Vortex encryption properties require writer.enc.enable=true");
+    }
+    return VortexEncryptionOptions{};
+  }
+  ARROW_ASSIGN_OR_RAISE(auto algorithm, GetValue<std::string>(properties, PROPERTY_WRITER_ENC_ALGORITHM));
+  if (algorithm != ENCRYPTION_ALGORITHM_AES_GCM_V1) {
+    return arrow::Status::Invalid("Vortex encryption requires AES_GCM_V1");
+  }
+  ARROW_ASSIGN_OR_RAISE(auto key, GetValue<std::string>(properties, PROPERTY_WRITER_ENC_KEY));
+  ARROW_ASSIGN_OR_RAISE(auto raw_key, DecodeBase64EncryptionKey(key));
+  ARROW_ASSIGN_OR_RAISE(auto enc_meta, GetValue<std::string>(properties, PROPERTY_WRITER_ENC_META));
+  return VortexEncryptionOptions{true, std::move(raw_key), std::move(enc_meta)};
+}
+
+}  // namespace
+
+arrow::Status ValidateEncryptionProperties(const std::shared_ptr<const api::Properties>& properties,
+                                           bool reject_disabled_params) {
+  ARROW_ASSIGN_OR_RAISE(auto enc, ResolveEncryptionOptions(properties, reject_disabled_params));
+  if (!enc.enabled) {
+    return arrow::Status::OK();
+  }
+  ARROW_ASSIGN_OR_RAISE(auto enable_stats, GetValue<bool>(properties, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS));
   return CatchRustStatus(
       [](std::string_view message) { return arrow::Status::Invalid("Invalid Vortex encryption options: ", message); },
       [&] {
-        ffi::vortex_validate_encryption_options({reinterpret_cast<const uint8_t*>(raw_key.data()), raw_key.size()},
-                                                {reinterpret_cast<const uint8_t*>(enc_meta.data()), enc_meta.size()},
-                                                enable_stats);
+        ffi::vortex_validate_encryption_options(
+            {reinterpret_cast<const uint8_t*>(enc.raw_key.data()), enc.raw_key.size()},
+            {reinterpret_cast<const uint8_t*>(enc.enc_meta.data()), enc.enc_meta.size()}, enable_stats);
       });
 }
 
@@ -47,22 +84,11 @@ arrow::Result<std::unique_ptr<VortexFileWriter>> VortexFileWriter::Open(
   ARROW_ASSIGN_OR_RAISE(auto version, GetValue<uint64_t>(properties, PROPERTY_WRITER_VORTEX_FORMAT_VERSION));
   ARROW_ASSIGN_OR_RAISE(auto group_size, GetValue<uint64_t>(properties, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE));
   ARROW_ASSIGN_OR_RAISE(auto enable_zstd, GetValue<bool>(properties, PROPERTY_WRITER_VORTEX_ENABLE_ZSTD));
-  ARROW_ASSIGN_OR_RAISE(auto enc_enable, GetValue<bool>(properties, PROPERTY_WRITER_ENC_ENABLE));
-  std::string raw_key;
-  std::string enc_meta;
-  if (enc_enable) {
-    ARROW_ASSIGN_OR_RAISE(auto algorithm, GetValue<std::string>(properties, PROPERTY_WRITER_ENC_ALGORITHM));
-    if (algorithm != ENCRYPTION_ALGORITHM_AES_GCM_V1) {
-      return arrow::Status::Invalid("Vortex encryption requires AES_GCM_V1");
-    }
-    ARROW_ASSIGN_OR_RAISE(auto key, GetValue<std::string>(properties, PROPERTY_WRITER_ENC_KEY));
-    ARROW_ASSIGN_OR_RAISE(enc_meta, GetValue<std::string>(properties, PROPERTY_WRITER_ENC_META));
-    ARROW_ASSIGN_OR_RAISE(raw_key, DecodeBase64EncryptionKey(key));
-  }
+  ARROW_ASSIGN_OR_RAISE(auto enc, ResolveEncryptionOptions(properties, /*reject_disabled_params=*/false));
   auto fs_holder = std::make_unique<FileSystemWrapper>(fs);
   ARROW_ASSIGN_OR_RAISE(auto vx_writer, VortexWriter::Open(reinterpret_cast<uint8_t*>(fs_holder.get()), file_path,
                                                            enable_stats, static_cast<uint32_t>(version), group_size,
-                                                           enable_zstd, enc_enable, raw_key, enc_meta));
+                                                           enable_zstd, enc.enabled, enc.raw_key, enc.enc_meta));
   return std::unique_ptr<VortexFileWriter>(
       new VortexFileWriter(std::move(fs_holder), std::move(vx_writer), std::move(schema), file_path));
 }

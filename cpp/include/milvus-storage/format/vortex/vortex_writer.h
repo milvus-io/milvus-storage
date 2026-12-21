@@ -26,9 +26,10 @@
 
 namespace milvus_storage::vortex {
 
-// Preflight a lazily created file using the same statistics and Postscript
-// settings as VortexFileWriter::Open. Both key and metadata are binary.
-arrow::Status ValidateEncryptionOptions(const std::string& raw_key, const std::string& enc_meta, bool enable_stats);
+// Preflight encryption properties for a lazily created Vortex file using the
+// same algorithm, key, statistics, and Postscript rules as VortexFileWriter::Open.
+arrow::Status ValidateEncryptionProperties(const std::shared_ptr<const api::Properties>& properties,
+                                           bool reject_disabled_params = false);
 
 class VortexFileWriter final : public FormatWriter {
   public:

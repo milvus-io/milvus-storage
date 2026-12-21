@@ -2251,11 +2251,8 @@ impl std::iter::Iterator for VortexRecordBatchReader {
     type Item = Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            return Some(Err(std::io::Error::other(
-                "cannot consume synchronous Vortex stream inside an active Tokio runtime thread",
-            )
-            .into()));
+        if let Err(err) = check_blocking_allowed() {
+            return Some(Err(err.into()));
         }
         match self.iter.next() {
             Some(result) => Some(result.map_err(|e| ArrowError::ExternalError(Box::new(e)))),

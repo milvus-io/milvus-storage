@@ -54,7 +54,6 @@ arrow::Status PrepareEncryption(SegmentWriterConfig& config, const api::ColumnGr
     ARROW_ASSIGN_OR_RAISE(key, api::GetValue<std::string>(props, PROPERTY_WRITER_ENC_KEY));
     ARROW_ASSIGN_OR_RAISE(meta, api::GetValue<std::string>(props, PROPERTY_WRITER_ENC_META));
     ARROW_ASSIGN_OR_RAISE(algorithm, api::GetValue<std::string>(props, PROPERTY_WRITER_ENC_ALGORITHM));
-    ARROW_ASSIGN_OR_RAISE(auto raw_key, DecodeBase64EncryptionKey(key));
 
     std::unordered_set<std::string> formats;
     ARROW_ASSIGN_OR_RAISE(auto policy_name, api::GetValue<std::string>(props, PROPERTY_WRITER_POLICY));
@@ -76,12 +75,13 @@ arrow::Status PrepareEncryption(SegmentWriterConfig& config, const api::ColumnGr
       }
     }
 
-    const bool gcm = algorithm == ENCRYPTION_ALGORITHM_AES_GCM_V1;
     if (formats.contains(LOON_FORMAT_PARQUET)) {
       if (meta.empty()) {
         return arrow::Status::Invalid("encrypted Parquet segments require nonempty writer.enc.meta");
       }
+      ARROW_ASSIGN_OR_RAISE(auto raw_key, DecodeBase64EncryptionKey(key));
       ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetWriterBackend(props));
+      const bool gcm = algorithm == ENCRYPTION_ALGORITHM_AES_GCM_V1;
       if (backend == parquet::Backend::Rust) {
         if (!gcm || raw_key.size() == 24) {
           return arrow::Status::Invalid("Rust Parquet requires AES_GCM_V1 and a 16 or 32 byte key");
@@ -90,12 +90,8 @@ arrow::Status PrepareEncryption(SegmentWriterConfig& config, const api::ColumnGr
         return arrow::Status::Invalid("unsupported Parquet encryption algorithm");
       }
     }
-    if (!gcm && (formats.contains(LOON_FORMAT_VORTEX) || !config.lob_columns.empty())) {
-      return arrow::Status::Invalid("Vortex and LOB encryption require AES_GCM_V1");
-    }
     if (formats.contains(LOON_FORMAT_VORTEX)) {
-      ARROW_ASSIGN_OR_RAISE(auto stats, api::GetValue<bool>(props, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS));
-      ARROW_RETURN_NOT_OK(vortex::ValidateEncryptionOptions(raw_key, meta, stats));
+      ARROW_RETURN_NOT_OK(vortex::ValidateEncryptionProperties(props));
     }
   }
 

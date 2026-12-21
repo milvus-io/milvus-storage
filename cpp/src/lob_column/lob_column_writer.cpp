@@ -21,7 +21,6 @@
 #include <limits>
 
 #include "milvus-storage/common/arrow_util.h"
-#include "milvus-storage/common/encryption_util.h"
 #include "milvus-storage/lob_column/lob_reference.h"
 #include "milvus-storage/filesystem/fs.h"
 
@@ -349,23 +348,8 @@ arrow::Result<std::unique_ptr<LobColumnWriter>> CreateLobColumnWriter(std::share
   if (!normalized.properties) {
     normalized.properties = std::make_shared<const api::Properties>();
   }
-  const auto& props = normalized.properties;
-  ARROW_ASSIGN_OR_RAISE(auto encrypted, api::GetValue<bool>(props, PROPERTY_WRITER_ENC_ENABLE));
-  if (encrypted) {
-    ARROW_ASSIGN_OR_RAISE(auto algorithm, api::GetValue<std::string>(props, PROPERTY_WRITER_ENC_ALGORITHM));
-    if (algorithm != ENCRYPTION_ALGORITHM_AES_GCM_V1) {
-      return arrow::Status::Invalid("LOB encryption requires AES_GCM_V1");
-    }
-    ARROW_ASSIGN_OR_RAISE(auto key, api::GetValue<std::string>(props, PROPERTY_WRITER_ENC_KEY));
-    ARROW_ASSIGN_OR_RAISE(auto raw_key, DecodeBase64EncryptionKey(key));
-    ARROW_ASSIGN_OR_RAISE(auto meta, api::GetValue<std::string>(props, PROPERTY_WRITER_ENC_META));
-    ARROW_ASSIGN_OR_RAISE(auto stats, api::GetValue<bool>(props, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS));
-    // File creation is lazy. Check the physical Postscript limit even for all-inline writes.
-    ARROW_RETURN_NOT_OK(vortex::ValidateEncryptionOptions(raw_key, meta, stats));
-  } else if (props->count(PROPERTY_WRITER_ENC_KEY) || props->count(PROPERTY_WRITER_ENC_META) ||
-             props->count(PROPERTY_WRITER_ENC_ALGORITHM)) {
-    return arrow::Status::Invalid("LOB encryption properties require writer.enc.enable=true");
-  }
+  // File creation is lazy. Check Vortex encryption and Postscript limits upfront.
+  ARROW_RETURN_NOT_OK(vortex::ValidateEncryptionProperties(normalized.properties, /*reject_disabled_params=*/true));
   return std::make_unique<LobColumnWriterImpl>(std::move(fs), normalized);
 }
 

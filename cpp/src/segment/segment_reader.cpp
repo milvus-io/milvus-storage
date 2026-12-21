@@ -35,6 +35,9 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> ResolveLobColumnsBatch(
     const std::shared_ptr<arrow::RecordBatch>& storage_batch,
     const std::shared_ptr<arrow::Schema>& target_schema,
     const LobReaders& lob_readers) {
+  if (lob_readers.empty()) {
+    return storage_batch;
+  }
   auto columns = storage_batch->columns();
   if (columns.size() != static_cast<size_t>(target_schema->num_fields())) {
     return arrow::Status::Invalid("storage batch column count does not match segment schema");
@@ -125,12 +128,7 @@ class SegmentReaderImpl : public SegmentReader {
     column_groups_ = column_groups;
 
     // create api::Reader with needed columns (storage schema column names)
-    std::vector<std::string> storage_column_names;
-    for (int i = 0; i < storage_schema_->num_fields(); i++) {
-      storage_column_names.push_back(storage_schema_->field(i)->name());
-    }
-
-    auto needed_columns = std::make_shared<std::vector<std::string>>(storage_column_names);
+    auto needed_columns = std::make_shared<std::vector<std::string>>(storage_schema_->field_names());
     reader_ = api::Reader::create(column_groups_, storage_schema_, needed_columns, config_.properties);
 
     if (config_.key_retriever) {
@@ -185,12 +183,11 @@ class SegmentReaderImpl : public SegmentReader {
 
     std::shared_ptr<arrow::RecordBatch> batch;
     while (true) {
-      ARROW_RETURN_NOT_OK(table_reader.ReadNext(&batch));
+      ARROW_RETURN_NOT_OK(ReadResolvedBatch(table_reader, extracted_schema_, lob_readers_, &batch));
       if (!batch) {
         break;
       }
-      ARROW_ASSIGN_OR_RAISE(auto resolved_batch, ResolveLobColumnsBatch(batch, extracted_schema_, lob_readers_));
-      resolved_batches.push_back(resolved_batch);
+      resolved_batches.push_back(std::move(batch));
     }
 
     if (resolved_batches.empty()) {
