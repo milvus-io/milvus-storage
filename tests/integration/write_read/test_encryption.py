@@ -1,11 +1,14 @@
-"""End-to-end Parquet encryption through the Python API."""
+"""End-to-end Parquet and Vortex encryption through the Python API."""
 
 import base64
+import gc
+from unittest import mock
 
 import pyarrow as pa
 import pytest
-from milvus_storage import Reader, Transaction, Writer
-from milvus_storage.exceptions import FFIError
+from milvus_storage import Properties, Reader, Transaction, Writer
+from milvus_storage import reader as reader_module
+from milvus_storage.exceptions import FFIError, InvalidArgumentError
 from milvus_storage.manifest import ColumnGroups
 
 
@@ -191,3 +194,245 @@ def test_key_retriever_failure_retains_original_reason(
         messages.append(str(error))
         error = error.__cause__ or error.__context__
     assert marker in "\n".join(messages)
+
+
+@pytest.mark.parametrize("method", ["scan", "take", "chunk"])
+@pytest.mark.parametrize("key_length", [16, 24, 32])
+@pytest.mark.e2e_smoke
+def test_vortex_binary_encryption_key_roundtrip(
+    temp_case_path, default_properties, method, key_length
+):
+    schema = pa.schema([pa.field("id", pa.int64())])
+    key = bytes([(i * 19 + 3) % 256 if i not in (0, key_length // 2) else 0 for i in range(key_length)])
+    properties = {
+        **default_properties,
+        "writer.format": "vortex",
+        "writer.enc.enable": "true",
+        "writer.enc.key": base64.b64encode(key).decode("ascii"),
+        "writer.enc.meta": "vortex-e2e-key",
+        "writer.enc.algorithm": "AES_GCM_V1",
+    }
+    with Writer(temp_case_path, schema, properties) as writer:
+        writer.write(
+            pa.record_batch([pa.array(range(5), type=pa.int64())], schema=schema)
+        )
+        column_groups = writer.close()
+
+    with column_groups:
+        with Reader(column_groups, schema, properties=default_properties) as reader:
+            reader.set_key_retriever(
+                lambda metadata: key if metadata == "vortex-e2e-key" else None
+            )
+            ids = _read_ids(reader, method)
+        assert ids == ([0, 2, 4] if method == "take" else list(range(5)))
+
+
+def test_vortex_writer_rejects_ctr_algorithm(temp_case_path, default_properties):
+    encoded = base64.b64encode(bytes(range(16))).decode("ascii")
+    props = {
+        **default_properties,
+        "writer.format": "vortex",
+        "writer.enc.enable": "true",
+        "writer.enc.key": encoded,
+        "writer.enc.algorithm": "AES_GCM_CTR_V1",
+    }
+    batch = pa.record_batch({"id": [1]})
+    with pytest.raises(FFIError) as error:
+        with Writer(temp_case_path, batch.schema, props) as writer:
+            writer.write(batch)
+    assert encoded not in str(error.value)
+
+
+def test_properties_rejects_embedded_nul_bytes(default_properties):
+    with pytest.raises(InvalidArgumentError):
+        Properties({**default_properties, "writer.enc.meta": "prefix\x00suffix"})
+
+
+@pytest.mark.parametrize("cache_enabled", ["true", "false"])
+def test_vortex_mixed_plaintext_and_multi_key_parallel_take(
+    temp_case_path, default_properties, cache_enabled
+):
+    schema = pa.schema([pa.field("id", pa.int64())])
+    keys = {
+        "k1": bytes([0, 11, 22, 33]) * 4,
+        "k2": bytes([44, 0, 55, 66]) * 8,
+    }
+    parts = [
+        (None, None),
+        ("k1", keys["k1"]),
+        ("k2", keys["k2"]),
+    ]
+    for part, (metadata, key) in enumerate(parts):
+        props = {**default_properties, "writer.format": "vortex"}
+        if key is not None:
+            props.update(
+                {
+                    "writer.enc.enable": "true",
+                    "writer.enc.key": base64.b64encode(key).decode("ascii"),
+                    "writer.enc.meta": metadata,
+                    "writer.enc.algorithm": "AES_GCM_V1",
+                }
+            )
+        with Writer(temp_case_path, schema, props) as writer:
+            writer.write(
+                pa.record_batch(
+                    [pa.array(range(part * 10, part * 10 + 10), type=pa.int64())],
+                    schema=schema,
+                )
+            )
+            written = writer.close()
+        with Transaction(temp_case_path, props) as txn:
+            txn.append_files(written)
+            txn.commit()
+        written.destroy()
+
+    read_props = {**default_properties, "reader.metadata_cache.enable": cache_enabled}
+    with Transaction(temp_case_path, read_props) as txn:
+        manifest = txn.get_manifest()
+
+    seen = []
+
+    def lookup(metadata):
+        seen.append(metadata)
+        return keys.get(metadata)
+
+    with ColumnGroups.from_list(manifest.column_groups) as groups:
+        with Reader(groups, schema, properties=read_props) as reader:
+            reader.set_key_retriever(lookup)
+            assert _read_ids(reader, "scan") == list(range(30))
+            taken = reader.take([0, 9, 10, 19, 20, 29], parallelism=4)
+            assert [
+                row for batch in taken for row in batch.column("id").to_pylist()
+            ] == [0, 9, 10, 19, 20, 29]
+    assert set(seen) == {"k1", "k2"}
+
+
+def _write_two_encrypted_vortex_files(temp_case_path, default_properties, schema, key):
+    for part in range(2):
+        props = {
+            **default_properties,
+            "writer.format": "vortex",
+            "writer.enc.enable": "true",
+            "writer.enc.key": base64.b64encode(key).decode("ascii"),
+            "writer.enc.meta": f"stream-k-{part}",
+            "writer.enc.algorithm": "AES_GCM_V1",
+        }
+        with Writer(temp_case_path, schema, props) as writer:
+            writer.write(
+                pa.record_batch(
+                    [pa.array(range(part * 4, part * 4 + 4), type=pa.int64())],
+                    schema=schema,
+                )
+            )
+            written = writer.close()
+        with Transaction(temp_case_path, props) as txn:
+            txn.append_files(written)
+            txn.commit()
+        written.destroy()
+
+    with Transaction(temp_case_path, default_properties) as txn:
+        return txn.get_manifest()
+
+
+@pytest.mark.parametrize("derive_mode", ["cast", "from_stream", "export_to_c"])
+def test_scan_native_stream_keepalive_survives_parent_reader_gc(
+    temp_case_path, default_properties, derive_mode
+):
+    schema = pa.schema([pa.field("id", pa.int64())])
+    key = bytes((i * 7 + 5) % 256 for i in range(32))
+    manifest = _write_two_encrypted_vortex_files(
+        temp_case_path, default_properties, schema, key
+    )
+
+    keepalives = getattr(reader_module, "_STREAM_KEEPALIVES", None)
+    before_count = len(keepalives) if keepalives is not None else 0
+
+    with ColumnGroups.from_list(manifest.column_groups) as groups:
+        reader = Reader(groups, schema, properties=default_properties)
+        reader.set_key_retriever(lambda _meta: key)
+        rb = reader.scan()
+
+        if derive_mode == "cast":
+            derived = rb.cast(pa.schema([pa.field("id", pa.int64())]))
+        elif derive_mode == "from_stream":
+            derived = pa.RecordBatchReader.from_stream(rb)
+        else:
+            c_stream = reader._ffi.new("struct ArrowArrayStream*")
+            rb._export_to_c(int(reader._ffi.cast("uintptr_t", c_stream)))
+            derived = pa.RecordBatchReader._import_from_c(
+                int(reader._ffi.cast("uintptr_t", c_stream))
+            )
+
+        # Destroy both parent Reader and original RecordBatchReader before reading.
+        reader.close()
+        del reader
+        del rb
+        gc.collect()
+
+        rows = [row for batch in derived for row in batch.column("id").to_pylist()]
+        assert rows == list(range(8))
+        derived.close()
+        del derived
+        gc.collect()
+
+    if keepalives is not None:
+        assert len(keepalives) == before_count
+
+
+def test_scan_keepalive_cleans_up_on_early_close_and_import_failure(
+    temp_case_path, default_properties
+):
+    schema = pa.schema([pa.field("id", pa.int64())])
+    key = bytes((i * 11 + 1) % 256 for i in range(16))
+    manifest = _write_two_encrypted_vortex_files(
+        temp_case_path, default_properties, schema, key
+    )
+    keepalives = getattr(reader_module, "_STREAM_KEEPALIVES", None)
+    before_count = len(keepalives) if keepalives is not None else 0
+
+    with ColumnGroups.from_list(manifest.column_groups) as groups:
+        # 1. Explicit early close without consuming batches frees keepalive entry.
+        with Reader(groups, schema, properties=default_properties) as reader:
+            reader.set_key_retriever(lambda _meta: key)
+            rb = reader.scan()
+            if keepalives is not None:
+                assert len(keepalives) == before_count + 1
+            rb.close()
+            del rb
+            gc.collect()
+            if keepalives is not None:
+                assert len(keepalives) == before_count
+
+        # 2. _import_from_c fails BEFORE taking ownership (c_stream.release != NULL).
+        class PreMoveFailReader:
+            @staticmethod
+            def _import_from_c(_addr):
+                raise RuntimeError("pre-move import failure")
+
+        with Reader(groups, schema, properties=default_properties) as reader:
+            reader.set_key_retriever(lambda _meta: key)
+            with mock.patch.object(pa, "RecordBatchReader", PreMoveFailReader):
+                with pytest.raises(RuntimeError, match="pre-move import failure"):
+                    reader.scan()
+        gc.collect()
+        if keepalives is not None:
+            assert len(keepalives) == before_count
+
+        # 3. _import_from_c fails AFTER taking ownership (c_stream.release == NULL).
+        orig_rbr = pa.RecordBatchReader
+
+        class PostMoveFailReader:
+            @staticmethod
+            def _import_from_c(addr):
+                imported = orig_rbr._import_from_c(addr)
+                imported.close()
+                raise RuntimeError("post-move import failure")
+
+        with Reader(groups, schema, properties=default_properties) as reader:
+            reader.set_key_retriever(lambda _meta: key)
+            with mock.patch.object(pa, "RecordBatchReader", PostMoveFailReader):
+                with pytest.raises(RuntimeError, match="post-move import failure"):
+                    reader.scan()
+        gc.collect()
+        if keepalives is not None:
+            assert len(keepalives) == before_count

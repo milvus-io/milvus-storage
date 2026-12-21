@@ -2573,8 +2573,8 @@ TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
 }
 
 TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
-  if (format != LOON_FORMAT_PARQUET) {
-    GTEST_SKIP() << "CMEK test is only applicable for Parquet format currently.";
+  if (format != LOON_FORMAT_PARQUET && format != LOON_FORMAT_VORTEX) {
+    GTEST_SKIP() << "CMEK test is only applicable for Parquet and Vortex formats.";
   }
 
   // Test CMEK integrationfile_reader.cc:304
@@ -2638,8 +2638,8 @@ TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
 }
 
 TEST_P(APIWriterReaderTest, DisabledMetadataCacheReopensEncryptedParquetMetadata) {
-  if (format != LOON_FORMAT_PARQUET) {
-    GTEST_SKIP() << "CMEK metadata cache test is only applicable for Parquet format currently.";
+  if (format != LOON_FORMAT_PARQUET && format != LOON_FORMAT_VORTEX) {
+    GTEST_SKIP() << "CMEK metadata cache test is only applicable for Parquet and Vortex formats.";
   }
 
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));

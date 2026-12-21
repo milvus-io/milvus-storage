@@ -515,27 +515,20 @@ TEST_F(VortexLocalFormatTest, TestFooterReaderOpensZeroRowVortexFile) {
   AssertLoadableEmptyCellMetas(group_cell_metas);
 }
 
-TEST_F(VortexLocalFormatTest, TestFooterReaderOpenAfterWriterCloseWithoutWriteIfFileExists) {
+TEST_F(VortexLocalFormatTest, TestWriterCloseWithoutWriteCreatesNoFile) {
+  constexpr const char* kFreshUnusedPath = "unused-close-without-write.vx";
+  (void)file_system_->DeleteFile(kFreshUnusedPath);
+
   ASSERT_AND_ASSIGN(auto vx_writer,
-                    vortex::VortexFileWriter::Open(file_system_, schema_, test_file_name_,
+                    vortex::VortexFileWriter::Open(file_system_, schema_, kFreshUnusedPath,
                                                    std::make_shared<const api::Properties>(properties_)));
   ASSERT_AND_ASSIGN(auto cgfile, vx_writer->Close());
-  ASSERT_EQ(0, cgfile.end_index);
+  EXPECT_EQ(0, cgfile.end_index);
+  EXPECT_EQ(0u, cgfile.Get<uint64_t>(api::kPropertyFileSize));
+  EXPECT_EQ(0u, cgfile.Get<uint64_t>(api::kPropertyFooterSize));
 
-  ASSERT_AND_ASSIGN(auto file_info, file_system_->GetFileInfo(test_file_name_));
-  ASSERT_TRUE(file_info.IsFile());
-  ASSERT_GT(file_info.size(), 0);
-
-  auto footer_reader = MakeFooterReader(cgfile, std::make_shared<InMemoryVortexRangeFileSystem>());
-  ASSERT_STATUS_OK(footer_reader->Open(file_system_));
-  ASSERT_TRUE(footer_reader->opened());
-  ASSERT_EQ(footer_reader->rows(), 0);
-  ASSERT_NE(footer_reader->file_schema(), nullptr);
-
-  ASSERT_AND_ASSIGN(auto cell_metas, BuildVortexCellMetas(footer_reader, "id"));
-  AssertLoadableEmptyCellMetas(cell_metas);
-  ASSERT_AND_ASSIGN(auto group_cell_metas, BuildVortexGroupCellMetas(footer_reader, data_columns()));
-  AssertLoadableEmptyCellMetas(group_cell_metas);
+  ASSERT_AND_ASSIGN(auto file_info, file_system_->GetFileInfo(kFreshUnusedPath));
+  EXPECT_EQ(file_info.type(), arrow::fs::FileType::NotFound);
 }
 
 TEST_F(VortexLocalFormatTest, TestFooterReaderMissingFilePreservesEnoent) {

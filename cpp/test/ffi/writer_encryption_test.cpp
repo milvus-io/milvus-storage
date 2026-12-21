@@ -257,3 +257,154 @@ TEST(FFIWriterEncryption, RejectsMalformedOrInvalidLengthBase64Key) {
     }
   }
 }
+
+TEST(FFIVortexEncryption, Base64KeyRoundtripAndRejections) {
+  for (size_t key_size : {16, 24, 32}) {
+    std::vector<size_t> nul_offsets{0, key_size / 2, key_size - 1};
+    if (key_size == 32) {
+      nul_offsets.push_back(24);
+    }
+    for (size_t offset : nul_offsets) {
+      SCOPED_TRACE(key_size);
+      SCOPED_TRACE(offset);
+      std::string key(key_size, '\xee');
+      key[offset] = '\0';
+      const auto encoded = arrow::util::base64_encode(key);
+      auto dir_result = arrow::internal::TemporaryDir::Make("loon-vortex-binary-key-");
+      ASSERT_TRUE(dir_result.ok()) << dir_result.status();
+      auto dir = std::move(dir_result).ValueOrDie();
+      const auto root = dir->path().ToString();
+
+      WriterResources r;
+      const char* names[] = {"fs.storage_type",  "fs.root_path",   "writer.policy",
+                             "writer.format",    "writer.enc.enable", "writer.enc.key",
+                             "writer.enc.meta",  "writer.enc.algorithm", "reader.metadata_cache.enable"};
+      const char* values[] = {"local",         root.c_str(), "single", "vortex",
+                              "true",          encoded.c_str(), "key-id", "AES_GCM_V1",
+                              "true"};
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(names, values, 9, &r.props)));
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(names, values, 4, &r.read_props)));
+
+      const auto schema = arrow::schema({arrow::field("id", arrow::int64(), false)});
+      arrow::Int64Builder builder;
+      ASSERT_TRUE(builder.AppendValues({10, 20, 30}).ok());
+      auto array_result = builder.Finish();
+      ASSERT_TRUE(array_result.ok());
+      auto batch = arrow::RecordBatch::Make(schema, 3, {array_result.ValueOrDie()});
+      ASSERT_TRUE(arrow::ExportSchema(*schema, &r.schema).ok());
+      ASSERT_TRUE(arrow::ExportRecordBatch(*batch, &r.array).ok());
+
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_writer_new("data", &r.schema, &r.props, &r.writer)));
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_writer_write(r.writer, &r.array)));
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_writer_close(r.writer, nullptr, nullptr, 0, &r.groups)));
+      ASSERT_NE(r.groups, nullptr);
+      ASSERT_EQ(r.groups->num_of_column_groups, 1);
+
+      // Valid C callback decrypts Vortex cleanly.
+      ReaderResources rr;
+      ASSERT_TRUE(arrow::ExportSchema(*schema, &rr.schema).ok());
+      ASSERT_NO_FATAL_FAILURE(
+          AssertSuccess(loon_reader_new(r.groups, &rr.schema, nullptr, 0, &r.read_props, &rr.reader)));
+      callback_key = encoded;
+      callback_calls = 0;
+      loon_reader_set_keyretriever(rr.reader, RetrieveEncodedKey);
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_get_record_batch_reader(rr.reader, nullptr, &rr.stream)));
+      auto stream_result = arrow::ImportRecordBatchReader(&rr.stream);
+      ASSERT_TRUE(stream_result.ok()) << stream_result.status();
+      auto batch_reader = std::move(stream_result).ValueOrDie();
+      std::shared_ptr<arrow::RecordBatch> actual_batch;
+      ASSERT_TRUE(batch_reader->ReadNext(&actual_batch).ok());
+      ASSERT_NE(actual_batch, nullptr);
+      EXPECT_TRUE(actual_batch->Equals(*batch));
+      EXPECT_GT(callback_calls.load(), 0);
+      ASSERT_TRUE(batch_reader->ReadNext(&actual_batch).ok());
+      EXPECT_EQ(actual_batch, nullptr);
+
+      // Missing key retriever must fail.
+      {
+        ReaderResources no_key_reader;
+        ASSERT_TRUE(arrow::ExportSchema(*schema, &no_key_reader.schema).ok());
+        ASSERT_NO_FATAL_FAILURE(AssertSuccess(
+            loon_reader_new(r.groups, &no_key_reader.schema, nullptr, 0, &r.read_props, &no_key_reader.reader)));
+        auto res = loon_get_record_batch_reader(no_key_reader.reader, nullptr, &no_key_reader.stream);
+        EXPECT_FALSE(loon_ffi_is_success(&res));
+        loon_ffi_free_result(&res);
+      }
+
+      // Invalid/NULL callback keys must fail without leaking key material.
+      if (key_size == 32 && offset == 24) {
+        const std::vector<std::optional<std::string>> invalid_keys{
+            std::nullopt, "", "not-base64!", "YQ==", encoded + "trailing", encoded.substr(0, encoded.size() - 1)};
+        for (size_t i = 0; i < invalid_keys.size(); ++i) {
+          SCOPED_TRACE(i);
+          ReaderResources invalid_reader;
+          ASSERT_TRUE(arrow::ExportSchema(*schema, &invalid_reader.schema).ok());
+          ASSERT_NO_FATAL_FAILURE(AssertSuccess(
+              loon_reader_new(r.groups, &invalid_reader.schema, nullptr, 0, &r.read_props, &invalid_reader.reader)));
+          callback_key = invalid_keys[i];
+          callback_calls = 0;
+          loon_reader_set_keyretriever(invalid_reader.reader, RetrieveEncodedKey);
+          auto res = loon_get_record_batch_reader(invalid_reader.reader, nullptr, &invalid_reader.stream);
+          EXPECT_FALSE(loon_ffi_is_success(&res));
+          EXPECT_GT(callback_calls.load(), 0);
+          if (!loon_ffi_is_success(&res) && callback_key && !callback_key->empty()) {
+            EXPECT_EQ(std::string(loon_ffi_get_errmsg(&res)).find(*callback_key), std::string::npos);
+          }
+          loon_ffi_free_result(&res);
+        }
+      }
+    }
+  }
+}
+
+TEST(FFIVortexEncryption, RejectsMalformedKeyAndCtrWithoutCreatingFiles) {
+  struct Case {
+    const char* key;
+    const char* alg;
+  };
+  const Case cases[] = {
+      {"", "AES_GCM_V1"},
+      {"not-base64!", "AES_GCM_V1"},
+      {"YQ==", "AES_GCM_V1"},
+      {"Zm9vdGVyX2tleV8xNkJfXw==trailing", "AES_GCM_V1"},
+      {"Zm9vdGVyX2tleV8xNkJfXw==", "AES_GCM_CTR_V1"},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    SCOPED_TRACE(i);
+    auto dir_result = arrow::internal::TemporaryDir::Make("loon-vortex-invalid-");
+    ASSERT_TRUE(dir_result.ok()) << dir_result.status();
+    auto dir = std::move(dir_result).ValueOrDie();
+    const auto root = dir->path().ToString();
+
+    WriterResources r;
+    const char* keys[] = {"fs.storage_type",  "fs.root_path",      "writer.policy",        "writer.format",
+                          "writer.enc.enable", "writer.enc.key",   "writer.enc.algorithm"};
+    const char* values[] = {"local", root.c_str(), "single", "vortex", "true", cases[i].key, cases[i].alg};
+    ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(keys, values, 7, &r.props)));
+
+    const auto schema = arrow::schema({arrow::field("id", arrow::int64(), false)});
+    arrow::Int64Builder builder;
+    ASSERT_TRUE(builder.Append(7).ok());
+    auto array_result = builder.Finish();
+    ASSERT_TRUE(array_result.ok());
+    auto batch = arrow::RecordBatch::Make(schema, 1, {array_result.ValueOrDie()});
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &r.schema).ok());
+    ASSERT_TRUE(arrow::ExportRecordBatch(*batch, &r.array).ok());
+
+    ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_writer_new("data", &r.schema, &r.props, &r.writer)));
+    auto result = loon_writer_write(r.writer, &r.array);
+    if (loon_ffi_is_success(&result)) {
+      loon_ffi_free_result(&result);
+      result = loon_writer_close(r.writer, nullptr, nullptr, 0, &r.groups);
+    }
+    EXPECT_FALSE(loon_ffi_is_success(&result));
+    if (!loon_ffi_is_success(&result) && cases[i].key[0] != '\0') {
+      EXPECT_EQ(std::string(loon_ffi_get_errmsg(&result)).find(cases[i].key), std::string::npos);
+    }
+    loon_ffi_free_result(&result);
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+      EXPECT_NE(entry.path().extension(), ".vortex");
+      EXPECT_NE(entry.path().extension(), ".vx");
+    }
+  }
+}
