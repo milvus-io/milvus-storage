@@ -37,6 +37,7 @@ namespace milvus_storage::benchmark {
 SyntheticDataLoader::SyntheticDataLoader(const SyntheticDataConfig& config) : config_(config) {}
 
 arrow::Status SyntheticDataLoader::Load() {
+  // Create the schema with one fixed-size binary value per vector.
   const auto vector_byte_width = static_cast<int32_t>(config_.vector_dim * sizeof(float));
   schema_ = arrow::schema({
       arrow::field("id", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"1"})),
@@ -46,6 +47,7 @@ arrow::Status SyntheticDataLoader::Load() {
                    arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"4"})),
   });
 
+  // Create test data
   arrow::Int64Builder id_builder;
   arrow::StringBuilder name_builder;
   arrow::DoubleBuilder value_builder;
@@ -92,6 +94,7 @@ arrow::Status SyntheticDataLoader::Load() {
   ARROW_ASSIGN_OR_RAISE(auto value_arr, value_builder.Finish());
   ARROW_ASSIGN_OR_RAISE(auto vector_arr, vector_builder.Finish());
 
+  // Convert to table
   table_ =
       arrow::Table::Make(schema_, {id_arr, name_arr, value_arr, vector_arr}, static_cast<int64_t>(config_.num_rows));
   return arrow::Status::OK();
