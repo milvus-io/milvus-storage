@@ -458,7 +458,8 @@ std::string LanceTableReader::MetaTrait::cache_key(
     const std::shared_ptr<const milvus_storage::api::Properties>& properties) {
   // An invalid selector must miss even when this URI already has cached metadata.
   // load_metadata returns the specific error.
-  if (!ResolveReadVersion(file, properties).ok()) {
+  auto version = ResolveReadVersion(file, properties);
+  if (!version.ok()) {
     return "lance-table|invalid-version:" + file.path;
   }
   auto parsed_uri = ParseLanceUri(file.path);
@@ -469,7 +470,7 @@ std::string LanceTableReader::MetaTrait::cache_key(
                          << ", path=" << file.path << ", status=" << parsed_uri.status().ToString();
     return fmt::format("lance-table|invalid-uri:{}", file.path);
   }
-  return fmt::format("lance-table|base-uri:{}", parsed_uri->first);
+  return fmt::format("lance-table|base-uri:{}|version:{}", parsed_uri->first, *version);
 }
 
 using FragmentMetadataResult = arrow::Result<std::shared_ptr<const LanceTableReader::MetaTrait::FragmentMetadata>>;

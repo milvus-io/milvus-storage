@@ -2038,6 +2038,58 @@ TEST_F(LanceBasicTest, VersionedFileOpensExploredSnapshot) {
   EXPECT_EQ(row_groups.back().end_offset, test_batch_->num_rows());
 }
 
+TEST_F(LanceBasicTest, SharedMetadataCacheIsolatesSnapshotVersions) {
+  if (IsCloudEnv()) {
+    GTEST_SKIP() << "This regression uses the local Lance fixture.";
+  }
+
+  properties_[PROPERTY_READER_METADATA_CACHE_ENABLE] = true;
+  auto props = std::make_shared<const api::Properties>(properties_);
+  LanceTableWriter writer(base_path_, schema_, props);
+  ASSERT_STATUS_OK(writer.Write(test_batch_));
+  ASSERT_AND_ASSIGN(auto file, writer.Close());
+  LanceFormat format;
+  ASSERT_AND_ASSIGN(auto first, format.explore(base_path_, props));
+  ASSERT_AND_ASSIGN(auto uri, ParseLanceUri(file.path));
+  ArrowFileSystemConfig config;
+  ASSERT_STATUS_OK(ArrowFileSystemConfig::create_file_system_config(props, config));
+  ASSERT_AND_ASSIGN(auto options, ToWriterOptions(config));
+  ASSERT_STATUS_OK(BlockingDataset::DeleteRows(ToStandardLanceUri(uri.first), "id = 0", options));
+  ASSERT_AND_ASSIGN(auto second, format.explore(base_path_, props));
+  ASSERT_EQ(first.snapshot_id, 1);
+  ASSERT_EQ(second.snapshot_id, 2);
+  ASSERT_EQ(first.files.size(), 1);
+  ASSERT_EQ(second.files.size(), 1);
+  ASSERT_EQ(first.files.front().path, second.files.front().path);
+
+  const auto columns = schema_->field_names();
+  for (bool async : {false, true}) {
+    SCOPED_TRACE(async);
+    MetadataCache cache(true);
+    auto open = [&](const ExploreResult& plan, int64_t version) {
+      auto selected = std::make_shared<api::Properties>(properties_);
+      (*selected)[PROPERTY_READER_EXTTABLE_SNAPSHOT_ID] = version;
+      auto group = std::make_shared<api::ColumnGroup>(api::ColumnGroup{columns, LOON_FORMAT_LANCE_TABLE, plan.files});
+      if (async) {
+        return api::ColumnGroupReader::create_async(schema_, group, columns, selected, nullptr, "", cache).get();
+      }
+      return api::ColumnGroupReader::create(schema_, group, columns, selected, nullptr, "", cache);
+    };
+    ASSERT_STATUS_OK(open(first, 1).status());
+    ASSERT_TRUE(
+        cache.get<LanceTableReader>()->get(LanceTableReader::MetaTrait::cache_key(first.files.front())).has_value());
+    EXPECT_FALSE(open(first, 999).ok());
+    ASSERT_AND_ASSIGN(auto current, open(second, 2));
+    ASSERT_AND_ASSIGN(auto batch, current->get_chunk(0));
+    EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(batch->column(0))->Value(0), 1);
+    for (int64_t fallback : {-1, 0}) {
+      ASSERT_AND_ASSIGN(auto original, open(first, fallback));
+      ASSERT_AND_ASSIGN(auto rows, original->get_chunk(0));
+      EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(rows->column(0))->Value(0), 0);
+    }
+  }
+}
+
 TEST_F(LanceBasicTest, InvalidDatasetSnapshotVersionIsRejected) {
   if (IsCloudEnv()) {
     GTEST_SKIP() << "Focused snapshot-version test uses the local Lance fixture.";

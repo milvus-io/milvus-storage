@@ -36,9 +36,8 @@ class LanceTableReader final : public FormatReader, public std::enable_shared_fr
                    uint64_t dataset_version = 0);
 
   struct MetaTrait {
-    // One outer Metadata entry represents a Lance Dataset and is keyed by its
-    // base URI. Files for that URI in one top-level reader must reference the
-    // same Dataset version; create_from_metadata() enforces this invariant.
+    // Fragments share Dataset metadata by base URI and effective read version.
+    // For unversioned legacy files, zero means to resolve latest on the first open.
     // Fragment-specific immutable metadata is cached inside Payload.
     struct FragmentMetadata;
     class FragmentMetadataCache;
