@@ -453,6 +453,13 @@ static arrow::Result<std::shared_ptr<arrow::Schema>> build_read_schema(
   return arrow::schema(fields);
 }
 
+bool LanceTableReader::MetaTrait::needs_snapshot(const api::ColumnGroup& group) {
+  // Unversioned fragments resolve "latest" only once per dataset, including
+  // when the manifest explicitly uses zero as the version.
+  return std::any_of(group.files.begin(), group.files.end(),
+                     [](const api::ColumnGroupFile& file) { return file.Get<uint64_t>(kDatasetVersionProperty) == 0; });
+}
+
 std::string LanceTableReader::MetaTrait::cache_key(
     const milvus_storage::api::ColumnGroupFile& file,
     const std::shared_ptr<const milvus_storage::api::Properties>& /*properties*/) {
@@ -633,6 +640,28 @@ static arrow::Result<std::shared_ptr<const LanceTableReader::MetaTrait::Fragment
   return load_fragment_metadata_async(fragment_id, properties, dataset).get();
 }
 
+// Lance 7 exposes the dataset schema through each fragment. With caching off,
+// read it from the manifest and leave fragment footers and statistics to open().
+static arrow::Result<LanceTableReader::MetaTrait::MetadataPtr> dataset_snapshot(
+    const api::ColumnGroupFile& file,
+    uint64_t fragment_id,
+    LanceTableReader::MetaTrait::Payload payload,
+    std::shared_ptr<arrow::Schema> file_schema = nullptr) {
+  if (!file_schema) {
+    ArrowSchema schema{};
+    ARROW_RETURN_NOT_OK(payload.dataset->GetFragmentSchema(fragment_id, schema));
+    ARROW_ASSIGN_OR_RAISE(file_schema, arrow::ImportSchema(&schema));
+  }
+  auto metadata = std::make_shared<LanceTableReader::MetaTrait::Metadata>();
+  metadata->file_schema = std::move(file_schema);
+  metadata->cacheable = !has_writer_encryption_key(payload.properties);
+  metadata->cache_key = LanceTableReader::MetaTrait::cache_key(file, payload.properties);
+  metadata->path = payload.base_uri;
+  metadata->cache_size = sizeof(*metadata);
+  metadata->payload = std::move(payload);
+  return metadata;
+}
+
 arrow::Result<LanceTableReader::MetaTrait::MetadataPtr> LanceTableReader::MetaTrait::load_metadata(
     const milvus_storage::api::ColumnGroupFile& file,
     const std::shared_ptr<const milvus_storage::api::Properties>& properties,
@@ -672,29 +701,16 @@ arrow::Result<LanceTableReader::MetaTrait::MetadataPtr> LanceTableReader::MetaTr
   ARROW_ASSIGN_OR_RAISE(auto dataset,
                         get_or_open_dataset(base_uri, fs, reader_options, fs_config.GetCacheKey(), dataset_version));
 
+  if (!api::GetValueNoError<bool>(properties, PROPERTY_READER_METADATA_CACHE_ENABLE)) {
+    return dataset_snapshot(file, fragment_id, {base_uri, fs, dataset, nullptr, properties});
+  }
   auto fragment_metadata_cache = std::make_shared<FragmentMetadataCache>();
   ARROW_ASSIGN_OR_RAISE(auto fragment_metadata, fragment_metadata_cache->get_or_load(fragment_id, [&]() {
     return load_fragment_metadata(fragment_id, properties, dataset);
   }));
 
-  auto metadata = std::make_shared<Metadata>();
-  metadata->cache_key = cache_key(file, properties);
-  metadata->path = base_uri;
-  // FileFragment::schema() is the current Dataset schema in Lance 7, so it is
-  // valid at the Dataset-level outer metadata. Fragment row groups live only
-  // in FragmentMetadata and are selected by create_from_metadata().
-  metadata->file_schema = fragment_metadata->file_schema;
-  metadata->cache_size = sizeof(Metadata);
-  metadata->payload = Payload{
-      .base_uri = std::move(base_uri),
-      .filesystem = std::move(fs),
-      .dataset = std::move(dataset),
-      .fragment_metadata_cache = std::move(fragment_metadata_cache),
-      .properties = properties,
-  };
-
-  MetadataPtr result = metadata;
-  return result;
+  return dataset_snapshot(file, fragment_id, {base_uri, fs, dataset, fragment_metadata_cache, properties},
+                          fragment_metadata->file_schema);
 }
 
 folly::SemiFuture<arrow::Result<LanceTableReader::MetaTrait::MetadataPtr>>
@@ -722,24 +738,22 @@ LanceTableReader::MetaTrait::load_metadata_async(const api::ColumnGroupFile& fil
                 [file, properties, base_uri, fs, fragment_id](arrow::Result<std::shared_ptr<BlockingDataset>> result)
                     -> folly::SemiFuture<arrow::Result<MetadataPtr>> {
                   FOLLY_ARROW_ASSIGN_OR_RAISE(auto dataset, std::move(result));
+                  if (!api::GetValueNoError<bool>(properties, PROPERTY_READER_METADATA_CACHE_ENABLE)) {
+                    return folly::makeSemiFuture(
+                        dataset_snapshot(file, fragment_id, {base_uri, fs, dataset, nullptr, properties}));
+                  }
                   auto cache = std::make_shared<FragmentMetadataCache>();
                   return cache
                       ->get_or_load_async(fragment_id,
                                           [fragment_id, properties, dataset]() {
                                             return load_fragment_metadata_async(fragment_id, properties, dataset);
                                           })
-                      .deferValue([file, properties, base_uri, fs, dataset,
+                      .deferValue([file, properties, base_uri, fs, dataset, fragment_id,
                                    cache](arrow::Result<std::shared_ptr<const FragmentMetadata>> fragment_result)
                                       -> arrow::Result<MetadataPtr> {
                         ARROW_ASSIGN_OR_RAISE(auto fragment, std::move(fragment_result));
-                        auto metadata = std::make_shared<Metadata>();
-                        metadata->cache_key = cache_key(file, properties);
-                        metadata->path = base_uri;
-                        metadata->file_schema = fragment->file_schema;
-                        metadata->cache_size = sizeof(Metadata);
-                        metadata->payload = Payload{base_uri, fs, dataset, cache, properties};
-                        MetadataPtr immutable = std::move(metadata);
-                        return immutable;
+                        return dataset_snapshot(file, fragment_id, {base_uri, fs, dataset, cache, properties},
+                                                fragment->file_schema);
                       });
                 });
       });
@@ -755,7 +769,7 @@ arrow::Result<std::shared_ptr<LanceTableReader>> LanceTableReader::MetaTrait::cr
   if (!metadata) {
     return arrow::Status::Invalid("Cannot open Lance reader from null metadata");
   }
-  if (!metadata->payload.filesystem || !metadata->payload.dataset || !metadata->payload.fragment_metadata_cache) {
+  if (!metadata->payload.filesystem || !metadata->payload.dataset || !metadata->payload.properties) {
     return arrow::Status::Invalid("Cannot open Lance reader from incomplete metadata");
   }
 
@@ -780,13 +794,17 @@ arrow::Result<std::shared_ptr<LanceTableReader>> LanceTableReader::MetaTrait::cr
     }
   }
 
+  auto reader =
+      std::shared_ptr<LanceTableReader>(new LanceTableReader(metadata, fragment_id, read_schema, needed_columns));
+  if (!metadata->payload.fragment_metadata_cache) {
+    ARROW_RETURN_NOT_OK(reader->open());
+    return reader;
+  }
   ARROW_ASSIGN_OR_RAISE(
       auto fragment_metadata, metadata->payload.fragment_metadata_cache->get_or_load(fragment_id, [&]() {
         return load_fragment_metadata(fragment_id, metadata->payload.properties, metadata->payload.dataset);
       }));
 
-  auto reader =
-      std::shared_ptr<LanceTableReader>(new LanceTableReader(metadata, fragment_id, read_schema, needed_columns));
   reader->file_schema_ = fragment_metadata->file_schema;
   reader->logical_chunk_rows_ = fragment_metadata->logical_chunk_rows;
   reader->num_deletions_ = fragment_metadata->num_deletions;
@@ -814,8 +832,7 @@ LanceTableReader::MetaTrait::create_from_metadata_async(MetadataPtr metadata,
   return folly::makeSemiFuture().deferValue([metadata = std::move(metadata), file, read_schema,
                                              needed_columns](folly::Unit)
                                                 -> folly::SemiFuture<arrow::Result<std::shared_ptr<LanceTableReader>>> {
-    if (!metadata || !metadata->payload.filesystem || !metadata->payload.dataset ||
-        !metadata->payload.fragment_metadata_cache) {
+    if (!metadata || !metadata->payload.filesystem || !metadata->payload.dataset || !metadata->payload.properties) {
       return folly::makeSemiFuture(arrow::Result<std::shared_ptr<LanceTableReader>>(
           arrow::Status::Invalid("Cannot open Lance reader from incomplete metadata")));
     }
@@ -840,6 +857,13 @@ LanceTableReader::MetaTrait::create_from_metadata_async(MetadataPtr metadata,
     const auto fragment_id = parsed_uri.second;
     auto reader =
         std::shared_ptr<LanceTableReader>(new LanceTableReader(metadata, fragment_id, read_schema, needed_columns));
+    if (!metadata->payload.fragment_metadata_cache) {
+      return reader->open_async().deferValue(
+          [reader](arrow::Status status) -> arrow::Result<std::shared_ptr<LanceTableReader>> {
+            ARROW_RETURN_NOT_OK(status);
+            return reader;
+          });
+    }
     return metadata->payload.fragment_metadata_cache
         ->get_or_load_async(fragment_id,
                             [metadata, fragment_id]() {

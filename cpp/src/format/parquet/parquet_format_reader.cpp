@@ -50,6 +50,7 @@
 #include "format/parquet/parquet_common.h"
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/constants.h"
+#include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/common/macro.h"
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/filesystem/async_random_access_file.h"
@@ -497,6 +498,7 @@ arrow::Result<ParquetFormatReader::MetaTrait::MetadataPtr> ParquetFormatReader::
   }
 
   auto metadata = std::make_shared<Metadata>();
+  metadata->cacheable = !reader->key_retriever_ && !has_writer_encryption_key(reader->properties_);
   metadata->cache_key = cache_key(file, reader->properties_);
   metadata->path = reader->path_;
   metadata->file_schema = reader->schema_;
@@ -575,15 +577,10 @@ arrow::Result<std::shared_ptr<ParquetFormatReader>> ParquetFormatReader::MetaTra
   const auto file_size = file.Get<uint64_t>(api::kPropertyFileSize);
   const auto footer_size = file.Get<uint64_t>(api::kPropertyFooterSize);
 
-  std::shared_ptr<::parquet::FileMetaData> parquet_metadata;
-  if (!metadata->payload.key_retriever) {
-    parquet_metadata = metadata->payload.parquet_metadata;
-  }
-
-  ARROW_ASSIGN_OR_RAISE(
-      auto file_reader,
-      create_parquet_file_reader(metadata->payload.fs, metadata->path, metadata->payload.properties,
-                                 metadata->payload.key_retriever, std::move(parquet_metadata), file_size, footer_size));
+  ARROW_ASSIGN_OR_RAISE(auto file_reader,
+                        create_parquet_file_reader(metadata->payload.fs, metadata->path, metadata->payload.properties,
+                                                   metadata->payload.key_retriever, metadata->payload.parquet_metadata,
+                                                   file_size, footer_size));
 
   auto reader =
       std::make_shared<ParquetFormatReader>(metadata->payload.fs, metadata->path, metadata->payload.properties,
@@ -610,6 +607,11 @@ ParquetFormatReader::MetaTrait::create_from_metadata_async(MetadataPtr metadata,
   return folly::makeSemiFuture().deferValue(
       [metadata = std::move(metadata), file, read_schema, needed_columns,
        predicate](folly::Unit) mutable -> arrow::Result<std::shared_ptr<ParquetFormatReader>> {
+        FIU_DO_ON("parquet.reopen.fail", {
+          if (auto* hook = static_cast<std::function<arrow::Status(const std::string&)>*>(fiu_failinfo())) {
+            ARROW_RETURN_NOT_OK((*hook)(file.path));
+          }
+        });
         return create_from_metadata(std::move(metadata), file, read_schema, needed_columns, predicate);
       });
 }

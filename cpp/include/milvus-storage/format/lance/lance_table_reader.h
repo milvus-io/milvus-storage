@@ -47,6 +47,7 @@ class LanceTableReader final : public FormatReader, public std::enable_shared_fr
       std::string base_uri;
       std::shared_ptr<arrow::fs::FileSystem> filesystem;
       std::shared_ptr<BlockingDataset> dataset;
+      // Null for a dataset-only snapshot when fragment caching is disabled.
       // BlockingFragmentReader is intentionally not cached here because it is
       // projection-specific and stateful.
       std::shared_ptr<FragmentMetadataCache> fragment_metadata_cache;
@@ -56,6 +57,7 @@ class LanceTableReader final : public FormatReader, public std::enable_shared_fr
     using Metadata = FormatReaderMetadata<Payload>;
     using MetadataPtr = std::shared_ptr<const Metadata>;
 
+    static bool needs_snapshot(const api::ColumnGroup& group);
     static std::string cache_key(const milvus_storage::api::ColumnGroupFile& file,
                                  const std::shared_ptr<const milvus_storage::api::Properties>& properties = nullptr);
 

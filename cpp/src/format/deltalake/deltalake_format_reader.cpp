@@ -207,6 +207,7 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
       source->kernel, table->snapshot->LoadFile(resolved.url, source->physical_schema(), physical_rows, file.end_index,
                                                 file.Get<uint64_t>(api::kPropertyFileSize)));
   auto metadata = std::make_shared<Metadata>();
+  metadata->cacheable = std::visit([](const auto& child) { return child->cacheable; }, source->parquet);
   metadata->cache_key = cache_key(file, properties);
   metadata->path = file.path;
   metadata->file_schema = table->schema;

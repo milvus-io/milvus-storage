@@ -22,6 +22,14 @@ KeyRetriever::KeyRetriever(const std::function<std::string(const std::string&)>&
   assert(key_retriever_callback_);
 }
 
-std::string KeyRetriever::GetKey(const std::string& key_metadata) { return key_retriever_callback_(key_metadata); }
+std::string KeyRetriever::GetKey(const std::string& key_metadata) {
+  try {
+    return key_retriever_callback_(key_metadata);
+  } catch (...) {
+    // Parquet rejects an empty key as unavailable. Keep callback exceptions
+    // and their potentially sensitive messages out of the reader.
+    return {};
+  }
+}
 
 }  // namespace milvus_storage::parquet

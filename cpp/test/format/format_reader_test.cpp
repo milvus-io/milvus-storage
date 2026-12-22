@@ -1781,9 +1781,40 @@ TEST_P(FormatReaderTest, RustParquetColdCacheKeyedAsyncOpenWithInlineExecutor) {
     file.properties[api::kPropertyFileSize] = std::to_string(info.size());
 
     // Hold the first footer read until InlineExecutor attaches the continuation,
-    // so the Tokio completion thread runs create_from_metadata_async inline.
+    // so the Tokio completion thread runs the continuation inline.
     ASSERT_AND_ASSIGN(auto base_meta,
                       parquet::ParquetRustFormatReader::MetaTrait::load_metadata(file, rust_props, retriever));
+    EXPECT_FALSE(base_meta->cacheable);
+
+    // 1. Shared FormatReaderMetadataCache must reject credential-bound metadata (cacheable == false)
+    //    and leave no entry behind, allowing subsequent cacheable metadata for plaintext files.
+    {
+      auto cache = FormatReaderMetadataCache<parquet::ParquetRustFormatReader>::Make();
+      const auto key = parquet::ParquetRustFormatReader::MetaTrait::cache_key(file, rust_props);
+      auto rejected = cache
+                          ->get_or_open_async(
+                              key, [&] { return folly::makeSemiFuture(arrow::Result<decltype(base_meta)>(base_meta)); })
+                          .via(&folly::InlineExecutor::instance())
+                          .get();
+      EXPECT_TRUE(rejected.status().IsInvalid()) << rejected.status();
+      EXPECT_FALSE(cache->get(key).has_value());
+      if (path == plain_path) {
+        ASSERT_AND_ASSIGN(auto plain_meta,
+                          parquet::ParquetRustFormatReader::MetaTrait::load_metadata(file, rust_props, nullptr));
+        EXPECT_TRUE(plain_meta->cacheable);
+        ASSERT_AND_ASSIGN(
+            auto cached_plain,
+            cache
+                ->get_or_open_async(
+                    key, [&] { return folly::makeSemiFuture(arrow::Result<decltype(plain_meta)>(plain_meta)); })
+                .via(&folly::InlineExecutor::instance())
+                .get());
+        EXPECT_EQ(cached_plain.get(), plain_meta.get());
+      }
+    }
+
+    // 2. Uncached keyed async open -> InlineExecutor -> create_from_metadata_async executes inline
+    //    on the Tokio completion thread and reads the batch cleanly.
     auto stats = std::make_shared<FileSystemReadStats>();
     auto pending = std::make_shared<PendingAsyncOpenState>();
     auto counting_fs = std::make_shared<AsyncCountingFileSystem>(fs_, stats, pending);
@@ -1793,34 +1824,20 @@ TEST_P(FormatReaderTest, RustParquetColdCacheKeyedAsyncOpenWithInlineExecutor) {
       }
     });
 
-    auto cache = FormatReaderMetadataCache<parquet::ParquetRustFormatReader>::Make();
-    const auto key = parquet::ParquetRustFormatReader::MetaTrait::cache_key(file, rust_props);
     std::atomic<std::thread::id> continuation_thread{};
+    auto loader_reader = std::make_shared<parquet::ParquetRustFormatReader>(
+        counting_fs, path, rust_props, std::vector<std::string>{"id"}, retriever, static_cast<uint64_t>(info.size()),
+        /*footer_size=*/0);
     auto open_fut =
-        cache
-            ->get_or_open_async(
-                key,
-                [&] {
-                  auto loader_reader = std::make_shared<parquet::ParquetRustFormatReader>(
-                      counting_fs, path, rust_props, std::vector<std::string>{"id"}, retriever,
-                      static_cast<uint64_t>(info.size()), /*footer_size=*/0);
-                  return loader_reader->open_async().deferValue(
-                      [loader_reader, base_meta](
-                          arrow::Status st) -> arrow::Result<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr> {
-                        ARROW_RETURN_NOT_OK(st);
-                        return base_meta;
-                      });
-                })
-            .deferValue([file, schema, &continuation_thread](
-                            arrow::Result<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>&& meta_res)
+        loader_reader->open_async()
+            .deferValue([loader_reader, base_meta, file, schema, &continuation_thread](arrow::Status st)
                             -> folly::SemiFuture<arrow::Result<std::shared_ptr<parquet::ParquetRustFormatReader>>> {
               continuation_thread.store(std::this_thread::get_id());
-              if (!meta_res.ok()) {
-                return folly::makeSemiFuture(
-                    arrow::Result<std::shared_ptr<parquet::ParquetRustFormatReader>>(meta_res.status()));
+              if (!st.ok()) {
+                return folly::makeSemiFuture(arrow::Result<std::shared_ptr<parquet::ParquetRustFormatReader>>(st));
               }
-              return parquet::ParquetRustFormatReader::MetaTrait::create_from_metadata_async(
-                  std::move(meta_res).ValueOrDie(), file, schema, {"id"}, "");
+              return parquet::ParquetRustFormatReader::MetaTrait::create_from_metadata_async(base_meta, file, schema,
+                                                                                             {"id"}, "");
             })
             .via(&folly::InlineExecutor::instance());
 
