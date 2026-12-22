@@ -14,6 +14,7 @@
 #include <arrow/result.h>
 #include <arrow/status.h>
 
+#include "milvus-storage/format/format_reader.h"
 #include "runtime/bridge_util.h"
 #include "rust/cxx.h"
 #include "rust-bridge/lib.h"
@@ -182,6 +183,7 @@ class VortexWriter;
 class VortexFile;
 
 uint64_t VortexEofSize();
+arrow::Result<uint64_t> VortexRequiredFooterTailSize(const uint8_t* tail_bytes, size_t tail_len, uint64_t file_size);
 
 using VortexOpenAsyncCallback = void (*)(void* ctx, uintptr_t handle, const char* error_msg);
 using VortexAsyncCallback = void (*)(void* ctx, ArrowArrayStream* out_stream, const char* error_msg);
@@ -193,7 +195,11 @@ class VortexWriter {
                                           bool enable_stats,
                                           uint32_t format_version,
                                           uint64_t row_group_size,
-                                          bool enable_zstd = false);
+                                          bool enable_zstd = false,
+                                          bool enc_enable = false,
+                                          const std::string& raw_key = {},
+                                          const std::string& enc_meta = {},
+                                          const std::string& enc_algorithm = {});
 
   arrow::Status Write(ArrowSchema& in_schema, ArrowArray& in_array);
   arrow::Status Flush();
@@ -217,12 +223,14 @@ class VortexFile {
   static arrow::Result<VortexFile> Open(uint8_t* fs_rawptr,
                                         const std::string& path,
                                         uint64_t file_size = 0,
-                                        uint64_t footer_size = 0);
+                                        uint64_t footer_size = 0,
+                                        KeyRetriever key_retriever = nullptr);
   static arrow::Result<std::unique_ptr<VortexFile>> OpenUnique(uint8_t* fs_rawptr,
                                                                const std::string& path,
                                                                uint64_t file_size = 0,
                                                                uint64_t footer_size = 0,
-                                                               bool cache_initial_read = true);
+                                                               bool cache_initial_read = true,
+                                                               KeyRetriever key_retriever = nullptr);
   /// Adopt the owned raw handle returned by vortex_open_file_async().
   /// On success the returned VortexFile becomes responsible for destroying it.
   static arrow::Result<std::unique_ptr<VortexFile>> FromRawHandle(uintptr_t handle);
@@ -262,6 +270,9 @@ class VortexFile {
   // The stream and context must remain valid until the callback is invoked.
   arrow::Status ReadRowGroupZoneMapsAsync(ArrowArrayStream& stream, VortexAsyncCallback callback, void* context) const;
   arrow::Result<bool> RowGroupZoneMapDataBeforeZones() const;
+
+  /// Refresh the file's segment cache while reusing the parsed footer and resolved key.
+  arrow::Status RefreshSegmentCache();
 
   /// Get flat segment IDs for all known Vortex zonemap layouts. This covers
   /// upstream V1 zoned layout and Milvus V2 row-group zonemap layout.
@@ -364,7 +375,8 @@ class ScanBuilder {
 extern "C" {
 
 /// Open a file on the shared Tokio runtime and invoke callback exactly once.
-/// fs_rawptr and ctx must remain valid until callback; path is copied during
+/// fs_rawptr must outlive the resulting file (including secondary scan windows).
+/// ctx must remain valid until the callback. The path is copied during
 /// this call. On success the callback owns a non-zero handle. On failure,
 /// error_msg must be released with vortex_free_error_string().
 void vortex_open_file_async(uint8_t* fs_rawptr,
@@ -373,6 +385,10 @@ void vortex_open_file_async(uint8_t* fs_rawptr,
                             uint64_t file_size,
                             uint64_t footer_size,
                             bool cache_initial_read,
+                            size_t key_retriever_ctx,
+                            size_t key_retrieve_fn,
+                            size_t key_free_fn,
+                            size_t key_drop_ctx_fn,
                             VortexOpenAsyncCallback callback,
                             void* ctx);
 
@@ -386,6 +402,19 @@ void vortex_scan_collect_async(uintptr_t handle, ArrowArrayStream* out_stream, V
 void vortex_free_error_string(char* ptr);
 
 }  // extern "C"
+
+// Preserve the plaintext C++ call form for existing bridge users.
+inline void vortex_open_file_async(uint8_t* fs_rawptr,
+                                   const char* path,
+                                   size_t path_len,
+                                   uint64_t file_size,
+                                   uint64_t footer_size,
+                                   bool cache_initial_read,
+                                   VortexOpenAsyncCallback callback,
+                                   void* ctx) {
+  vortex_open_file_async(fs_rawptr, path, path_len, file_size, footer_size, cache_initial_read, 0, 0, 0, 0, callback,
+                         ctx);
+}
 
 /// IO trace: enable tracing and reset state
 inline void ResetIOTrace() { ffi::reset_io_trace_ffi(); }

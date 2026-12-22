@@ -330,3 +330,75 @@ TEST(FFIWriterEncryption, RejectsMalformedOrInvalidLengthBase64Key) {
     }
   }
 }
+
+TEST(FFIVortexEncryption, Base64KeyRoundtripAndRejections) {
+  const auto schema = arrow::schema({arrow::field("id", arrow::int64(), false)});
+  arrow::Int64Builder builder;
+  ASSERT_TRUE(builder.AppendValues({10, 20, 30}).ok());
+  auto batch = arrow::RecordBatch::Make(schema, 3, {builder.Finish().ValueOrDie()});
+
+  for (const char* alg : {"AES_GCM_V1", "AES_GCM_CTR_V1"}) {
+    for (size_t key_size : {16, 24, 32}) {
+      std::string key(key_size, '\xee');
+      key[0] = '\0';
+      key[key_size / 2] = '\0';
+      const auto encoded = arrow::util::base64_encode(key);
+      auto dir = arrow::internal::TemporaryDir::Make("loon-vortex-key-").ValueOrDie();
+      const auto root = dir->path().ToString();
+
+      WriterResources r;
+      const char* names[] = {"fs.storage_type",   "fs.root_path",   "writer.policy",   "writer.format",
+                             "writer.enc.enable", "writer.enc.key", "writer.enc.meta", "writer.enc.algorithm"};
+      const char* values[] = {"local", root.c_str(), "single", "vortex", "true", encoded.c_str(), "key-id", alg};
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(names, values, 8, &r.props)));
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(names, values, 4, &r.read_props)));
+      ASSERT_TRUE(arrow::ExportSchema(*schema, &r.schema).ok());
+      ASSERT_TRUE(arrow::ExportRecordBatch(*batch, &r.array).ok());
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_writer_new("data", &r.schema, &r.props, &r.writer)));
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_writer_write(r.writer, &r.array)));
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_writer_close(r.writer, nullptr, nullptr, 0, &r.groups)));
+
+      ReaderResources rr;
+      ASSERT_TRUE(arrow::ExportSchema(*schema, &rr.schema).ok());
+      ASSERT_NO_FATAL_FAILURE(
+          AssertSuccess(loon_reader_new(r.groups, &rr.schema, nullptr, 0, &r.read_props, &rr.reader)));
+      callback_key = encoded;
+      callback_calls = 0;
+      loon_reader_set_keyretriever(rr.reader, RetrieveEncodedKey);
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_get_record_batch_reader(rr.reader, nullptr, &rr.stream)));
+      auto reader = arrow::ImportRecordBatchReader(&rr.stream).ValueOrDie();
+      std::shared_ptr<arrow::RecordBatch> actual;
+      ASSERT_TRUE(reader->ReadNext(&actual).ok());
+      EXPECT_TRUE(actual && actual->Equals(*batch));
+      EXPECT_GT(callback_calls.load(), 0);
+
+      if (key_size == 32) {
+        ReaderResources bad;
+        ASSERT_TRUE(arrow::ExportSchema(*schema, &bad.schema).ok());
+        ASSERT_NO_FATAL_FAILURE(
+            AssertSuccess(loon_reader_new(r.groups, &bad.schema, nullptr, 0, &r.read_props, &bad.reader)));
+        auto res = loon_get_record_batch_reader(bad.reader, nullptr, &bad.stream);
+        EXPECT_FALSE(loon_ffi_is_success(&res));
+        loon_ffi_free_result(&res);
+      }
+    }
+  }
+
+  for (const auto& [bad_key, alg] : std::vector<std::pair<const char*, const char*>>{
+           {"not-base64!", "AES_GCM_V1"}, {"not-base64!", "AES_GCM_CTR_V1"}}) {
+    auto dir = arrow::internal::TemporaryDir::Make("loon-vortex-invalid-").ValueOrDie();
+    const auto root = dir->path().ToString();
+    WriterResources r;
+    const char* keys[] = {"fs.storage_type",   "fs.root_path",   "writer.policy",       "writer.format",
+                          "writer.enc.enable", "writer.enc.key", "writer.enc.algorithm"};
+    const char* values[] = {"local", root.c_str(), "single", "vortex", "true", bad_key, alg};
+    ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(keys, values, 7, &r.props)));
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &r.schema).ok());
+    ASSERT_TRUE(arrow::ExportRecordBatch(*batch, &r.array).ok());
+    ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_writer_new("data", &r.schema, &r.props, &r.writer)));
+    auto res = loon_writer_write(r.writer, &r.array);
+    EXPECT_FALSE(loon_ffi_is_success(&res));
+    EXPECT_EQ(std::string(loon_ffi_get_errmsg(&res)).find(bad_key), std::string::npos);
+    loon_ffi_free_result(&res);
+  }
+}

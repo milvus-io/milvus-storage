@@ -25,11 +25,11 @@ arrow::Result<std::shared_ptr<FormatReader>> VortexFormat::make_reader(
     const std::string& resolved_path,
     const std::shared_ptr<const api::Properties>& properties,
     const std::vector<std::string>& needed_columns,
-    const std::function<std::string(const std::string&)>& /*key_retriever*/,
+    const std::function<std::string(const std::string&)>& key_retriever,
     uint64_t file_size,
     uint64_t footer_size) {
   return std::make_shared<vortex::VortexFormatReader>(fs, read_schema, resolved_path, properties, needed_columns,
-                                                      file_size, footer_size);
+                                                      file_size, footer_size, key_retriever);
 }
 
 arrow::Result<std::unique_ptr<FormatWriter>> VortexFormat::make_writer(

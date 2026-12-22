@@ -806,6 +806,10 @@ pub mod vortex_ffi {
             format_version: u32,
             row_group_size: u64,
             enable_zstd: bool,
+            enc_enable: bool,
+            raw_key: &[u8],
+            enc_meta: &[u8],
+            enc_algorithm: &str,
         ) -> Result<Box<VortexWriter>>;
         unsafe fn write(
             self: &mut VortexWriter,
@@ -838,6 +842,7 @@ pub mod vortex_ffi {
             context: usize,
         ) -> Result<()>;
         fn row_group_zone_map_data_before_zones(self: &VortexFile) -> Result<bool>;
+        fn refresh_segment_cache(self: &mut VortexFile) -> Result<()>;
         fn zone_map_segment_ids(self: &VortexFile) -> Result<Vec<u64>>;
         fn footer_byte_range(self: &VortexFile, file_size: u64) -> Result<Vec<u64>>;
         fn segment_bytes(self: &VortexFile, flat_segment_id: u64) -> Result<Vec<u64>>;
@@ -848,6 +853,7 @@ pub mod vortex_ffi {
             candidate_row_group_ids: &[u64],
         ) -> Result<Vec<u64>>;
         fn vortex_eof_size() -> u64;
+        fn vortex_required_footer_tail_size(tail_bytes: &[u8], file_size: u64) -> Result<u64>;
 
         unsafe fn open_file(
             fswrapper_ptr: *mut u8,
@@ -855,6 +861,10 @@ pub mod vortex_ffi {
             file_size: u64,
             footer_size: u64,
             cache_initial_read: bool,
+            key_retriever_ctx: usize,
+            key_retrieve_fn: usize,
+            key_free_fn: usize,
+            key_drop_ctx_fn: usize,
         ) -> Result<Box<VortexFile>>;
 
         type VortexScanBuilder;
