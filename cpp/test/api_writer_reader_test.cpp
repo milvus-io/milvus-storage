@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <future>
 #include <new>
 #include <memory>
 #include <mutex>
@@ -40,6 +41,7 @@
 #include <folly/executors/ManualExecutor.h>
 #include <folly/synchronization/Baton.h>
 #include <nlohmann/json.hpp>
+#include <parquet/exception.h>
 
 #include "include/test_env.h"
 #include "milvus-storage/common/arrow_util.h"
@@ -2428,11 +2430,13 @@ TEST_P(APIWriterReaderTest, GetChucksTest) {
   }
 }
 
-TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
+TEST_P(APIWriterReaderTest, AsyncReadersConvertBackendExceptionsToStatus) {
   if (format != LOON_FORMAT_PARQUET) {
     GTEST_SKIP() << "Encrypted Parquet reopens exercise exceptions inside backend futures.";
   }
 
+  // This contract exercises Arrow C++'s native KeyRetriever callback.
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
   const std::string key(32, 'k');
   const auto encoded_key = arrow::util::base64_encode(key);
   ASSERT_EQ(SetValue(properties_, PROPERTY_WRITER_ENC_ENABLE, "true"), std::nullopt);
@@ -2488,14 +2492,121 @@ TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
   ASSERT_AND_ASSIGN(auto warm_table, std::move(reader->take_async({0, test_batch_->num_rows()}, parallelism_)).get());
   ASSERT_EQ(warm_table->num_rows(), 2);
 
-  hold_reopen = true;
   folly::CPUThreadPoolExecutor executor(2);
-  const auto storage_error = ToSegcoreError(arrow::Status::Invalid("corrupt backend data"));
-  for (const auto& injected :
-       {std::exception_ptr{}, std::make_exception_ptr(std::bad_alloc()),
-        std::make_exception_ptr(folly::OperationCancelled()), std::make_exception_ptr(folly::FutureCancellation()),
-        std::make_exception_ptr(storage_error)}) {
-    failure = injected;
+  struct Failure {
+    std::exception_ptr error;
+    arrow::StatusCode code;
+    milvus::ErrorCode segcore_code = milvus::Success;
+    const char* message = "";
+  };
+  using Code = arrow::StatusCode;
+  const auto transient = MakeExtendError(ExtendStatusCode::StorageTransientTimeout, "key request timed out");
+  const auto tagged_error = std::make_exception_ptr(::parquet::ParquetStatusException(transient));
+  const Failure transient_key_error{
+      std::make_exception_ptr(milvus::SegcoreError(milvus::StorageTransientError, "retry key lookup")), Code::IOError,
+      milvus::StorageTransientError, "retry key lookup"};
+  const std::vector<Failure> failures = {
+      {std::make_exception_ptr(std::runtime_error("key unavailable")), Code::UnknownError, milvus::UnexpectedError,
+       "key unavailable"},
+      {std::make_exception_ptr(42), Code::UnknownError, milvus::UnexpectedError, "Unknown non-standard exception"},
+      {std::make_exception_ptr(std::bad_alloc()), Code::OutOfMemory, milvus::MemAllocateFailed},
+      {std::make_exception_ptr(folly::OperationCancelled()), Code::Cancelled, milvus::FollyCancel},
+      {std::make_exception_ptr(folly::FutureCancellation()), Code::Cancelled, milvus::FollyCancel},
+      {std::make_exception_ptr(folly::FutureTimeout()), Code::UnknownError, milvus::FollyOtherException},
+      {std::make_exception_ptr(milvus::SegcoreError(milvus::DataFormatBroken, "corrupt backend data")), Code::Invalid,
+       milvus::DataFormatBroken, "corrupt backend data"},
+      {std::make_exception_ptr(milvus::SegcoreError(milvus::StorageError, "key access denied")), Code::IOError,
+       milvus::StorageError, "key access denied"},
+      transient_key_error,
+      {std::make_exception_ptr(milvus::SegcoreError(milvus::RetrieveError, "key retrieval failed")), Code::UnknownError,
+       milvus::RetrieveError, "key retrieval failed"},
+      {tagged_error, Code::IOError, milvus::StorageTransientError, "key request timed out"},
+      {nullptr, Code::OK}};
+  const auto check_status = [&](const arrow::Status& status, const Failure& expected) {
+    EXPECT_EQ(status.code(), expected.code) << status;
+    if (*expected.message) {
+      EXPECT_NE(status.message().find(expected.message), std::string::npos) << status;
+    }
+    EXPECT_EQ(ToSegcoreError(status).get_error_code(), expected.segcore_code) << status;
+    if (expected.segcore_code == milvus::StorageTransientError) {
+      auto detail = ExtendStatusDetail::UnwrapStatus(status);
+      ASSERT_NE(detail, nullptr);
+      EXPECT_TRUE(detail->retryable());
+      if (expected.error == tagged_error) {
+        EXPECT_EQ(status.detail(), transient.detail());
+      }
+    }
+  };
+  // Check the same result contract with and without a metadata cache.
+  for (const bool cached : {true, false}) {
+    SCOPED_TRACE(::testing::Message() << "cache enabled=" << cached);
+    auto options = properties_;
+    ASSERT_EQ(SetValue(options, PROPERTY_READER_METADATA_CACHE_ENABLE, cached ? "true" : "false"), std::nullopt);
+    auto cold = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(options));
+    ASSERT_NE(cold, nullptr);
+    bool wait_for_follower = false;
+    folly::Baton<> started;
+    folly::Baton<> release;
+    std::atomic<int> calls{0};
+    cold->set_keyretriever([&](const std::string&) {
+      if (wait_for_follower) {
+        ++calls;
+        started.post();
+        release.try_wait_for(std::chrono::seconds(5));
+      }
+      if (failure) {
+        std::rethrow_exception(failure);
+      }
+      return key;
+    });
+    const auto check_failure = [&](auto pending, const Failure& expected) {
+      ASSERT_TRUE(pending.wait(std::chrono::seconds(5)).isReady());
+      auto result = std::move(pending).getTry();
+      ASSERT_TRUE(result.hasValue()) << result.exception().what();
+      check_status(result.value().status(), expected);
+    };
+    for (const auto& injected : failures) {
+      if (!injected.error)
+        continue;
+      failure = injected.error;
+      ASSERT_NO_FATAL_FAILURE(check_failure(cold->get_chunk_reader_async(0).via(&executor), injected));
+      ASSERT_NO_FATAL_FAILURE(check_failure(cold->take_async({0}, parallelism_).via(&executor), injected));
+    }
+
+    if (cached) {
+      // Subscribe a second take while the first is retrieving the same file's key.
+      wait_for_follower = true;
+      failure = transient_key_error.error;
+      auto join_load = [&] {
+        EXPECT_TRUE(started.try_wait_for(std::chrono::seconds(5)));
+        auto follower = cold->take_async({0}, parallelism_).toUnsafeFuture();
+        EXPECT_FALSE(follower.isReady());
+        release.post();
+        return follower;
+      };
+      auto leader = cold->take_async({0}, parallelism_).via(&executor);
+      auto follower = join_load();
+      ASSERT_NO_FATAL_FAILURE(check_failure(std::move(leader), transient_key_error));
+      ASSERT_NO_FATAL_FAILURE(check_failure(std::move(follower), transient_key_error));
+      EXPECT_EQ(calls, 1);
+      // A synchronous leader and its asynchronous waiter see the same status.
+      started.reset();
+      release.reset();
+      auto sync_leader = std::async(std::launch::async, [&] { return cold->get_chunk_reader(0); });
+      auto async_waiter = join_load();
+      check_status(sync_leader.get().status(), transient_key_error);
+      ASSERT_NO_FATAL_FAILURE(check_failure(std::move(async_waiter), transient_key_error));
+      EXPECT_EQ(calls, 2);
+      wait_for_follower = false;
+    }
+    failure = nullptr;
+    ASSERT_AND_ASSIGN(auto retry, cold->get_chunk_reader_async(0).via(&executor).get());
+    EXPECT_EQ(retry->total_number_of_chunks(), 2);
+  }
+
+  hold_reopen = true;
+  for (const auto& injected : failures) {
+    failure = injected.error;
     auto verify_completion = [&](auto make_future) {
       for (const std::string cancel_mode : {"none", "late", "in_flight"}) {
         const bool cancel_in_flight = cancel_mode == "in_flight";
@@ -2514,20 +2625,15 @@ TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
         // even when its caller has already requested cancellation.
         EXPECT_FALSE(future.isReady());
         allow_reopen.post();
-        future.wait();
+        ASSERT_TRUE(future.wait(std::chrono::seconds(5)).isReady());
         if (cancel_mode == "late") {
           // Cancellation after completion must not replace the completed result.
           cancellation.requestCancellation();
         }
+        const auto result = std::move(future).get();
         if (failure) {
-          try {
-            (void)std::move(future).get();
-            ADD_FAILURE() << "Backend exception was replaced by an Arrow result";
-          } catch (...) {
-            EXPECT_EQ(std::current_exception(), failure);
-          }
+          check_status(result.status(), injected);
         } else {
-          const auto result = std::move(future).get();
           if (cancel_in_flight) {
             EXPECT_TRUE(result.status().IsCancelled()) << result.status();
           } else {
@@ -2544,7 +2650,6 @@ TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
     });
   }
   multiple_children = true;
-  failure = std::make_exception_ptr(folly::FutureCancellation());
   auto verify_multiple_children = [&](auto make_future) {
     folly::CancellationSource cancellation;
     reopen_started.reset();
@@ -2564,12 +2669,19 @@ TEST_P(APIWriterReaderTest, AsyncReadersPreserveBackendExceptions) {
     const auto result = std::move(future).get();
     EXPECT_TRUE(result.status().IsIOError()) << result.status();
   };
-  verify_multiple_children([&](folly::CancellationToken cancellation) {
-    return chunk_reader->get_chunks_async({0, 1}, parallelism_, std::move(cancellation));
-  });
-  verify_multiple_children([&](folly::CancellationToken cancellation) {
-    return reader->take_async({0, test_batch_->num_rows()}, parallelism_, nullptr, std::move(cancellation));
-  });
+  for (const auto& cancelled :
+       {std::make_exception_ptr(folly::FutureCancellation()), std::make_exception_ptr(folly::OperationCancelled())}) {
+    failure = cancelled;
+    verify_multiple_children([&](folly::CancellationToken cancellation) {
+      return reader->get_chunk_reader_async(0, nullptr, std::move(cancellation));
+    });
+    verify_multiple_children([&](folly::CancellationToken cancellation) {
+      return chunk_reader->get_chunks_async({0, 1}, parallelism_, std::move(cancellation));
+    });
+    verify_multiple_children([&](folly::CancellationToken cancellation) {
+      return reader->take_async({0, test_batch_->num_rows()}, parallelism_, nullptr, std::move(cancellation));
+    });
+  }
 }
 
 TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {

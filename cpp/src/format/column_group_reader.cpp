@@ -38,6 +38,7 @@
 #include <folly/executors/IOThreadPoolExecutor.h>
 
 #include "milvus-storage/common/arrow_util.h"
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/common/log.h"
 #include "milvus-storage/common/fiu_local.h"
@@ -402,22 +403,7 @@ folly::SemiFuture<arrow::Status> ColumnGroupReaderImpl<ReaderT>::open_async(foll
   return folly::collectAll(std::move(futures))
       .deferValue([this, file_count = cg_files.size(),
                    cancellation = std::move(cancellation)](auto&& open_results) -> arrow::Status {
-        auto cancelled = arrow::Status::OK();
-        // A queued file may cancel while another file is already opening.
-        // Drain every open and preserve any real error before cancellation.
-        for (const auto& result : open_results) {
-          if (result.hasException()) {
-            return arrow::Status::IOError(result.exception().what().toStdString());
-          }
-          const auto& status = result.value().status();
-          if (!status.ok()) {
-            if (!status.IsCancelled()) {
-              return status;
-            }
-            cancelled = status;
-          }
-        }
-        ARROW_RETURN_NOT_OK(cancelled);
+        ARROW_RETURN_NOT_OK(CheckAsyncResults(open_results));
         ARROW_RETURN_IF_CANCELLED(cancellation);
         chunk_infos_.clear();
         file_schema_.reset();

@@ -40,6 +40,7 @@
 #include <folly/futures/Future.h>
 
 #include "milvus-storage/common/arrow_util.h"
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/thread_pool.h"
 #include "milvus-storage/format/async_tasks.h"
@@ -822,33 +823,7 @@ ChunkReaderImpl::get_chunks_async_impl(const std::vector<int64_t>& chunk_indices
           trace,
           [chunk_indices, task_chunk_lists = std::move(task_chunk_lists), cancellation = std::move(cancellation)](
               auto&& all_results) -> arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> {
-            auto cancelled = arrow::Status::OK();
-            const folly::exception_wrapper* cancellation_exception = nullptr;
-            // A cancelled child must not hide another child's real error.
-            for (const auto& child : all_results) {
-              if (child.hasException()) {
-                if (child.exception().template is_compatible_with<folly::FutureCancellation>()) {
-                  if (cancellation_exception == nullptr) {
-                    cancellation_exception = &child.exception();
-                  }
-                  continue;
-                }
-                // Preserve the original backend exception and its typed error code.
-                (void)child.value();
-              }
-              const auto& status = child.value().status();
-              if (!status.ok()) {
-                if (!status.IsCancelled()) {
-                  return status;
-                }
-                cancelled = status;
-              }
-            }
-            // Keep the backend exception intact when no real read error supersedes it.
-            if (cancellation_exception != nullptr) {
-              cancellation_exception->throw_exception();
-            }
-            ARROW_RETURN_NOT_OK(cancelled);
+            ARROW_RETURN_NOT_OK(CheckAsyncResults(all_results));
             ARROW_RETURN_IF_CANCELLED(cancellation);
             std::unordered_map<int64_t, std::shared_ptr<arrow::RecordBatch>> all_rbs;
             for (size_t i = 0; i < all_results.size(); ++i) {
@@ -1491,33 +1466,7 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::Table>>>> Rea
       .deferValue([num_rows = row_indices.size(), lazy_readers, ranges = std::move(ranges),
                    cancellation = std::move(cancellation)](
                       auto&& all_results) -> arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> {
-        auto cancelled = arrow::Status::OK();
-        const folly::exception_wrapper* cancellation_exception = nullptr;
-        // A cancelled child must not hide another child's real error.
-        for (const auto& child : all_results) {
-          if (child.hasException()) {
-            if (child.exception().template is_compatible_with<folly::FutureCancellation>()) {
-              if (cancellation_exception == nullptr) {
-                cancellation_exception = &child.exception();
-              }
-              continue;
-            }
-            // Preserve the original backend exception and its typed error code.
-            (void)child.value();
-          }
-          const auto& status = child.value().status();
-          if (!status.ok()) {
-            if (!status.IsCancelled()) {
-              return status;
-            }
-            cancelled = status;
-          }
-        }
-        // Keep the backend exception intact when no real read error supersedes it.
-        if (cancellation_exception != nullptr) {
-          cancellation_exception->throw_exception();
-        }
-        ARROW_RETURN_NOT_OK(cancelled);
+        ARROW_RETURN_NOT_OK(CheckAsyncResults(all_results));
         ARROW_RETURN_IF_CANCELLED(cancellation);
         struct GroupResult {
           std::vector<std::shared_ptr<arrow::Table>> tables;

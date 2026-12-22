@@ -967,7 +967,10 @@ TEST_F(PaimonIntegrationTest, FullyDeletedTrailingRowGroupIsNotExposedAsChunk) {
   ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 12, "deletion-vector", {8, 9, 10, 11}).status());
   ASSERT_AND_ASSIGN(auto files, Explore("auto"));
   ASSERT_EQ(files.size(), 1);
-  ASSERT_STATUS_OK(RewriteParquetWithRowGroups(LocalFilePath(files.front().path), 4, 3));
+  const auto path = LocalFilePath(files.front().path);
+  ASSERT_STATUS_OK(RewriteParquetWithRowGroups(path, 4, 3));
+  // Explore recorded the original file size, so refresh it after rewriting the row groups.
+  files.front().Set(api::kPropertyFileSize, std::filesystem::file_size(path));
 
   auto column_group = std::make_shared<api::ColumnGroup>();
   column_group->columns = {"id"};

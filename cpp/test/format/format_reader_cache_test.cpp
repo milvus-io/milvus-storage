@@ -23,6 +23,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -38,10 +39,12 @@
 #include <arrow/compute/api.h>
 #include <arrow/io/file.h>
 #include <arrow/util/uri.h>
+#include <folly/OperationCancelled.h>
 #include <nlohmann/json.hpp>
 #include <parquet/arrow/writer.h>
 
 #include "milvus-storage/common/config.h"
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/column_group_lazy_reader.h"
 #include "milvus-storage/format/column_group_reader.h"
@@ -1142,13 +1145,13 @@ TEST_P(FormatReaderMetadataCacheParamTest, AddRejectsNullMetadataAndLeavesKeyAbs
 }
 
 TEST_P(FormatReaderMetadataCacheParamTest, FailedLoadsDoNotPoisonCacheAndAllowRetry) {
-  enum class Failure { kStatus, kNullMetadata, kThrownException, kExceptionalFuture };
+  enum class Failure { kStatus, kNullMetadata, kThrownException, kExceptionalFuture, kOutOfMemory, kCancelled };
   ASSERT_STATUS_OK(VisitMetadataCacheForFormat(GetParam(), [](const auto& cache) -> arrow::Status {
     using CacheT = std::decay_t<decltype(*cache)>;
     using MetadataResult = typename CacheT::MetadataResult;
     for (const bool asynchronous : {false, true}) {
-      for (const auto failure :
-           {Failure::kStatus, Failure::kNullMetadata, Failure::kThrownException, Failure::kExceptionalFuture}) {
+      for (const auto failure : {Failure::kStatus, Failure::kNullMetadata, Failure::kThrownException,
+                                 Failure::kExceptionalFuture, Failure::kOutOfMemory, Failure::kCancelled}) {
         if (!asynchronous && failure == Failure::kExceptionalFuture) {
           continue;
         }
@@ -1164,30 +1167,40 @@ TEST_P(FormatReaderMetadataCacheParamTest, FailedLoadsDoNotPoisonCacheAndAllowRe
           if (failure == Failure::kNullMetadata) {
             return typename CacheT::MetadataPtr{};
           }
+          if (failure == Failure::kOutOfMemory) {
+            throw std::bad_alloc();
+          }
+          if (failure == Failure::kCancelled) {
+            throw folly::OperationCancelled();
+          }
           throw std::runtime_error("original metadata loader failure");
         };
         const auto failed = [&]() -> MetadataResult {
           if (!asynchronous) {
             return cache->get_or_open(key, fail);
           }
-          return std::move(cache->get_or_open_async(key,
-                                                    [&]() -> folly::SemiFuture<MetadataResult> {
-                                                      if (failure == Failure::kExceptionalFuture) {
-                                                        ++loader_calls;
-                                                        return folly::makeSemiFuture<MetadataResult>(
-                                                            folly::make_exception_wrapper<std::runtime_error>(
-                                                                "original metadata loader failure"));
-                                                      }
-                                                      return folly::makeSemiFuture(fail());
-                                                    }))
+          return cache
+              ->get_or_open_async(key,
+                                  [&]() -> folly::SemiFuture<MetadataResult> {
+                                    if (failure == Failure::kExceptionalFuture || failure == Failure::kCancelled) {
+                                      return folly::makeSemiFuture().deferValue([&](folly::Unit) { return fail(); });
+                                    }
+                                    return folly::makeSemiFuture(fail());
+                                  })
               .get();
         }();
         if (failure == Failure::kStatus || failure == Failure::kNullMetadata) {
           EXPECT_TRUE(failed.status().IsInvalid()) << failed.status().ToString();
+        } else if (failure == Failure::kOutOfMemory) {
+          EXPECT_TRUE(failed.status().IsOutOfMemory()) << failed.status();
+        } else if (failure == Failure::kCancelled) {
+          EXPECT_TRUE(failed.status().IsCancelled()) << failed.status();
         } else {
           EXPECT_TRUE(failed.status().IsUnknownError()) << failed.status().ToString();
+          EXPECT_EQ(ToSegcoreError(failed.status()).get_error_code(), milvus::UnexpectedError);
         }
-        if (failure != Failure::kNullMetadata) {
+        if (failure == Failure::kStatus || failure == Failure::kThrownException ||
+            failure == Failure::kExceptionalFuture) {
           EXPECT_NE(failed.status().message().find("original metadata loader failure"), std::string::npos);
         }
         EXPECT_FALSE(cache->get(key).has_value());
@@ -1271,12 +1284,14 @@ TEST_P(FormatReaderMetadataCacheParamTest, InvalidAsyncFuturePreservesErrorForWa
 
     const auto leader_result = std::move(leader).get(std::chrono::seconds(1));
     EXPECT_TRUE(leader_result.status().IsUnknownError()) << leader_result.status().ToString();
+    EXPECT_EQ(ToSegcoreError(leader_result.status()).get_error_code(), milvus::FollyOtherException);
     EXPECT_NE(leader_result.status().message().find(folly::FutureInvalid().what()), std::string::npos);
     if (!follower) {
       return arrow::Status::Invalid("invalid future loader did not subscribe its follower");
     }
     const auto follower_result = std::move(*follower).get(std::chrono::seconds(1));
     EXPECT_EQ(follower_result.status().ToString(), leader_result.status().ToString());
+    EXPECT_EQ(ToSegcoreError(follower_result.status()).get_error_code(), milvus::FollyOtherException);
     EXPECT_FALSE(cache->get(key).has_value());
 
     ARROW_ASSIGN_OR_RAISE(auto retried, std::move(cache->get_or_open_async(key, [&]() {

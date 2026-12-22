@@ -12,8 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "milvus-storage/format/parquet/key_retriever.h"
 #include <cassert>
+#include <utility>
+
+#include <folly/Try.h>
+#include <parquet/exception.h>
+
+#include "milvus-storage/common/extend_status.h"
+#include "milvus-storage/format/parquet/key_retriever.h"
 
 namespace milvus_storage::parquet {
 
@@ -22,6 +28,14 @@ KeyRetriever::KeyRetriever(const std::function<std::string(const std::string&)>&
   assert(key_retriever_callback_);
 }
 
-std::string KeyRetriever::GetKey(const std::string& key_metadata) { return key_retriever_callback_(key_metadata); }
+std::string KeyRetriever::GetKey(const std::string& key_metadata) {
+  auto key = folly::makeTryWith([&] { return key_retriever_callback_(key_metadata); });
+  if (key.hasException() && !key.hasException<::parquet::ParquetException>()) {
+    // Arrow 17 only catches Parquet exceptions in its footer and page callbacks.
+    // Carry the status through that boundary so the pending Future completes.
+    PARQUET_THROW_NOT_OK(StatusFromException(key.exception().to_exception_ptr()));
+  }
+  return std::move(key).value();
+}
 
 }  // namespace milvus_storage::parquet

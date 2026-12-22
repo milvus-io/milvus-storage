@@ -21,6 +21,7 @@
 #include <folly/Try.h>
 #include <glog/raw_logging.h>
 
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/format/iceberg/iceberg_format_reader.h"
 #include "milvus-storage/format/deltalake/deltalake_format_reader.h"
 #include "milvus-storage/format/paimon/paimon_format_reader.h"
@@ -105,10 +106,8 @@ arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
         status = arrow::Status::Invalid("Format reader metadata loader returned null metadata");
       }
     }
-  } catch (const std::exception& e) {
-    status = arrow::Status::UnknownError("Exception while loading format reader metadata: ", e.what());
   } catch (...) {
-    status = arrow::Status::UnknownError("Unknown exception while loading format reader metadata");
+    status = StatusFromException(std::current_exception());
   }
 
   // The sync leader owns the InFlightLoad and must publish its result to all
@@ -185,33 +184,23 @@ FormatReaderMetadataCache<ReaderT>::get_or_open_async(
                   error ? error->what() : "unknown exception");
         }
       });
-      auto pending = std::move(load_future)
-                         .defer([self, key, in_flight_load, cleanup = std::move(cleanup)](
-                                    folly::Try<MetadataResult>&& load_try) mutable -> MetadataResult {
-                           MetadataResult result = [&]() -> MetadataResult {
-                             if (load_try.hasException()) {
-                               auto message = load_try.exception().what();
-                               return arrow::Status::UnknownError(
-                                   "Exception while asynchronously loading format reader metadata: ",
-                                   std::string(message.data(), message.size()));
-                             }
-                             return std::move(load_try).value();
-                           }();
-                           auto completed = self->complete_load(key, in_flight_load, std::move(result));
-                           cleanup.dismiss();
-                           return completed;
-                         });
+      auto pending =
+          std::move(load_future)
+              .defer([self, key, in_flight_load,
+                      cleanup = std::move(cleanup)](folly::Try<MetadataResult>&& load_try) mutable -> MetadataResult {
+                auto result = load_try.hasException()
+                                  ? MetadataResult(StatusFromException(load_try.exception().to_exception_ptr()))
+                                  : std::move(load_try).value();
+                auto completed = self->complete_load(key, in_flight_load, std::move(result));
+                cleanup.dismiss();
+                return completed;
+              });
       // Attachment failures belong to the catch below, not to cancellation.
       in_flight_load->continuation_attached.store(true, std::memory_order_release);
       return pending;
-    } catch (const std::exception& e) {
-      return folly::makeSemiFuture(self->complete_load(
-          key, in_flight_load,
-          arrow::Status::UnknownError("Exception while asynchronously loading format reader metadata: ", e.what())));
     } catch (...) {
-      return folly::makeSemiFuture(self->complete_load(
-          key, in_flight_load,
-          arrow::Status::UnknownError("Unknown exception while asynchronously loading format reader metadata")));
+      auto status = StatusFromException(std::current_exception());
+      return folly::makeSemiFuture(self->complete_load(key, in_flight_load, std::move(status)));
     }
   });
 }
@@ -254,11 +243,8 @@ typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadata
       } else {
         try {
           entries_.emplace(key, Entry{metadata});
-        } catch (const std::exception& e) {
-          status = arrow::Status::UnknownError("Failed to cache format reader metadata: ", e.what());
-          metadata.reset();
         } catch (...) {
-          status = arrow::Status::UnknownError("Unknown exception while caching format reader metadata");
+          status = StatusFromException(std::current_exception());
           metadata.reset();
         }
       }
