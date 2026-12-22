@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_compat::Compat;
+use bytes::Bytes;
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
@@ -326,6 +327,15 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
+    fn loon_vortex_can_borrow_sparse(fs: *mut c_void, reader: *mut c_void) -> bool;
+    fn loon_vortex_read_sparse(
+        reader: *mut c_void,
+        offset: u64,
+        nbytes: u64,
+        data: *mut *const u8,
+        owner: *mut *mut c_void,
+    ) -> LoonFFIResult;
+    fn loon_vortex_release_sparse(owner: *mut c_void);
     pub(crate) fn loon_filesystem_reader_control_talon(reader: *mut c_void, enable: bool) -> bool;
     unsafe fn loon_filesystem_reader_supports_async(
         reader: *mut std::ffi::c_void,
@@ -930,7 +940,31 @@ impl Drop for ReaderHandle {
     }
 }
 
+// Keep the Arrow buffer and its pins alive through the last Bytes slice.
+struct SparseBuffer {
+    data: *const u8,
+    len: usize,
+    owner: *mut c_void,
+}
+
+// SAFETY: the pinned bytes are immutable and the Arrow owner can drop on any thread.
+unsafe impl Send for SparseBuffer {}
+
+impl AsRef<[u8]> for SparseBuffer {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: the bridge validates the exact length and keeps data live until Drop.
+        unsafe { std::slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+impl Drop for SparseBuffer {
+    fn drop(&mut self) {
+        unsafe { loon_vortex_release_sparse(self.owner) };
+    }
+}
+
 pub struct ObjectStoreReadSourceCpp {
+    borrow_sparse_data: bool,
     data_read_supports_async: OnceLock<bool>,
     inner: ThreadSafePtr<std::ffi::c_void>,
     reader: Arc<ReaderHandle>,
@@ -979,6 +1013,7 @@ impl ObjectStoreReadSourceCpp {
         };
 
         Ok(Self {
+            borrow_sparse_data: unsafe { loon_vortex_can_borrow_sparse(fs_rawptr, reader_raw) },
             data_read_supports_async: OnceLock::new(),
             inner: ThreadSafePtr::new(fs_rawptr),
             reader: Arc::new(ReaderHandle {
@@ -1057,6 +1092,8 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
         // this reader and starts issuing data reads after open returns.
         let data_read_supports_async = self.data_read_supports_async.get().copied();
         let is_footer_read = data_read_supports_async.is_none();
+        // The initial tail read can overlap sparse pages that have not been filled yet.
+        let borrow_sparse = self.borrow_sparse_data && !is_footer_read;
         let supports_async = data_read_supports_async.unwrap_or(reader.supports_async);
 
         crate::storage_tracing::instrument(async move {
@@ -1073,6 +1110,28 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
             let blocking = handle.spawn_blocking(crate::storage_tracing::bind(
                 move || -> VortexResult<ByteBuffer> {
                     let trace_start = record_io_start();
+                    if borrow_sparse && length != 0 {
+                        let mut data = std::ptr::null();
+                        let mut owner = std::ptr::null_mut();
+                        let mut result = unsafe {
+                            loon_vortex_read_sparse(
+                                reader.as_ptr(),
+                                offset,
+                                len,
+                                &mut data,
+                                &mut owner,
+                            )
+                        };
+                        check_loon_ffi_result(&mut result, "Failed to read sparse Vortex data")
+                            .map_err(into_vortex_error)?;
+                        record_io_end(trace_start, offset, len);
+                        let buffer = SparseBuffer {
+                            data,
+                            len: length,
+                            owner,
+                        };
+                        return Ok(ByteBuffer::from(Bytes::from_owner(buffer)).aligned(alignment));
+                    }
                     let mut buffer = ByteBufferMut::with_capacity_aligned(length, alignment);
                     let out_data = buffer.spare_capacity_mut().as_mut_ptr().cast::<u8>();
 

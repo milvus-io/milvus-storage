@@ -82,9 +82,10 @@ class VortexRangeFile {
   virtual void Punch(uint64_t offset, uint64_t length) = 0;
 };
 
-// The concrete sparse/range file is owned by the caller-provided filesystem.
-// Storage only depends on this provider contract when VortexFooterReader or
-// VortexTranslater needs to read, fill, or punch byte ranges.
+// The caller owns the sparse file. To lend data to Vortex, its Arrow input file
+// must also report supports_zero_copy(). Each ReadAt buffer must keep its bytes
+// immutable and alive across eviction and file close until the last slice drops,
+// possibly on another thread. Return a snapshot if a range cannot be pinned.
 class VortexRangeFileProvider {
   public:
   virtual ~VortexRangeFileProvider() = default;

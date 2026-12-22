@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -25,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -62,6 +64,13 @@ namespace {
 
 class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::RandomAccessFile {
   public:
+  // Optional immutable backing for testing the two ReadAt overloads independently.
+  std::shared_ptr<arrow::Buffer> backing;
+  mutable std::atomic<int> buffer_reads{0};
+  std::atomic<bool> short_read{false};
+
+  bool supports_zero_copy() const override { return backing != nullptr; }
+
   void Resize(uint64_t size) override {
     std::lock_guard<std::mutex> lock(mutex_);
     data_.resize(size);
@@ -125,6 +134,10 @@ class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::Random
   arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t nbytes) const override {
     if (position < 0 || nbytes < 0) {
       return arrow::Status::Invalid("InMemoryVortexRangeFile::ReadAt requires non-negative position and size");
+    }
+    ++buffer_reads;
+    if (backing) {
+      return arrow::SliceBufferSafe(backing, position, short_read && nbytes > 0 ? nbytes - 1 : nbytes);
     }
     ARROW_ASSIGN_OR_RAISE(auto buffer, arrow::AllocateResizableBuffer(nbytes));
     ARROW_RETURN_NOT_OK(ReadAt(position, nbytes, buffer->mutable_data()).status());
@@ -944,6 +957,51 @@ TEST_F(VortexLocalFormatTest, ReuseReaderOpenedBeforeSparseCellIsLoaded) {
       EXPECT_TRUE(batch->column(0)->Equals(expected));
       ASSERT_AND_ASSIGN(auto taken, reader->take({kRows - 1}));
       EXPECT_TRUE(taken->column(0)->Equals(arrow::ChunkedArray(expected->Slice(kRows - 1, 1))));
+    }
+  }
+}
+
+TEST_F(VortexLocalFormatTest, BorrowSparseBuffersOnlyForDataReads) {
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ, "false"), std::nullopt);
+  ASSERT_AND_ASSIGN(auto file, WriteVortexFile());
+  const auto size = file.Get<uint64_t>(api::kPropertyFileSize);
+  ASSERT_AND_ASSIGN(auto source, file_system_->OpenInputFile(test_file_name_));
+  ASSERT_AND_ASSIGN(auto data, source->ReadAt(0, size));
+
+  for (const auto& [provider, zero_copy] : {std::pair{true, false}, {false, true}, {true, true}}) {
+    SCOPED_TRACE(provider);
+    SCOPED_TRACE(zero_copy);
+    const bool borrow = provider && zero_copy;
+    auto sparse_fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+    ASSERT_AND_ASSIGN(auto sparse, sparse_fs->GetInMemoryFile(test_file_name_));
+    ASSERT_STATUS_OK(sparse->WriteAt(0, data));
+    if (zero_copy) {
+      sparse->backing = data;
+    }
+    std::shared_ptr<arrow::fs::FileSystem> fs = sparse_fs;
+    if (!provider) {
+      // Expose the same Arrow file without the VortexRangeFileProvider interface.
+      fs = std::make_shared<arrow::fs::SubTreeFileSystem>("", sparse_fs);
+    }
+    VortexFormatReader reader(fs, schema_, test_file_name_, std::make_shared<const api::Properties>(properties_),
+                              data_columns(), size, file.Get<uint64_t>(api::kPropertyFooterSize));
+    ASSERT_STATUS_OK(reader.open());
+    EXPECT_EQ(sparse->buffer_reads.load(), 0);
+
+    ASSERT_AND_ASSIGN(auto taken, reader.take({0, 1}));
+    EXPECT_TRUE(taken->column(0)->Equals(arrow::ChunkedArray(record_batches_[0]->column(0)->Slice(0, 2))));
+    EXPECT_EQ(sparse->buffer_reads.exchange(0) > 0, borrow);
+
+    VortexReadPlan plan;
+    plan.op = VortexReadPlan::RangeScan{.ranges = {{0, static_cast<uint64_t>(recordBatchsRows())}}};
+    ASSERT_AND_ASSIGN(auto stream, reader.read_with_plan(plan));
+    ASSERT_AND_ASSIGN(auto array, arrow::ImportChunkedArray(&stream));
+    EXPECT_EQ(array->length(), recordBatchsRows());
+    EXPECT_EQ(sparse->buffer_reads.load() > 0, borrow);
+
+    if (borrow) {
+      sparse->short_read = true;
+      EXPECT_FALSE(reader.take({2}).ok());
     }
   }
 }

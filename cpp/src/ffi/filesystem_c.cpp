@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 
 #include <cerrno>
@@ -32,6 +33,7 @@
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/ffi/filesystem_internal.h"
 #include "milvus-storage/filesystem/upload_conditional.h"
+#include "milvus-storage/format/vortex/vortex_types.h"
 #include "milvus-storage/properties.h"
 
 using namespace milvus_storage::api;
@@ -442,6 +444,41 @@ LoonFFIResult loon_filesystem_reader_readat(FileSystemReaderHandle handle,
   }
 
   RETURN_UNREACHABLE();
+}
+
+// Private Vortex bridge. Only a pinned sparse mapping can lend bytes across the FFI.
+extern "C" bool loon_vortex_can_borrow_sparse(FileSystemHandle fs, FileSystemReaderHandle reader) noexcept {
+  const auto source = reinterpret_cast<FileSystemWrapper*>(fs)->get();
+  return dynamic_cast<const vortex::VortexRangeFileProvider*>(source.get()) &&
+         reinterpret_cast<RandomAccessFileWrapper*>(reader)->get()->supports_zero_copy();
+}
+
+extern "C" LoonFFIResult loon_vortex_read_sparse(
+    FileSystemReaderHandle reader, uint64_t offset, uint64_t nbytes, const uint8_t** data, void** owner) {
+  try {
+    if (!reader || !data || !owner || nbytes == 0 || offset > INT64_MAX || nbytes > INT64_MAX - offset) {
+      RETURN_ERROR(LOON_INVALID_ARGS, "Invalid sparse read arguments");
+    }
+    const auto file = reinterpret_cast<RandomAccessFileWrapper*>(reader)->get();
+    auto result = file->ReadAt(offset, nbytes);
+    RETURN_ARROW_ERROR_IF(result.status(), LOON_ARROW_ERROR, "Failed to read sparse Vortex data at ", offset,
+                          " length ", nbytes, ": ", result.status().ToString());
+    auto buffer = std::move(result).ValueOrDie();
+    if (!buffer || !buffer->is_cpu() || !buffer->data() || buffer->size() != static_cast<int64_t>(nbytes)) {
+      RETURN_ERROR(LOON_LOGICAL_ERROR, "Invalid sparse read buffer at ", offset, " expected ", nbytes, " bytes");
+    }
+    auto* retained = new std::shared_ptr<arrow::Buffer>(std::move(buffer));
+    *data = (*retained)->data();
+    *owner = retained;
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
+  RETURN_UNREACHABLE();
+}
+
+extern "C" void loon_vortex_release_sparse(void* owner) noexcept {
+  delete static_cast<std::shared_ptr<arrow::Buffer>*>(owner);
 }
 
 // Internal read policy hook. The Rust owner keeps the handle alive during the transition.
