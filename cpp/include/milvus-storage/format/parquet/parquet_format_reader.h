@@ -33,11 +33,19 @@ namespace milvus_storage::parquet {
 class ParquetFormatReader final : public FormatReader, public std::enable_shared_from_this<ParquetFormatReader> {
   public:
   struct MetaTrait {
+    using FooterBuffer = std::shared_ptr<arrow::Buffer>;
+
     struct Payload {
       std::shared_ptr<arrow::fs::FileSystem> fs;
       std::shared_ptr<::parquet::FileMetaData> parquet_metadata;
+      FooterBuffer footer_buffer;  // Raw file suffix for readers with a key retriever.
       std::shared_ptr<const api::Properties> properties;
       milvus_storage::KeyRetriever key_retriever;
+      // Cache the full file size in bytes so Arrow's GetSize() needs no I/O when rebuilding a reader.
+      // Zero means the size must come from the manifest.
+      uint64_t file_size = 0;
+      // Metadata loaders scan all leaves. Only files with separate column keys need a per-projection check.
+      bool has_column_keys = false;
     };
 
     using Metadata = FormatReaderMetadata<Payload>;
@@ -70,7 +78,8 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
     // Implementation detail, not part of FormatReaderWithMetadata. This helper
     // lives in the nested MetaTrait only to access the reader's private state.
     static arrow::Result<MetadataPtr> create_metadata_from_reader(const std::shared_ptr<ParquetFormatReader>& reader,
-                                                                  const api::ColumnGroupFile& file);
+                                                                  const api::ColumnGroupFile& file,
+                                                                  std::shared_ptr<Metadata> metadata);
   };
 
   ParquetFormatReader(const std::shared_ptr<arrow::fs::FileSystem>& fs,
@@ -125,6 +134,11 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
   [[nodiscard]] std::shared_ptr<arrow::Schema> get_schema() const override;
 
   private:
+  // Metadata loads pass an owning reference to the output buffer slot.
+  [[nodiscard]] arrow::Status open_impl(const std::shared_ptr<MetaTrait::FooterBuffer>& raw_footer_out);
+  [[nodiscard]] folly::SemiFuture<arrow::Status> open_async_impl(
+      std::shared_ptr<MetaTrait::FooterBuffer> raw_footer_out);
+
   // Read the selected row groups into one Arrow table using the current
   // Parquet leaf-column projection.
   [[nodiscard]] arrow::Result<std::shared_ptr<arrow::Table>> get_chunks_internal(
@@ -154,6 +168,9 @@ class ParquetFormatReader final : public FormatReader, public std::enable_shared
   uint64_t file_size_ = 0;    ///< Pre-known file size to skip S3 HEAD requests
   uint64_t footer_size_ = 0;  ///< Pre-known footer size for single-IO footer read
   bool disable_talon_before_open_ = false;
+  bool has_column_keys_ = false;
+  // A clone can outlive the metadata cache and still needs the original bytes.
+  std::shared_ptr<arrow::Buffer> footer_buffer_;
 
   // init after open()/open_async()
   // Parquet ReadRowGroup expects leaf-column indices, not top-level Arrow field indices.

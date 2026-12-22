@@ -15,6 +15,7 @@
 
 #include <cerrno>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -23,11 +24,25 @@
 #include <arrow/result.h>
 #include <arrow/util/io_util.h>
 #include <fmt/format.h>
+#include <folly/OperationCancelled.h>
+#include <folly/futures/Future.h>
+#include <parquet/exception.h>
 
 namespace milvus_storage {
 namespace {
 
 const char* kErrorDetailTypeId = "milvus_storage::ExtendStatusDetail";
+
+// A callback can report a Segcore code that has no storage equivalent.
+// Keep that code separate from the ExtendStatusCode / FFI number space.
+class SegcoreErrorDetail final : public arrow::StatusDetail {
+  public:
+  explicit SegcoreErrorDetail(milvus::ErrorCode code) : code(code) {}
+  const char* type_id() const override { return "milvus_storage::SegcoreErrorDetail"; }
+  std::string ToString() const override { return std::to_string(static_cast<int>(code)); }
+
+  const milvus::ErrorCode code;
+};
 
 struct ExtendStatusCodeMetadata {
   ExtendStatusCode code;
@@ -138,6 +153,49 @@ arrow::Status WrapExtendError(ExtendStatusCode code, std::string message, const 
   return MakeExtendError(code, std::move(wrapped_message), cause_message);
 }
 
+arrow::Status StatusFromException(const std::exception_ptr& error) {
+  // Keep Milvus's retry classification when Arrow has no matching status code.
+  // A plain UnknownError would become a non-retriable StorageError.
+  const auto unknown_error = [](const milvus::ErrorCode code, const char* message) {
+    return arrow::Status{arrow::StatusCode::UnknownError, message, std::make_shared<SegcoreErrorDetail>(code)};
+  };
+  try {
+    std::rethrow_exception(error);
+  } catch (const ::parquet::ParquetStatusException& e) {
+    return e.status();
+  } catch (const ::parquet::ParquetException& e) {
+    return arrow::Status::IOError(e.what());
+  } catch (const std::bad_alloc& e) {
+    return arrow::Status::OutOfMemory(e.what());
+  } catch (const folly::OperationCancelled& e) {
+    return arrow::Status::Cancelled(e.what());
+  } catch (const folly::FutureCancellation& e) {
+    return arrow::Status::Cancelled(e.what());
+  } catch (const folly::FutureException& e) {
+    return unknown_error(milvus::FollyOtherException, e.what());
+  } catch (const milvus::SegcoreError& e) {
+    const auto code = e.get_error_code();
+    switch (code) {
+      case milvus::StorageTransientError:
+        return MakeExtendError(ExtendStatusCode::StorageTransientService, e.what());
+      case milvus::StorageError:
+        return arrow::Status::IOError(e.what());
+      case milvus::MemAllocateFailed:
+        return arrow::Status::OutOfMemory(e.what());
+      case milvus::DataFormatBroken:
+        return arrow::Status::Invalid(e.what());
+      case milvus::FollyCancel:
+        return arrow::Status::Cancelled(e.what());
+      default:
+        return unknown_error(code, e.what());
+    }
+  } catch (const std::exception& e) {
+    return unknown_error(milvus::UnexpectedError, e.what());
+  } catch (...) {
+    return unknown_error(milvus::UnexpectedError, "Unknown non-standard exception");
+  }
+}
+
 // Map a producer-side ExtendStatusCode to the shared milvus ErrorCode that the
 // segcore boundary (and ultimately the Go retry policy) consumes. This is the
 // single place milvus-storage classifies its own codes ("producer owns
@@ -238,6 +296,9 @@ milvus::SegcoreError ToSegcoreError(const arrow::Status& status) {
   if (detail) {
     return {ToSegcoreErrorCode(detail->code()), status.ToString()};
   }
+  if (auto original = std::dynamic_pointer_cast<SegcoreErrorDetail>(status.detail())) {
+    return {original->code, status.message()};
+  }
 
   if (arrow::internal::ErrnoFromStatus(status) == ENOENT) {
     return {milvus::ObjectNotExist, status.ToString()};
@@ -252,6 +313,8 @@ milvus::SegcoreError ToSegcoreError(const arrow::Status& status) {
   milvus::ErrorCode code;
   if (status.IsOutOfMemory()) {
     code = milvus::MemAllocateFailed;  // 2034, retriable
+  } else if (status.IsCancelled()) {
+    code = milvus::FollyCancel;
   } else if (status.IsIOError()) {
     code = milvus::StorageError;  // 2044, non-retriable
   } else if (status.IsInvalid() || status.IsTypeError() || status.IsKeyError()) {
