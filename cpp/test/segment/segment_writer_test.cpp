@@ -27,6 +27,7 @@
 
 #include "test_env.h"
 #include "milvus-storage/common/constants.h"
+#include "milvus-storage/lob_column/lob_column_writer.h"
 #include "milvus-storage/segment/segment_writer.h"
 #include "milvus-storage/segment/segment_reader.h"
 #include "milvus-storage/transaction/transaction.h"
@@ -158,6 +159,25 @@ TEST_F(SegmentWriterTest, CreateWriter) {
   // original schema should have utf8
   auto original_schema = writer->GetOriginalSchema();
   ASSERT_EQ(original_schema->field(1)->type()->id(), arrow::Type::STRING);
+}
+
+TEST_F(SegmentWriterTest, RejectEncryptionBeforeCreatingFiles) {
+  auto props = *config_.properties;
+  props[PROPERTY_WRITER_FORMAT] = LOON_FORMAT_VORTEX;
+  props[PROPERTY_WRITER_ENC_ENABLE] = true;
+  auto encrypted = std::make_shared<const api::Properties>(std::move(props));
+
+  auto table = config_;
+  table.properties = encrypted;
+  EXPECT_TRUE(SegmentWriter::Create(fs_, schema_, table).status().IsNotImplemented());
+  table.lob_columns.clear();
+  EXPECT_TRUE(SegmentWriter::Create(fs_, schema_, table).status().IsNotImplemented());
+
+  auto& lob = config_.lob_columns.at(101);
+  lob.properties = encrypted;
+  EXPECT_TRUE(SegmentWriter::Create(fs_, schema_, config_).status().IsNotImplemented());
+  EXPECT_TRUE(lob_column::CreateLobColumnWriter(fs_, lob).status().IsNotImplemented());
+  EXPECT_TRUE(boost::filesystem::is_empty(test_dir_));
 }
 
 // test writer creation with invalid config

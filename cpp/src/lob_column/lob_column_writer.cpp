@@ -343,10 +343,20 @@ class LobColumnWriterImpl : public LobColumnWriter {
   LobColumnWriterStats stats_;
 };
 
-// factory function to create LobColumnWriter
-arrow::Result<std::unique_ptr<LobColumnWriter>> CreateLobColumnWriter(std::shared_ptr<arrow::fs::FileSystem> fs,
+static arrow::Result<std::unique_ptr<LobColumnWriter>> BuildLobWriter(std::shared_ptr<arrow::fs::FileSystem> fs,
                                                                       const LobColumnConfig& config) {
   return std::make_unique<LobColumnWriterImpl>(std::move(fs), config);
+}
+
+arrow::Result<std::unique_ptr<LobColumnWriter>> CreateLobColumnWriter(std::shared_ptr<arrow::fs::FileSystem> fs,
+                                                                      const LobColumnConfig& config) {
+  if (config.properties) {
+    ARROW_ASSIGN_OR_RAISE(auto encrypted, api::GetValue<bool>(config.properties, PROPERTY_WRITER_ENC_ENABLE));
+    if (encrypted) {
+      return arrow::Status::NotImplemented("LOB encryption requires a keyed LOB reader");
+    }
+  }
+  return BuildLobWriter(std::move(fs), config);
 }
 
 }  // namespace milvus_storage::lob_column

@@ -304,6 +304,12 @@ arrow::Result<std::unique_ptr<SegmentWriter>> SegmentWriter::Create(std::shared_
     return arrow::Status::Invalid("Properties must not be null");
   }
 
+  // Segment readers cannot reopen encrypted files or propagate keys to LOBs yet.
+  ARROW_ASSIGN_OR_RAISE(auto encrypted, api::GetValue<bool>(config.properties, PROPERTY_WRITER_ENC_ENABLE));
+  if (encrypted) {
+    return arrow::Status::NotImplemented("Segment encryption requires keyed Segment and LOB readers");
+  }
+
   if (config.properties->find(PROPERTY_WRITER_POLICY) == config.properties->end()) {
     return arrow::Status::Invalid("properties must contain " + std::string(PROPERTY_WRITER_POLICY));
   }
