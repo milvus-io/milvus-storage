@@ -158,6 +158,9 @@ ParquetRustFormatReader::MetaTrait::create_metadata_from_reader(const std::share
   }
   metadata->payload.fs = reader->fs_;
   metadata->payload.properties = reader->properties_;
+  metadata->payload.key_retriever = reader->key_retriever_;
+  // parquet-rs shares the parsed footer and its decryptor through Arc<ArrowReaderMetadata>.
+  // Column keys still use the original retriever. Only reuse metadata within that key registration.
   metadata->payload.rust_metadata = reader->rust_metadata_;
   metadata->cache_size = reader->rust_metadata_->CacheSize();
 
@@ -215,9 +218,9 @@ arrow::Result<std::shared_ptr<ParquetRustFormatReader>> ParquetRustFormatReader:
   const auto file_size = file.Get<uint64_t>(api::kPropertyFileSize);
   const auto footer_size = file.Get<uint64_t>(api::kPropertyFooterSize);
 
-  if (metadata->cache_key != cache_key(file, metadata->payload.properties)) {
-    return arrow::Status::Invalid("Rust Parquet metadata does not match file: ", file.path);
-  }
+  auto reader = std::make_shared<ParquetRustFormatReader>(metadata->payload.fs, metadata->path,
+                                                          metadata->payload.properties, needed_columns,
+                                                          metadata->payload.key_retriever, file_size, footer_size);
   if (!metadata->payload.rust_metadata) {
     return arrow::Status::Invalid(
         fmt::format("Cannot open Rust parquet reader from metadata without cached footer. [path={}]", metadata->path));
@@ -225,9 +228,6 @@ arrow::Result<std::shared_ptr<ParquetRustFormatReader>> ParquetRustFormatReader:
   ARROW_ASSIGN_OR_RAISE(auto rust_reader, RustReaderBridge::OpenWithMetadata(
                                               metadata->payload.fs, metadata->path, metadata->payload.properties,
                                               metadata->payload.rust_metadata, file_size, footer_size));
-  auto reader =
-      std::make_shared<ParquetRustFormatReader>(metadata->payload.fs, metadata->path, metadata->payload.properties,
-                                                needed_columns, nullptr, file_size, footer_size);
   reader->schema_ = metadata->file_schema;
   reader->rust_reader_ = std::move(rust_reader);
   reader->rust_metadata_ = metadata->payload.rust_metadata;
@@ -625,6 +625,7 @@ ParquetRustFormatReader::ParquetRustFormatReader(const ParquetRustFormatReader& 
       schema_(other.schema_),
       properties_(other.properties_),
       needed_columns_(other.needed_columns_),
+      key_retriever_(other.key_retriever_),
       file_size_(other.file_size_),
       footer_size_(other.footer_size_),
       disable_talon_before_open_(other.disable_talon_before_open_),

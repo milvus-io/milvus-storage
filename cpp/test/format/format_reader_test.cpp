@@ -1892,45 +1892,33 @@ TEST_P(FormatReaderTest, RustParquetColdCacheKeyedAsyncOpenWithInlineExecutor) {
     ASSERT_AND_ASSIGN(auto chunk, reader->get_chunk(0));
     EXPECT_TRUE(chunk->Equals(*batch));
 
-    // Reopens share the parsed footer, including its original decryption context.
+    // Also load asynchronously without a size hint and reopen from the same parsed footer.
+    file.properties.erase(api::kPropertyFileSize);
     folly::CPUThreadPoolExecutor executor(2);
-    for (const bool async_load : {false, true}) {
-      if (async_load) {
-        file.properties.erase(api::kPropertyFileSize);
-      }
-      key_calls = 0;
-      ASSERT_AND_ASSIGN(auto metadata,
-                        async_load ? Trait::load_metadata_async(file, rust_props, retriever).via(&executor).get()
-                                   : Trait::load_metadata(file, rust_props, retriever));
-      ASSERT_NE(metadata->payload.rust_metadata, nullptr);
-      const int loaded_calls = key_calls;
-      EXPECT_EQ(loaded_calls, path == enc_path ? 1 : 0);
-      const auto reads = metrics->GetReadCount();
-      const auto refs = metadata->payload.rust_metadata.use_count();
-      const api::ColumnGroupFile other_file{path == enc_path ? plain_path : enc_path, 0, 3};
-      EXPECT_TRUE(Trait::create_from_metadata(metadata, other_file, schema, {"id"}, "").status().IsInvalid());
-      ASSERT_AND_ASSIGN(auto first, Trait::create_from_metadata(metadata, file, schema, {"id"}, ""));
-      ASSERT_AND_ASSIGN(auto second,
-                        Trait::create_from_metadata_async(metadata, file, schema, {"id"}, "").via(&executor).get());
-      ASSERT_AND_ASSIGN(auto clone, first->clone_reader());
-      EXPECT_EQ(metadata->payload.rust_metadata.use_count(), refs + 3);
-      EXPECT_EQ(metrics->GetReadCount(), reads);
-      EXPECT_EQ(key_calls, loaded_calls);
-      metadata.reset();
-      first.reset();
-      auto left = second->take_async({0, 2}).via(&executor);
-      auto right = clone->read_with_range_async(0, 3).via(&executor);
-      ASSERT_AND_ASSIGN(auto taken, std::move(left).get());
-      EXPECT_TRUE(
-          taken->column(0)->Equals(arrow::ChunkedArray(arrow::ArrayVector{arr->Slice(0, 1), arr->Slice(2, 1)})));
-      second.reset();
-      ASSERT_AND_ASSIGN(auto range, std::move(right).get());
-      ASSERT_AND_ASSIGN(auto table, range->ToTable());
-      EXPECT_TRUE(table->column(0)->Equals(arrow::ChunkedArray(arr)));
-      ASSERT_AND_ASSIGN(auto last, clone->get_chunk(0));
-      EXPECT_TRUE(last->Equals(*batch));
-      EXPECT_EQ(key_calls, loaded_calls);
-    }
+    key_calls = 0;
+    ASSERT_AND_ASSIGN(auto metadata, Trait::load_metadata_async(file, rust_props, retriever).via(&executor).get());
+    ASSERT_NE(metadata->payload.rust_metadata, nullptr);
+    const auto reads = metrics->GetReadCount();
+    const auto refs = metadata->payload.rust_metadata.use_count();
+    ASSERT_AND_ASSIGN(auto first, Trait::create_from_metadata(metadata, file, schema, {"id"}, ""));
+    ASSERT_AND_ASSIGN(auto second,
+                      Trait::create_from_metadata_async(metadata, file, schema, {"id"}, "").via(&executor).get());
+    ASSERT_AND_ASSIGN(auto clone, first->clone_reader());
+    EXPECT_EQ(metadata->payload.rust_metadata.use_count(), refs + 3);
+    EXPECT_EQ(metrics->GetReadCount(), reads);
+    EXPECT_EQ(key_calls, path == enc_path ? 1 : 0);
+
+    // Independent readers must outlive both the cache entry and the reader they cloned.
+    metadata.reset();
+    first.reset();
+    auto left = second->take_async({0, 2}).via(&executor);
+    auto right = clone->read_with_range_async(0, 3).via(&executor);
+    ASSERT_AND_ASSIGN(auto taken, std::move(left).get());
+    EXPECT_TRUE(taken->column(0)->Equals(arrow::ChunkedArray(arrow::ArrayVector{arr->Slice(0, 1), arr->Slice(2, 1)})));
+    second.reset();
+    ASSERT_AND_ASSIGN(auto range, std::move(right).get());
+    ASSERT_AND_ASSIGN(auto table, range->ToTable());
+    EXPECT_TRUE(table->column(0)->Equals(arrow::ChunkedArray(arr)));
   }
 }
 

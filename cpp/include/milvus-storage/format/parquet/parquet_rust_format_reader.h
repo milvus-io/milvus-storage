@@ -39,10 +39,9 @@ class ParquetRustFormatReader final : public FormatReader,
   struct MetaTrait {
     struct Payload {
       std::shared_ptr<arrow::fs::FileSystem> fs;
-      // The Arc<ArrowReaderMetadata> owns the file decryptor and the retriever
-      // for column keys. A different retriever requires a new metadata load.
       std::shared_ptr<RustParquetMetadataHandle> rust_metadata;
       std::shared_ptr<const api::Properties> properties;
+      milvus_storage::KeyRetriever key_retriever;
     };
 
     using Metadata = FormatReaderMetadata<Payload>;

@@ -19,6 +19,7 @@ class DeltaLakeFormatReader final : public FormatReader, public std::enable_shar
       // shared independently; projections and clones reuse this file's metadata.
       std::shared_ptr<const DeltaFileMetadata> file;
       std::shared_ptr<const api::Properties> properties;
+      KeyRetriever key_retriever;
     };
     using Metadata = FormatReaderMetadata<Payload>;
     using MetadataPtr = std::shared_ptr<const Metadata>;

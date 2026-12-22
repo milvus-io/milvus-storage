@@ -246,7 +246,7 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
   // once for every file entry; cache_size remains an approximate estimate.
   metadata->cache_size = sizeof(Metadata) + sizeof(DeltaFileMetadata) + source->parquet_cache_size() +
                          source->kernel->MemorySize() + metadata->row_group_infos.size() * sizeof(ChunkMetadata);
-  metadata->payload = Payload{std::move(table), std::move(source), properties};
+  metadata->payload = Payload{std::move(table), std::move(source), properties, key_retriever};
   return MetadataPtr(std::move(metadata));
 }
 
@@ -278,15 +278,21 @@ arrow::Status DeltaLakeFormatReader::open() {
     std::shared_ptr<FormatReader> reader;
     const auto columns = plan_->Columns();
     if (!columns.empty()) {
-      // Only the table snapshot is shared across readers. The physical file
-      // metadata belongs to the original reader's decryption context.
+      // Footer metadata is shared; each Reader keeps its own I/O options and
+      // decryption callback when creating a new stateful Parquet reader.
       if (auto* cpp_meta = std::get_if<parquet::ParquetFormatReader::MetaTrait::MetadataPtr>(&file_->parquet)) {
+        auto source = std::make_shared<parquet::ParquetFormatReader::MetaTrait::Metadata>(**cpp_meta);
+        source->payload.properties = metadata_->payload.properties;
+        source->payload.key_retriever = metadata_->payload.key_retriever;
         ARROW_ASSIGN_OR_RAISE(reader, parquet::ParquetFormatReader::MetaTrait::create_from_metadata(
-                                          *cpp_meta, file_->physical_file, nullptr, columns, ""));
+                                          source, file_->physical_file, nullptr, columns, ""));
       } else {
         const auto& rust_meta = std::get<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>(file_->parquet);
+        auto source = std::make_shared<parquet::ParquetRustFormatReader::MetaTrait::Metadata>(*rust_meta);
+        source->payload.properties = metadata_->payload.properties;
+        source->payload.key_retriever = metadata_->payload.key_retriever;
         ARROW_ASSIGN_OR_RAISE(reader, parquet::ParquetRustFormatReader::MetaTrait::create_from_metadata(
-                                          rust_meta, file_->physical_file, nullptr, columns, ""));
+                                          source, file_->physical_file, nullptr, columns, ""));
       }
     }
     parquet_ = std::move(reader);

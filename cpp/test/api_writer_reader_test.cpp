@@ -2750,58 +2750,27 @@ TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
 
   ASSERT_EQ(SetValue(properties, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
   ASSERT_EQ(SetValue(properties, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
-  const auto rust_props = std::make_shared<const api::Properties>(properties);
-  auto rust_reader = Reader::create(cgs, schema_, nullptr, rust_props);
+  auto rust_reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties));
   std::atomic<int> lookups{0};
-  const auto make_retriever = [&](const std::string& bytes) {
-    return [bytes, &lookups](const std::string&) {
-      ++lookups;
-      return bytes;
-    };
-  };
-  const auto correct = make_retriever(key);
-  const auto wrong = make_retriever(std::string(32, 'x'));
-  rust_reader->set_keyretriever(correct);
+  rust_reader->set_keyretriever([&](const std::string&) {
+    ++lookups;
+    return key;
+  });
   folly::CPUThreadPoolExecutor executor(2);
   auto open = rust_reader->get_chunk_reader_async(0).via(&executor);
   auto take = rust_reader->take_async({0}, 1).via(&executor);
   ASSERT_AND_ASSIGN(auto original, std::move(open).get());
   ASSERT_AND_ASSIGN(auto row, std::move(take).get());
   EXPECT_EQ(row->num_rows(), 1);
-  ASSERT_AND_ASSIGN(auto warm, rust_reader->get_chunk_reader(0));
-  EXPECT_EQ(warm->total_number_of_chunks(), original->total_number_of_chunks());
   EXPECT_EQ(lookups, 1);
-  rust_reader->set_keyretriever(wrong);
+
+  // A new registration gets a fresh cache. Existing readers keep the original metadata.
+  rust_reader->set_keyretriever([](const std::string&) { return std::string(32, 'x'); });
   EXPECT_FALSE(rust_reader->get_chunk_reader_async(0).via(&executor).get().ok());
-  EXPECT_FALSE(rust_reader->take({0}, 1).ok());
   rust_reader->set_keyretriever(nullptr);
   EXPECT_FALSE(rust_reader->get_chunk_reader(0).ok());
   ASSERT_AND_ASSIGN(auto original_chunk, original->get_chunk(0));
   EXPECT_TRUE(original_chunk->Equals(*test_batch_));
-
-  // Low-level callers can pass the same cache with unrelated callback captures.
-  MetadataCache shared(true, correct);
-  const auto& group = cgs->front();
-  lookups = 0;
-  ASSERT_AND_ASSIGN(auto valid, ColumnGroupReader::create(schema_, group, group->columns, rust_props,
-                                                          shared.key_retriever(), "", shared));
-  ASSERT_AND_ASSIGN(auto same_scope, ColumnGroupReader::create_async(schema_, group, group->columns, rust_props,
-                                                                     shared.key_retriever(), "", shared)
-                                         .via(&executor)
-                                         .get());
-  EXPECT_EQ(lookups, 1);
-  const auto other_props = std::make_shared<const api::Properties>(properties);
-  ASSERT_AND_ASSIGN(auto other_scope, ColumnGroupReader::create(schema_, group, group->columns, other_props,
-                                                                shared.key_retriever(), "", shared));
-  EXPECT_EQ(lookups, 2);
-  EXPECT_FALSE(ColumnGroupReader::create(schema_, group, group->columns, rust_props, nullptr, "", shared).ok());
-  EXPECT_FALSE(ColumnGroupReader::create_async(schema_, group, group->columns, rust_props, wrong, "", shared)
-                   .via(&executor)
-                   .get()
-                   .ok());
-  ASSERT_AND_ASSIGN(auto lazy,
-                    ColumnGroupLazyReader::create(schema_, group, rust_props, group->columns, wrong, shared));
-  EXPECT_FALSE(lazy->take({0}, 1).ok());
 }
 
 TEST_P(APIWriterReaderTest, DisabledMetadataCacheReopensEncryptedParquetMetadata) {

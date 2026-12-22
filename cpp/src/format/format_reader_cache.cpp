@@ -32,31 +32,7 @@
 
 namespace milvus_storage {
 
-MetadataCache::MetadataCache(bool enabled) : MetadataCache(enabled, nullptr) {}
-
-MetadataCache::MetadataCache(bool enabled, const KeyRetriever& key_retriever)
-    : enabled_(enabled), state_(std::make_shared<State>(key_retriever)) {}
-
-MetadataCache MetadataCache::for_reader(const KeyRetriever& key_retriever,
-                                        const std::shared_ptr<const api::Properties>& properties) const {
-  if (!enabled_ || parquet::GetReaderBackend(properties).ValueOr(parquet::Backend::Cpp) != parquet::Backend::Rust) {
-    return *this;
-  }
-  // Reader passes the immutable callback owned by this cache. A standalone
-  // column-group reader can supply an unrelated std::function, even one of
-  // the same type with different captures. Isolate it before singleflight.
-  if (&key_retriever == &state_->key_retriever || (!key_retriever && !state_->key_retriever)) {
-    // A path can resolve to different files or credentials under different properties.
-    std::lock_guard lock(state_->mutex);
-    if (!state_->rust_properties) {
-      state_->rust_properties = properties;
-    }
-    if (properties == state_->rust_properties) {
-      return *this;
-    }
-  }
-  return MetadataCache(true, key_retriever);
-}
+MetadataCache::MetadataCache(bool enabled) : enabled_(enabled) {}
 
 template <typename ReaderT>
 std::optional<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatReaderMetadataCache<ReaderT>::get(

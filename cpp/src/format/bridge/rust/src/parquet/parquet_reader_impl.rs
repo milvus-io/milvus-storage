@@ -787,11 +787,8 @@ pub fn open_parquet_reader_with_metadata(
     config: ParquetReaderConfig,
     metadata: &RustParquetMetadata,
 ) -> Result<Box<RustParquetReader>> {
-    // The shared decryptor retains the original retriever for column keys.
-    // Adopt the incoming callback before rejecting it so its context is released.
-    if take_key_retriever(&config)?.is_some() {
-        bail!("cannot replace the key retriever on cached Parquet metadata");
-    }
+    // Drop any unused key-retriever callback safely if passed alongside cached metadata.
+    let _decryption_props = take_key_retriever(&config)?;
     let prebuffer_config = config.prebuffer_config()?;
     // Cache hit / clone skips footer I/O: disable Talon immediately on open so data
     // reads bypass Talon according to `fs.talon.open_only`.

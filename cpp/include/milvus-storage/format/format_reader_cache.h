@@ -162,13 +162,8 @@ class FormatReaderMetadataCaches final {
 class MetadataCache final {
   public:
   explicit MetadataCache(bool enabled = true);
-  // Pass key_retriever() to column-group readers sharing this registration.
-  MetadataCache(bool enabled, const KeyRetriever& key_retriever);
 
   [[nodiscard]] bool enabled() const { return enabled_; }
-  [[nodiscard]] const KeyRetriever& key_retriever() const { return state_->key_retriever; }
-  [[nodiscard]] MetadataCache for_reader(const KeyRetriever& key_retriever,
-                                         const std::shared_ptr<const api::Properties>& properties) const;
 
   template <typename ReaderT>
   [[nodiscard]] std::shared_ptr<FormatReaderMetadataCache<ReaderT>> get() const {
@@ -223,15 +218,12 @@ class MetadataCache final {
 
   private:
   struct State {
-    explicit State(const KeyRetriever& key_retriever) : key_retriever(key_retriever) {}
-    const KeyRetriever key_retriever;
     mutable std::mutex mutex;
-    std::shared_ptr<const api::Properties> rust_properties;
     std::unordered_map<std::type_index, std::shared_ptr<void>> caches;
   };
 
   bool enabled_ = true;
-  std::shared_ptr<State> state_;
+  std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
 }  // namespace milvus_storage
