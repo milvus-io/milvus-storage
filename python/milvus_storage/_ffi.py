@@ -390,6 +390,9 @@ _ffi.cdef(
     LoonFFIResult loon_transaction_drop_column(LoonTransactionHandle handle,
                                                const char* column_name);
 
+    LoonFFIResult loon_transaction_drop_voe_field(LoonTransactionHandle handle,
+                                                  int64_t field_id);
+
     LoonFFIResult loon_transaction_drop_index(LoonTransactionHandle handle,
                                               int64_t index_id);
 

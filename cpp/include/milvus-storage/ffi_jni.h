@@ -494,6 +494,12 @@ JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transacti
                                                                                              jlong transaction_handle,
                                                                                              jstring column_name);
 
+/** Revoke VOE coverage for a field in this transaction. */
+JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transactionDropVoeField(JNIEnv* env,
+                                                                                               jobject obj,
+                                                                                               jlong transaction_handle,
+                                                                                               jlong field_id);
+
 /**
  * @brief Commit a transaction
  *

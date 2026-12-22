@@ -166,6 +166,15 @@ JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transacti
   });
 }
 
+JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transactionDropVoeField(JNIEnv* env,
+                                                                                               jobject,
+                                                                                               jlong handle,
+                                                                                               jlong field_id) {
+  GuardVoid(env, [&] {
+    CheckResult(env, loon_transaction_drop_voe_field(static_cast<LoonTransactionHandle>(handle), field_id));
+  });
+}
+
 JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transactionUpdateStat(
     JNIEnv* env, jobject, jlong handle, jstring key, jobjectArray files, jobjectArray keys, jobjectArray values) {
   GuardVoid(env, [&] {

@@ -14,6 +14,7 @@
 
 #include "milvus-storage/ffi_internal/bridge.h"
 
+#include <algorithm>
 #include <memory>
 #include <new>
 #include <optional>
@@ -261,6 +262,7 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
                               LoonManifest** out_cmanifest) {
   assert(manifest != nullptr && out_cmanifest != nullptr);
 
+  *out_cmanifest = nullptr;
   try {
     // Value-initialize to ensure all pointers are nullptr
     *out_cmanifest = new LoonManifest{};
@@ -348,6 +350,30 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
       }
     }
 
+    const auto& groups = manifest->voeGroups();
+    if (!groups.empty()) {
+      (*out_cmanifest)->voe_groups = new LoonVoeGroup[groups.size()]{};
+      (*out_cmanifest)->num_voe_groups = groups.size();
+      for (size_t i = 0; i < groups.size(); ++i) {
+        const auto& group = groups[i];
+        auto& out = (*out_cmanifest)->voe_groups[i];
+        out.group_id = group.group_id;
+        if (group.fields.empty() && group.files.empty()) {
+          continue;
+        }
+        auto* fields = new int64_t[group.fields.size()];
+        out.fields = fields;
+        out.num_fields = group.fields.size();
+        std::copy(group.fields.begin(), group.fields.end(), fields);
+        auto** files = new const char* [group.files.size()] {};
+        out.files = files;
+        out.num_files = group.files.size();
+        for (size_t j = 0; j < out.num_files; ++j) {
+          files[j] = copy_string(group.files[j]);
+        }
+      }
+    }
+
     // Export LOB files
     const auto& lob_files = manifest->lobFiles();
     const auto lob_status = lob_files_export(lob_files, &(*out_cmanifest)->lob_files.files);
@@ -420,6 +446,23 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
     }
     return arrow::Status::UnknownError("Unknown exception in manifest_export");
   }
+}
+
+arrow::Status voe_group_import(const LoonVoeGroup& in_group, api::VoeGroup* out_group) {
+  if (!in_group.fields || !in_group.num_fields || !in_group.files || !in_group.num_files) {
+    return arrow::Status::Invalid("VOE group requires fields and files");
+  }
+  VoeGroup group;
+  group.fields.assign(in_group.fields, in_group.fields + in_group.num_fields);
+  group.files.reserve(in_group.num_files);
+  for (size_t i = 0; i < in_group.num_files; ++i) {
+    if (!in_group.files[i] || !*in_group.files[i]) {
+      return arrow::Status::Invalid("VOE file path is empty");
+    }
+    group.files.emplace_back(in_group.files[i]);
+  }
+  *out_group = std::move(group);
+  return arrow::Status::OK();
 }
 
 arrow::Status manifest_import(const LoonManifest* cmanifest,
@@ -525,7 +568,22 @@ arrow::Status manifest_import(const LoonManifest* cmanifest,
   }
 
   // Create Manifest
-  *out_manifest = std::make_shared<Manifest>(std::move(cgs), delta_logs, stats, indexes, lob_files);
+  auto manifest = std::make_shared<Manifest>(std::move(cgs), delta_logs, stats, indexes, lob_files);
+  const size_t count = cmanifest->num_voe_groups;
+  if (count && !cmanifest->voe_groups) {
+    return arrow::Status::Invalid("Missing VOE group array");
+  }
+  auto& groups = manifest->voeGroups();
+  groups.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    const auto& source = cmanifest->voe_groups[i];
+    auto& group = groups.emplace_back();
+    if (source.num_fields || source.num_files) {
+      ARROW_RETURN_NOT_OK(voe_group_import(source, &group));
+    }
+    group.group_id = source.group_id;
+  }
+  *out_manifest = std::move(manifest);
 
   return arrow::Status::OK();
 }

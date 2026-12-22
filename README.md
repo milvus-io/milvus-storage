@@ -120,6 +120,14 @@ To enable Talon on a remote filesystem, set `fs.talon.coordinator` to the coordi
 - Rust 1.95.0 (`rustup toolchain install 1.95.0 --profile minimal`)
 
 
+### Manifest compatibility
+
+Use matching C/C++ headers and libraries. Rebuild clients when upgrading.
+Manifest v8 adds optional VOE groups under `_voe/`. A v7 writer drops these
+groups on rewrite, so readers need to support fallback to column data.
+Data updates leave VOE groups unchanged. Writers that change covered data
+must explicitly drop or replace the affected VOE fields in the same transaction.
+
 ### Build from Source (C++)
 
 ```bash
