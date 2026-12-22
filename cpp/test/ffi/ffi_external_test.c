@@ -764,6 +764,31 @@ static void test_explore_delta_zero(void) {
   ck_assert(result.has_snapshot_id && result.snapshot_id == 0);
   ck_assert(result.num_of_files == 0 && result.column_groups_file_path != NULL);
   loon_free_cstr(result.column_groups_file_path);
+
+  // A stats-only Add exercises the property through Explore, Avro and the C manifest.
+  const char* append_path = TEST_BASE_PATH "-delta-zero/_delta_log/00000000000000000001.json";
+  const char* add =
+      "{\"add\":{\"path\":\"a.parquet\",\"partitionValues\":{},\"size\":64,"
+      "\"modificationTime\":0,\"dataChange\":true,\"stats\":\"{\\\"numRecords\\\":4}\"}}\n";
+  rc = loon_filesystem_write_file(fs, append_path, strlen(append_path), (const uint8_t*)add, strlen(add), NULL, 0);
+  ck_assert(loon_ffi_is_success(&rc));
+  rc = loon_exttable_explore(columns, 1, "deltalake-table", TEST_BASE_PATH "-delta-zero/next", root, &props, &result);
+  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
+  ck_assert(result.has_snapshot_id && result.snapshot_id == 1 && result.num_of_files == 1);
+  LoonManifest* manifest = NULL;
+  rc = loon_exttable_read_manifest(result.column_groups_file_path, &props, &manifest);
+  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
+  const LoonColumnGroupFile* file = manifest->column_groups.column_group_array[0].files;
+  const char* fingerprint = NULL;
+  for (size_t i = 0; i < file->num_properties; ++i) {
+    if (strcmp(file->property_keys[i], "fingerprint") == 0) {
+      fingerprint = file->property_values[i];
+    }
+  }
+  ck_assert(fingerprint && strncmp(fingerprint, "v1:", 3) == 0);
+  ck_assert(strlen(fingerprint) == 67 && strspn(fingerprint + 3, "0123456789abcdef") == 64);
+  loon_manifest_destroy(manifest);
+  loon_free_cstr(result.column_groups_file_path);
   clean_test_dir(fs, root);
   loon_filesystem_destroy(fs);
   loon_properties_free(&props);

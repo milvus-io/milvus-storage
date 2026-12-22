@@ -1541,7 +1541,8 @@ TEST_F(LanceBasicTest, ManagedSnapshotIsolatedAcrossAppendAndExpiry) {
     GTEST_SKIP();
   auto properties = std::make_shared<api::Properties>(properties_);
   const auto columns = schema_->field_names();
-  const auto base = base_path_ + "/old-plan";
+  // The manifest cache assumes each attempt has an immutable destination.
+  const auto base = base_path_ + "/" + boost::filesystem::unique_path().string();
   auto append = [&]() {
     LanceTableWriter writer(base_path_, schema_, properties);
     ASSERT_STATUS_OK(writer.Write(test_batch_));
@@ -1554,6 +1555,9 @@ TEST_F(LanceBasicTest, ManagedSnapshotIsolatedAcrossAppendAndExpiry) {
   ASSERT_AND_ASSIGN(auto first, format.explore(base_path_, properties));
   ASSERT_EQ(first.snapshot_id, 1);
   ASSERT_EQ(first.files.size(), 1);
+  const auto fingerprint = first.files[0].Get<std::string>(api::kPropertyFingerprint);
+  ASSERT_EQ(fingerprint.size(), 67);
+  EXPECT_EQ(fingerprint.substr(0, 3), "v1:");
   ASSERT_AND_ASSIGN(auto writer, api::transaction::Transaction::Open(fs_, base));
   writer->AppendFiles(
       {std::make_shared<api::ColumnGroup>(api::ColumnGroup{columns, LOON_FORMAT_LANCE_TABLE, std::move(first.files)})});
@@ -1580,6 +1584,9 @@ TEST_F(LanceBasicTest, ManagedSnapshotIsolatedAcrossAppendAndExpiry) {
   ASSERT_AND_ASSIGN(auto second, format.explore(base_path_, properties));
   ASSERT_EQ(second.snapshot_id, 2);
   ASSERT_EQ(second.files.size(), 2);
+  EXPECT_EQ(file.Get<std::string>(api::kPropertyFingerprint), fingerprint);
+  EXPECT_EQ(second.files[0].Get<std::string>(api::kPropertyFingerprint), fingerprint);
+  EXPECT_NE(second.files[1].Get<std::string>(api::kPropertyFingerprint), fingerprint);
   // A warm cache must not hide an invalid selector.
   {
     MetadataCache cache(true);
@@ -2061,6 +2068,9 @@ TEST_F(LanceBasicTest, SharedMetadataCacheIsolatesSnapshotVersions) {
   ASSERT_EQ(first.files.size(), 1);
   ASSERT_EQ(second.files.size(), 1);
   ASSERT_EQ(first.files.front().path, second.files.front().path);
+  ASSERT_FALSE(second.files.front().Get<std::string>(api::kPropertyFingerprint).empty());
+  EXPECT_NE(first.files.front().Get<std::string>(api::kPropertyFingerprint),
+            second.files.front().Get<std::string>(api::kPropertyFingerprint));
 
   const auto columns = schema_->field_names();
   for (bool async : {false, true}) {

@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 import pytest
 import vortex as vx
 from milvus_storage import ExternalTable, Filesystem, Reader, Transaction
+from milvus_storage.exceptions import FFIError
 from milvus_storage.manifest import ColumnGroup, ColumnGroupFile, ColumnGroups
 
 
@@ -841,6 +842,88 @@ class TestExternalTable:
             base_rel, simple_schema, num_batches * rows_per_batch, props
         )
 
+    def test_duplicate_lance_fragment_id_rejects_explore(self, tmp_path):
+        lance = pytest.importorskip("lance")
+        dataset = lance.write_dataset(pa.table({"v": [1, 2, 3, 4]}), str(tmp_path / "source"))
+        fragment = dataset.get_fragments()[0].metadata
+        operation = lance.LanceOperation.Merge([fragment, fragment], dataset.lance_schema)
+        lance.LanceDataset.commit(dataset.uri, operation, read_version=dataset.version)
+
+        output = tmp_path / "output"
+        with pytest.raises(FFIError, match="Duplicate Lance fragment ID"):
+            ExternalTable.explore(
+                ["v"],
+                "lance-table",
+                str(output),
+                "local:///local/source",
+                {
+                    "fs.storage_type": "local",
+                    "fs.root_path": "/",
+                    "extfs.ext1.storage_type": "local",
+                    "extfs.ext1.root_path": str(tmp_path),
+                    "extfs.ext1.bucket_name": "local",
+                },
+            )
+        assert not list(output.rglob("*.avro"))
+
+    def test_lance_legacy_dictionary_changes_fingerprint(
+        self, temp_case_path, default_properties, test_config
+    ):
+        """A manifest can reinterpret unchanged legacy dictionary indices."""
+        lance = pytest.importorskip("lance")
+        props = _get_extfs_properties(default_properties, test_config)
+        options = _get_lance_storage_options(test_config)
+        source = f"{temp_case_path}/source"
+
+        def write(path, colors):
+            return lance.write_dataset(
+                pa.table({"color": pa.array(colors).dictionary_encode()}),
+                _get_lance_write_uri(test_config, path),
+                data_storage_version="legacy",
+                storage_options=options,
+            )
+
+        def fingerprint(dataset):
+            count, path = ExternalTable.explore(
+                columns=["color"],
+                format="lance-table",
+                base_dir=f"{temp_case_path}/explore_{dataset.version}",
+                explore_dir=_get_explore_uri(test_config, source),
+                properties=props,
+            )
+            assert count == 1
+            manifest = ExternalTable.read_manifest(path, properties=props)
+            file = manifest.column_groups[0].files[0]
+            assert int(file.properties["dataset_version"]) == dataset.version
+            return file.properties["fingerprint"]
+
+        original = write(source, ["red", "blue"])
+        swapped = write(f"{temp_case_path}/swapped", ["blue", "red"])
+        fragment = original.get_fragments()[0].metadata
+        initial = fingerprint(original)
+        projected = lance.LanceDataset.commit(
+            original.uri,
+            lance.LanceOperation.Project(swapped.lance_schema),
+            read_version=original.version,
+            storage_options=options,
+        )
+        assert projected.schema == original.schema
+        assert projected.get_fragments()[0].metadata.files == fragment.files
+        assert original.to_table()["color"].to_pylist() == ["red", "blue"]
+        assert projected.to_table()["color"].to_pylist() == ["blue", "red"]
+        assert fingerprint(projected) != initial
+
+        # Restore the dictionary through Merge without rewriting the fragment.
+        restored = lance.LanceDataset.commit(
+            original.uri,
+            lance.LanceOperation.Merge([fragment], original.lance_schema),
+            read_version=projected.version,
+            storage_options=options,
+        )
+        assert restored.get_fragments()[0].metadata.files == fragment.files
+        assert restored.to_table().equals(original.to_table())
+        assert fingerprint(restored) == initial
+
     def test_imported_lance_snapshot_stays_fixed_after_source_append(
         self, temp_case_path, simple_schema, default_properties, test_config
     ):
@@ -893,6 +976,13 @@ class TestExternalTable:
                 "name": [f"v_{i}" for i in expected_ids],
                 "value": [float(i) for i in expected_ids],
             }
+
+        (original,) = versioned_manifests[old_target].column_groups[0].files
+        retained, appended = versioned_manifests[new_target].column_groups[0].files
+        assert original.path == retained.path
+        assert original.properties["dataset_version"] != retained.properties["dataset_version"]
+        assert original.properties["fingerprint"] == retained.properties["fingerprint"]
+        assert appended.properties["fingerprint"] != retained.properties["fingerprint"]
 
         old_groups = ColumnGroups.from_list(versioned_manifests[old_target].column_groups)
         new_groups = ColumnGroups.from_list(versioned_manifests[new_target].column_groups)

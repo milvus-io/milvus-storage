@@ -317,6 +317,39 @@ TEST_F(DeltaExplorationTest, MinimalMetadataPinsLatestAndVersionZero) {
   EXPECT_FALSE(Explore(table).ok());
 }
 
+TEST_F(DeltaExplorationTest, FingerprintTracksSchemaWithoutOpeningData) {
+  const auto table = Table();
+  WriteData(table + "/part.parquet");
+  const auto add = Add(table, "part.parquet", 4);
+  Commit(table, 0, {Protocol(), Metadata(Schema()), add});
+  ASSERT_TRUE(std::filesystem::remove(table + "/part.parquet"));
+  ASSERT_AND_ASSIGN(auto first, Explore(table));
+  ASSERT_EQ(first.size(), 1);
+  const auto fingerprint = first[0].Get<std::string>(api::kPropertyFingerprint);
+  ASSERT_EQ(fingerprint.size(), 67);
+
+  Commit(table, 1, {Metadata(Schema("id", "long", Json{{"comment", "updated"}}))});
+  ASSERT_AND_ASSIGN(auto commented, Explore(table));
+  ASSERT_EQ(commented.size(), 1);
+  EXPECT_NE(commented[0].Get<std::string>(api::kPropertyFingerprint), fingerprint);
+
+  auto schema = Schema();
+  schema["fields"].push_back(Schema("added", "string")["fields"][0]);
+  Commit(table, 2, {Metadata(schema)});
+  ASSERT_AND_ASSIGN(auto changed, Explore(table));
+  ASSERT_EQ(changed.size(), 1);
+  ASSERT_FALSE(changed[0].Get<std::string>(api::kPropertyFingerprint).empty());
+  EXPECT_NE(changed[0].Get<std::string>(api::kPropertyFingerprint), fingerprint);
+
+  auto metadata = Metadata(schema);
+  metadata["metaData"]["id"] = "external-table-id";
+  Commit(table, 3, {metadata});
+  ASSERT_AND_ASSIGN(auto new_identity, Explore(table));
+  ASSERT_EQ(new_identity.size(), 1);
+  EXPECT_NE(new_identity[0].Get<std::string>(api::kPropertyFingerprint),
+            changed[0].Get<std::string>(api::kPropertyFingerprint));
+}
+
 TEST_F(DeltaExplorationTest, FooterFallbackAndLiteralPathCharacters) {
   auto table = Table("literal%2F space \xE9\x9B\xAA");
   WriteData(table + "/part.parquet", 3);
@@ -960,6 +993,12 @@ TEST_F(DeltaReaderTest, ManagedReadPreservesVersionZeroAcrossAppend) {
   ASSERT_AND_ASSIGN(auto first, format->explore(table, properties_));
   ASSERT_EQ(first.snapshot_id, 0);
   ASSERT_EQ(latest.snapshot_id, 1);
+  ASSERT_EQ(first.files.size(), 1);
+  ASSERT_EQ(latest.files.size(), 2);
+  const auto fingerprint = first.files[0].Get<std::string>(api::kPropertyFingerprint);
+  ASSERT_FALSE(fingerprint.empty());
+  EXPECT_EQ(latest.files[0].Get<std::string>(api::kPropertyFingerprint), fingerprint);
+  EXPECT_NE(latest.files[1].Get<std::string>(api::kPropertyFingerprint), fingerprint);
   auto make_groups = [&](ExploreResult& plan) {
     return std::make_shared<api::ColumnGroups>(api::ColumnGroups{std::make_shared<api::ColumnGroup>(
         api::ColumnGroup{schema->field_names(), LOON_FORMAT_DELTALAKE_TABLE, std::move(plan.files)})});
