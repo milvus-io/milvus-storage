@@ -294,7 +294,7 @@ ColumnGroupLazyReaderImpl<ReaderT>::ColumnGroupLazyReaderImpl(
       properties_(properties),
       needed_columns_(needed_columns),
       key_retriever_(key_retriever),
-      cache_(cache) {}
+      cache_(cache.for_reader(key_retriever, properties)) {}
 
 arrow::Result<std::unique_ptr<ColumnGroupLazyReader>> ColumnGroupLazyReader::create(
     const std::shared_ptr<arrow::Schema>& schema,

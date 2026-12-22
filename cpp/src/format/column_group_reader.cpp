@@ -161,7 +161,7 @@ ColumnGroupReaderImpl<ReaderT>::ColumnGroupReaderImpl(
       properties_(properties),
       needed_columns_(needed_columns),
       key_retriever_(key_retriever),
-      cache_(cache),
+      cache_(cache.for_reader(key_retriever, properties)),
       predicate_(predicate) {}
 
 template <typename ReaderT>

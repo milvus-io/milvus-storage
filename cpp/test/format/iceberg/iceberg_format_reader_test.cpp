@@ -766,7 +766,7 @@ TEST_F(IcebergFormatReaderTest, EncryptedParquetMetadataLoadAndCreateFromMetadat
           std::get_if<parquet::ParquetRustFormatReader::MetaTrait::MetadataPtr>(&meta->payload.data_metadata);
       ASSERT_NE(rust_meta, nullptr);
       ASSERT_NE(*rust_meta, nullptr);
-      EXPECT_EQ((*rust_meta)->payload.rust_metadata, nullptr);
+      EXPECT_NE((*rust_meta)->payload.rust_metadata, nullptr);
     } else {
       auto* cpp_meta = std::get_if<parquet::ParquetFormatReader::MetaTrait::MetadataPtr>(&meta->payload.data_metadata);
       ASSERT_NE(cpp_meta, nullptr);

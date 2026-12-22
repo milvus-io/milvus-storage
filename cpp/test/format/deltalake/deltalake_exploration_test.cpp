@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright Zilliz
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -2087,6 +2088,36 @@ TEST_F(DeltaReaderTest, ReadsEncryptedFilesWithoutSharingDecryptionCallbacks) {
     EXPECT_TRUE(!no_key.ok() || !no_key.ValueOrDie()->get_chunk(0).ok());
     ASSERT_AND_ASSIGN(auto reopened, format->create_reader(nullptr, files[0], properties_, {"id"}, retrieve));
     EXPECT_TRUE(reopened->get_chunk(0).ok());
+
+    auto rust_props = std::make_shared<api::Properties>(*properties_);
+    ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
+    std::atomic<int> footer_calls{0};
+    std::atomic<int> column_calls{0};
+    const KeyRetriever counted = [&](const std::string& id) {
+      if (id == "delta-key") {
+        ++footer_calls;
+      } else {
+        ++column_calls;
+      }
+      return retrieve(id);
+    };
+    using Trait = deltalake::DeltaLakeFormatReader::MetaTrait;
+    ASSERT_AND_ASSIGN(auto metadata, Trait::load_metadata(files[0], rust_props, counted));
+    const int initial_footer_calls = footer_calls;
+    EXPECT_GT(initial_footer_calls, 0);
+    ASSERT_AND_ASSIGN(auto rust, Trait::create_from_metadata(metadata, files[0], nullptr, {"id"}, ""));
+    ASSERT_AND_ASSIGN(auto rust_clone, rust->clone_reader());
+    metadata.reset();
+    rust.reset();
+    const int before_pages = column_calls;
+    ASSERT_AND_ASSIGN(auto rust_last, rust_clone->get_chunk(1));
+    EXPECT_TRUE(rust_last->Equals(*last));
+    EXPECT_EQ(footer_calls, initial_footer_calls);
+    if (layout.separate_column_key) {
+      EXPECT_GT(column_calls, before_pages);
+    }
+    EXPECT_FALSE(format->create_reader(nullptr, files[0], rust_props, {"id"}, wrong_key).ok());
+    EXPECT_FALSE(format->create_reader(nullptr, files[0], rust_props, {"id"}, nullptr).ok());
     if (!layout.plaintext_footer && !layout.separate_column_key) {
       // Exploration has no key callback for its count fallback. An encrypted
       // footer therefore requires usable snapshot statistics.

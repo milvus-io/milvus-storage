@@ -401,6 +401,9 @@ class Reader {
    *
    * This is a setup-only API and is not thread-safe with read operations. Call it
    * before creating record batch readers, chunk readers, or calling take().
+   * Register again when the key or authorization context changes. Existing
+   * readers keep their original context. Rust Parquet readers may share the
+   * parsed footer and invoke the callback concurrently for column keys.
    *
    * @param callback Function that takes metadata string and returns the corresponding encryption key.
    */

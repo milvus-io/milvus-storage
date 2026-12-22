@@ -158,11 +158,8 @@ ParquetRustFormatReader::MetaTrait::create_metadata_from_reader(const std::share
   }
   metadata->payload.fs = reader->fs_;
   metadata->payload.properties = reader->properties_;
-  metadata->payload.key_retriever = reader->key_retriever_;
+  metadata->payload.rust_metadata = reader->rust_metadata_;
   metadata->cache_size = reader->rust_metadata_->CacheSize();
-  if (!reader->key_retriever_) {
-    metadata->payload.rust_metadata = reader->rust_metadata_;
-  }
 
   MetadataPtr metadata_ptr = std::move(metadata);
   return metadata_ptr;
@@ -218,16 +215,8 @@ arrow::Result<std::shared_ptr<ParquetRustFormatReader>> ParquetRustFormatReader:
   const auto file_size = file.Get<uint64_t>(api::kPropertyFileSize);
   const auto footer_size = file.Get<uint64_t>(api::kPropertyFooterSize);
 
-  auto reader = std::make_shared<ParquetRustFormatReader>(metadata->payload.fs, metadata->path,
-                                                          metadata->payload.properties, needed_columns,
-                                                          metadata->payload.key_retriever, file_size, footer_size);
-  if (metadata->payload.key_retriever) {
-    // Encrypted Parquet rebuilds decryption context from the file footer.
-    ARROW_ASSIGN_OR_RAISE(auto rust_reader,
-                          RustReaderBridge::Open(metadata->payload.fs, metadata->path, metadata->payload.properties,
-                                                 metadata->payload.key_retriever, file_size, footer_size));
-    ARROW_RETURN_NOT_OK(reader->finish_open(std::move(rust_reader)));
-    return reader;
+  if (metadata->cache_key != cache_key(file, metadata->payload.properties)) {
+    return arrow::Status::Invalid("Rust Parquet metadata does not match file: ", file.path);
   }
   if (!metadata->payload.rust_metadata) {
     return arrow::Status::Invalid(
@@ -236,6 +225,9 @@ arrow::Result<std::shared_ptr<ParquetRustFormatReader>> ParquetRustFormatReader:
   ARROW_ASSIGN_OR_RAISE(auto rust_reader, RustReaderBridge::OpenWithMetadata(
                                               metadata->payload.fs, metadata->path, metadata->payload.properties,
                                               metadata->payload.rust_metadata, file_size, footer_size));
+  auto reader =
+      std::make_shared<ParquetRustFormatReader>(metadata->payload.fs, metadata->path, metadata->payload.properties,
+                                                needed_columns, nullptr, file_size, footer_size);
   reader->schema_ = metadata->file_schema;
   reader->rust_reader_ = std::move(rust_reader);
   reader->rust_metadata_ = metadata->payload.rust_metadata;
@@ -253,34 +245,9 @@ ParquetRustFormatReader::MetaTrait::create_from_metadata_async(MetadataPtr metad
                                                                const std::vector<std::string>& needed_columns,
                                                                const std::string& predicate) {
   return folly::makeSemiFuture().deferValue(
-      [metadata = std::move(metadata), file, read_schema, needed_columns,
-       predicate](folly::Unit) mutable -> folly::SemiFuture<arrow::Result<std::shared_ptr<ParquetRustFormatReader>>> {
-        // Keyed Rust readers reopen from the footer asynchronously so an inline
-        // continuation running on a Tokio worker after a cold cache miss never
-        // re-enters `block_on_parquet`.
-        if (metadata && metadata->payload.key_retriever) {
-          if (!metadata->payload.fs) {
-            return folly::makeSemiFuture(
-                arrow::Result<std::shared_ptr<ParquetRustFormatReader>>(arrow::Status::Invalid(fmt::format(
-                    "Cannot open parquet reader from metadata without filesystem. [path={}]", metadata->path))));
-          }
-          const auto file_size = file.Get<uint64_t>(api::kPropertyFileSize);
-          const auto footer_size = file.Get<uint64_t>(api::kPropertyFooterSize);
-          auto reader = std::make_shared<ParquetRustFormatReader>(
-              metadata->payload.fs, metadata->path, metadata->payload.properties, needed_columns,
-              metadata->payload.key_retriever, file_size, footer_size);
-          return RustReaderBridge::OpenAsync(metadata->payload.fs, metadata->path, metadata->payload.properties,
-                                             metadata->payload.key_retriever, file_size, footer_size)
-              .deferValue(
-                  [reader = std::move(reader)](arrow::Result<std::shared_ptr<RustReaderBridge>>&& bridge_res) mutable
-                  -> arrow::Result<std::shared_ptr<ParquetRustFormatReader>> {
-                    ARROW_ASSIGN_OR_RAISE(auto rust_reader, std::move(bridge_res));
-                    ARROW_RETURN_NOT_OK(reader->finish_open(std::move(rust_reader)));
-                    return reader;
-                  });
-        }
-        return folly::makeSemiFuture(
-            create_from_metadata(std::move(metadata), file, read_schema, needed_columns, predicate));
+      [metadata = std::move(metadata), file, read_schema, needed_columns, predicate](folly::Unit) mutable {
+        // OpenWithMetadata only binds a new file handle and never enters Tokio's block_on.
+        return create_from_metadata(std::move(metadata), file, read_schema, needed_columns, predicate);
       });
 }
 
@@ -646,14 +613,8 @@ arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> ParquetRustFormatReader
 
 arrow::Result<std::shared_ptr<FormatReader>> ParquetRustFormatReader::clone_reader() {
   assert(rust_reader_);
-  std::shared_ptr<RustReaderBridge> cloned;
-  if (key_retriever_) {
-    ARROW_ASSIGN_OR_RAISE(cloned, RustReaderBridge::Open(fs_, path_, properties_, key_retriever_, file_size_,
-                                                         footer_size_, disable_talon_before_open_));
-  } else {
-    ARROW_ASSIGN_OR_RAISE(
-        cloned, RustReaderBridge::OpenWithMetadata(fs_, path_, properties_, rust_metadata_, file_size_, footer_size_));
-  }
+  ARROW_ASSIGN_OR_RAISE(auto cloned, RustReaderBridge::OpenWithMetadata(fs_, path_, properties_, rust_metadata_,
+                                                                        file_size_, footer_size_));
   return std::shared_ptr<ParquetRustFormatReader>(new ParquetRustFormatReader(*this, std::move(cloned)));
 }
 
@@ -664,7 +625,6 @@ ParquetRustFormatReader::ParquetRustFormatReader(const ParquetRustFormatReader& 
       schema_(other.schema_),
       properties_(other.properties_),
       needed_columns_(other.needed_columns_),
-      key_retriever_(other.key_retriever_),
       file_size_(other.file_size_),
       footer_size_(other.footer_size_),
       disable_talon_before_open_(other.disable_talon_before_open_),
