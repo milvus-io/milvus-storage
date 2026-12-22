@@ -32,6 +32,8 @@ mod iceberg_bridgeimpl;
 mod iceberg_opendal;
 #[path = "iceberg/iceberg_testutil.rs"]
 mod iceberg_testutil;
+#[path = "common/key_retriever_ffi.rs"]
+mod key_retriever_ffi;
 #[path = "lance/lance_bridgeimpl.rs"]
 mod lance_bridgeimpl;
 #[path = "lance/lance_memory_estimator.rs"]

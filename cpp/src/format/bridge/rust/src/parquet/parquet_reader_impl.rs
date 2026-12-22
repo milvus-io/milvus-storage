@@ -27,8 +27,8 @@ use parquet_arrow_array::{
 use parquet_arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 
 use crate::TOKIO_RT;
+use crate::key_retriever_ffi::FfiKeyRetrieverCore;
 use crate::lance_ffi::FileSystemWrapper;
-use crate::parquet_encryption::CKeyRetriever;
 use crate::parquet_ffi::{ParquetBloomFilterLocation, ParquetReaderConfig, ParquetRowGroupStat};
 use crate::parquet_io::{
     FilesystemParquetReader, PrebufferConfig, catch_ffi_panic, coalesce_ranges,
@@ -74,28 +74,21 @@ unsafe fn spawn_parquet_async(
 }
 
 /// Transfers ownership of an optional C++ key-retriever callback into a Rust
-/// `CKeyRetriever` immediately so its drop callback is always invoked on every
+/// `FfiKeyRetrieverCore` immediately so its drop callback is always invoked on every
 /// exit path (including config validation failures).
 fn take_key_retriever(
     config: &ParquetReaderConfig,
 ) -> Result<Option<Arc<FileDecryptionProperties>>> {
-    if config.key_retriever_ctx == 0
-        && config.key_retrieve_fn == 0
-        && config.key_free_fn == 0
-        && config.key_drop_ctx_fn == 0
-    {
-        return Ok(None);
-    }
-    if config.key_retrieve_fn == 0 || config.key_free_fn == 0 || config.key_drop_ctx_fn == 0 {
-        bail!("incomplete key retriever callbacks for Rust Parquet reader");
-    }
     let retriever = unsafe {
-        CKeyRetriever::new(
-            config.key_retriever_ctx as *mut c_void,
-            std::mem::transmute(config.key_retrieve_fn),
-            std::mem::transmute(config.key_free_fn),
-            std::mem::transmute(config.key_drop_ctx_fn),
-        )
+        FfiKeyRetrieverCore::take(
+            config.key_retriever_ctx,
+            config.key_retrieve_fn,
+            config.key_free_fn,
+            config.key_drop_ctx_fn,
+        )?
+    };
+    let Some(retriever) = retriever else {
+        return Ok(None);
     };
     let props = FileDecryptionProperties::with_key_retriever(Arc::new(retriever)).build()?;
     Ok(Some(props))
