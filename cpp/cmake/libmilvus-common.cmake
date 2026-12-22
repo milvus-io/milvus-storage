@@ -16,6 +16,16 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable( milvus-common )
 
+# Executables need the tracer's gRPC dependencies at link time. Keep the
+# exporter off shared library link lines so it cannot supply Abseil symbols.
+set(_grpc_exporter opentelemetry-cpp::opentelemetry_exporter_otlp_grpc)
+get_target_property(_common_deps milvus-common INTERFACE_LINK_LIBRARIES)
+if(_grpc_exporter IN_LIST _common_deps)
+    list(REMOVE_ITEM _common_deps ${_grpc_exporter})
+    list(APPEND _common_deps "$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:${_grpc_exporter}>")
+    set_property(TARGET milvus-common PROPERTY INTERFACE_LINK_LIBRARIES "${_common_deps}")
+endif()
+
 # The pinned embedded library hardcodes CXX17 in both its build and interface.
 # Its tracing code calls the same SDK as Storage, so use the SDK target's ABI.
 foreach(_property COMPILE_DEFINITIONS INTERFACE_COMPILE_DEFINITIONS)

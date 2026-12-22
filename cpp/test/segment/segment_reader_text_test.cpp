@@ -217,6 +217,43 @@ TEST_F(SegmentReaderTextTest, ReadAllColumns) {
   ASSERT_STATUS_OK(reader->Close());
 }
 
+TEST_F(SegmentReaderTextTest, ReadNumericLobColumnWithoutMetadata) {
+  schema_ = schema_->SetField(1, schema_->field(1)->WithName("101")).ValueOrDie();
+  auto version = WriteTestData(3);
+  auto manifest = OpenManifest(writer_config_.segment_path, version);
+  auto field = arrow::field("101", arrow::utf8());
+  auto result = SegmentReader::Open(fs_, manifest, arrow::schema({field}), {"101"}, reader_config_);
+  ASSERT_TRUE(result.ok()) << result.status();
+  auto reader = std::move(result).ValueOrDie();
+  ASSERT_TRUE(reader->schema()->field(0)->Equals(field, /*check_metadata=*/true));
+
+  auto batch = reader->Next().ValueOrDie();
+  ASSERT_NE(batch, nullptr);
+  ASSERT_EQ(batch->num_rows(), 3);
+  ASSERT_EQ(batch->column(0)->type_id(), arrow::Type::STRING);
+  ASSERT_STATUS_OK(batch->ValidateFull());
+  const auto& content = static_cast<const arrow::StringArray&>(*batch->column(0));
+  EXPECT_EQ(content.GetView(0), "short0");
+  EXPECT_EQ(content.GetView(1).size(), 51);
+  EXPECT_EQ(content.GetView(2).size(), 52);
+  ASSERT_STATUS_OK(reader->Close());
+}
+
+TEST_F(SegmentReaderTextTest, ReadBinaryLobPreservesType) {
+  auto version = WriteTestData(3);
+  auto manifest = OpenManifest(writer_config_.segment_path, version);
+  auto field = schema_->field(1)->WithType(arrow::binary());
+  reader_config_.lob_columns.at(101).data_type = lob_column::LobDataType::kBinary;
+  auto result = SegmentReader::Open(fs_, manifest, arrow::schema({field}), {"content"}, reader_config_);
+  ASSERT_TRUE(result.ok()) << result.status();
+  auto reader = std::move(result).ValueOrDie();
+  auto batch = reader->Next().ValueOrDie();
+  ASSERT_NE(batch, nullptr);
+  ASSERT_EQ(batch->column(0)->type_id(), arrow::Type::BINARY);
+  ASSERT_STATUS_OK(batch->ValidateFull());
+  ASSERT_STATUS_OK(reader->Close());
+}
+
 // test reading only TEXT column
 TEST_F(SegmentReaderTextTest, ReadOnlyLobColumn) {
   int64_t num_rows = 30;
@@ -233,6 +270,7 @@ TEST_F(SegmentReaderTextTest, ReadOnlyLobColumn) {
   ASSERT_EQ(reader->schema()->num_fields(), 1);
   ASSERT_EQ(reader->schema()->field(0)->name(), "content");
   ASSERT_EQ(reader->schema()->field(0)->type()->id(), arrow::Type::STRING);
+  EXPECT_TRUE(reader->schema()->field(0)->Equals(schema_->field(1), /*check_metadata=*/true));
 
   // read all batches
   int64_t total_rows = 0;
@@ -354,6 +392,10 @@ TEST_F(SegmentReaderTextTest, TakeWithLobColumn) {
   // verify TEXT column
   auto content_column = table->column(1);
   ASSERT_EQ(content_column->type()->id(), arrow::Type::STRING);
+  for (const auto& chunk : content_column->chunks()) {
+    ASSERT_EQ(chunk->type_id(), arrow::Type::STRING);
+  }
+  ASSERT_STATUS_OK(table->ValidateFull());
 
   ASSERT_STATUS_OK(reader->Close());
 }
@@ -915,6 +957,8 @@ TEST_F(SegmentReaderTextTest, GetStreamNoPredicate) {
 
     // verify TEXT column is resolved (utf8 type)
     ASSERT_EQ(batch->schema()->field(1)->type()->id(), arrow::Type::STRING);
+    ASSERT_EQ(batch->column(1)->type_id(), arrow::Type::STRING);
+    ASSERT_STATUS_OK(batch->ValidateFull());
   }
   ASSERT_EQ(total_rows, num_rows);
 

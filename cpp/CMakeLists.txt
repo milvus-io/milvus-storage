@@ -97,6 +97,7 @@ list(FILTER ALL_SRC_FILES EXCLUDE REGEX ".*/src/format/bridge/.*\\.(cpp|cc)$")
 list(FILTER ALL_SRC_FILES EXCLUDE REGEX ".*/src/jni/.*\\.cpp$")
 
 add_library(milvus-storage SHARED ${ALL_SRC_FILES})
+include(cmake/logical-proto.cmake)
 
 list(APPEND LINK_LIBS
   arrow::arrow
