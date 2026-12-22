@@ -49,6 +49,13 @@ struct ParsedMetadata {
 };
 
 arrow::Result<ParsedMetadata> ParseMetadata(const std::string& json) {
+  if (json.empty()) {
+    return arrow::Status::Invalid("Paimon column group is missing metadata");
+  }
+  if (json.size() > kMaxPaimonMetadataBytes) {
+    return arrow::Status::Invalid("Paimon metadata is too large: ", json.size(), " bytes exceeds ",
+                                  kMaxPaimonMetadataBytes);
+  }
   int64_t version;
   std::string read_path;
   int64_t record_count;
@@ -423,6 +430,15 @@ class DataSplitRangeReader final : public arrow::RecordBatchReader {
 
 }  // namespace
 
+bool PaimonFormatReader::MetaTrait::can_reuse_handle(const api::ColumnGroupFile& file) {
+  const auto it = file.properties.find(api::kPropertyMetadata);
+  if (it == file.properties.end()) {
+    return false;
+  }
+  auto parsed = ParseMetadata(it->second);
+  return parsed.ok() && parsed->read_path == kDirectFileReadPath && parsed->data_format == "vortex";
+}
+
 std::string PaimonFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file,
                                                      const std::shared_ptr<const api::Properties>& properties) {
   auto metadata = file.Get<std::string>(api::kPropertyMetadata);
@@ -434,13 +450,6 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
     const std::shared_ptr<const api::Properties>& properties,
     const KeyRetriever& key_retriever) {
   const auto metadata_json = file.Get<std::string>(api::kPropertyMetadata);
-  if (metadata_json.empty()) {
-    return arrow::Status::Invalid("Paimon column group is missing metadata");
-  }
-  if (metadata_json.size() > kMaxPaimonMetadataBytes) {
-    return arrow::Status::Invalid("Paimon metadata is too large: ", metadata_json.size(), " bytes exceeds ",
-                                  kMaxPaimonMetadataBytes);
-  }
   ARROW_ASSIGN_OR_RAISE(auto parsed, ParseMetadata(metadata_json));
   ARROW_ASSIGN_OR_RAISE(auto fs_config, FilesystemCache::resolve_config(properties, file.path));
   ARROW_ASSIGN_OR_RAISE(auto filesystem, FilesystemCache::getInstance().get(properties, file.path));
@@ -462,6 +471,7 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
                                                          file, properties, key_retriever));
         metadata->file_schema = parquet_metadata->file_schema;
         metadata->payload.direct_physical_row_groups = parquet_metadata->row_group_infos;
+        metadata->cacheable = parquet_metadata->cacheable;
         direct_cache_size = parquet_metadata->cache_size;
         metadata->payload.direct_file_metadata = std::move(parquet_metadata);
       } else {
@@ -469,6 +479,7 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
                               parquet::ParquetFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
         metadata->file_schema = parquet_metadata->file_schema;
         metadata->payload.direct_physical_row_groups = parquet_metadata->row_group_infos;
+        metadata->cacheable = parquet_metadata->cacheable;
         direct_cache_size = parquet_metadata->cache_size;
         metadata->payload.direct_file_metadata = std::move(parquet_metadata);
       }
@@ -477,6 +488,7 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
                             vortex::VortexFormatReader::MetaTrait::load_metadata(file, properties, key_retriever));
       metadata->file_schema = vortex_metadata->file_schema;
       metadata->payload.direct_physical_row_groups = vortex_metadata->row_group_infos;
+      metadata->cacheable = vortex_metadata->cacheable;
       direct_cache_size = vortex_metadata->cache_size;
       metadata->payload.direct_file_metadata = std::move(vortex_metadata);
     } else {
@@ -531,6 +543,7 @@ arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::Me
     metadata->cache_size = direct_cache_size + deletions->size() * sizeof(uint64_t) + metadata_json.size() +
                            physical_groups.size() * sizeof(ChunkMetadata);
   } else {
+    metadata->cacheable = !key_retriever && !has_writer_encryption_key(properties);
     ARROW_ASSIGN_OR_RAISE(auto logical_chunk_rows,
                           api::GetValue<uint64_t>(properties, PROPERTY_READER_LOGICAL_CHUNK_ROWS));
     ARROW_ASSIGN_OR_RAISE(auto reader, BlockingPaimonDataSplitReader::Open(metadata_json, ToStandardUri(file.path),

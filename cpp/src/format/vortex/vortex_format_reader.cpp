@@ -450,10 +450,10 @@ arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr> VortexFormatReader::Me
   }
 
   auto metadata = std::make_shared<Metadata>(Metadata{
-      .cache_key = cache_key(file, reader->properties_),
+      .cache_key = cache_key(file),
       .path = reader->path_,
       .file_schema = reader->file_schema_,
-      .row_group_infos = reader->row_group_infos_,
+      .row_group_infos = *reader->row_group_infos_,
       .cache_size = file.Get<uint64_t>(api::kPropertyFooterSize),
       .payload =
           Payload{
@@ -461,8 +461,9 @@ arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr> VortexFormatReader::Me
               .vxfile = reader->vxfile_,
               .logical_chunk_rows = reader->logical_chunk_rows_,
               .column_memory_weights = reader->column_memory_weights_,
-              .properties = reader->properties_,
+              .split_row_indices = reader->split_row_indices_,
           },
+      .cacheable = !has_writer_encryption_key(reader->properties_),
   });
   return std::static_pointer_cast<const Metadata>(metadata);
 }
@@ -518,11 +519,6 @@ arrow::Result<std::shared_ptr<VortexFormatReader>> VortexFormatReader::MetaTrait
   auto reader = std::shared_ptr<VortexFormatReader>(
       new VortexFormatReader(metadata, file.Get<uint64_t>(api::kPropertyFileSize),
                              file.Get<uint64_t>(api::kPropertyFooterSize), read_schema, needed_columns));
-  ARROW_ASSIGN_OR_RAISE(
-      auto split_row_indices_mode,
-      api::GetValue<std::string>(metadata->payload.properties, PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES));
-  ARROW_ASSIGN_OR_RAISE(reader->split_row_indices_,
-                        VortexFormatReader::parse_split_row_indices_override(split_row_indices_mode));
   ARROW_RETURN_NOT_OK(reader->set_predicate(predicate));
   return reader;
 }
@@ -580,13 +576,13 @@ VortexFormatReader::VortexFormatReader(MetaTrait::MetadataPtr metadata,
       proj_cols_(needed_columns),
       path_(metadata->path),
       read_schema_(read_schema),
-      properties_(metadata->payload.properties),
       file_size_(file_size),
       footer_size_(footer_size),
+      split_row_indices_(metadata->payload.split_row_indices),
       file_schema_(metadata->file_schema),
       logical_chunk_rows_(metadata->payload.logical_chunk_rows),
       column_memory_weights_(metadata->payload.column_memory_weights),
-      row_group_infos_(metadata->row_group_infos),
+      row_group_infos_(metadata, &metadata->row_group_infos),
       vxfile_(metadata->payload.vxfile) {
   if (read_schema_ && read_schema_->num_fields() == 0) {
     read_schema_ = nullptr;
@@ -617,9 +613,10 @@ arrow::Status VortexFormatReader::open() {
 
   ARROW_ASSIGN_OR_RAISE(auto row_ranges, get_vortex_splits(*vxfile_));
   auto memory_size_estimate = estimate_memory_sizes(*vxfile_, static_cast<size_t>(file_schema_->num_fields()), path_);
-  ARROW_ASSIGN_OR_RAISE(row_group_infos_,
+  ARROW_ASSIGN_OR_RAISE(auto row_group_infos,
                         create_row_group_infos(vxfile_->RowCount(), recalc_row_ranges(row_ranges, logical_chunk_rows_),
                                                memory_size_estimate));
+  row_group_infos_ = std::make_shared<const std::vector<ChunkMetadata>>(std::move(row_group_infos));
   column_memory_weights_ =
       memory_size_estimate
           ? std::make_shared<const std::vector<uint64_t>>(std::move(memory_size_estimate->column_sizes))
@@ -683,7 +680,7 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
     self->vxfile_ = std::move(vxfile);
     self->file_schema_ = std::move(file_schema);
     self->column_memory_weights_ = std::move(column_memory_weights);
-    self->row_group_infos_ = std::move(row_group_infos);
+    self->row_group_infos_ = std::make_shared<const std::vector<ChunkMetadata>>(std::move(row_group_infos));
     return arrow::Status::OK();
   };
   // Validation failures may call back synchronously, so transfer ownership
@@ -718,7 +715,7 @@ arrow::Status VortexFormatReader::set_predicate(const std::string& predicate) {
   }
   ARROW_ASSIGN_OR_RAISE(auto maybe_expr, parse_predicate_for_schema(predicate, file_schema_));
   if (maybe_expr.has_value()) {
-    parsed_predicate_ = std::make_unique<expr::Expr>(std::move(*maybe_expr));
+    parsed_predicate_ = std::make_shared<const expr::Expr>(std::move(*maybe_expr));
   }
   return arrow::Status::OK();
 }
@@ -742,29 +739,29 @@ arrow::Result<std::shared_ptr<arrow::Schema>> VortexFormatReader::output_schema(
 
 arrow::Result<std::vector<ChunkMetadata>> VortexFormatReader::get_chunk_metadatas() {
   assert(vxfile_);
-  return row_group_infos_;
+  return *row_group_infos_;
 }
 
 arrow::Result<std::vector<uint64_t>> VortexFormatReader::get_rg_column_memsz(int64_t row_group_index) const {
-  if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= row_group_infos_.size()) {
-    return arrow::Status::Invalid(
-        fmt::format("Vortex row group index {} out of range {}", row_group_index, row_group_infos_.size()));
+  const size_t count = row_group_infos_ ? row_group_infos_->size() : 0;
+  if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= count) {
+    return arrow::Status::Invalid(fmt::format("Vortex row group index {} out of range {}", row_group_index, count));
   }
-  if (!row_group_infos_[row_group_index].memory_size_available || !column_memory_weights_) {
+  const auto& info = (*row_group_infos_)[row_group_index];
+  if (!info.memory_size_available || !column_memory_weights_) {
     return arrow::Status::NotImplemented("Vortex column memory size statistics are not available");
   }
-  return DistributeMemorySizes(row_group_infos_[row_group_index].memory_size, *column_memory_weights_);
+  return DistributeMemorySizes(info.memory_size, *column_memory_weights_);
 }
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> VortexFormatReader::get_chunk(const int& row_group_index) {
   assert(vxfile_);
-  if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= row_group_infos_.size()) {
+  if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= row_group_infos_->size()) {
     return arrow::Status::Invalid(
-        fmt::format("Vortex row group index {} out of range {}", row_group_index, row_group_infos_.size()));
+        fmt::format("Vortex row group index {} out of range {}", row_group_index, row_group_infos_->size()));
   }
-  ARROW_ASSIGN_OR_RAISE(auto chunkedarray,
-                        blocking_read(row_group_infos_[row_group_index].start_offset,
-                                      row_group_infos_[row_group_index].end_offset, kLargeCoalescingWindow));
+  const auto& info = (*row_group_infos_)[row_group_index];
+  ARROW_ASSIGN_OR_RAISE(auto chunkedarray, blocking_read(info.start_offset, info.end_offset, kLargeCoalescingWindow));
   assert(chunkedarray != nullptr);
 
   if (chunkedarray->num_chunks() == 0) {
@@ -795,9 +792,9 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> VortexFormatRead
 
   std::vector<std::pair<uint64_t, uint64_t>> rg_idx_ranges;
   for (const auto row_group_index : rg_indices_in_file) {
-    if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= row_group_infos_.size()) {
+    if (row_group_index < 0 || static_cast<size_t>(row_group_index) >= row_group_infos_->size()) {
       return arrow::Status::Invalid(
-          fmt::format("Vortex row group index {} out of range {}", row_group_index, row_group_infos_.size()));
+          fmt::format("Vortex row group index {} out of range {}", row_group_index, row_group_infos_->size()));
     }
   }
 
@@ -817,8 +814,8 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> VortexFormatRead
 
   for (const auto& rg_range : rg_idx_ranges) {
     // load continuous chunks in one read
-    const auto& start_rg_info = row_group_infos_[rg_range.first];
-    const auto& end_rg_info = row_group_infos_[rg_range.second];
+    const auto& start_rg_info = (*row_group_infos_)[rg_range.first];
+    const auto& end_rg_info = (*row_group_infos_)[rg_range.second];
 
     ARROW_ASSIGN_OR_RAISE(auto chunked_array,
                           blocking_read(start_rg_info.start_offset, end_rg_info.end_offset, kLargeCoalescingWindow));
@@ -834,7 +831,9 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> VortexFormatRead
 
 arrow::Result<std::shared_ptr<FormatReader>> VortexFormatReader::clone_reader() {
   assert(vxfile_);  // already opened
-  return this->shared_from_this();
+  // Each clone can replace its predicate independently. The immutable expression
+  // and file handle can be shared since each scan creates its own builder.
+  return std::shared_ptr<VortexFormatReader>(new VortexFormatReader(*this));
 }
 
 arrow::Result<ArrowArrayStream> VortexFormatReader::read_with_plan(const VortexReadPlan& plan) {
@@ -1104,7 +1103,7 @@ arrow::Status VortexFormatReader::load_statistics() {
 folly::SemiFuture<arrow::Status> VortexFormatReader::load_statistics_async() {
   FOLLY_ARROW_ASSIGN_OR_RAISE(const auto enable_statistics,
                               api::GetValue<bool>(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC));
-  if (row_group_infos_.empty() || !enable_statistics) {
+  if (row_group_infos_->empty() || !enable_statistics) {
     return folly::makeSemiFuture(arrow::Status::OK());
   }
   FOLLY_ARROW_ASSIGN_OR_RAISE(const auto zone_count, vxfile_->RowGroupZoneMapCount());
@@ -1129,7 +1128,10 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::load_statistics_async() {
     if (!zones || zones->num_rows() == 0) {
       return arrow::Status::OK();
     }
-    return ApplyZoneMapStatistics(*zones, row_group_infos_);
+    auto infos = std::make_shared<std::vector<ChunkMetadata>>(*row_group_infos_);
+    ARROW_RETURN_NOT_OK(ApplyZoneMapStatistics(*zones, *infos));
+    row_group_infos_ = std::move(infos);
+    return arrow::Status::OK();
   });
 }
 

@@ -148,6 +148,7 @@ ParquetRustFormatReader::MetaTrait::create_metadata_from_reader(const std::share
   }
 
   auto metadata = std::make_shared<Metadata>();
+  metadata->cacheable = !reader->key_retriever_ && !has_writer_encryption_key(reader->properties_);
   metadata->cache_key = cache_key(file, reader->properties_);
   metadata->path = reader->path_;
   metadata->file_schema = reader->schema_;
@@ -223,10 +224,7 @@ arrow::Result<std::shared_ptr<ParquetRustFormatReader>> ParquetRustFormatReader:
                                                           metadata->payload.key_retriever, file_size, footer_size);
   if (metadata->payload.key_retriever) {
     // Encrypted Parquet rebuilds decryption context from the file footer.
-    ARROW_ASSIGN_OR_RAISE(auto rust_reader,
-                          RustReaderBridge::Open(metadata->payload.fs, metadata->path, metadata->payload.properties,
-                                                 metadata->payload.key_retriever, file_size, footer_size));
-    ARROW_RETURN_NOT_OK(reader->finish_open(std::move(rust_reader)));
+    ARROW_RETURN_NOT_OK(reader->open());
     return reader;
   }
   if (!metadata->payload.rust_metadata) {
@@ -269,15 +267,11 @@ ParquetRustFormatReader::MetaTrait::create_from_metadata_async(MetadataPtr metad
           auto reader = std::make_shared<ParquetRustFormatReader>(
               metadata->payload.fs, metadata->path, metadata->payload.properties, needed_columns,
               metadata->payload.key_retriever, file_size, footer_size);
-          return RustReaderBridge::OpenAsync(metadata->payload.fs, metadata->path, metadata->payload.properties,
-                                             metadata->payload.key_retriever, file_size, footer_size)
-              .deferValue(
-                  [reader = std::move(reader)](arrow::Result<std::shared_ptr<RustReaderBridge>>&& bridge_res) mutable
-                  -> arrow::Result<std::shared_ptr<ParquetRustFormatReader>> {
-                    ARROW_ASSIGN_OR_RAISE(auto rust_reader, std::move(bridge_res));
-                    ARROW_RETURN_NOT_OK(reader->finish_open(std::move(rust_reader)));
-                    return reader;
-                  });
+          return reader->open_async().deferValue(
+              [reader](arrow::Status status) -> arrow::Result<std::shared_ptr<ParquetRustFormatReader>> {
+                ARROW_RETURN_NOT_OK(status);
+                return reader;
+              });
         }
         return folly::makeSemiFuture(
             create_from_metadata(std::move(metadata), file, read_schema, needed_columns, predicate));

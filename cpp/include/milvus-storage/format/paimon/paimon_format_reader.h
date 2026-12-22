@@ -57,6 +57,7 @@ class PaimonFormatReader final : public FormatReader {
     using Metadata = FormatReaderMetadata<Payload>;
     using MetadataPtr = std::shared_ptr<const Metadata>;
 
+    static bool can_reuse_handle(const api::ColumnGroupFile& file);
     static std::string cache_key(const api::ColumnGroupFile& file,
                                  const std::shared_ptr<const api::Properties>& properties = nullptr);
     static arrow::Result<MetadataPtr> load_metadata(const api::ColumnGroupFile& file,

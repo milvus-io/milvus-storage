@@ -45,12 +45,19 @@ std::optional<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
 }
 
 template <typename ReaderT>
-arrow::Status FormatReaderMetadataCache<ReaderT>::add(
-    std::string key, typename FormatReaderMetadataCache<ReaderT>::MetadataPtr metadata) {
+arrow::Status FormatReaderMetadataCache<ReaderT>::validate(const MetadataPtr& metadata) const {
   if (!metadata) {
-    return arrow::Status::Invalid("Cannot add null format reader metadata to cache");
+    return arrow::Status::Invalid("Cannot cache null format reader metadata");
   }
+  if (!reader_local_ && !metadata->cacheable) {
+    return arrow::Status::Invalid("Cannot cache credential-bound format reader metadata");
+  }
+  return arrow::Status::OK();
+}
 
+template <typename ReaderT>
+arrow::Status FormatReaderMetadataCache<ReaderT>::add(std::string key, MetadataPtr metadata) {
+  ARROW_RETURN_NOT_OK(validate(metadata));
   std::lock_guard<std::mutex> lock(mutex_);
   entries_[std::move(key)] = Entry{std::move(metadata)};
   return arrow::Status::OK();
@@ -101,9 +108,6 @@ arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
     status = load_result.status();
     if (load_result.ok()) {
       metadata = load_result.ValueOrDie();
-      if (!metadata) {
-        status = arrow::Status::Invalid("Format reader metadata loader returned null metadata");
-      }
     }
   } catch (const std::exception& e) {
     status = arrow::Status::UnknownError("Exception while loading format reader metadata: ", e.what());
@@ -127,6 +131,7 @@ arrow::Result<typename FormatReaderMetadataCache<ReaderT>::MetadataPtr> FormatRe
     return status;
   }
 
+  ARROW_RETURN_NOT_OK(validate(metadata));
   // The async leader may have populated the cache while this independent load
   // was running. Preserve the first successful cached value so both paths
   // converge on one immutable metadata instance when both loads succeed.
@@ -221,14 +226,15 @@ typename FormatReaderMetadataCache<ReaderT>::MetadataResult FormatReaderMetadata
     const std::string& key,
     const std::shared_ptr<InFlightLoad>& in_flight_load,
     typename FormatReaderMetadataCache<ReaderT>::MetadataResult load_result) {
-  // Normalize a successful-but-null loader result into an error before exposing
-  // it to the cache or any waiter.
+  // Reject invalid metadata and enforce the sharing boundary before any
+  // follower sees the result, even if another load won the race.
   auto status = load_result.status();
   MetadataPtr metadata;
   if (load_result.ok()) {
     metadata = std::move(load_result).ValueOrDie();
-    if (!metadata) {
-      status = arrow::Status::Invalid("Format reader metadata loader returned null metadata");
+    status = validate(metadata);
+    if (!status.ok()) {
+      metadata.reset();
     }
   }
 
