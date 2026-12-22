@@ -25,6 +25,8 @@
 using namespace milvus_storage::api;
 using namespace milvus_storage;
 
+bool loon_writer_supports_vortex_encryption(void) { return true; }
+
 LoonFFIResult loon_writer_new(const char* base_path,
                               ArrowSchema* schema_raw,
                               const ::LoonProperties* properties,

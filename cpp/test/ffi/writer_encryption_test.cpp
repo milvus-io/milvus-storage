@@ -259,6 +259,7 @@ TEST(FFIWriterEncryption, RejectsMalformedOrInvalidLengthBase64Key) {
 }
 
 TEST(FFIVortexEncryption, Base64KeyRoundtripAndRejections) {
+  ASSERT_TRUE(loon_writer_supports_vortex_encryption());
   for (size_t key_size : {16, 24, 32}) {
     std::vector<size_t> nul_offsets{0, key_size / 2, key_size - 1};
     if (key_size == 32) {
@@ -276,12 +277,11 @@ TEST(FFIVortexEncryption, Base64KeyRoundtripAndRejections) {
       const auto root = dir->path().ToString();
 
       WriterResources r;
-      const char* names[] = {"fs.storage_type",  "fs.root_path",   "writer.policy",
-                             "writer.format",    "writer.enc.enable", "writer.enc.key",
-                             "writer.enc.meta",  "writer.enc.algorithm", "reader.metadata_cache.enable"};
-      const char* values[] = {"local",         root.c_str(), "single", "vortex",
-                              "true",          encoded.c_str(), "key-id", "AES_GCM_V1",
-                              "true"};
+      const char* names[] = {"fs.storage_type", "fs.root_path",         "writer.policy",
+                             "writer.format",   "writer.enc.enable",    "writer.enc.key",
+                             "writer.enc.meta", "writer.enc.algorithm", "reader.metadata_cache.enable"};
+      const char* values[] = {"local",         root.c_str(), "single",     "vortex", "true",
+                              encoded.c_str(), "key-id",     "AES_GCM_V1", "true"};
       ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(names, values, 9, &r.props)));
       ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(names, values, 4, &r.read_props)));
 
@@ -377,8 +377,8 @@ TEST(FFIVortexEncryption, RejectsMalformedKeyAndCtrWithoutCreatingFiles) {
     const auto root = dir->path().ToString();
 
     WriterResources r;
-    const char* keys[] = {"fs.storage_type",  "fs.root_path",      "writer.policy",        "writer.format",
-                          "writer.enc.enable", "writer.enc.key",   "writer.enc.algorithm"};
+    const char* keys[] = {"fs.storage_type",   "fs.root_path",   "writer.policy",       "writer.format",
+                          "writer.enc.enable", "writer.enc.key", "writer.enc.algorithm"};
     const char* values[] = {"local", root.c_str(), "single", "vortex", "true", cases[i].key, cases[i].alg};
     ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(keys, values, 7, &r.props)));
 

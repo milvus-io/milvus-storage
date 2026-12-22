@@ -107,8 +107,8 @@ impl FfiKeyRetrieverCore {
     /// Transfers ownership of `context` to this retriever. All callbacks must be
     /// thread-safe and must not unwind across FFI. Empty metadata is passed as
     /// `(null, 0)`. Returned non-null buffers must contain their reported number
-    /// of readable bytes. The free callback is invoked for both buffers on every
-    /// call, including null pointers.
+    /// of readable bytes. The free callback is invoked exactly once for each
+    /// non-null buffer on success or error and never for null pointers.
     pub(crate) unsafe fn new(
         context: *mut c_void,
         retrieve_fn: KeyRetrieveFn,
@@ -160,6 +160,68 @@ impl FfiKeyRetrieverCore {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn retrieve_with_frees_each_non_null_buffer_once() {
+        use std::cell::Cell;
+
+        static KEY: u8 = 1;
+        static ERROR: u8 = 2;
+        thread_local! {
+            static FREES: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
+        }
+
+        unsafe extern "C" fn retrieve(
+            ctx: *mut c_void,
+            _: *const u8,
+            _: usize,
+            key: *mut *mut u8,
+            key_len: *mut usize,
+            err: *mut *mut u8,
+            err_len: *mut usize,
+        ) -> i32 {
+            let (status, has_key, has_err) = unsafe { *ctx.cast::<(i32, bool, bool)>() };
+            unsafe {
+                if has_key {
+                    *key = ptr::from_ref(&KEY).cast_mut();
+                    *key_len = 1;
+                }
+                if has_err {
+                    *err = ptr::from_ref(&ERROR).cast_mut();
+                    *err_len = 1;
+                }
+            }
+            status
+        }
+
+        unsafe extern "C" fn record_free(buf: *mut u8, _: usize) {
+            let (keys, errors, other) = FREES.get();
+            FREES.set(if buf == ptr::from_ref(&KEY).cast_mut() {
+                (keys + 1, errors, other)
+            } else if buf == ptr::from_ref(&ERROR).cast_mut() {
+                (keys, errors + 1, other)
+            } else {
+                (keys, errors, other + 1)
+            });
+        }
+
+        unsafe extern "C" fn noop(_: *mut c_void) {}
+
+        for case @ (status, has_key, has_err) in [
+            (KEY_OK, true, false),
+            (KEY_NOT_FOUND, false, true),
+            (KEY_NOT_FOUND, false, false),
+            (KEY_OK, true, true),
+            (KEY_NOT_FOUND, true, true),
+        ] {
+            // The case outlives the retriever and both buffers are static.
+            let ctx = ptr::from_ref(&case).cast_mut().cast();
+            let core = unsafe { FfiKeyRetrieverCore::new(ctx, retrieve, record_free, noop) };
+            let success = core.retrieve_with(&[], |result| result.is_ok());
+            assert_eq!(success, status == KEY_OK);
+            assert_eq!(FREES.take(), (has_key as usize, has_err as usize, 0));
+        }
+    }
 
     #[test]
     fn incomplete_callbacks_drop_the_context_once() {

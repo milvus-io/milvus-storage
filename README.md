@@ -110,6 +110,21 @@ To enable Talon on a remote filesystem, set `fs.talon.coordinator` to the coordi
 | Python | Supported | FFI bindings with PyArrow integration |
 | Java/Scala | Supported | JNI bindings |
 
+### Upgrading for Vortex encryption
+
+Rebuild and relink all native C++ consumers against the matching headers and library.
+This change breaks the C++ ABI. `SegmentWriter::GetInputSchema()` changes the virtual
+table, and `SegmentWriterConfig`, `SegmentReaderConfig`, `LobColumnConfig` and
+`FormatReaderMetadata` change layout. The format API adds a key retriever to the
+`VortexFormatReader` and `VortexFooterReader` constructors, and the layout of
+`VortexFileWriter` changes. Replace old object files and shared libraries together.
+
+Deploy the Python package with the native library from the same revision. Older
+libraries can write plaintext Vortex files even when `writer.enc.enable=true`.
+Python rejects encrypted writes if any group can use Vortex and the library lacks
+`loon_writer_supports_vortex_encryption` or returns false. C clients loading the
+library dynamically should make the same check before creating a writer.
+
 ## Development
 
 ### Prerequisites

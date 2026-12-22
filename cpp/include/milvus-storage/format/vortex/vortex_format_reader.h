@@ -166,6 +166,9 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
   [[nodiscard]] arrow::Status load_statistics();
   [[nodiscard]] folly::SemiFuture<arrow::Status> load_statistics_async();
 
+  VortexFormatReader(const VortexFormatReader&) = default;
+  VortexFormatReader& operator=(const VortexFormatReader&) = delete;
+
   VortexFormatReader(MetaTrait::MetadataPtr metadata,
                      uint64_t file_size,
                      uint64_t footer_size,
@@ -191,9 +194,10 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
 
   uint64_t logical_chunk_rows_ = 0;
   std::shared_ptr<const std::vector<uint64_t>> column_memory_weights_;
-  std::vector<ChunkMetadata> row_group_infos_;
+  // A scan clone shares the completed file metadata without copying every chunk.
+  std::shared_ptr<const std::vector<ChunkMetadata>> row_group_infos_;
   std::shared_ptr<VortexFile> vxfile_;
-  std::unique_ptr<expr::Expr> parsed_predicate_;
+  std::shared_ptr<const expr::Expr> parsed_predicate_;
 };
 
 }  // namespace milvus_storage::vortex

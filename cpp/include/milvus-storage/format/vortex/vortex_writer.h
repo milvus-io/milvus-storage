@@ -19,7 +19,6 @@
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/format/format_writer.h"
 #include "milvus-storage/filesystem/fs.h"
-#include "milvus-storage/filesystem/ffi/filesystem_internal.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/column_groups.h"
 #include "vortex/vortex_bridge.h"  // from cpp/src/format/bridge/rust/include/vortex
@@ -54,14 +53,10 @@ class VortexFileWriter final : public FormatWriter {
   [[nodiscard]] arrow::Result<api::ColumnGroupFile> Close() override;
 
   private:
-  VortexFileWriter(std::unique_ptr<FileSystemWrapper> fs_holder,
-                   VortexWriter vx_writer,
-                   std::shared_ptr<arrow::Schema> schema,
-                   std::string file_path);
+  VortexFileWriter(VortexWriter vx_writer, std::shared_ptr<arrow::Schema> schema, std::string file_path);
 
   bool closed_;
   std::string file_path_;
-  std::unique_ptr<FileSystemWrapper> fs_holder_;
   VortexWriter vx_writer_;
   std::shared_ptr<arrow::Schema> schema_;
 

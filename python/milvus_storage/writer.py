@@ -9,8 +9,20 @@ if TYPE_CHECKING:
     from .manifest import ColumnGroups
 
 from ._ffi import check_result, get_ffi, get_library
-from .exceptions import InvalidArgumentError, ResourceError
-from .properties import Properties
+from .exceptions import FFIError, InvalidArgumentError, ResourceError
+from .properties import Properties, PropertyKeys
+
+
+def _requires_vortex_encryption(props: Properties) -> bool:
+    if (props.get(PropertyKeys.WRITER_ENC_ENABLE) or "").lower() != "true":
+        return False
+    if props.get(PropertyKeys.WRITER_FORMAT) == "vortex":
+        return True
+    # Schema-based groups can override the default format independently.
+    if props.get(PropertyKeys.WRITER_POLICY) == "schema_based":
+        formats = props.get(PropertyKeys.WRITER_SCHEMA_BASE_FORMATS) or ""
+        return any(fmt.strip() == "vortex" for fmt in formats.split(","))
+    return False
 
 
 class Writer:
@@ -69,6 +81,16 @@ class Writer:
 
         # Create properties
         self._props = Properties(properties) if properties else Properties()
+
+        # Older libraries silently ignore encryption for Vortex. Check the
+        # actual C properties before transferring schema ownership to C++.
+        if _requires_vortex_encryption(self._props):
+            supports = getattr(self._lib, "loon_writer_supports_vortex_encryption", None)
+            if supports is None or not supports():
+                raise FFIError(
+                    "The native milvus-storage library lacks Vortex encryption support. "
+                    "Install or rebuild the library matching this Python package."
+                )
 
         # Export schema to C using milvus-storage FFI
         c_schema = self._ffi.new("struct ArrowSchema*")

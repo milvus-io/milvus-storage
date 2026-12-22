@@ -467,6 +467,10 @@ FFI_EXPORT void loon_thread_pool_singleton_release();
 // ==================== Writer C Interface ====================
 typedef uintptr_t LoonWriterHandle;
 
+/// A missing symbol or false result means encrypted Vortex writes are unsafe,
+/// including Vortex groups selected by a schema-based policy.
+FFI_EXPORT bool loon_writer_supports_vortex_encryption(void);
+
 /**
  * @brief Creates a new Writer for a milvus storage dataset
  *
@@ -695,19 +699,21 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
                                          LoonReaderHandle* out_handle);
 
 /**
- * @brief Sets a key retriever callback for dynamic key retrieval
- * use to the KMS(key management system) integration.
+ * @brief Registers a callback to retrieve decryption keys by metadata.
  *
  * The callback receives NUL-terminated metadata and returns a borrowed
  * standard padded Base64 AES key (16, 24 or 32 raw bytes for Vortex and
- * C++ Parquet, 16 or 32 for Rust Parquet). Null and invalid keys fail
- * decryption. Metadata containing NUL is rejected without calling the callback.
+ * C++ Parquet, 16 or 32 for Rust Parquet). Return NULL for an unavailable
+ * key or callback error. Never throw across the C boundary. NULL, empty or
+ * invalid keys fail decryption. Metadata containing NUL is rejected without
+ * calling the callback.
  *
  * Each registration serializes its callbacks, including reading the borrowed
  * result, which must remain valid until the next call for that registration.
  * Synchronize shared buffers across registrations. Never synchronously reenter
- * the same registration from a callback. Use a bounded timeout and keep the
- * callback alive until all associated handles and streams have been released.
+ * the same registration, even via a derived stream or chunk reader. Use a
+ * bounded timeout and keep the callback alive until all associated handles
+ * and streams have been released.
  * These rules also apply to the SegmentReader and SegmentWriter entry points.
  *
  * This is a setup-only API and is not thread-safe with read operations. Call it
@@ -1084,6 +1090,11 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_new_with_keyretriever(struct ArrowS
  * columns, which must use binary LOB references with 32-bit offsets.
  * Imports top-level columns with independent ownership, without copying buffers.
  * For a valid handle and non-null array, consumes array on success and failure.
+ * Retry with a freshly exported array only after a known import or input
+ * validation failure before column processing. Errors during processing
+ * (including rewrite decoding) prevent further writes, flushes and close.
+ * The error code alone cannot distinguish these cases. If processing failed
+ * or the stage is uncertain, call loon_segment_writer_destroy and start over.
  *
  * @param handle SegmentWriter handle
  * @param array Arrow array representing the record batch
@@ -1093,6 +1104,8 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_write(LoonSegmentWriterHandle handl
 
 /**
  * @brief Flushes pending data to storage
+ *
+ * On failure, call loon_segment_writer_destroy without retrying or closing.
  *
  * @param handle SegmentWriter handle
  * @return result of FFI
@@ -1104,6 +1117,8 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_flush(LoonSegmentWriterHandle handl
  *
  * Commit the column groups and LOB files via Transaction. Look up TEXT summaries
  * by field_id and copy them before destroying the writer.
+ * On failure, call loon_segment_writer_destroy without retrying or committing.
+ * Output export can fail after the underlying writer has closed.
  *
  * @param handle SegmentWriter handle
  * @param out_output Write output populated on success
@@ -1113,6 +1128,8 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_close(LoonSegmentWriterHandle handl
 
 /**
  * @brief Destroys a SegmentWriter handle
+ *
+ * Destruction aborts an open writer. File cleanup is best effort.
  *
  * @param handle SegmentWriter handle to destroy
  */

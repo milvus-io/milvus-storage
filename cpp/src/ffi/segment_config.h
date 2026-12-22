@@ -28,12 +28,10 @@ inline arrow::Status ConvertLobColumns(const arrow::Schema& schema,
   if (count > 0 && !columns) {
     return arrow::Status::Invalid("lob_columns is required when num_lob_columns > 0");
   }
-  ARROW_ASSIGN_OR_RAISE(auto indices, IndexSegmentFields(schema));
   for (size_t i = 0; i < count; ++i) {
     const auto& tc = columns[i];
     lob_column::LobColumnConfig config;
     config.field_id = tc.field_id;
-    ARROW_ASSIGN_OR_RAISE(config.data_type, GetLobDataType(schema, indices, tc.field_id));
     if (tc.lob_base_path) {
       config.lob_base_path = tc.lob_base_path;
     }
@@ -47,6 +45,10 @@ inline arrow::Status ConvertLobColumns(const arrow::Schema& schema,
     if (!output.emplace(tc.field_id, std::move(config)).second) {
       return arrow::Status::Invalid("duplicate LOB field_id: ", tc.field_id);
     }
+  }
+  ARROW_ASSIGN_OR_RAISE(auto indices, IndexSegmentFields(schema, output));
+  for (auto& [id, config] : output) {
+    ARROW_ASSIGN_OR_RAISE(config.data_type, GetLobDataType(schema, indices, id));
   }
   return arrow::Status::OK();
 }

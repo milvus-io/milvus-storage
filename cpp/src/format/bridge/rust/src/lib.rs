@@ -725,6 +725,12 @@ pub mod paimon_test_ffi {
 
 #[cxx::bridge(namespace = "milvus_storage::vortex::ffi")]
 pub mod vortex_ffi {
+    unsafe extern "C++" {
+        #[namespace = ""]
+        #[cxx_name = "FileSystemWrapper"]
+        type VortexFileSystemWrapper = crate::lance_ffi::FileSystemWrapper;
+    }
+
     struct VortexWriteSummary {
         file_size: u64,
         footer_size: u64,
@@ -799,8 +805,9 @@ pub mod vortex_ffi {
 
         // writer
         type VortexWriter;
-        unsafe fn open_writer(
-            fswrapper_ptr: *mut u8,
+        fn open_writer(
+            filesystem: SharedPtr<VortexFileSystemWrapper>,
+            is_local: bool,
             path: &str,
             enable_stats: bool,
             format_version: u32,

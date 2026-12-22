@@ -23,7 +23,6 @@ from ._ffi import (
 from .exceptions import InvalidArgumentError, ResourceError
 from .properties import Properties
 
-
 # PyArrow can move the C stream into another reader, so the callback belongs
 # to the native stream's lifetime. Its private_data address survives moves.
 _FFI = get_ffi()
@@ -672,15 +671,24 @@ class Reader:
         """
         Set a key retriever callback for dynamic key retrieval.
 
-        This is used for KMS (Key Management System) integration to dynamically
-        retrieve encryption keys based on metadata.
+        Register before calling scan(), take() or get_chunk_reader(). Do not
+        change the callback concurrently with reads. Scan streams and chunk
+        readers retain their callback even after the parent reader closes.
+        Keep its external resources available until all of them are released.
+
+        Calls for one registration are serialized. Use a bounded timeout for
+        key lookups. To avoid deadlock, never synchronously read from this
+        reader or its derived streams or chunk readers inside the callback.
 
         Args:
-            key_retriever: A callable that takes metadata (str) and returns the
-                          raw AES key as bytes (16, 24 or 32 bytes), or None if
-                          unavailable. For compatibility, str results are
-                          encoded as UTF-8. The binding handles Base64 encoding
-                          for the C interface; do not encode the key yourself.
+            key_retriever: A callable accepting UTF-8 metadata as str and returning
+                raw AES key bytes or None if unavailable. Vortex and C++ Parquet
+                accept 16, 24 or 32 bytes. Rust Parquet accepts 16 or 32 bytes.
+                The binding encodes str results as UTF-8 and handles Base64.
+
+        Metadata containing NUL or invalid UTF-8 never reaches the callback.
+        Missing or invalid keys and callback exceptions cause read failures.
+        The original Python exception and its message are discarded.
 
         Raises:
             ResourceError: If reader is closed

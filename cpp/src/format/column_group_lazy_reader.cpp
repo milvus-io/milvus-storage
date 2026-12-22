@@ -306,8 +306,7 @@ arrow::Result<std::unique_ptr<ColumnGroupLazyReader>> ColumnGroupLazyReader::cre
   if (!column_group) {
     return arrow::Status::Invalid("Column group cannot be null");
   }
-  const bool cache_enabled = !key_retriever && !has_writer_encryption_key(properties) && cache.enabled() &&
-                             GetValueNoError<bool>(properties, PROPERTY_READER_METADATA_CACHE_ENABLE);
+  const auto metadata_cache = cache.for_read(properties, key_retriever);
 
   std::shared_ptr<arrow::Schema> out_schema;
   std::vector<std::string> filtered_columns;
@@ -330,27 +329,19 @@ arrow::Result<std::unique_ptr<ColumnGroupLazyReader>> ColumnGroupLazyReader::cre
   // When schema is nullptr, out_schema stays nullptr;
   // the RecordBatches returned by the format reader will carry the file schema.
 
-  auto create_reader = [&](const milvus_storage::MetadataCache& metadata_cache) {
-    return metadata_cache.dispatch(
-        column_group->format,
-        [&](auto typed_cache) -> arrow::Result<std::unique_ptr<ColumnGroupLazyReader>> {
-          if (!typed_cache) {
-            return arrow::Status::Invalid("Format reader metadata cache is null");
-          }
+  return metadata_cache.dispatch(
+      column_group->format,
+      [&](auto typed_cache) -> arrow::Result<std::unique_ptr<ColumnGroupLazyReader>> {
+        if (!typed_cache) {
+          return arrow::Status::Invalid("Format reader metadata cache is null");
+        }
 
-          using TypedCache = typename decltype(typed_cache)::element_type;
-          using ReaderT = typename TypedCache::ReaderType;
-          return std::make_unique<ColumnGroupLazyReaderImpl<ReaderT>>(out_schema, column_group, properties,
-                                                                      filtered_columns, key_retriever, metadata_cache);
-        },
-        properties);
-  };
-
-  if (!cache_enabled) {
-    return create_reader(milvus_storage::MetadataCache(false));
-  }
-
-  return create_reader(cache);
+        using TypedCache = typename decltype(typed_cache)::element_type;
+        using ReaderT = typename TypedCache::ReaderType;
+        return std::make_unique<ColumnGroupLazyReaderImpl<ReaderT>>(out_schema, column_group, properties,
+                                                                    filtered_columns, key_retriever, metadata_cache);
+      },
+      properties);
 }
 
 }  // namespace milvus_storage::api

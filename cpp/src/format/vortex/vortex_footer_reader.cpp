@@ -290,8 +290,8 @@ arrow::Status VortexFooterReader::Impl::LoadFooter(const std::shared_ptr<arrow::
                                                    uint64_t& loaded_tail_read_size) {
   // Extend the contiguous tail without rereading any previously materialized bytes.
   auto fill_tail = [&](uint64_t size) -> arrow::Status {
-    if (size > file_size || (key_retriever && size > kMaxUnauthenticatedFooterBytes)) {
-      return arrow::Status::Invalid("Vortex footer exceeds file size or 64 MiB read budget");
+    if (size > file_size) {
+      return arrow::Status::Invalid("Vortex footer exceeds file size");
     }
     if (size > loaded_tail_read_size) {
       ARROW_RETURN_NOT_OK(FillVortexRange(input_file, range_file, file_size - size, size - loaded_tail_read_size,
@@ -325,7 +325,8 @@ arrow::Status VortexFooterReader::Impl::LoadFooter(const std::shared_ptr<arrow::
   if (!probe || probe->size() != probe_size) {
     return arrow::Status::IOError("Short read of Vortex postscript");
   }
-  // Probe only the public Postscript. Key resolution happens once, in OpenUnique.
+  // The probe enforces the 64 MiB limit before extending the tail, allowing
+  // larger ranges only for plaintext. Key resolution happens once, in OpenUnique.
   ARROW_ASSIGN_OR_RAISE(auto footer_start, CatchRustResult<uint64_t>([&] {
                           return ffi::vortex_probe_footer_offset({probe->data(), probe_size}, file_size,
                                                                  static_cast<bool>(key_retriever));
@@ -414,8 +415,8 @@ arrow::Status VortexFooterReader::Open(const std::shared_ptr<arrow::fs::FileSyst
   ARROW_ASSIGN_OR_RAISE(auto input_file, fs->OpenInputFile(impl_->path));
   uint64_t loaded_tail_read_size = 0;
   ARROW_RETURN_NOT_OK(impl_->LoadFooter(input_file, loaded_tail_read_size));
-  auto status = load_zonemap ? impl_->LoadZoneMaps(input_file, impl_->file_size - loaded_tail_read_size)
-                             : arrow::Status::OK();
+  auto status =
+      load_zonemap ? impl_->LoadZoneMaps(input_file, impl_->file_size - loaded_tail_read_size) : arrow::Status::OK();
   if (status.ok()) {
     status = impl_->LoadFileSchema();
   }

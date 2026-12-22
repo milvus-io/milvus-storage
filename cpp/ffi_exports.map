@@ -101,6 +101,7 @@
     loon_properties_transaction_commit_num_retries;
 
     # Writer interface
+    loon_writer_supports_vortex_encryption;
     loon_writer_new;
     loon_writer_write;
     loon_writer_flush;

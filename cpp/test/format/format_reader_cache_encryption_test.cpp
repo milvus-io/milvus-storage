@@ -44,6 +44,7 @@
 #include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/properties.h"
+#include "milvus-storage/reader.h"
 #include "milvus-storage/writer.h"
 #include "test_env.h"
 
@@ -143,24 +144,22 @@ void VerifyAllThreePublicationBoundariesRejectNonCacheable() {
     folly::Promise<arrow::Result<MetadataPtr>> async_promise;
 
     // Attach InlineExecutor immediately so the deferred async leader registers in_flight_loads_.
-    auto leader_future =
-        cache->get_or_open_async(key, [&]() { return async_promise.getSemiFuture(); })
-            .via(&folly::InlineExecutor::instance());
+    auto leader_future = cache->get_or_open_async(key, [&]() { return async_promise.getSemiFuture(); })
+                             .via(&folly::InlineExecutor::instance());
     ASSERT_FALSE(leader_future.isReady());
 
-    auto follower_future =
-        cache
-            ->get_or_open_async(key,
-                                [&]() -> folly::SemiFuture<arrow::Result<MetadataPtr>> {
-                                  return folly::makeSemiFuture<arrow::Result<MetadataPtr>>(
-                                      arrow::Status::UnknownError("async follower must not load"));
-                                })
-            .via(&folly::InlineExecutor::instance());
+    auto follower_future = cache
+                               ->get_or_open_async(key,
+                                                   [&]() -> folly::SemiFuture<arrow::Result<MetadataPtr>> {
+                                                     return folly::makeSemiFuture<arrow::Result<MetadataPtr>>(
+                                                         arrow::Status::UnknownError("async follower must not load"));
+                                                   })
+                               .via(&folly::InlineExecutor::instance());
     ASSERT_FALSE(follower_future.isReady());
 
     // While async leader is in-flight, sync get_or_open takes the independent sync-bypass path.
-    auto bypass_res = cache->get_or_open(
-        key, [&]() -> arrow::Result<MetadataPtr> { return MakeNonCacheableMetadata<ReaderT>(key); });
+    auto bypass_res =
+        cache->get_or_open(key, [&]() -> arrow::Result<MetadataPtr> { return MakeNonCacheableMetadata<ReaderT>(key); });
     EXPECT_TRUE(bypass_res.status().IsInvalid()) << bypass_res.status();
     EXPECT_FALSE(cache->get(key).has_value());
 
@@ -182,6 +181,22 @@ TEST(FormatReaderCacheEncryptionTest, AllSevenInstantiationsRejectNonCacheableAt
   ASSERT_NO_FATAL_FAILURE(VerifyAllThreePublicationBoundariesRejectNonCacheable<paimon::PaimonFormatReader>());
   ASSERT_NO_FATAL_FAILURE(VerifyAllThreePublicationBoundariesRejectNonCacheable<iceberg::IcebergFormatReader>());
   ASSERT_NO_FATAL_FAILURE(VerifyAllThreePublicationBoundariesRejectNonCacheable<deltalake::DeltaLakeFormatReader>());
+}
+
+TEST(FormatReaderCacheEncryptionTest, ReadAdmissionRequiresBothCacheFlagsAndNoCredentials) {
+  const MetadataCache cache;
+  api::Properties props;
+  auto admitted = [&](const MetadataCache& owner) {
+    return owner.for_read(std::make_shared<const api::Properties>(props), nullptr).enabled();
+  };
+  props[PROPERTY_READER_METADATA_CACHE_ENABLE] = false;
+  EXPECT_FALSE(admitted(cache));
+  props[PROPERTY_READER_METADATA_CACHE_ENABLE] = true;
+  EXPECT_FALSE(admitted(MetadataCache(false)));
+  props[PROPERTY_WRITER_ENC_KEY] = std::string{};
+  EXPECT_TRUE(admitted(cache));
+  props[PROPERTY_WRITER_ENC_KEY] = false;  // Malformed writer key.
+  EXPECT_FALSE(admitted(cache));
 }
 
 TEST(FormatReaderCacheEncryptionTest, SharedPropertiesWithWriterKeyBypassColdAndWarmCacheAcrossFormats) {
@@ -215,19 +230,19 @@ TEST(FormatReaderCacheEncryptionTest, SharedPropertiesWithWriterKeyBypassColdAnd
     // 1. Cold MetadataCache + props_with_key: must bypass cache cleanly and NOT populate cache!
     {
       MetadataCache cold_cache(true);
-      ASSERT_AND_ASSIGN(auto r1, api::ColumnGroupReader::create(schema, cg, {"id"}, props_with_key_ptr, nullptr, "",
-                                                                cold_cache));
+      ASSERT_AND_ASSIGN(
+          auto r1, api::ColumnGroupReader::create(schema, cg, {"id"}, props_with_key_ptr, nullptr, "", cold_cache));
       ASSERT_AND_ASSIGN(auto c1, r1->get_chunk(0));
       EXPECT_EQ(c1->num_rows(), batch->num_rows());
 
-      ASSERT_AND_ASSIGN(auto r2, api::ColumnGroupReader::create_async(schema, cg, {"id"}, props_with_key_ptr, nullptr,
-                                                                      "", cold_cache)
-                                     .get());
+      ASSERT_AND_ASSIGN(
+          auto r2,
+          api::ColumnGroupReader::create_async(schema, cg, {"id"}, props_with_key_ptr, nullptr, "", cold_cache).get());
       ASSERT_AND_ASSIGN(auto c2, r2->get_chunk(0));
       EXPECT_EQ(c2->num_rows(), batch->num_rows());
 
-      ASSERT_AND_ASSIGN(auto lazy,
-                        api::ColumnGroupLazyReader::create(schema, cg, props_with_key_ptr, {"id"}, nullptr, cold_cache));
+      ASSERT_AND_ASSIGN(
+          auto lazy, api::ColumnGroupLazyReader::create(schema, cg, props_with_key_ptr, {"id"}, nullptr, cold_cache));
       ASSERT_AND_ASSIGN(auto tbl, lazy->take({0, 1}, 1));
       EXPECT_EQ(tbl->num_rows(), 2);
 
@@ -248,9 +263,10 @@ TEST(FormatReaderCacheEncryptionTest, SharedPropertiesWithWriterKeyBypassColdAnd
                           lance::LanceTableReader::MetaTrait::load_metadata(file, props_with_key_ptr, nullptr));
         EXPECT_FALSE(sync_meta->cacheable);
         folly::CPUThreadPoolExecutor exec(1);
-        ASSERT_AND_ASSIGN(
-            auto async_meta,
-            lance::LanceTableReader::MetaTrait::load_metadata_async(file, props_with_key_ptr, nullptr).via(&exec).get());
+        ASSERT_AND_ASSIGN(auto async_meta,
+                          lance::LanceTableReader::MetaTrait::load_metadata_async(file, props_with_key_ptr, nullptr)
+                              .via(&exec)
+                              .get());
         EXPECT_FALSE(async_meta->cacheable);
       }
     }
@@ -308,6 +324,96 @@ TEST(FormatReaderCacheEncryptionTest, SharedPropertiesWithWriterKeyBypassColdAnd
   }
 }
 
+TEST(FormatReaderCacheEncryptionTest, EncryptedVortexReusesOneOpenPerReaderAcrossRefillsAndTasks) {
+  ASSERT_AND_ASSIGN(auto dir, arrow::internal::TemporaryDir::Make("vortex-reader-reuse-"));
+  const std::string root = dir->path().ToString();
+  ASSERT_AND_ASSIGN(auto schema, CreateTestSchema({true, true, true, false}));
+  ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema, 0, false, 64, 4, 24, {true, true, true, false}));
+  api::Properties props;
+  ASSERT_EQ(api::SetValue(props, PROPERTY_FS_STORAGE_TYPE, "local"), std::nullopt);
+  ASSERT_EQ(api::SetValue(props, PROPERTY_FS_ROOT_PATH, root.c_str()), std::nullopt);
+  const std::string key(16, 'v');
+  auto writer_props = props;
+  writer_props[PROPERTY_WRITER_ENC_ENABLE] = true;
+  writer_props[PROPERTY_WRITER_ENC_KEY] = arrow::util::base64_encode(key);
+  writer_props[PROPERTY_WRITER_ENC_META] = std::string("reader-reuse");
+  writer_props[PROPERTY_WRITER_ENC_ALGORITHM] = std::string(ENCRYPTION_ALGORITHM_AES_GCM_V1);
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(LOON_FORMAT_VORTEX, schema));
+  auto writer = api::Writer::create(root + "/data", schema, std::move(policy),
+                                    std::make_shared<const api::Properties>(writer_props));
+  ASSERT_STATUS_OK(writer->write(batch));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 1u);
+  const auto& cg = cgs->front();
+  ASSERT_EQ(cg->files.size(), 1u);
+
+  // Force one logical chunk per packed-reader refill, even with prefetch enabled.
+  ASSERT_EQ(api::SetValue(props, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
+  ASSERT_EQ(api::SetValue(props, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "8"), std::nullopt);
+  ASSERT_EQ(api::SetValue(props, PROPERTY_READER_RECORD_BATCH_MAX_SIZE, "1"), std::nullopt);
+  auto read_props = std::make_shared<const api::Properties>(props);
+  std::atomic<int> calls{0};
+  KeyRetriever retrieve = [&](const std::string& metadata) {
+    EXPECT_EQ(metadata, "reader-reuse");
+    ++calls;
+    return key;
+  };
+  auto columns = std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id"});
+  auto packed = api::Reader::create(cgs, schema, columns, read_props);
+  packed->set_keyretriever(retrieve);
+  ASSERT_AND_ASSIGN(auto stream, packed->get_record_batch_reader());
+  ASSERT_AND_ASSIGN(auto batches, stream->ToRecordBatches());
+  ASSERT_EQ(batches.size(), 8u);
+  auto check_chunk = [&](const std::shared_ptr<arrow::RecordBatch>& chunk, int64_t index) {
+    ASSERT_EQ(chunk->num_columns(), 1);
+    EXPECT_TRUE(chunk->column(0)->Equals(batch->column(0)->Slice(index * 8, 8)));
+  };
+  for (size_t i = 0; i < batches.size(); ++i) {
+    check_chunk(batches[i], i);
+  }
+  EXPECT_EQ(calls.load(), 1);
+
+  MetadataCache cache(true);
+  ASSERT_AND_ASSIGN(auto reader,
+                    api::ColumnGroupReader::create_async(schema, cg, *columns, read_props, retrieve, "", cache).get());
+  ASSERT_EQ(reader->total_number_of_chunks(), 8u);
+  EXPECT_EQ(calls.load(), 2);
+  // Non-contiguous chunks force separate tasks even on a large thread pool.
+  const std::vector<int64_t> indices{0, 2, 4, 6};
+  ASSERT_AND_ASSIGN(auto chunks, reader->get_chunks(indices, 2));
+  ASSERT_EQ(chunks.size(), indices.size());
+  for (size_t i = 0; i < chunks.size(); ++i) {
+    check_chunk(chunks[i], indices[i]);
+  }
+  auto tasks =
+      api::ChunkTask::Build(indices, [&](int64_t i) -> const api::ChunkInfo& { return reader->get_chunk_info(i); });
+  ASSERT_EQ(tasks.size(), indices.size());
+  folly::CPUThreadPoolExecutor executor(2);
+  auto first = reader->get_chunks_async(tasks[0]).via(&executor);
+  auto second = reader->get_chunks_async(tasks[1]).via(&executor);
+  ASSERT_AND_ASSIGN(auto first_chunks, std::move(first).get());
+  ASSERT_AND_ASSIGN(auto second_chunks, std::move(second).get());
+  ASSERT_EQ(first_chunks.size(), 1u);
+  ASSERT_EQ(second_chunks.size(), 1u);
+  check_chunk(first_chunks.front(), indices[0]);
+  check_chunk(second_chunks.front(), indices[1]);
+  EXPECT_EQ(calls.load(), 2);
+
+  // A second caller must authenticate independently while the first reader is live.
+  using Vortex = vortex::VortexFormatReader;
+  EXPECT_FALSE(cache.get<Vortex>()->get(Vortex::MetaTrait::cache_key(cg->files.front(), read_props)).has_value());
+  std::atomic<int> other_calls{0};
+  auto denied = api::ColumnGroupReader::create(
+      schema, cg, *columns, read_props,
+      [&](const std::string&) {
+        ++other_calls;
+        return std::string(16, 'x');
+      },
+      "", cache);
+  EXPECT_FALSE(denied.ok());
+  EXPECT_EQ(other_calls.load(), 1);
+}
+
 TEST(FormatReaderCacheEncryptionTest, EncryptedVortexMetadataIsNonCacheableAndSingleKmsInChain) {
   ASSERT_AND_ASSIGN(auto dir, arrow::internal::TemporaryDir::Make("vortex-meta-noncacheable-"));
   const std::string root = dir->path().ToString();
@@ -324,8 +430,8 @@ TEST(FormatReaderCacheEncryptionTest, EncryptedVortexMetadataIsNonCacheableAndSi
   enc_props[PROPERTY_WRITER_ENC_ALGORITHM] = std::string(ENCRYPTION_ALGORITHM_AES_GCM_V1);
 
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(LOON_FORMAT_VORTEX, schema));
-  auto writer =
-      api::Writer::create(root + "/enc_vx", schema, std::move(policy), std::make_shared<const api::Properties>(enc_props));
+  auto writer = api::Writer::create(root + "/enc_vx", schema, std::move(policy),
+                                    std::make_shared<const api::Properties>(enc_props));
   ASSERT_STATUS_OK(writer->write(batch));
   ASSERT_AND_ASSIGN(auto cgs, writer->close());
   const auto& file = (*cgs)[0]->files[0];
@@ -346,10 +452,20 @@ TEST(FormatReaderCacheEncryptionTest, EncryptedVortexMetadataIsNonCacheableAndSi
   ASSERT_AND_ASSIGN(auto meta, vortex::VortexFormatReader::MetaTrait::load_metadata(file, read_props_ptr, kr));
   EXPECT_FALSE(meta->cacheable);
   EXPECT_EQ(kms_calls.load(), 1);
-  ASSERT_AND_ASSIGN(auto reader, vortex::VortexFormatReader::MetaTrait::create_from_metadata(meta, file, schema,
-                                                                                             schema->field_names(), ""));
+  ASSERT_AND_ASSIGN(auto reader, vortex::VortexFormatReader::MetaTrait::create_from_metadata(
+                                     meta, file, schema, schema->field_names(), ""));
   ASSERT_AND_ASSIGN(auto chunk, reader->get_chunk(0));
   EXPECT_EQ(chunk->num_rows(), batch->num_rows());
+  ASSERT_STATUS_OK(reader->set_predicate("id < 8"));
+  ASSERT_AND_ASSIGN(auto clone, reader->clone_reader());
+  ASSERT_NE(reader.get(), clone.get());
+  ASSERT_AND_ASSIGN(auto inherited, clone->get_chunk(0));
+  EXPECT_EQ(inherited->num_rows(), 8);
+  ASSERT_STATUS_OK(clone->set_predicate("id >= 16"));
+  ASSERT_AND_ASSIGN(auto changed, clone->get_chunk(0));
+  ASSERT_AND_ASSIGN(auto original, reader->get_chunk(0));
+  EXPECT_EQ(changed->num_rows(), 48);
+  EXPECT_EQ(original->num_rows(), 8);
   EXPECT_EQ(kms_calls.load(), 1);
 
   // Attempting to publish this metadata into FormatReaderMetadataCache must be rejected.
@@ -358,24 +474,50 @@ TEST(FormatReaderCacheEncryptionTest, EncryptedVortexMetadataIsNonCacheableAndSi
   EXPECT_TRUE(add_st.IsInvalid()) << add_st;
   EXPECT_FALSE(cache->get(vortex::VortexFormatReader::MetaTrait::cache_key(file, read_props_ptr)).has_value());
 
-  // ColumnGroupReader with key_retriever bypasses shared MetadataCache, so another caller without key_retriever fails.
+  // Each callback-only reader must open independently, even while the others are live.
+  const auto& cg = (*cgs)[0];
   MetadataCache shared_cache(true);
+  const auto calls_before = kms_calls.load();
   ASSERT_AND_ASSIGN(auto auth_cg,
-                    api::ColumnGroupReader::create(schema, (*cgs)[0], {"id"}, read_props_ptr, kr, "", shared_cache));
+                    api::ColumnGroupReader::create(schema, cg, {"id"}, read_props_ptr, kr, "", shared_cache));
   ASSERT_AND_ASSIGN(auto auth_chunk, auth_cg->get_chunk(0));
   EXPECT_EQ(auth_chunk->num_rows(), batch->num_rows());
+  ASSERT_AND_ASSIGN(
+      auto async_cg,
+      api::ColumnGroupReader::create_async(schema, cg, {"id"}, read_props_ptr, kr, "", shared_cache).get());
+  ASSERT_AND_ASSIGN(auto async_chunk, async_cg->get_chunk(0));
+  EXPECT_EQ(async_chunk->num_rows(), batch->num_rows());
+  ASSERT_AND_ASSIGN(auto lazy,
+                    api::ColumnGroupLazyReader::create(schema, cg, read_props_ptr, {"id"}, kr, shared_cache));
+  ASSERT_AND_ASSIGN(auto rows, lazy->take({0, 1}, 1));
+  EXPECT_EQ(rows->num_rows(), 2);
+  EXPECT_EQ(kms_calls.load() - calls_before, 3);
+  using Vortex = vortex::VortexFormatReader;
+  EXPECT_FALSE(shared_cache.get<Vortex>()->get(Vortex::MetaTrait::cache_key(file, read_props_ptr)).has_value());
 
-  auto unauth_cg =
-      api::ColumnGroupReader::create(schema, (*cgs)[0], {"id"}, read_props_ptr, nullptr, "", shared_cache);
+  std::atomic<int> refusals{0};
+  KeyRetriever refuse = [&](const std::string&) {
+    ++refusals;
+    return std::string{};
+  };
+  EXPECT_FALSE(api::ColumnGroupReader::create(schema, cg, {"id"}, read_props_ptr, refuse, "", shared_cache).ok());
+  EXPECT_FALSE(
+      api::ColumnGroupReader::create_async(schema, cg, {"id"}, read_props_ptr, refuse, "", shared_cache).get().ok());
+  ASSERT_AND_ASSIGN(auto denied_lazy,
+                    api::ColumnGroupLazyReader::create(schema, cg, read_props_ptr, {"id"}, refuse, shared_cache));
+  EXPECT_FALSE(denied_lazy->take({0}, 1).ok());
+  EXPECT_EQ(refusals.load(), 3);
+
+  auto unauth_cg = api::ColumnGroupReader::create(schema, cg, {"id"}, read_props_ptr, nullptr, "", shared_cache);
   EXPECT_FALSE(unauth_cg.ok());
 
   // Paimon direct-file wrapping an encrypted Vortex file: single KMS call across load_metadata -> create_from_metadata
   // AND propagates child_metadata->cacheable == false to block cache publication!
   {
     api::ColumnGroupFile paimon_file = file;
-    const std::string paimon_meta_json =
-        R"({"version":1,"read_path":"direct-file","record_count":)" + std::to_string(batch->num_rows()) +
-        R"(,"data_format":"vortex","deletion_file":null})";
+    const std::string paimon_meta_json = R"({"version":1,"read_path":"direct-file","record_count":)" +
+                                         std::to_string(batch->num_rows()) +
+                                         R"(,"data_format":"vortex","deletion_file":null})";
     paimon_file.properties[api::kPropertyMetadata] = paimon_meta_json;
 
     std::atomic<int> paimon_kms_calls{0};
@@ -394,9 +536,9 @@ TEST(FormatReaderCacheEncryptionTest, EncryptedVortexMetadataIsNonCacheableAndSi
     EXPECT_EQ(paimon_kms_calls.load(), 1);
 
     auto paimon_cache = FormatReaderMetadataCache<paimon::PaimonFormatReader>::Make();
-    EXPECT_TRUE(paimon_cache
-                    ->add(paimon::PaimonFormatReader::MetaTrait::cache_key(paimon_file, read_props_ptr), paimon_meta)
-                    .IsInvalid());
+    EXPECT_TRUE(
+        paimon_cache->add(paimon::PaimonFormatReader::MetaTrait::cache_key(paimon_file, read_props_ptr), paimon_meta)
+            .IsInvalid());
   }
 }
 

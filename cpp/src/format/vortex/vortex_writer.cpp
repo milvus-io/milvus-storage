@@ -85,23 +85,14 @@ arrow::Result<std::unique_ptr<VortexFileWriter>> VortexFileWriter::Open(
   ARROW_ASSIGN_OR_RAISE(auto group_size, GetValue<uint64_t>(properties, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE));
   ARROW_ASSIGN_OR_RAISE(auto enable_zstd, GetValue<bool>(properties, PROPERTY_WRITER_VORTEX_ENABLE_ZSTD));
   ARROW_ASSIGN_OR_RAISE(auto enc, ResolveEncryptionOptions(properties, /*reject_disabled_params=*/false));
-  auto fs_holder = std::make_unique<FileSystemWrapper>(fs);
-  ARROW_ASSIGN_OR_RAISE(auto vx_writer, VortexWriter::Open(reinterpret_cast<uint8_t*>(fs_holder.get()), file_path,
-                                                           enable_stats, static_cast<uint32_t>(version), group_size,
-                                                           enable_zstd, enc.enabled, enc.raw_key, enc.enc_meta));
-  return std::unique_ptr<VortexFileWriter>(
-      new VortexFileWriter(std::move(fs_holder), std::move(vx_writer), std::move(schema), file_path));
+  ARROW_ASSIGN_OR_RAISE(auto vx_writer,
+                        VortexWriter::Open(fs, file_path, enable_stats, static_cast<uint32_t>(version), group_size,
+                                           enable_zstd, enc.enabled, enc.raw_key, enc.enc_meta));
+  return std::unique_ptr<VortexFileWriter>(new VortexFileWriter(std::move(vx_writer), std::move(schema), file_path));
 }
 
-VortexFileWriter::VortexFileWriter(std::unique_ptr<FileSystemWrapper> fs_holder,
-                                   VortexWriter vx_writer,
-                                   std::shared_ptr<arrow::Schema> schema,
-                                   std::string file_path)
-    : closed_(false),
-      file_path_(std::move(file_path)),
-      fs_holder_(std::move(fs_holder)),
-      vx_writer_(std::move(vx_writer)),
-      schema_(std::move(schema)) {}
+VortexFileWriter::VortexFileWriter(VortexWriter vx_writer, std::shared_ptr<arrow::Schema> schema, std::string file_path)
+    : closed_(false), file_path_(std::move(file_path)), vx_writer_(std::move(vx_writer)), schema_(std::move(schema)) {}
 
 arrow::Status VortexFileWriter::Write(const std::shared_ptr<arrow::RecordBatch> batch) {
   if (closed_) {

@@ -20,6 +20,7 @@
 #include <future>
 #include <numeric>
 #include <sstream>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -257,6 +258,15 @@ arrow::Result<std::shared_ptr<ReaderT>> ColumnGroupReaderImpl<ReaderT>::open_rea
                                   " >= ", column_group_->files.size());
   }
 
+  // A credential-bound Vortex file cannot go through the shared metadata cache.
+  // Reuse this reader's open handle, with independent scan state for each task.
+  if constexpr (std::is_same_v<ReaderT, vortex::VortexFormatReader>) {
+    if (file_index < format_readers_.size() && format_readers_[file_index]) {
+      ARROW_ASSIGN_OR_RAISE(auto clone, format_readers_[file_index]->clone_reader());
+      return std::static_pointer_cast<ReaderT>(std::move(clone));
+    }
+  }
+
   auto file = column_group_->files[file_index];
   if (!cache_.enabled()) {
     ARROW_ASSIGN_OR_RAISE(auto reader, FormatReader::create(schema_, column_group_->format, file, properties_,
@@ -288,6 +298,13 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<ReaderT>>> ColumnGroupReaderImpl
   if (file_index >= column_group_->files.size()) {
     return folly::makeSemiFuture(arrow::Result<std::shared_ptr<ReaderT>>(arrow::Status::Invalid(
         "Column group file index out of range: ", file_index, " >= ", column_group_->files.size())));
+  }
+
+  if constexpr (std::is_same_v<ReaderT, vortex::VortexFormatReader>) {
+    // Only the initial open needs an async file operation. Cloning does no I/O.
+    if (opened_) {
+      return folly::makeSemiFuture(open_reader_for_file(file_index));
+    }
   }
 
   auto file = column_group_->files[file_index];
@@ -885,8 +902,7 @@ arrow::Result<std::unique_ptr<ColumnGroupReader>> ColumnGroupReader::create(
   if (!column_group) {
     return arrow::Status::Invalid("Column group cannot be null");
   }
-  const bool cache_enabled = !key_retriever && !has_writer_encryption_key(properties) && cache.enabled() &&
-                             GetValueNoError<bool>(properties, PROPERTY_READER_METADATA_CACHE_ENABLE);
+  const auto metadata_cache = cache.for_read(properties, key_retriever);
 
   std::shared_ptr<arrow::Schema> out_schema;
   std::vector<std::string> filtered_columns;
@@ -911,29 +927,21 @@ arrow::Result<std::unique_ptr<ColumnGroupReader>> ColumnGroupReader::create(
     out_schema = std::make_shared<arrow::Schema>(fields);
   }
 
-  auto create_reader = [&](const milvus_storage::MetadataCache& metadata_cache) {
-    return metadata_cache.dispatch(
-        column_group->format,
-        [&](auto typed_cache) -> arrow::Result<std::unique_ptr<ColumnGroupReader>> {
-          if (!typed_cache) {
-            return arrow::Status::Invalid("Format reader metadata cache is null");
-          }
+  return metadata_cache.dispatch(
+      column_group->format,
+      [&](auto typed_cache) -> arrow::Result<std::unique_ptr<ColumnGroupReader>> {
+        if (!typed_cache) {
+          return arrow::Status::Invalid("Format reader metadata cache is null");
+        }
 
-          using TypedCache = typename decltype(typed_cache)::element_type;
-          using ReaderT = typename TypedCache::ReaderType;
-          std::unique_ptr<ColumnGroupReader> reader = std::make_unique<ColumnGroupReaderImpl<ReaderT>>(
-              out_schema, column_group, properties, filtered_columns, key_retriever, metadata_cache, predicate);
-          ARROW_RETURN_NOT_OK(reader->open());
-          return reader;
-        },
-        properties);
-  };
-
-  if (!cache_enabled) {
-    return create_reader(milvus_storage::MetadataCache(false));
-  }
-
-  return create_reader(cache);
+        using TypedCache = typename decltype(typed_cache)::element_type;
+        using ReaderT = typename TypedCache::ReaderType;
+        std::unique_ptr<ColumnGroupReader> reader = std::make_unique<ColumnGroupReaderImpl<ReaderT>>(
+            out_schema, column_group, properties, filtered_columns, key_retriever, metadata_cache, predicate);
+        ARROW_RETURN_NOT_OK(reader->open());
+        return reader;
+      },
+      properties);
 }
 
 folly::SemiFuture<arrow::Result<std::unique_ptr<ColumnGroupReader>>> ColumnGroupReader::create_async(
@@ -949,8 +957,7 @@ folly::SemiFuture<arrow::Result<std::unique_ptr<ColumnGroupReader>>> ColumnGroup
   if (!column_group) {
     return folly::makeSemiFuture(ResultType(arrow::Status::Invalid("Column group cannot be null")));
   }
-  const bool cache_enabled = !key_retriever && !has_writer_encryption_key(properties) && cache.enabled() &&
-                             GetValueNoError<bool>(properties, PROPERTY_READER_METADATA_CACHE_ENABLE);
+  const auto metadata_cache = cache.for_read(properties, key_retriever);
 
   std::shared_ptr<arrow::Schema> out_schema;
   std::vector<std::string> filtered_columns;
@@ -975,35 +982,27 @@ folly::SemiFuture<arrow::Result<std::unique_ptr<ColumnGroupReader>>> ColumnGroup
     out_schema = std::make_shared<arrow::Schema>(fields);
   }
 
-  auto create_reader = [&](const milvus_storage::MetadataCache& metadata_cache) {
-    return metadata_cache.dispatch(
-        column_group->format,
-        [&](auto typed_cache) -> folly::SemiFuture<arrow::Result<std::unique_ptr<ColumnGroupReader>>> {
-          if (!typed_cache) {
-            return folly::makeSemiFuture(ResultType(arrow::Status::Invalid("Format reader metadata cache is null")));
-          }
+  return metadata_cache.dispatch(
+      column_group->format,
+      [&](auto typed_cache) -> folly::SemiFuture<arrow::Result<std::unique_ptr<ColumnGroupReader>>> {
+        if (!typed_cache) {
+          return folly::makeSemiFuture(ResultType(arrow::Status::Invalid("Format reader metadata cache is null")));
+        }
 
-          using TypedCache = typename decltype(typed_cache)::element_type;
-          using ReaderT = typename TypedCache::ReaderType;
-          auto reader = std::make_unique<ColumnGroupReaderImpl<ReaderT>>(
-              out_schema, column_group, properties, filtered_columns, key_retriever, metadata_cache, predicate);
-          auto* reader_ptr = reader.get();
-          // The continuation owns the unique_ptr while open_async() uses reader_ptr.
-          return reader_ptr->open_async(cancellation)
-              .deferValue([reader = std::move(reader)](
-                              arrow::Status status) mutable -> arrow::Result<std::unique_ptr<ColumnGroupReader>> {
-                ARROW_RETURN_NOT_OK(status);
-                return std::move(reader);
-              });
-        },
-        properties);
-  };
-
-  if (!cache_enabled) {
-    return create_reader(milvus_storage::MetadataCache(false));
-  }
-
-  return create_reader(cache);
+        using TypedCache = typename decltype(typed_cache)::element_type;
+        using ReaderT = typename TypedCache::ReaderType;
+        auto reader = std::make_unique<ColumnGroupReaderImpl<ReaderT>>(
+            out_schema, column_group, properties, filtered_columns, key_retriever, metadata_cache, predicate);
+        auto* reader_ptr = reader.get();
+        // The continuation owns the unique_ptr while open_async() uses reader_ptr.
+        return reader_ptr->open_async(cancellation)
+            .deferValue([reader = std::move(reader)](
+                            arrow::Status status) mutable -> arrow::Result<std::unique_ptr<ColumnGroupReader>> {
+              ARROW_RETURN_NOT_OK(status);
+              return std::move(reader);
+            });
+      },
+      properties);
 }
 
 }  // namespace milvus_storage::api

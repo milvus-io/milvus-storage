@@ -277,6 +277,11 @@ unsafe extern "C" {
     unsafe fn loon_filesystem_writer_close(writer: *mut std::ffi::c_void) -> LoonFFIResult;
     unsafe fn loon_filesystem_writer_abort(writer: *mut std::ffi::c_void) -> LoonFFIResult;
     unsafe fn loon_filesystem_writer_destroy(writer: *mut std::ffi::c_void);
+    unsafe fn loon_filesystem_delete_file(
+        fs: *mut c_void,
+        path: *const std::ffi::c_char,
+        path_len: u32,
+    ) -> LoonFFIResult;
 
     // C-ABI: pass path as pointer + len, avoid Rust String across FFI
     unsafe fn loon_filesystem_get_file_info(
@@ -531,11 +536,6 @@ impl<T> ThreadSafePtr<T> {
     pub fn as_ptr(&self) -> *mut c_void {
         self.ptr
     }
-
-    // move out the raw pointer
-    fn as_raw_ptr(&self) -> *mut c_void {
-        self.ptr
-    }
 }
 
 impl<T> Clone for ThreadSafePtr<T> {
@@ -648,15 +648,19 @@ enum WriterSlot {
 }
 
 struct ObjectStoreWriterInner {
-    inner: ThreadSafePtr<c_void>,
+    // Local cleanup may run during drop, after the caller releases its holder.
+    filesystem: cxx::SharedPtr<crate::lance_ffi::FileSystemWrapper>,
     path: CString,
     writer: Mutex<WriterSlot>,
 }
 
 impl ObjectStoreWriterInner {
-    fn new(fs_rawptr: *mut c_void, path: &str) -> Result<Self, VortexError> {
+    fn new(
+        filesystem: cxx::SharedPtr<crate::lance_ffi::FileSystemWrapper>,
+        path: &str,
+    ) -> Result<Self, VortexError> {
         Ok(Self {
-            inner: ThreadSafePtr::new(fs_rawptr),
+            filesystem,
             path: CString::new(path)
                 .map_err(|e| vortex_err!("ObjectStoreWriterCpp path contains nul byte: {}", e))?,
             writer: Mutex::new(WriterSlot::Unopened),
@@ -667,7 +671,7 @@ impl ObjectStoreWriterInner {
         let mut writer_raw: *mut c_void = std::ptr::null_mut();
         let mut result = unsafe {
             loon_filesystem_open_writer(
-                self.inner.as_ptr(),
+                self.filesystem.as_mut_ptr().cast(),
                 self.path.as_ptr() as *const u8,
                 self.path.as_bytes().len() as u32,
                 std::ptr::null(), // meta_array
@@ -724,30 +728,35 @@ impl ObjectStoreWriterInner {
 
     fn close(&self) -> Result<(), VortexError> {
         let mut writer = self.writer.lock().unwrap();
-        match std::mem::replace(&mut *writer, WriterSlot::Closed) {
-            WriterSlot::Unopened | WriterSlot::Closed => Ok(()),
-            WriterSlot::Open(writer) => {
-                let writer_raw = writer.as_raw_ptr();
-                let mut result = unsafe { loon_filesystem_writer_close(writer_raw) };
-                let close_result =
-                    check_loon_ffi_result(&mut result, "Failed to close ObjectStoreWriterCpp")
-                        .map_err(into_vortex_error);
-                unsafe { loon_filesystem_writer_destroy(writer_raw) };
-                close_result
-            }
+        if let WriterSlot::Open(stream) = &*writer {
+            let mut result = unsafe { loon_filesystem_writer_close(stream.as_ptr()) };
+            // Keep the stream available for abort on a failed close.
+            check_loon_ffi_result(&mut result, "Failed to close ObjectStoreWriterCpp")
+                .map_err(into_vortex_error)?;
+            unsafe { loon_filesystem_writer_destroy(stream.as_ptr()) };
         }
+        *writer = WriterSlot::Closed;
+        Ok(())
     }
-}
 
-impl Drop for ObjectStoreWriterInner {
-    fn drop(&mut self) {
+    fn abort(&self, is_local: bool) {
         let mut writer = self.writer.lock().unwrap();
-        let writer = std::mem::replace(&mut *writer, WriterSlot::Closed);
-        if let WriterSlot::Open(writer) = writer {
-            // Only explicit close may complete the object. Drop can run after writer
-            // errors, so calling close here would finalize partial data; release only
-            // the C++ wrapper.
-            unsafe { loon_filesystem_writer_destroy(writer.as_raw_ptr()) };
+        if let WriterSlot::Open(stream) = std::mem::replace(&mut *writer, WriterSlot::Closed) {
+            FilesystemWriter::abort_and_destroy(stream.as_ptr());
+            // A local output becomes visible on open and Abort only closes its fd.
+            // Never delete an object-store path: it may still name an older object.
+            if is_local {
+                let mut result = unsafe {
+                    loon_filesystem_delete_file(
+                        self.filesystem.as_mut_ptr().cast(),
+                        self.path.as_ptr(),
+                        self.path.as_bytes().len() as u32,
+                    )
+                };
+                if let Err(err) = check_loon_ffi_result(&mut result, "remove aborted Vortex file") {
+                    eprintln!("Warning: {err}");
+                }
+            }
         }
     }
 }
@@ -759,11 +768,12 @@ struct ObjectStoreWriter {
 
 impl ObjectStoreWriter {
     fn new(
-        fs_rawptr: *mut c_void,
+        filesystem: cxx::SharedPtr<crate::lance_ffi::FileSystemWrapper>,
+        is_local: bool,
         path: &str,
         handle: Handle,
     ) -> Result<(ObjectStoreWriterCpp, ObjectStoreWriterHandle), VortexError> {
-        let inner = Arc::new(ObjectStoreWriterInner::new(fs_rawptr, path)?);
+        let inner = Arc::new(ObjectStoreWriterInner::new(filesystem, path)?);
         let writer = Self {
             inner: inner.clone(),
             handle: handle.clone(),
@@ -772,7 +782,10 @@ impl ObjectStoreWriter {
 
         Ok((
             ObjectStoreWriterCpp { writer },
-            ObjectStoreWriterHandle { writer: control },
+            ObjectStoreWriterHandle {
+                writer: control,
+                is_local,
+            },
         ))
     }
 
@@ -799,6 +812,14 @@ impl ObjectStoreWriter {
 
 pub struct ObjectStoreWriterHandle {
     writer: ObjectStoreWriter,
+    is_local: bool,
+}
+
+impl Drop for ObjectStoreWriterHandle {
+    fn drop(&mut self) {
+        // A successful close has already disarmed cleanup.
+        self.writer.inner.abort(self.is_local);
+    }
 }
 
 impl ObjectStoreWriterHandle {
@@ -817,11 +838,12 @@ pub struct ObjectStoreWriterCpp {
 
 impl ObjectStoreWriterCpp {
     pub fn new(
-        fs_rawptr: *mut c_void,
+        filesystem: cxx::SharedPtr<crate::lance_ffi::FileSystemWrapper>,
+        is_local: bool,
         path: &str,
         handle: Handle,
     ) -> Result<(Self, ObjectStoreWriterHandle), VortexError> {
-        ObjectStoreWriter::new(fs_rawptr, path, handle)
+        ObjectStoreWriter::new(filesystem, is_local, path, handle)
     }
 }
 
@@ -933,9 +955,50 @@ impl Drop for ReaderHandle {
 /// Includes EOF and any additional bytes requested by the footer deserializer.
 pub(crate) const MAX_UNAUTHENTICATED_FOOTER_BYTES: u64 = 64 * 1024 * 1024;
 
+// Without decryption options Vortex rejects protected postscripts before
+// NeedMoreData. Only allow an oversized read for the exact plaintext range
+// validated by the same deserializer, using the bytes already read.
+pub(crate) fn is_plaintext_footer_extension(tail: ByteBuffer, file_size: u64, offset: u64) -> bool {
+    matches!(
+        vortex::file::Footer::deserializer(tail, crate::VORTEX_SESSION.clone())
+            .with_size(file_size)
+            .deserialize(),
+        Ok(vortex::file::DeserializeStep::NeedMoreData { offset: start, .. }) if start == offset
+    )
+}
+
+#[derive(Default)]
+struct FooterReadBudget {
+    bytes_read: u64,
+    initial_tail: Option<(u64, ByteBuffer)>,
+}
+
+impl FooterReadBudget {
+    fn charge(&mut self, offset: u64, len: u64) -> VortexResult<()> {
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| vortex_err!("Invalid Vortex footer range"))?;
+        let total = self
+            .bytes_read
+            .checked_add(len)
+            .ok_or_else(|| vortex_err!("Invalid Vortex footer length"))?;
+        if total > MAX_UNAUTHENTICATED_FOOTER_BYTES
+            && !self.initial_tail.take().is_some_and(|(file_size, tail)| {
+                end == file_size - tail.len() as u64
+                    && is_plaintext_footer_extension(tail, file_size, offset)
+            })
+        {
+            return Err(vortex_err!(
+                "Vortex footer read exceeds 64 MiB including EOF"
+            ));
+        }
+        self.bytes_read = total;
+        Ok(())
+    }
+}
+
 pub struct ObjectStoreReadSourceCpp {
-    enforce_footer_budget: bool,
-    footer_bytes_read: AtomicU64,
+    footer_budget: Option<Arc<Mutex<FooterReadBudget>>>,
     data_read_supports_async: OnceLock<bool>,
     inner: ThreadSafePtr<std::ffi::c_void>,
     reader: Arc<ReaderHandle>,
@@ -985,8 +1048,7 @@ impl ObjectStoreReadSourceCpp {
         };
 
         Ok(Self {
-            enforce_footer_budget,
-            footer_bytes_read: AtomicU64::new(0),
+            footer_budget: enforce_footer_budget.then(Default::default),
             data_read_supports_async: OnceLock::new(),
             inner: ThreadSafePtr::new(fs_rawptr),
             reader: Arc::new(ReaderHandle {
@@ -1001,6 +1063,9 @@ impl ObjectStoreReadSourceCpp {
     }
 
     pub(crate) fn start_data_reads(&self) {
+        if let Some(budget) = &self.footer_budget {
+            budget.lock().unwrap().initial_tail = None;
+        }
         self.data_read_supports_async.get_or_init(|| unsafe {
             loon_filesystem_reader_control_talon(self.reader.as_ptr(), false)
         });
@@ -1065,36 +1130,38 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
         // this reader and starts issuing data reads after open returns.
         let data_read_supports_async = self.data_read_supports_async.get().copied();
         let is_footer_read = data_read_supports_async.is_none();
-        // Charge before allocating the read buffer or submitting either kind
-        // of I/O for authenticated opens. Plaintext and post-open reads are unrestricted.
-        if is_footer_read
-            && self.enforce_footer_budget
-            && self
-                .footer_bytes_read
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
-                    total
-                        .checked_add(u64::try_from(length).ok()?)
-                        .filter(|&n| n <= MAX_UNAUTHENTICATED_FOOTER_BYTES)
-                })
-                .is_err()
-        {
-            return async {
-                Err(vortex_err!(
-                    "Vortex footer read exceeds 64 MiB including EOF"
-                ))
-            }
-            .boxed();
-        }
+        let budget = self
+            .footer_budget
+            .as_ref()
+            .filter(|_| is_footer_read)
+            .cloned();
         let supports_async = data_read_supports_async.unwrap_or(reader.supports_async);
 
         crate::storage_tracing::instrument(async move {
             let len = u64::try_from(length)
                 .map_err(|_| vortex_err!("read length does not fit in u64"))?;
 
+            // Charge before allocating or submitting I/O. Retain a zero-copy
+            // reference to the first read only until open completes.
+            let initial_read = if let Some(budget) = budget {
+                let mut state = budget.lock().unwrap();
+                let first = state.bytes_read == 0;
+                state.charge(offset, len)?;
+                drop(state);
+                first.then_some(budget)
+            } else {
+                None
+            };
+            let into_handle = |buffer: ByteBuffer| {
+                if let Some(budget) = initial_read {
+                    budget.lock().unwrap().initial_tail = Some((offset + len, buffer.clone()));
+                }
+                BufferHandle::new_host(buffer)
+            };
             if supports_async {
                 let buffer =
                     read_async_via_ffi(reader, offset, len, alignment, is_footer_read).await?;
-                return Ok(BufferHandle::new_host(buffer));
+                return Ok(into_handle(buffer));
             }
 
             // Offload sync FFI to the blocking pool and reuse the pre-opened reader handle.
@@ -1121,7 +1188,7 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
             ));
 
             let buffer: ByteBuffer = Compat::new(blocking).await?;
-            Ok(BufferHandle::new_host(buffer))
+            Ok(into_handle(buffer))
         })
         .boxed()
     }

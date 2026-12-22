@@ -376,16 +376,24 @@ class LobColumnReaderImpl : public LobColumnReader {
     }
     // Only cache access is locked. Concurrent misses may open duplicate files;
     // publication below reuses the winner, without holding a lock across I/O.
-    const bool text = config.data_type == LobDataType::kText;
-    const std::string field_name = text ? "text_data" : "binary_data";
-    // Request Vortex's native view representation so all LOB read paths avoid
-    // an extra VarBinView -> BinaryArray copy in Rust.
-    auto schema = arrow::schema({arrow::field(field_name, text ? arrow::utf8_view() : arrow::binary_view(), false)});
-    auto reader =
-        std::make_shared<vortex::VortexFormatReader>(fs, schema, BuildLOBFilePath(config.lob_base_path, file_id),
-                                                     config.properties, std::vector<std::string>{field_name},
-                                                     /*file_size=*/0, /*footer_size=*/0, config.key_retriever);
+    // Older C writers stored binary LOBs as text_data. Read the sole physical
+    // column in Vortex's native view format without projecting a name up front.
+    auto reader = std::make_shared<vortex::VortexFormatReader>(
+        fs, nullptr, BuildLOBFilePath(config.lob_base_path, file_id), config.properties, std::vector<std::string>{},
+        /*file_size=*/0, /*footer_size=*/0, config.key_retriever);
     ARROW_RETURN_NOT_OK(reader->open());
+    const auto schema = reader->get_schema();
+    if (!schema || schema->num_fields() != 1) {
+      return arrow::Status::Invalid("expected a single LOB column in ", file_id);
+    }
+    const auto& field = schema->field(0);
+    const auto type = field->type()->id();
+    const bool text = field->name() == "text_data" && (type == arrow::Type::STRING_VIEW || type == arrow::Type::STRING);
+    const bool binary = config.data_type == LobDataType::kBinary && field->name() == "binary_data" &&
+                        (type == arrow::Type::BINARY_VIEW || type == arrow::Type::BINARY);
+    if (!text && !binary) {
+      return arrow::Status::Invalid("unexpected LOB column in ", file_id, ": ", field->ToString());
+    }
     {
       auto locked = cache->lock();
       return locked->emplace(file_id, reader).first->second;

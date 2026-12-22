@@ -27,14 +27,17 @@
 
 namespace milvus_storage::segment {
 
-// An explicit PARQUET:field_id must always be valid. Without metadata, ordinary
-// names (including names with only a numeric prefix) do not denote field IDs.
-inline arrow::Result<std::optional<int64_t>> TryExtractFieldId(const std::shared_ptr<arrow::Field>& field) {
+// Explicit IDs are always validated. Numeric names are a fallback only for
+// configured LOB IDs, so ordinary names like "1" and "01" can coexist.
+inline arrow::Result<std::optional<int64_t>> TryExtractFieldId(
+    const std::shared_ptr<arrow::Field>& field, const std::map<int64_t, lob_column::LobColumnConfig>& lob_columns) {
   const auto& metadata = field->metadata();
   const bool explicit_id = metadata && metadata->Contains(ARROW_FIELD_ID_KEY);
   std::string text;
   if (explicit_id) {
     ARROW_ASSIGN_OR_RAISE(text, metadata->Get(ARROW_FIELD_ID_KEY));
+  } else if (lob_columns.empty()) {
+    return std::nullopt;
   } else {
     text = field->name();
   }
@@ -53,15 +56,19 @@ inline arrow::Result<std::optional<int64_t>> TryExtractFieldId(const std::shared
     }
     return std::nullopt;
   }
+  if (!explicit_id && !lob_columns.contains(id)) {
+    return std::nullopt;
+  }
   return id;
 }
 
 using FieldIndex = std::unordered_map<int64_t, int>;
 
-inline arrow::Result<FieldIndex> IndexSegmentFields(const arrow::Schema& schema) {
+inline arrow::Result<FieldIndex> IndexSegmentFields(const arrow::Schema& schema,
+                                                    const std::map<int64_t, lob_column::LobColumnConfig>& lob_columns) {
   FieldIndex indices;
   for (int i = 0; i < schema.num_fields(); ++i) {
-    ARROW_ASSIGN_OR_RAISE(auto id, TryExtractFieldId(schema.field(i)));
+    ARROW_ASSIGN_OR_RAISE(auto id, TryExtractFieldId(schema.field(i), lob_columns));
     if (id && !indices.emplace(*id, i).second) {
       return arrow::Status::Invalid("duplicate field_id: ", *id);
     }
@@ -91,7 +98,7 @@ using LobColumnIndices = std::map<int, int64_t>;
 
 inline arrow::Result<LobColumnIndices> ValidateLobColumns(
     const arrow::Schema& schema, const std::map<int64_t, lob_column::LobColumnConfig>& lob_columns) {
-  ARROW_ASSIGN_OR_RAISE(auto indices, IndexSegmentFields(schema));
+  ARROW_ASSIGN_OR_RAISE(auto indices, IndexSegmentFields(schema, lob_columns));
   LobColumnIndices columns;
   for (const auto& [id, config] : lob_columns) {
     ARROW_ASSIGN_OR_RAISE(auto type, GetLobDataType(schema, indices, id));

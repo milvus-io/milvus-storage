@@ -99,6 +99,7 @@ _loon_properties_paimon_scan_mode
 _loon_properties_transaction_commit_num_retries
 
 # Writer interface
+_loon_writer_supports_vortex_encryption
 _loon_writer_new
 _loon_writer_write
 _loon_writer_flush

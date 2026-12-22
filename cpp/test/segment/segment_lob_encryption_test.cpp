@@ -40,8 +40,11 @@
 #include <arrow/util/io_util.h>
 #include <arrow/util/key_value_metadata.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <parquet/exception.h>
 
+#include "ffi/segment_config.h"
 #include "milvus-storage/common/constants.h"
+#include "milvus-storage/common/fiu_local.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/lob_column/lob_column_manager.h"
 #include "milvus-storage/lob_column/lob_column_reader.h"
@@ -192,8 +195,8 @@ TEST_F(SegmentLobEncryptionTest, LobColumnDirectFactoryPrechecksAndPostscriptMet
   {
     api::Properties dormant = MakeBaseProps();
     dormant[PROPERTY_WRITER_ENC_KEY] = arrow::util::base64_encode(MakeKey(16, 1));
-    auto cfg = MakeLobConfig(101, lob_column::LobDataType::kText, "dormant",
-                             std::make_shared<const api::Properties>(dormant));
+    auto cfg =
+        MakeLobConfig(101, lob_column::LobDataType::kText, "dormant", std::make_shared<const api::Properties>(dormant));
     auto res = lob_column::CreateLobColumnWriter(fs_, cfg);
     EXPECT_TRUE(res.status().IsInvalid()) << res.status();
   }
@@ -202,8 +205,7 @@ TEST_F(SegmentLobEncryptionTest, LobColumnDirectFactoryPrechecksAndPostscriptMet
   {
     api::Properties ctr = MakeBaseProps();
     ApplyEncryption(ctr, MakeKey(16, 2), "m", ENCRYPTION_ALGORITHM_AES_GCM_CTR_V1);
-    auto cfg =
-        MakeLobConfig(101, lob_column::LobDataType::kText, "ctr", std::make_shared<const api::Properties>(ctr));
+    auto cfg = MakeLobConfig(101, lob_column::LobDataType::kText, "ctr", std::make_shared<const api::Properties>(ctr));
     auto res = lob_column::CreateLobColumnWriter(fs_, cfg);
     EXPECT_TRUE(res.status().IsInvalid()) << res.status();
   }
@@ -302,10 +304,8 @@ TEST_F(SegmentLobEncryptionTest, LobColumnReaderReferenceValidationSyncDedupConc
 
   // 2. Sync duplicate + out-of-order row_offsets deduplication and backfill (no vortex-mask panic!).
   std::vector<lob_column::EncodedRef> dup_refs{
-      {encoded[3].data(), encoded[3].size()},
-      {encoded[0].data(), encoded[0].size()},
-      {encoded[3].data(), encoded[3].size()},
-      {encoded[1].data(), encoded[1].size()},
+      {encoded[3].data(), encoded[3].size()}, {encoded[0].data(), encoded[0].size()},
+      {encoded[3].data(), encoded[3].size()}, {encoded[1].data(), encoded[1].size()},
       {encoded[0].data(), encoded[0].size()},
   };
   ASSERT_AND_ASSIGN(auto dup_out, reader->ReadBatch(dup_refs));
@@ -383,6 +383,68 @@ TEST_F(SegmentLobEncryptionTest, LobColumnReaderReferenceValidationSyncDedupConc
     ASSERT_AND_ASSIGN(auto ok_bytes, flaky_reader->ReadData(encoded[0].data(), encoded[0].size()));
     EXPECT_EQ(std::string(ok_bytes.begin(), ok_bytes.end()), values[0]);
   }
+}
+
+TEST_F(SegmentLobEncryptionTest, NumericNamesOnlyMatchConfiguredLobIds) {
+  auto schema = arrow::schema({arrow::field("1", arrow::int64(), false), arrow::field("01", arrow::utf8()),
+                               arrow::field("002", arrow::binary())});
+  auto props = std::make_shared<const api::Properties>(MakeBaseProps());
+  ASSERT_AND_ASSIGN(auto input, MakeTextBinaryBatch(0, 4));
+  auto batch = arrow::RecordBatch::Make(schema, input->num_rows(), input->columns());
+  for (bool with_lob : {false, true}) {
+    SegmentWriterConfig writer_cfg;
+    const std::string dir = with_lob ? "numeric_lob" : "numeric_plain";
+    writer_cfg.segment_path = root_ + "/" + dir;
+    writer_cfg.properties = props;
+    if (with_lob) {
+      writer_cfg.lob_columns[2] = MakeLobConfig(2, lob_column::LobDataType::kBinary, dir, props);
+    }
+    ASSERT_AND_ASSIGN(auto writer, SegmentWriter::Create(fs_, schema, writer_cfg));
+    ASSERT_STATUS_OK(writer->Write(batch));
+    ASSERT_AND_ASSIGN(auto out, writer->Close());
+    EXPECT_EQ(out.lob_files.empty(), !with_lob);
+
+    SegmentReaderConfig reader_cfg;
+    reader_cfg.properties = props;
+    reader_cfg.lob_columns = writer_cfg.lob_columns;
+    ASSERT_AND_ASSIGN(auto reader, SegmentReader::Create(fs_, out.column_groups, schema, {"01", "002"}, reader_cfg));
+    std::shared_ptr<arrow::RecordBatch> rb;
+    ASSERT_STATUS_OK(reader->ReadNext(&rb));
+    ASSERT_NE(rb, nullptr);
+    ASSERT_EQ(rb->num_columns(), 2);
+    EXPECT_TRUE(rb->column(0)->Equals(batch->column(1)));
+    EXPECT_TRUE(rb->column(1)->Equals(batch->column(2)));
+
+    // Projection must not hide the ambiguity of a configured ID.
+    reader_cfg.lob_columns[1] = MakeLobConfig(1, lob_column::LobDataType::kText, dir, props);
+    auto ambiguous = SegmentReader::Create(fs_, out.column_groups, schema, {"01"}, reader_cfg);
+    ASSERT_TRUE(ambiguous.status().IsInvalid());
+    EXPECT_NE(ambiguous.status().message().find("duplicate field_id"), std::string::npos);
+  }
+
+  LoonLobColumnConfig column{};
+  for (bool for_write : {false, true}) {
+    SegmentWriterConfig cfg;
+    ASSERT_STATUS_OK(ConvertLobColumns(*schema, nullptr, 0, for_write, props, cfg.lob_columns));
+    column.field_id = 2;
+    ASSERT_STATUS_OK(ConvertLobColumns(*schema, &column, 1, for_write, props, cfg.lob_columns));
+    EXPECT_EQ(cfg.lob_columns.at(2).data_type, lob_column::LobDataType::kBinary);
+    cfg.lob_columns.clear();
+    column.field_id = 1;
+    EXPECT_TRUE(ConvertLobColumns(*schema, &column, 1, for_write, props, cfg.lob_columns).IsInvalid());
+  }
+
+  auto mixed = arrow::schema({
+      arrow::field("x", arrow::utf8(), true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"1"})),
+      arrow::field("01", arrow::utf8()),
+  });
+  SegmentWriterConfig cfg;
+  cfg.segment_path = root_ + "/numeric_mixed";
+  cfg.properties = props;
+  ASSERT_AND_ASSIGN(auto writer, SegmentWriter::Create(fs_, mixed, cfg));
+  ASSERT_STATUS_OK(writer->Abort());
+  cfg.lob_columns[1] = MakeLobConfig(1, lob_column::LobDataType::kText, "numeric_mixed", props);
+  EXPECT_TRUE(SegmentWriter::Create(fs_, mixed, cfg).status().IsInvalid());
 }
 
 TEST_F(SegmentLobEncryptionTest, BackendCapabilityMatrixTypeLimitsAndPropertiesNormalization) {
@@ -520,7 +582,8 @@ TEST_F(SegmentLobEncryptionTest, BackendCapabilityMatrixTypeLimitsAndPropertiesN
       EXPECT_TRUE(SegmentWriter::Create(fs_, no_lob_schema, cfg).status().IsInvalid());
     }
 
-    // size_based and schema_based policies must precheck target formats without calling size_based->get_column_groups().
+    // size_based and schema_based policies must precheck target formats without calling
+    // size_based->get_column_groups().
     {
       api::Properties sb_props = MakeBaseProps(LOON_FORMAT_PARQUET, "cpp");
       sb_props[PROPERTY_WRITER_POLICY] = std::string(LOON_COLUMN_GROUP_POLICY_SIZE_BASED);
@@ -536,8 +599,7 @@ TEST_F(SegmentLobEncryptionTest, BackendCapabilityMatrixTypeLimitsAndPropertiesN
       api::Properties sc_props = MakeBaseProps(LOON_FORMAT_VORTEX);
       sc_props[PROPERTY_WRITER_POLICY] = std::string(LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED);
       sc_props[PROPERTY_WRITER_SCHEMA_BASE_PATTERNS] = std::vector<std::string>{"id", "content|blob"};
-      sc_props[PROPERTY_WRITER_SCHEMA_BASE_FORMATS] =
-          std::vector<std::string>{LOON_FORMAT_PARQUET, LOON_FORMAT_VORTEX};
+      sc_props[PROPERTY_WRITER_SCHEMA_BASE_FORMATS] = std::vector<std::string>{LOON_FORMAT_PARQUET, LOON_FORMAT_VORTEX};
       ApplyEncryption(sc_props, MakeKey(16, 14), "");  // empty meta disallowed because group 0 is parquet!
       SegmentWriterConfig sc_cfg;
       sc_cfg.segment_path = root_ + "/seg_schema_based_bad";
@@ -647,9 +709,9 @@ TEST_F(SegmentLobEncryptionTest, TypedInheritanceEmbeddedNulAndMultiFormatSegmen
                                                                       std::vector<std::string>{field_name});
         EXPECT_FALSE(unauth_vx->open().ok()) << "LOB .vx file should not open without key_retriever: " << lob_file.path;
 
-        auto auth_vx = std::make_shared<vortex::VortexFormatReader>(
-            fs_, lob_schema, lob_file.path, plain_read_props, std::vector<std::string>{field_name}, 0, 0,
-            [key](const std::string&) { return key; });
+        auto auth_vx = std::make_shared<vortex::VortexFormatReader>(fs_, lob_schema, lob_file.path, plain_read_props,
+                                                                    std::vector<std::string>{field_name}, 0, 0,
+                                                                    [key](const std::string&) { return key; });
         ASSERT_STATUS_OK(auth_vx->open());
       }
 
@@ -691,7 +753,8 @@ TEST_F(SegmentLobEncryptionTest, TypedInheritanceEmbeddedNulAndMultiFormatSegmen
     while (true) {
       std::shared_ptr<arrow::RecordBatch> sb;
       ASSERT_STATUS_OK(stream->ReadNext(&sb));
-      if (!sb) break;
+      if (!sb)
+        break;
       ASSERT_STATUS_OK(sb->ValidateFull());
       stream_rows += sb->num_rows();
     }
@@ -718,7 +781,8 @@ TEST_F(SegmentLobEncryptionTest, CompactionRewriteKeyRotationUtf8BoundaryAndPois
 
   // Helper to write a batch of raw LOB references under plaintext, K1, or K2 in the shared lob_base_path.
   auto write_old_refs = [&](int64_t field_id, lob_column::LobDataType dtype, const std::vector<std::string>& vals,
-                            const std::string& raw_key, const std::string& meta) -> arrow::Result<std::vector<std::vector<uint8_t>>> {
+                            const std::string& raw_key,
+                            const std::string& meta) -> arrow::Result<std::vector<std::vector<uint8_t>>> {
     api::Properties p = MakeBaseProps(LOON_FORMAT_VORTEX);
     if (!raw_key.empty()) {
       ApplyEncryption(p, raw_key, meta);
@@ -741,10 +805,10 @@ TEST_F(SegmentLobEncryptionTest, CompactionRewriteKeyRotationUtf8BoundaryAndPois
   std::string bin_payload(50, static_cast<char>(0xfe));
   bin_payload[0] = '\0';
   bin_payload[10] = static_cast<char>(0xff);
-  ASSERT_AND_ASSIGN(auto b_k1,
-                    write_old_refs(102, lob_column::LobDataType::kBinary,
-                                   {bin_payload, bin_payload, bin_payload, bin_payload, bin_payload, bin_payload},
-                                   k1, "k1"));
+  ASSERT_AND_ASSIGN(
+      auto b_k1,
+      write_old_refs(102, lob_column::LobDataType::kBinary,
+                     {bin_payload, bin_payload, bin_payload, bin_payload, bin_payload, bin_payload}, k1, "k1"));
 
   // Build compaction writer: column 101 (TEXT) & 102 (BINARY) both in rewrite_mode, writing new output with K3.
   api::Properties k3_props = MakeBaseProps(LOON_FORMAT_VORTEX);
@@ -758,8 +822,10 @@ TEST_F(SegmentLobEncryptionTest, CompactionRewriteKeyRotationUtf8BoundaryAndPois
   comp_cfg.lob_columns[102] = MakeLobConfig(102, lob_column::LobDataType::kBinary, shared_lob_dir, nullptr);
   comp_cfg.lob_columns[102].rewrite_mode = true;
   comp_cfg.key_retriever = [&](const std::string& m) -> std::string {
-    if (m == "k1") return k1;
-    if (m == "k2") return k2;
+    if (m == "k1")
+      return k1;
+    if (m == "k2")
+      return k2;
     return "";
   };
 
@@ -794,8 +860,10 @@ TEST_F(SegmentLobEncryptionTest, CompactionRewriteKeyRotationUtf8BoundaryAndPois
   ASSERT_AND_ASSIGN(auto manifest, txn->GetManifest());
   SegmentReaderConfig k3_read_cfg;
   k3_read_cfg.properties = std::make_shared<const api::Properties>(MakeBaseProps(LOON_FORMAT_VORTEX));
-  k3_read_cfg.lob_columns[101] = MakeLobConfig(101, lob_column::LobDataType::kText, shared_lob_dir, k3_read_cfg.properties);
-  k3_read_cfg.lob_columns[102] = MakeLobConfig(102, lob_column::LobDataType::kBinary, shared_lob_dir, k3_read_cfg.properties);
+  k3_read_cfg.lob_columns[101] =
+      MakeLobConfig(101, lob_column::LobDataType::kText, shared_lob_dir, k3_read_cfg.properties);
+  k3_read_cfg.lob_columns[102] =
+      MakeLobConfig(102, lob_column::LobDataType::kBinary, shared_lob_dir, k3_read_cfg.properties);
   k3_read_cfg.key_retriever = [k3](const std::string& m) {
     EXPECT_EQ(m, "k3");
     return m == "k3" ? k3 : "";
@@ -830,12 +898,15 @@ TEST_F(SegmentLobEncryptionTest, CompactionRewriteKeyRotationUtf8BoundaryAndPois
     ASSERT_AND_ASSIGN(auto bstr, bad_str.Finish());
     ASSERT_AND_ASSIGN(auto obin, ok_bin.Finish());
     auto bad_batch = arrow::RecordBatch::Make(schema_, 1, {bid, bstr, obin});
-    EXPECT_FALSE(nw->Write(bad_batch).ok());
+    ASSERT_FALSE(nw->Write(bad_batch).ok());
+    EXPECT_FALSE(nw->IsClosed());
+    EXPECT_EQ(nw->WrittenRows(), 0);
 
-    // Subsequent valid batch must succeed because pre-check failure did NOT poison writer!
     ASSERT_AND_ASSIGN(auto good_batch, MakeTextBinaryBatch(0, 4, "after_bad_utf8"));
     ASSERT_STATUS_OK(nw->Write(good_batch));
-    ASSERT_STATUS_OK(nw->Close().status());
+    ASSERT_AND_ASSIGN(auto recovered, nw->Close());
+    EXPECT_EQ(recovered.rows_written, good_batch->num_rows());
+    EXPECT_TRUE(nw->IsClosed());
   }
 
   // Post-decode invalid UTF-8 in rewrite_mode kText column MUST latch poison_status_ and block Close().
@@ -854,9 +925,14 @@ TEST_F(SegmentLobEncryptionTest, CompactionRewriteKeyRotationUtf8BoundaryAndPois
     auto bad_rw_batch = arrow::RecordBatch::Make(
         rw->GetInputSchema(), 1,
         {bid_b.Finish().ValueOrDie(), bad_inline_ref_b.Finish().ValueOrDie(), ok_bin_ref_b.Finish().ValueOrDie()});
-    EXPECT_FALSE(rw->Write(bad_rw_batch).ok());
-    EXPECT_FALSE(rw->Close().ok());
+    const auto failure = rw->Write(bad_rw_batch);
+    ASSERT_FALSE(failure.ok());
+    EXPECT_FALSE(rw->IsClosed());
+    EXPECT_EQ(rw->Write(comp_batch), failure);
+    EXPECT_EQ(rw->Flush(), failure);
+    EXPECT_EQ(rw->Close().status(), failure);
     ASSERT_STATUS_OK(rw->Abort());
+    EXPECT_TRUE(rw->IsClosed());
   }
 
   // Post-mutation failure (col 101 rewrite succeeds, col 102 KMS fails) MUST latch poison_status_ and block Close().
@@ -872,6 +948,38 @@ TEST_F(SegmentLobEncryptionTest, CompactionRewriteKeyRotationUtf8BoundaryAndPois
     ASSERT_STATUS_OK(pw->Abort());
   }
 }
+
+#ifdef BUILD_WITH_FIU
+TEST_F(SegmentLobEncryptionTest, FlushAndCloseFailuresPersistAfterFaultClears) {
+  auto props = MakeBaseProps();
+  ApplyEncryption(props, MakeKey(16, 0x31), "recovery");
+  ASSERT_AND_ASSIGN(auto batch, MakeTextBinaryBatch(0, 4));
+  for (bool fail_close : {false, true}) {
+    const char* fault_key = fail_close ? FIUKEY_WRITER_CLOSE_FAIL : FIUKEY_WRITER_FLUSH_FAIL;
+    SCOPED_TRACE(fault_key);
+    SegmentWriterConfig cfg;
+    cfg.segment_path = root_ + "/" + fault_key;
+    cfg.properties = std::make_shared<const api::Properties>(props);
+    cfg.lob_columns[101] = MakeLobConfig(101, lob_column::LobDataType::kText, fault_key);
+    ASSERT_AND_ASSIGN(auto writer, SegmentWriter::Create(fs_, schema_, cfg));
+    ASSERT_STATUS_OK(writer->Write(batch));
+
+    arrow::Status failure;
+    {
+      ScopedFiuFault fault(fault_key);
+      ASSERT_EQ(fault.enable_result(), 0);
+      failure = fail_close ? writer->Close().status() : writer->Flush();
+    }
+    ASSERT_NE(failure.ToString().find(fault_key), std::string::npos) << failure;
+    EXPECT_FALSE(writer->IsClosed());
+    EXPECT_EQ(writer->Write(batch), failure);
+    EXPECT_EQ(writer->Flush(), failure);
+    EXPECT_EQ(writer->Close().status(), failure);
+    ASSERT_STATUS_OK(writer->Abort());
+    EXPECT_TRUE(writer->IsClosed());
+  }
+}
+#endif
 
 TEST_F(SegmentLobEncryptionTest, StreamErrorLatchAndCppParquetExceptionSafety) {
   const std::string key = MakeKey(16, 0x42);
@@ -907,10 +1015,39 @@ TEST_F(SegmentLobEncryptionTest, StreamErrorLatchAndCppParquetExceptionSafety) {
     }
     EXPECT_FALSE(err.ok());
     EXPECT_EQ(err.ToString().find("user kms boom"), std::string::npos) << err;
+
+    // C++ Parquet reopens files for chunk reads. Fail only that lookup, so a
+    // retry that advances the reader or calls the key retriever again is visible.
+    std::atomic<bool> fail_next{false};
+    std::atomic<int> calls{0};
+    r_cfg.key_retriever = [&](const std::string&) {
+      ++calls;
+      if (fail_next.exchange(false)) {
+        throw ::parquet::ParquetException("sensitive callback detail");
+      }
+      return key;
+    };
+    ASSERT_AND_ASSIGN(auto reader, SegmentReader::Open(fs_, manifest, schema_, {"id"}, r_cfg));
+    auto check_latch = [&](auto& source) {
+      std::shared_ptr<arrow::RecordBatch> rb;
+      fail_next = true;
+      auto failure = source->ReadNext(&rb);
+      ASSERT_FALSE(failure.ok());
+      ASSERT_FALSE(fail_next.load());
+      EXPECT_EQ(failure.ToString().find("sensitive callback detail"), std::string::npos);
+      EXPECT_EQ(rb, nullptr);
+      const int lookups = calls.load();
+      EXPECT_EQ(source->ReadNext(&rb), failure);
+      EXPECT_EQ(calls.load(), lookups);
+      EXPECT_EQ(rb, nullptr);
+      EXPECT_EQ(reader->GetTotalRows(), 0);
+    };
+    check_latch(reader);
+    ASSERT_AND_ASSIGN(auto stream, reader->GetStream(""));
+    check_latch(stream);
   }
 
-  // 2. Sequential ReadNext & GetStream error latch on BOTH main-table chunk reopen KMS failure (no-LOB & with-LOB)
-  //    AND LOB decryption failure: never skips batch, never increments total_rows_, never returns fake EOF.
+  // 2. LOB decryption errors also latch for both sequential and filtered reads.
   {
     api::Properties vx_props = MakeBaseProps(LOON_FORMAT_VORTEX);
     ApplyEncryption(vx_props, key, "latch-k");
@@ -928,13 +1065,13 @@ TEST_F(SegmentLobEncryptionTest, StreamErrorLatchAndCppParquetExceptionSafety) {
     ASSERT_AND_ASSIGN(auto txn, api::transaction::Transaction::Open(fs_, w_cfg.segment_path, ver));
     ASSERT_AND_ASSIGN(auto manifest, txn->GetManifest());
 
-    // 2a. LOB decryption fails during ReadNext -> total_rows_ stays 0, repeated ReadNext returns same error (not EOF).
     {
       SegmentReaderConfig r_cfg;
       r_cfg.properties = std::make_shared<const api::Properties>(MakeBaseProps(LOON_FORMAT_VORTEX));
       r_cfg.lob_columns[101] = MakeLobConfig(101, lob_column::LobDataType::kText, "seg_stream_latch", r_cfg.properties);
       r_cfg.lob_columns[101].key_retriever = [](const std::string&) { return std::string(16, 'X'); };  // wrong LOB key
-      r_cfg.lob_columns[102] = MakeLobConfig(102, lob_column::LobDataType::kBinary, "seg_stream_latch", r_cfg.properties);
+      r_cfg.lob_columns[102] =
+          MakeLobConfig(102, lob_column::LobDataType::kBinary, "seg_stream_latch", r_cfg.properties);
       r_cfg.key_retriever = [key](const std::string&) { return key; };  // main table succeeds
 
       ASSERT_AND_ASSIGN(auto reader, SegmentReader::Open(fs_, manifest, schema_, {}, r_cfg));
@@ -954,40 +1091,6 @@ TEST_F(SegmentLobEncryptionTest, StreamErrorLatchAndCppParquetExceptionSafety) {
       auto fst2 = fstream->ReadNext(&rb);
       ASSERT_FALSE(fst2.ok());
       EXPECT_EQ(fst2.message(), fst1.message());
-    }
-
-    // 2b. Empty-predicate stream without LOB columns: main table open succeeds (call #1), subsequent get_chunks()
-    //     reopen fails KMS (call >= #2) -> repeated ReadNext latches same error instead of returning fake EOF!
-    {
-      std::atomic<int> main_kms_calls{0};
-      SegmentReaderConfig r_cfg;
-      r_cfg.properties = std::make_shared<const api::Properties>(MakeBaseProps(LOON_FORMAT_VORTEX));
-      r_cfg.lob_columns[101] = MakeLobConfig(101, lob_column::LobDataType::kText, "seg_stream_latch", r_cfg.properties);
-      r_cfg.lob_columns[102] = MakeLobConfig(102, lob_column::LobDataType::kBinary, "seg_stream_latch", r_cfg.properties);
-      r_cfg.key_retriever = [&](const std::string&) -> std::string {
-        if (main_kms_calls.fetch_add(1) == 0) {
-          return key;  // initial open succeeds
-        }
-        return std::string(16, 'Z');  // subsequent get_chunks() reopen fails!
-      };
-
-      ASSERT_AND_ASSIGN(auto reader, SegmentReader::Open(fs_, manifest, schema_, {"id"}, r_cfg));
-      std::shared_ptr<arrow::RecordBatch> rb;
-      auto st1 = reader->ReadNext(&rb);
-      ASSERT_FALSE(st1.ok());
-      EXPECT_EQ(reader->GetTotalRows(), 0);
-      auto st2 = reader->ReadNext(&rb);
-      ASSERT_FALSE(st2.ok());
-      EXPECT_EQ(st2.message(), st1.message());
-
-      // Non-LOB GetStream("") also wraps and latches main-table failure!
-      main_kms_calls.store(0);
-      ASSERT_AND_ASSIGN(auto stream, reader->GetStream(""));
-      auto sst1 = stream->ReadNext(&rb);
-      ASSERT_FALSE(sst1.ok());
-      auto sst2 = stream->ReadNext(&rb);
-      ASSERT_FALSE(sst2.ok());
-      EXPECT_EQ(sst2.message(), sst1.message());
     }
   }
 }
@@ -1125,7 +1228,7 @@ TEST_F(SegmentLobEncryptionTest, RegexFailurePoisonsWriterAndNumericOverflowColu
         arrow::field("id", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"100"})),
         arrow::field("val", arrow::int64(), false, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"101"})),
     });
-    auto props = MakeBaseProps(LOON_FORMAT_VORTEX);
+    auto props = MakeBaseProps(LOON_FORMAT_PARQUET, "cpp");
     ApplyEncryption(props, key, "packed-latch");
     ASSERT_EQ(api::SetValue(props, PROPERTY_WRITER_POLICY, LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED), std::nullopt);
     ASSERT_EQ(api::SetValue(props, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "id,val"), std::nullopt);
@@ -1142,36 +1245,24 @@ TEST_F(SegmentLobEncryptionTest, RegexFailurePoisonsWriterAndNumericOverflowColu
     ASSERT_AND_ASSIGN(auto cgs, w->close());
     ASSERT_EQ(cgs->size(), 2u);
 
-    auto read_props = std::make_shared<const api::Properties>(MakeBaseProps(LOON_FORMAT_VORTEX));
-    // Single-CG failure retry must latch error (not return fake EOF).
-    {
+    auto read_props = std::make_shared<const api::Properties>(MakeBaseProps(LOON_FORMAT_PARQUET, "cpp"));
+    // Fail the first chunk reopen for one group and the second for two
+    // groups, after CG0 already queued data. All later lookups would succeed.
+    for (auto columns : {std::vector<std::string>{"id"}, std::vector<std::string>{"id", "val"}}) {
       std::atomic<int> calls{0};
-      auto r = api::Reader::create(
-          cgs, multi_schema, std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id"}), read_props);
-      r->set_keyretriever([&](const std::string&) { return calls.fetch_add(1) == 0 ? key : std::string(16, 'Z'); });
+      std::atomic<int> fail_at{-1};
+      auto r = api::Reader::create(cgs, multi_schema, std::make_shared<std::vector<std::string>>(columns), read_props);
+      r->set_keyretriever([&](const std::string&) { return ++calls == fail_at.load() ? std::string{} : key; });
       ASSERT_AND_ASSIGN(auto stream, r->get_record_batch_reader());
+      fail_at = calls.load() + static_cast<int>(columns.size());
       std::shared_ptr<arrow::RecordBatch> rb;
-      auto st1 = stream->ReadNext(&rb);
-      ASSERT_FALSE(st1.ok());
-      auto st2 = stream->ReadNext(&rb);
-      ASSERT_FALSE(st2.ok());
-      EXPECT_EQ(st2.message(), st1.message());
-    }
-    // Multi-CG: CG0 succeeds, CG1 fails KMS reopen -> retry must latch error (not hit empty queue front()).
-    {
-      std::atomic<int> calls{0};
-      auto r = api::Reader::create(
-          cgs, multi_schema, std::make_shared<std::vector<std::string>>(std::vector<std::string>{"id", "val"}),
-          read_props);
-      // 2 initial opens succeed, CG0 chunk reopen succeeds (#2), CG1 chunk reopen fails (#3).
-      r->set_keyretriever([&](const std::string&) { return calls.fetch_add(1) < 3 ? key : std::string(16, 'Z'); });
-      ASSERT_AND_ASSIGN(auto stream, r->get_record_batch_reader());
-      std::shared_ptr<arrow::RecordBatch> rb;
-      auto st1 = stream->ReadNext(&rb);
-      ASSERT_FALSE(st1.ok());
-      auto st2 = stream->ReadNext(&rb);
-      ASSERT_FALSE(st2.ok());
-      EXPECT_EQ(st2.message(), st1.message());
+      auto failure = stream->ReadNext(&rb);
+      ASSERT_FALSE(failure.ok());
+      ASSERT_EQ(calls.load(), fail_at.load());
+      EXPECT_EQ(rb, nullptr);
+      EXPECT_EQ(stream->ReadNext(&rb), failure);
+      EXPECT_EQ(calls.load(), fail_at.load());
+      EXPECT_EQ(rb, nullptr);
     }
   }
 }

@@ -168,6 +168,16 @@ class MetadataCache final {
 
   [[nodiscard]] bool enabled() const { return enabled_; }
 
+  // Decide before lookup so credential-bound reads cannot reuse even a warm entry.
+  [[nodiscard]] MetadataCache for_read(const std::shared_ptr<const api::Properties>& properties,
+                                       const KeyRetriever& key_retriever) const {
+    if (key_retriever || has_writer_encryption_key(properties) || !enabled_ ||
+        !api::GetValueNoError<bool>(properties, PROPERTY_READER_METADATA_CACHE_ENABLE)) {
+      return MetadataCache(false);
+    }
+    return *this;
+  }
+
   template <typename ReaderT>
   [[nodiscard]] std::shared_ptr<FormatReaderMetadataCache<ReaderT>> get() const {
     static_assert(FormatReaderWithMetadata<ReaderT>,

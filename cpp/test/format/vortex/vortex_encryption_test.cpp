@@ -248,8 +248,7 @@ class VirtualTailFile final : public arrow::io::RandomAccessFile {
     const uint64_t overlap_end = std::min(req_end, logical_size_);
     if (overlap_end > overlap_start) {
       std::memcpy(static_cast<uint8_t*>(out) + (overlap_start - req_start),
-                  tail_bytes_.data() + (overlap_start - tail_start),
-                  static_cast<size_t>(overlap_end - overlap_start));
+                  tail_bytes_.data() + (overlap_start - tail_start), static_cast<size_t>(overlap_end - overlap_start));
     }
     return static_cast<int64_t>(req_end - req_start);
   }
@@ -338,7 +337,8 @@ class SingleVirtualFileFS final : public arrow::fs::FileSystem {
 // Gated filesystem wrapper so open_async() deterministically completes asynchronously on a Tokio worker thread.
 class DelayedOpenFS final : public arrow::fs::FileSystem {
   public:
-  DelayedOpenFS(std::shared_ptr<arrow::fs::FileSystem> inner, std::shared_ptr<folly::Baton<>> started,
+  DelayedOpenFS(std::shared_ptr<arrow::fs::FileSystem> inner,
+                std::shared_ptr<folly::Baton<>> started,
                 std::shared_ptr<folly::Baton<>> release)
       : inner_(std::move(inner)), started_(std::move(started)), release_(std::move(release)) {}
 
@@ -424,9 +424,8 @@ class VortexEncryptionTest : public ::testing::Test {
   arrow::Result<api::ColumnGroupFile> WriteVortex(const std::string& path,
                                                   const api::Properties& props,
                                                   const std::shared_ptr<arrow::RecordBatch>& rb) {
-    ARROW_ASSIGN_OR_RAISE(auto writer,
-                          vortex::VortexFileWriter::Open(fs_, rb->schema(), path,
-                                                         std::make_shared<const api::Properties>(props)));
+    ARROW_ASSIGN_OR_RAISE(auto writer, vortex::VortexFileWriter::Open(fs_, rb->schema(), path,
+                                                                      std::make_shared<const api::Properties>(props)));
     ARROW_RETURN_NOT_OK(writer->Write(rb));
     ARROW_RETURN_NOT_OK(writer->Flush());
     return writer->Close();
@@ -453,8 +452,9 @@ TEST_F(VortexEncryptionTest, KeySizesEmbeddedNulMetadataVersionsAndStatisticsMat
 
         auto props = MakeEncryptedProps(raw_key, raw_meta, version, enable_stats);
         if (version == 2) {
-          ASSERT_EQ(api::SetValue(props, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, std::to_string(128 * 1024).c_str()),
-                    std::nullopt);
+          ASSERT_EQ(
+              api::SetValue(props, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, std::to_string(128 * 1024).c_str()),
+              std::nullopt);
         }
         const std::string path = root_ + "/enc_" + std::to_string(key_len) + "_v" + std::to_string(version) + "_" +
                                  (enable_stats ? "s1" : "s0") + ".vx";
@@ -513,18 +513,18 @@ TEST_F(VortexEncryptionTest, KeySizesEmbeddedNulMetadataVersionsAndStatisticsMat
 
     KeyRetriever kr = [raw_key](const std::string&) { return raw_key; };
     auto read_props = std::make_shared<const api::Properties>(MakePlainProps(2, /*enable_stats=*/false));
-    auto reader = std::make_shared<vortex::VortexFormatReader>(
-        fs_, schema_, path, read_props, schema_->field_names(), cgfile.Get<uint64_t>(api::kPropertyFileSize),
-        cgfile.Get<uint64_t>(api::kPropertyFooterSize), kr);
+    auto reader = std::make_shared<vortex::VortexFormatReader>(fs_, schema_, path, read_props, schema_->field_names(),
+                                                               cgfile.Get<uint64_t>(api::kPropertyFileSize),
+                                                               cgfile.Get<uint64_t>(api::kPropertyFooterSize), kr);
     ASSERT_STATUS_OK(reader->open());
     ASSERT_AND_ASSIGN(auto chunk_metas, reader->get_chunk_metadatas());
     EXPECT_GE(chunk_metas.size(), 2u);
 
     auto sparse_fs = std::make_shared<InMemorySparseFS>();
     sparse_fs->EnsureFile("multi_rg.sparse");
-    auto fr = std::make_shared<vortex::VortexFooterReader>(
-        sparse_fs, "multi_rg.sparse", path, cgfile.Get<uint64_t>(api::kPropertyFileSize),
-        cgfile.Get<uint64_t>(api::kPropertyFooterSize), kr);
+    auto fr = std::make_shared<vortex::VortexFooterReader>(sparse_fs, "multi_rg.sparse", path,
+                                                           cgfile.Get<uint64_t>(api::kPropertyFileSize),
+                                                           cgfile.Get<uint64_t>(api::kPropertyFooterSize), kr);
     ASSERT_STATUS_OK(fr->Open(fs_, /*load_zonemap=*/false));
     ASSERT_AND_ASSIGN(auto metas, vortex::BuildVortexCellMetas(fr, "id"));
     EXPECT_GE(metas->size(), 2u);
@@ -535,7 +535,8 @@ TEST_F(VortexEncryptionTest, RejectsUnsupportedAlgorithmMissingWrongKeyTampering
   const std::string raw_key = MakeBinaryKey(32, 0x55);
   const std::string ctr_path = root_ + "/ctr_rejected.vx";
   auto ctr_props = MakeEncryptedProps(raw_key, "k-ctr", 2, true, ENCRYPTION_ALGORITHM_AES_GCM_CTR_V1);
-  auto ctr_res = vortex::VortexFileWriter::Open(fs_, schema_, ctr_path, std::make_shared<const api::Properties>(ctr_props));
+  auto ctr_res =
+      vortex::VortexFileWriter::Open(fs_, schema_, ctr_path, std::make_shared<const api::Properties>(ctr_props));
   ASSERT_FALSE(ctr_res.ok());
   EXPECT_TRUE(ctr_res.status().IsInvalid()) << ctr_res.status();
   ASSERT_AND_ASSIGN(auto ctr_info, fs_->GetFileInfo(ctr_path));
@@ -556,9 +557,8 @@ TEST_F(VortexEncryptionTest, RejectsUnsupportedAlgorithmMissingWrongKeyTampering
   // 2. Wrong key.
   {
     const std::string wrong_key = MakeBinaryKey(32, 0x99);
-    auto r = std::make_shared<vortex::VortexFormatReader>(
-        fs_, schema_, path, read_props, schema_->field_names(), 0, 0,
-        [wrong_key](const std::string&) { return wrong_key; });
+    auto r = std::make_shared<vortex::VortexFormatReader>(fs_, schema_, path, read_props, schema_->field_names(), 0, 0,
+                                                          [wrong_key](const std::string&) { return wrong_key; });
     EXPECT_FALSE(r->open().ok());
   }
 
@@ -590,9 +590,8 @@ TEST_F(VortexEncryptionTest, RejectsUnsupportedAlgorithmMissingWrongKeyTampering
       f.seekp(32);
       f.write(&b, 1);
     }
-    auto r = std::make_shared<vortex::VortexFormatReader>(
-        fs_, schema_, tampered, read_props, schema_->field_names(), 0, 0,
-        [raw_key](const std::string&) { return raw_key; });
+    auto r = std::make_shared<vortex::VortexFormatReader>(fs_, schema_, tampered, read_props, schema_->field_names(), 0,
+                                                          0, [raw_key](const std::string&) { return raw_key; });
     auto open_st = r->open();
     if (open_st.ok()) {
       auto read_res = r->read_with_range(0, static_cast<uint64_t>(batch_->num_rows()));
@@ -627,8 +626,8 @@ TEST_F(VortexEncryptionTest, ZeroRowEncryptedWriteVsCloseWithoutWrite) {
   // 1. Close without Write creates no file.
   {
     const std::string unused = root_ + "/enc_unused.vx";
-    ASSERT_AND_ASSIGN(auto w,
-                      vortex::VortexFileWriter::Open(fs_, schema_, unused, std::make_shared<const api::Properties>(props)));
+    ASSERT_AND_ASSIGN(
+        auto w, vortex::VortexFileWriter::Open(fs_, schema_, unused, std::make_shared<const api::Properties>(props)));
     ASSERT_AND_ASSIGN(auto cg, w->Close());
     EXPECT_EQ(cg.Get<uint64_t>(api::kPropertyFileSize), 0u);
     EXPECT_EQ(cg.Get<uint64_t>(api::kPropertyFooterSize), 0u);
@@ -676,7 +675,8 @@ TEST_F(VortexEncryptionTest, TokioExecutionBoundariesFourControls) {
       fs_, schema_, path, read_props, schema_->field_names(), cgfile.Get<uint64_t>(api::kPropertyFileSize),
       cgfile.Get<uint64_t>(api::kPropertyFooterSize), retriever);
   ASSERT_STATUS_OK(normal_reader->open());
-  ASSERT_AND_ASSIGN(auto lazy_sync_stream, normal_reader->read_with_range(0, static_cast<uint64_t>(batch_->num_rows())));
+  ASSERT_AND_ASSIGN(auto lazy_sync_stream,
+                    normal_reader->read_with_range(0, static_cast<uint64_t>(batch_->num_rows())));
   const int calls_before_async = kms_calls.load();
 
   auto started = std::make_shared<folly::Baton<>>();
@@ -703,11 +703,13 @@ TEST_F(VortexEncryptionTest, TokioExecutionBoundariesFourControls) {
                      if (!st.ok()) {
                        return folly::makeSemiFuture(st);
                      }
-                     // Control (3): sync get_chunks() called directly on Tokio worker thread -> Status::IOError, no panic!
+                     // Control (3): sync get_chunks() called directly on Tokio worker thread -> Status::IOError, no
+                     // panic!
                      auto sync_chunks_res = async_reader->get_chunks({0});
                      control3_status = sync_chunks_res.status();
 
-                     // Control (4): lazy sync stream created on normal thread consumed on Tokio thread -> Status::IOError!
+                     // Control (4): lazy sync stream created on normal thread consumed on Tokio thread ->
+                     // Status::IOError!
                      std::shared_ptr<arrow::RecordBatch> unused_batch;
                      control4_status = lazy_sync_stream->ReadNext(&unused_batch);
 
@@ -766,6 +768,111 @@ TEST_F(VortexEncryptionTest, TokioExecutionBoundariesFourControls) {
   EXPECT_EQ(kms_calls.load() - calls_before_async, 1);
 }
 
+TEST_F(VortexEncryptionTest, WriterRetainsFilesystemForDelayedOpenAndReleasesItOnDestruction) {
+  const auto path = root_ + "/delayed.vx";
+  auto props = std::make_shared<const api::Properties>(MakeEncryptedProps(MakeBinaryKey(16), "key"));
+  std::weak_ptr<arrow::fs::FileSystem> filesystem = fs_;
+  ASSERT_AND_ASSIGN(auto writer, vortex::VortexFileWriter::Open(fs_, schema_, path, props));
+  fs_.reset();
+
+  // Only the wrapper held by Rust should own the filesystem before the first write.
+  ASSERT_EQ(filesystem.use_count(), 1);
+  ASSERT_FALSE(std::filesystem::exists(path));
+  ASSERT_STATUS_OK(writer->Write(batch_));
+  ASSERT_AND_ASSIGN(auto file, writer->Close());
+  writer.reset();
+  EXPECT_TRUE(filesystem.expired());
+  EXPECT_GT(file.Get<uint64_t>(api::kPropertyFileSize), 0u);
+  EXPECT_EQ(std::filesystem::file_size(path), file.Get<uint64_t>(api::kPropertyFileSize));
+}
+
+TEST_F(VortexEncryptionTest, FailedFinishAbortsUploadWithoutDeletingPreviousObject) {
+  class FailedUpload final : public arrow::io::OutputStream {
+ public:
+    arrow::Status Write(const void*, int64_t size) override {
+      written += size;
+      return arrow::Status::OK();
+    }
+    arrow::Result<int64_t> Tell() const override { return written; }
+    arrow::Status Flush() override { return arrow::Status::IOError("injected finish failure"); }
+    arrow::Status Abort() override {
+      ++aborts;
+      return arrow::Status::OK();
+    }
+    arrow::Status Close() override {
+      ++commits;
+      return arrow::Status::OK();
+    }
+    bool closed() const override { return aborts || commits; }
+    int64_t written = 0;
+    int aborts = 0;
+    int commits = 0;
+  };
+  class UploadFS final : public arrow::fs::LocalFileSystem {
+ public:
+    std::string type_name() const override { return "test-object-store"; }
+    arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenOutputStream(
+        const std::string&, const std::shared_ptr<const arrow::KeyValueMetadata>&) override {
+      return upload;
+    }
+    std::shared_ptr<FailedUpload> upload = std::make_shared<FailedUpload>();
+  };
+
+  const auto path = root_ + "/previous.vx";
+  std::ofstream(path) << "previous";
+  auto fs = std::make_shared<UploadFS>();
+  auto props = std::make_shared<const api::Properties>(MakeEncryptedProps(MakeBinaryKey(16), "key"));
+  ASSERT_AND_ASSIGN(auto writer, vortex::VortexFileWriter::Open(fs, schema_, path, props));
+  ASSERT_STATUS_OK(writer->Write(batch_));
+  EXPECT_FALSE(writer->Close().ok());
+  EXPECT_GT(fs->upload->written, 0);
+  EXPECT_EQ(fs->upload->aborts, 1);
+  EXPECT_EQ(fs->upload->commits, 0);
+  EXPECT_TRUE(std::filesystem::exists(path));
+}
+
+TEST_F(VortexEncryptionTest, LargePlaintextFooterWithKeyRetriever) {
+  const auto path = root_ + "/large-plain.vx";
+  ASSERT_AND_ASSIGN(auto file, WriteVortex(path, MakePlainProps(), batch_));
+  const auto original_size = file.Get<uint64_t>(api::kPropertyFileSize);
+  // Move only the Postscript and EOF, leaving a sparse gap after the footer
+  // segments. All absolute offsets in the plaintext file remain valid.
+  {
+    std::fstream stream(path, std::ios::binary | std::ios::in | std::ios::out);
+    uint8_t eof[kEofSize];
+    stream.seekg(original_size - kEofSize);
+    ASSERT_TRUE(stream.read(reinterpret_cast<char*>(eof), kEofSize));
+    const auto tail_size = kEofSize + (eof[2] | (eof[3] << 8));
+    ASSERT_LE(tail_size, original_size);
+    std::vector<char> tail(tail_size);
+    stream.seekg(original_size - tail_size);
+    ASSERT_TRUE(stream.read(tail.data(), tail.size()));
+    stream.seekp(original_size - tail_size + kMaxUnauthenticatedFooterBytes);
+    ASSERT_TRUE(stream.write(tail.data(), tail.size()));
+  }
+
+  const auto file_size = original_size + kMaxUnauthenticatedFooterBytes;
+  std::atomic<int> calls{0};
+  KeyRetriever kr = [&](const std::string&) {
+    ++calls;
+    return std::string{};
+  };
+  auto props = std::make_shared<const api::Properties>(MakePlainProps());
+  for (bool async : {false, true}) {
+    auto reader = std::make_shared<vortex::VortexFormatReader>(fs_, schema_, path, props, schema_->field_names(),
+                                                               file_size, 0, kr);
+    ASSERT_STATUS_OK(async ? reader->open_async().get() : reader->open());
+  }
+
+  auto sparse_fs = std::make_shared<InMemorySparseFS>();
+  sparse_fs->EnsureFile("plain.sparse");
+  vortex::VortexFooterReader reader(sparse_fs, "plain.sparse", path, file_size, 1, kr);
+  ASSERT_STATUS_OK(reader.Open(fs_, /*load_zonemap=*/false));
+  EXPECT_EQ(reader.rows(), static_cast<uint64_t>(batch_->num_rows()));
+  EXPECT_GT(reader.footer_size() + kEofSize, kMaxUnauthenticatedFooterBytes);
+  EXPECT_EQ(calls.load(), 0);
+}
+
 TEST_F(VortexEncryptionTest, Unauthenticated64MiBFooterBudgetAndOversizedHintDegradation) {
   const std::string raw_key = MakeBinaryKey(16, 0x77);
   const std::string path = root_ + "/budget_src.vx";
@@ -782,9 +889,9 @@ TEST_F(VortexEncryptionTest, Unauthenticated64MiBFooterBudgetAndOversizedHintDeg
     };
     const uint64_t oversized_hint = kMaxUnauthenticatedFooterBytes + 1024;
     for (bool is_async : {false, true}) {
-      auto r = std::make_shared<vortex::VortexFormatReader>(
-          fs_, schema_, path, read_props, schema_->field_names(), cgfile.Get<uint64_t>(api::kPropertyFileSize),
-          oversized_hint, kr);
+      auto r = std::make_shared<vortex::VortexFormatReader>(fs_, schema_, path, read_props, schema_->field_names(),
+                                                            cgfile.Get<uint64_t>(api::kPropertyFileSize),
+                                                            oversized_hint, kr);
       ASSERT_STATUS_OK(is_async ? r->open_async().get() : r->open());
     }
     EXPECT_EQ(calls.load(), 2);
@@ -796,9 +903,8 @@ TEST_F(VortexEncryptionTest, Unauthenticated64MiBFooterBudgetAndOversizedHintDeg
   std::ifstream ifs(path, std::ios::binary);
   std::vector<uint8_t> real_bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
   ASSERT_GT(real_bytes.size(), 16u);
-  const uint16_t ps_size =
-      static_cast<uint16_t>(real_bytes[real_bytes.size() - 6]) |
-      (static_cast<uint16_t>(real_bytes[real_bytes.size() - 5]) << 8);
+  const uint16_t ps_size = static_cast<uint16_t>(real_bytes[real_bytes.size() - 6]) |
+                           (static_cast<uint16_t>(real_bytes[real_bytes.size() - 5]) << 8);
   ASSERT_LE(static_cast<size_t>(ps_size) + kEofSize, real_bytes.size());
   std::vector<uint8_t> ps_and_eof(real_bytes.end() - (ps_size + kEofSize), real_bytes.end());
 
@@ -824,8 +930,8 @@ TEST_F(VortexEncryptionTest, Unauthenticated64MiBFooterBudgetAndOversizedHintDeg
     auto vfs = std::make_shared<SingleVirtualFileFS>(fake_path, vfile);
     auto sparse_fs = std::make_shared<InMemorySparseFS>();
     sparse_fs->EnsureFile("oversized.sparse");
-    auto footer_reader = std::make_shared<vortex::VortexFooterReader>(sparse_fs, "oversized.sparse", fake_path,
-                                                                      fake_file_size, 0, kr);
+    auto footer_reader =
+        std::make_shared<vortex::VortexFooterReader>(sparse_fs, "oversized.sparse", fake_path, fake_file_size, 0, kr);
     auto st = footer_reader->Open(vfs, /*load_zonemap=*/false);
     EXPECT_FALSE(st.ok());
     EXPECT_LE(vfile->total_bytes_read(), kMaxUnauthenticatedFooterBytes);
@@ -884,8 +990,8 @@ TEST_F(VortexEncryptionTest, SparseFooterReaderEncryptedV2EdgeCasesAndSingleKmsC
     };
     auto sparse_fs = std::make_shared<InMemorySparseFS>();
     sparse_fs->EnsureFile("badkey.sparse");
-    auto fr = std::make_shared<vortex::VortexFooterReader>(sparse_fs, "badkey.sparse", path, file_size, footer_size,
-                                                           bad_kr);
+    auto fr =
+        std::make_shared<vortex::VortexFooterReader>(sparse_fs, "badkey.sparse", path, file_size, footer_size, bad_kr);
     EXPECT_FALSE(fr->Open(fs_, /*load_zonemap=*/true).ok());
     EXPECT_EQ(calls.load(), 1);
   }
@@ -904,8 +1010,8 @@ TEST_F(VortexEncryptionTest, SparseFooterReaderEncryptedV2EdgeCasesAndSingleKmsC
     };
     auto sparse_fs = std::make_shared<InMemorySparseFS>();
     sparse_fs->EnsureFile("bigps.sparse");
-    auto fr = std::make_shared<vortex::VortexFooterReader>(
-        sparse_fs, "bigps.sparse", big_path, big_cg.Get<uint64_t>(api::kPropertyFileSize), 1, big_kr);
+    auto fr = std::make_shared<vortex::VortexFooterReader>(sparse_fs, "bigps.sparse", big_path,
+                                                           big_cg.Get<uint64_t>(api::kPropertyFileSize), 1, big_kr);
     ASSERT_STATUS_OK(fr->Open(fs_, /*load_zonemap=*/true));
     EXPECT_EQ(big_calls.load(), 1);
     EXPECT_EQ(fr->rows(), static_cast<uint64_t>(batch_->num_rows()));
@@ -934,7 +1040,8 @@ TEST_F(VortexEncryptionTest, SparseFooterReaderEncryptedV2EdgeCasesAndSingleKmsC
         std::vector<std::string>{"id"}, file_size, fr->footer_size(), kr);
     ASSERT_STATUS_OK(reader->open());
 
-    // Materialize data cells FIRST so unfiltered read succeeds and any filtered failure is strictly due to missing ZoneMaps.
+    // Materialize data cells FIRST so unfiltered read succeeds and any filtered failure is strictly due to missing
+    // ZoneMaps.
     EXPECT_FALSE(sparse_fs->EnsureFile("enc.sparse")->WriteRanges().empty());
     std::vector<milvus::cachinglayer::cid_t> all_cell_ids(metas->size());
     for (size_t i = 0; i < metas->size(); ++i) all_cell_ids[i] = static_cast<milvus::cachinglayer::cid_t>(i);
@@ -978,9 +1085,9 @@ TEST_F(VortexEncryptionTest, ConcurrentBoundedBlockingKeyRetrieverOpens) {
   std::vector<folly::Future<arrow::Status>> futures;
   futures.reserve(kConcurrency);
   for (int i = 0; i < kConcurrency; ++i) {
-    auto r = std::make_shared<vortex::VortexFormatReader>(
-        fs_, schema_, path, read_props, schema_->field_names(), cgfile.Get<uint64_t>(api::kPropertyFileSize),
-        cgfile.Get<uint64_t>(api::kPropertyFooterSize), slow_kr);
+    auto r = std::make_shared<vortex::VortexFormatReader>(fs_, schema_, path, read_props, schema_->field_names(),
+                                                          cgfile.Get<uint64_t>(api::kPropertyFileSize),
+                                                          cgfile.Get<uint64_t>(api::kPropertyFooterSize), slow_kr);
     futures.push_back(r->open_async().via(&pool).thenValue([r](arrow::Status st) -> arrow::Status {
       ARROW_RETURN_NOT_OK(st);
       ARROW_ASSIGN_OR_RAISE(auto tbl, r->take({0, 1}));

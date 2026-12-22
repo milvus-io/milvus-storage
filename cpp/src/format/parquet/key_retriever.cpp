@@ -14,7 +14,6 @@
 
 #include "milvus-storage/format/parquet/key_retriever.h"
 #include <cassert>
-#include <parquet/exception.h>
 
 namespace milvus_storage::parquet {
 
@@ -26,10 +25,10 @@ KeyRetriever::KeyRetriever(const std::function<std::string(const std::string&)>&
 std::string KeyRetriever::GetKey(const std::string& key_metadata) {
   try {
     return key_retriever_callback_(key_metadata);
-  } catch (const ::parquet::ParquetException&) {
-    throw;
   } catch (...) {
-    throw ::parquet::ParquetException("KeyRetriever callback failed");
+    // Parquet rejects an empty key as unavailable. Keep callback exceptions
+    // and their potentially sensitive messages out of the reader.
+    return {};
   }
 }
 

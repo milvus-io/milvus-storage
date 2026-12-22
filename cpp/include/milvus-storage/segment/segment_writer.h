@@ -139,15 +139,18 @@ class SegmentWriter {
                                                               const std::shared_ptr<arrow::Schema>& schema,
                                                               const SegmentWriterConfig& config);
 
-  // write a RecordBatch
-  // Supply GetInputSchema(). Validation errors before processing LOB columns
-  // are recoverable. After column processing starts, failures require Abort().
-  // TEXT columns are automatically extracted and written to LOB files
-  // the LOBReferences are stored in the Parquet files
+  // Write a batch matching GetInputSchema(), replacing LOB values with references.
+  // Correct and retry only failures known to come from input prechecks (schema,
+  // batch layout, LOB nullability or array validation). Decoding rewrite references
+  // and validating the decoded values happen after these checks.
+  // Once processing starts, the first failure from Write, Flush or Close persists
+  // across all three calls. Call Abort() and start over, including when unsure
+  // which stage failed. The status code alone cannot distinguish the stages.
   virtual arrow::Status Write(const std::shared_ptr<arrow::RecordBatch>& batch) = 0;
 
   // flush all buffered data to storage
   // this does not close the writer or commit the transaction
+  // On failure, call Abort() without retrying.
   virtual arrow::Status Flush() = 0;
 
   // close the writer and return write output
@@ -157,11 +160,10 @@ class SegmentWriter {
   //   - rows_written: total rows written
   //   - text_summaries: encoder counters by TEXT field ID
   // does NOT commit manifest — caller must use Transaction to commit
+  // On failure, call Abort() without retrying or committing.
   virtual arrow::Result<SegmentWriteOutput> Close() = 0;
 
-  // abort the writer and clean up all created files
-  // this will delete any LOB files and Parquet files that were created
-  // does NOT commit the transaction
+  // Stop writing without committing. Cleanup of uncommitted files is best effort.
   virtual arrow::Status Abort() = 0;
 
   // get the number of rows written so far
@@ -179,7 +181,8 @@ class SegmentWriter {
   // Fields in rewrite mode receive binary LOB references instead of logical values.
   virtual std::shared_ptr<arrow::Schema> GetInputSchema() const { return GetOriginalSchema(); }
 
-  // check if the writer is closed
+  // True after a successful Close() or Abort(). A failed writer can still
+  // return false, so this cannot establish whether it is safe to retry.
   virtual bool IsClosed() const = 0;
 
   protected:

@@ -309,9 +309,8 @@ static void test_segment_cmek_c_api_basic(void) {
   LoonSegmentWriterConfig writer_config;
   LoonSegmentReaderConfig reader_config;
 
-  const char* enc_keys[500] = {"writer.policy",     "writer.format",
-                               "writer.enc.enable", "writer.enc.key",
-                               "writer.enc.meta",   "writer.enc.algorithm"};
+  const char* enc_keys[500] = {"writer.policy",  "writer.format",   "writer.enc.enable",
+                               "writer.enc.key", "writer.enc.meta", "writer.enc.algorithm"};
   const char* enc_vals[500] = {"single", "vortex", "true", "MDEyMzQ1Njc4OWFiY2RlZg==", "seg-c-key-v1", "AES_GCM_V1"};
   size_t enc_count = init_test_props(enc_keys, enc_vals, 6, 500, SEGMENT_TEST_ROOT_PATH);
 
@@ -373,9 +372,9 @@ static void test_segment_cmek_c_api_basic(void) {
      export stream, destroy parent handle BEFORE consuming stream. */
   memset(&reader_config, 0, sizeof(reader_config));
   schema = create_test_struct_schema();
-  rc = loon_segment_reader_open_with_keyretriever(SEGMENT_TEST_BASE_PATH, committed_version, manifest_size, schema,
-                                                  NULL, 0, &reader_config, &read_pp, test_segment_c_key_retriever,
-                                                  &reader);
+  rc =
+      loon_segment_reader_open_with_keyretriever(SEGMENT_TEST_BASE_PATH, committed_version, manifest_size, schema, NULL,
+                                                 0, &reader_config, &read_pp, test_segment_c_key_retriever, &reader);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
   release_schema(schema);
 

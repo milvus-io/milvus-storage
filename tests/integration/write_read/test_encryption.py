@@ -8,6 +8,7 @@ import pyarrow as pa
 import pytest
 from milvus_storage import Properties, Reader, Transaction, Writer
 from milvus_storage import reader as reader_module
+from milvus_storage import writer as writer_module
 from milvus_storage.exceptions import FFIError, InvalidArgumentError
 from milvus_storage.manifest import ColumnGroups
 
@@ -31,7 +32,8 @@ def _read_ids(reader, method):
         for backend in (None, "cpp")
         for length in (16, 24, 32)
         for algorithm in ("AES_GCM_V1", "AES_GCM_CTR_V1")
-    ] + [("rust", 16, "AES_GCM_V1"), ("rust", 32, "AES_GCM_V1")],
+    ]
+    + [("rust", 16, "AES_GCM_V1"), ("rust", 32, "AES_GCM_V1")],
 )
 @pytest.mark.e2e_smoke
 def test_binary_encryption_key_roundtrip(
@@ -52,29 +54,26 @@ def test_binary_encryption_key_roundtrip(
         }
     )
     with Writer(temp_case_path, schema, properties) as writer:
-        writer.write(
-            pa.record_batch([pa.array(range(5), type=pa.int64())], schema=schema)
-        )
+        writer.write(pa.record_batch([pa.array(range(5), type=pa.int64())], schema=schema))
         column_groups = writer.close()
 
-    read_backends = [None, "rust"] if (key_length in (16, 32) and algorithm == "AES_GCM_V1") else [None]
+    read_backends = (
+        [None, "rust"] if (key_length in (16, 32) and algorithm == "AES_GCM_V1") else [None]
+    )
     with column_groups:
         for read_backend in read_backends:
             read_props = dict(default_properties)
             if read_backend:
                 read_props["reader.parquet.backend"] = read_backend
             with Reader(column_groups, schema, properties=read_props) as reader:
-                reader.set_key_retriever(
-                    lambda metadata: key if metadata == "e2e-key" else None
-                )
+                reader.set_key_retriever(lambda metadata: key if metadata == "e2e-key" else None)
                 ids = _read_ids(reader, method)
             assert ids == ([0, 2, 4] if method == "take" else list(range(5)))
 
 
 @pytest.mark.parametrize(
     "key_length,algorithm,reason",
-    [(24, "AES_GCM_V1", "24 bytes"),
-     (16, "AES_GCM_CTR_V1", "AES_GCM_CTR_V1")],
+    [(24, "AES_GCM_V1", "24 bytes"), (16, "AES_GCM_CTR_V1", "AES_GCM_CTR_V1")],
 )
 def test_rust_writer_rejects_unsupported_encryption(
     temp_case_path, default_properties, key_length, algorithm, reason
@@ -96,9 +95,7 @@ def test_rust_writer_rejects_unsupported_encryption(
 
 
 @pytest.mark.parametrize("cache_enabled", ["true", "false"])
-def test_encryption_keys_are_selected_per_file(
-    temp_case_path, default_properties, cache_enabled
-):
+def test_encryption_keys_are_selected_per_file(temp_case_path, default_properties, cache_enabled):
     schema = pa.schema([pa.field("id", pa.int64())])
     keys = {
         "first": bytes([0, 255, 128, 1]) * 4,
@@ -114,11 +111,7 @@ def test_encryption_keys_are_selected_per_file(
             }
         )
         with Writer(temp_case_path, schema, properties) as writer:
-            writer.write(
-                pa.record_batch(
-                    [pa.array(range(part * 5, part * 5 + 5))], schema=schema
-                )
-            )
+            writer.write(pa.record_batch([pa.array(range(part * 5, part * 5 + 5))], schema=schema))
             written = writer.close()
         with Transaction(temp_case_path, properties) as txn:
             txn.append_files(written)
@@ -141,9 +134,7 @@ def test_encryption_keys_are_selected_per_file(
             reader.set_key_retriever(lookup)
             assert _read_ids(reader, "scan") == list(range(10))
             assert [
-                row
-                for batch in reader.take([0, 4, 5, 9])
-                for row in batch.column("id").to_pylist()
+                row for batch in reader.take([0, 4, 5, 9]) for row in batch.column("id").to_pylist()
             ] == [0, 4, 5, 9]
     assert set(seen) == set(keys)
 
@@ -155,9 +146,7 @@ def test_encryption_keys_are_selected_per_file(
 )
 @pytest.mark.parametrize("method", ["scan", "take", "chunk"])
 @pytest.mark.e2e_smoke
-def test_key_retriever_failure_retains_original_reason(
-    temp_case_path, default_properties, method
-):
+def test_key_retriever_failure_retains_original_reason(temp_case_path, default_properties, method):
     schema = pa.schema([pa.field("id", pa.int64())])
     key = bytes([0, 255, 128, 1]) * 4
     properties = dict(default_properties)
@@ -169,9 +158,7 @@ def test_key_retriever_failure_retains_original_reason(
         }
     )
     with Writer(temp_case_path, schema, properties) as writer:
-        writer.write(
-            pa.record_batch([pa.array(range(5), type=pa.int64())], schema=schema)
-        )
+        writer.write(pa.record_batch([pa.array(range(5), type=pa.int64())], schema=schema))
         column_groups = writer.close()
 
     marker = "kms-e2e-original-cause"
@@ -179,9 +166,7 @@ def test_key_retriever_failure_retains_original_reason(
     def failing_retriever(metadata):
         raise RuntimeError(f"{marker}: {metadata}")
 
-    with column_groups, Reader(
-        column_groups, schema, properties=default_properties
-    ) as reader:
+    with column_groups, Reader(column_groups, schema, properties=default_properties) as reader:
         reader.set_key_retriever(failing_retriever)
         with pytest.raises(FFIError) as failure:
             _read_ids(reader, method)
@@ -196,6 +181,62 @@ def test_key_retriever_failure_retains_original_reason(
     assert marker in "\n".join(messages)
 
 
+@pytest.mark.parametrize("capability", ["missing", "false"])
+@pytest.mark.parametrize(
+    "formats",
+    [
+        {"writer.format": "vortex"},
+        {
+            "writer.format": "parquet",
+            "writer.policy": "schema_based",
+            "writer.split.schema_based.patterns": "id,value",
+            "writer.split.schema_based.formats": "parquet, vortex ",
+        },
+    ],
+)
+@pytest.mark.e2e_smoke
+def test_vortex_encryption_requires_native_support(default_properties, formats, capability):
+    props = {
+        **default_properties,
+        **formats,
+        "writer.enc.enable": "True",
+        "writer.enc.key": base64.b64encode(bytes(range(16))).decode("ascii"),
+        "writer.enc.meta": "key-id",
+    }
+    schema = pa.schema([("id", pa.int64()), ("value", pa.string())])
+    with mock.patch.object(writer_module, "get_library") as get_library:
+        lib = get_library.return_value.lib
+        if capability == "missing":
+            del lib.loon_writer_supports_vortex_encryption
+        else:
+            lib.loon_writer_supports_vortex_encryption.return_value = False
+        with pytest.raises(FFIError, match="Vortex encryption support"):
+            Writer("unused", schema, props)
+        lib.loon_writer_new.assert_not_called()
+
+
+@pytest.mark.parametrize("fmt,enabled", [("vortex", "false"), ("parquet", "true")])
+def test_unaffected_writes_allow_missing_vortex_capability(
+    temp_case_path, default_properties, fmt, enabled
+):
+    props = {
+        **default_properties,
+        "writer.format": fmt,
+        "writer.enc.enable": enabled,
+    }
+    if enabled == "true":
+        props["writer.enc.key"] = base64.b64encode(bytes(range(16))).decode("ascii")
+        props["writer.enc.meta"] = "key-id"
+    lib = mock.Mock(wraps=writer_module.get_library().lib)
+    del lib.loon_writer_supports_vortex_encryption
+    batch = pa.record_batch({"id": [1]})
+    with mock.patch.object(writer_module, "get_library") as get_library:
+        get_library.return_value.lib = lib
+        with Writer(temp_case_path, batch.schema, props) as writer:
+            writer.write(batch)
+            writer.close().destroy()
+
+
 @pytest.mark.parametrize("method", ["scan", "take", "chunk"])
 @pytest.mark.parametrize("key_length", [16, 24, 32])
 @pytest.mark.e2e_smoke
@@ -203,7 +244,9 @@ def test_vortex_binary_encryption_key_roundtrip(
     temp_case_path, default_properties, method, key_length
 ):
     schema = pa.schema([pa.field("id", pa.int64())])
-    key = bytes([(i * 19 + 3) % 256 if i not in (0, key_length // 2) else 0 for i in range(key_length)])
+    key = bytes(
+        [(i * 19 + 3) % 256 if i not in (0, key_length // 2) else 0 for i in range(key_length)]
+    )
     properties = {
         **default_properties,
         "writer.format": "vortex",
@@ -213,17 +256,20 @@ def test_vortex_binary_encryption_key_roundtrip(
         "writer.enc.algorithm": "AES_GCM_V1",
     }
     with Writer(temp_case_path, schema, properties) as writer:
-        writer.write(
-            pa.record_batch([pa.array(range(5), type=pa.int64())], schema=schema)
-        )
+        writer.write(pa.record_batch([pa.array(range(5), type=pa.int64())], schema=schema))
         column_groups = writer.close()
+
+    seen = []
+
+    def lookup(metadata):
+        seen.append(metadata)
+        return key if metadata == "vortex-e2e-key" else None
 
     with column_groups:
         with Reader(column_groups, schema, properties=default_properties) as reader:
-            reader.set_key_retriever(
-                lambda metadata: key if metadata == "vortex-e2e-key" else None
-            )
+            reader.set_key_retriever(lookup)
             ids = _read_ids(reader, method)
+        assert set(seen) == {"vortex-e2e-key"}
         assert ids == ([0, 2, 4] if method == "take" else list(range(5)))
 
 
@@ -301,9 +347,14 @@ def test_vortex_mixed_plaintext_and_multi_key_parallel_take(
             reader.set_key_retriever(lookup)
             assert _read_ids(reader, "scan") == list(range(30))
             taken = reader.take([0, 9, 10, 19, 20, 29], parallelism=4)
-            assert [
-                row for batch in taken for row in batch.column("id").to_pylist()
-            ] == [0, 9, 10, 19, 20, 29]
+            assert [row for batch in taken for row in batch.column("id").to_pylist()] == [
+                0,
+                9,
+                10,
+                19,
+                20,
+                29,
+            ]
     assert set(seen) == {"k1", "k2"}
 
 
@@ -340,9 +391,7 @@ def test_scan_native_stream_keepalive_survives_parent_reader_gc(
 ):
     schema = pa.schema([pa.field("id", pa.int64())])
     key = bytes((i * 7 + 5) % 256 for i in range(32))
-    manifest = _write_two_encrypted_vortex_files(
-        temp_case_path, default_properties, schema, key
-    )
+    manifest = _write_two_encrypted_vortex_files(temp_case_path, default_properties, schema, key)
 
     keepalives = getattr(reader_module, "_STREAM_KEEPALIVES", None)
     before_count = len(keepalives) if keepalives is not None else 0
@@ -379,21 +428,17 @@ def test_scan_native_stream_keepalive_survives_parent_reader_gc(
         assert len(keepalives) == before_count
 
 
-def test_chunk_reader_keepalive_survives_parent_reader_gc(
-    temp_case_path, default_properties
-):
+def test_chunk_reader_keepalive_survives_parent_reader_gc(temp_case_path, default_properties):
     schema = pa.schema([pa.field("id", pa.int64())])
     key = bytes((i * 13 + 3) % 256 for i in range(32))
-    manifest = _write_two_encrypted_vortex_files(
-        temp_case_path, default_properties, schema, key
-    )
+    manifest = _write_two_encrypted_vortex_files(temp_case_path, default_properties, schema, key)
 
     with ColumnGroups.from_list(manifest.column_groups) as groups:
         reader = Reader(groups, schema, properties=default_properties)
         reader.set_key_retriever(lambda _meta: key)
         chunk_reader = reader.get_chunk_reader(0)
 
-        # Destroy parent Reader before chunk_reader triggers callback-dependent reopens.
+        # The chunk reader must outlive its parent even when it reuses a Vortex handle.
         reader.close()
         del reader
         gc.collect()
@@ -409,9 +454,7 @@ def test_scan_keepalive_cleans_up_on_early_close_and_import_failure(
 ):
     schema = pa.schema([pa.field("id", pa.int64())])
     key = bytes((i * 11 + 1) % 256 for i in range(16))
-    manifest = _write_two_encrypted_vortex_files(
-        temp_case_path, default_properties, schema, key
-    )
+    manifest = _write_two_encrypted_vortex_files(temp_case_path, default_properties, schema, key)
     keepalives = getattr(reader_module, "_STREAM_KEEPALIVES", None)
     before_count = len(keepalives) if keepalives is not None else 0
 

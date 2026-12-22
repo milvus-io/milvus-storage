@@ -136,6 +136,41 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_footer_budget_is_checked_before_committing_local_output() -> Result<()> {
+        use crate::filesystem_opendal::tests::LocalOperatorFixture;
+
+        let fixture = LocalOperatorFixture::new();
+        for extra in [0, 1] {
+            let path = if extra == 0 {
+                "at-limit.vx"
+            } else {
+                "too-large.vx"
+            };
+            let (stream, handle) = ObjectStoreWriterCpp::new(
+                fixture.filesystem.clone(),
+                true,
+                path,
+                VORTEX_RT.handle(),
+            )?;
+            let options = build_and_validate_write_options(true, Some((&[0; 16], b"key")))?;
+            let input = Buffer::from(vec![1_i32, 2, 3]).into_array();
+            let summary = VORTEX_RT.block_on(options.write(stream, input.to_array_stream()))?;
+            let output = fixture.root.path().join(path);
+            assert!(output.exists());
+            // Model the physical span without allocating a 64 MiB schema.
+            let start = footer_start_from_segments(summary.footer().segment_map())?;
+            let result = commit_writer(
+                handle,
+                summary.footer(),
+                start + MAX_UNAUTHENTICATED_FOOTER_BYTES + extra,
+            );
+            assert_eq!(result.is_ok(), extra == 0);
+            assert_eq!(output.exists(), extra == 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn overflowing_segment_end_is_rejected() {
         let segments = [SegmentSpec {
             offset: u64::MAX,
@@ -1085,7 +1120,8 @@ impl Scheme for StringZstdScheme {
 }
 
 pub(crate) struct VortexWriter {
-    pub fswrapper_ptr: *mut u8,
+    is_local: bool,
+    filesystem: cxx::SharedPtr<crate::lance_ffi::FileSystemWrapper>,
     pub path: String,
     pub inner_writer: Option<Writer<'static>>,
     pub writer_handle: Option<ObjectStoreWriterHandle>,
@@ -1125,8 +1161,9 @@ pub(crate) fn vortex_validate_encryption_options(
     Ok(())
 }
 
-pub(crate) unsafe fn open_writer(
-    fswrapper_ptr: *mut u8,
+pub(crate) fn open_writer(
+    filesystem: cxx::SharedPtr<crate::lance_ffi::FileSystemWrapper>,
+    is_local: bool,
     path: &str,
     enable_stats: bool,
     format_version: u32,
@@ -1154,12 +1191,70 @@ pub(crate) unsafe fn open_writer(
             .build()
     };
     Ok(Box::new(VortexWriter {
-        fswrapper_ptr,
+        is_local,
+        filesystem,
         path: path.to_string(),
         inner_writer: None,
         writer_handle: None,
         write_options: Some(options.with_strategy(strategy)),
     }))
+}
+
+fn commit_writer(
+    writer_handle: ObjectStoreWriterHandle,
+    footer: &Footer,
+    file_size: u64,
+) -> Result<ffi::VortexWriteSummary> {
+    let footer_start = footer_start_from_segments(footer.segment_map())?;
+
+    if footer_start > file_size {
+        bail!(
+            "Vortex footer start {} exceeds file size {}",
+            footer_start,
+            file_size
+        );
+    }
+    if !footer.encryption_specs().is_empty()
+        && file_size - footer_start > MAX_UNAUTHENTICATED_FOOTER_BYTES
+    {
+        bail!(
+            "Encrypted Vortex footer ({} bytes) exceeds 64 MiB reader budget",
+            file_size - footer_start
+        );
+    }
+
+    // The Milvus V2 writer places the ZoneMap segments before the footer.
+    // Include them in the tail read hint so the initial read caches them.
+    let mut tail_start = footer_start;
+    let root = unwrap_data_layout(footer.layout())?;
+    if root.encoding_id().as_ref() == LAYOUT_ID {
+        let mut zones = Vec::new();
+        collect_layout_segment_ids(&root.child(1)?, &mut zones)?;
+        for segment_id in zones {
+            let segment = footer
+                .segment_map()
+                .get(segment_id)
+                .ok_or_else(|| anyhow!("Invalid Vortex ZoneMap segment {segment_id}"))?;
+            tail_start = tail_start.min(segment.offset);
+        }
+    }
+    let tail_size = file_size - tail_start;
+    let eof_size = vortex::file::EOF_SIZE as u64;
+    if tail_size < eof_size {
+        bail!(
+            "Vortex footer tail size {} is smaller than EOF size {}",
+            tail_size,
+            eof_size
+        );
+    }
+    let footer_size = tail_size - eof_size;
+
+    // This is the commit point. All fallible summary work must precede it.
+    VORTEX_RT.block_on(writer_handle.close())?;
+    Ok(ffi::VortexWriteSummary {
+        file_size,
+        footer_size,
+    })
 }
 
 impl VortexWriter {
@@ -1192,7 +1287,8 @@ impl VortexWriter {
                 .take()
                 .ok_or_else(|| anyhow!("VortexWriter options already consumed"))?;
             let (objw, writer_handle) = ObjectStoreWriterCpp::new(
-                self.fswrapper_ptr as *mut c_void,
+                self.filesystem.clone(),
+                self.is_local,
                 &self.path,
                 VORTEX_RT.handle(),
             )
@@ -1227,62 +1323,18 @@ impl VortexWriter {
     ) -> Result<crate::vortex_ffi::VortexWriteSummary, Box<dyn std::error::Error>> {
         check_blocking_allowed()?;
         if let Some(w) = self.inner_writer.take() {
-            let summary = VORTEX_RT
-                .block_on(w.finish())
-                .map_err(|e| Box::new(VortexError::from(e)) as Box<dyn std::error::Error>)?;
-            if let Some(writer_handle) = self.writer_handle.take() {
-                VORTEX_RT
-                    .block_on(writer_handle.close())
-                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-            }
-            let file_size = summary.size();
-
-            let footer = summary.footer();
-            let footer_start = footer_start_from_segments(footer.segment_map())
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-
-            if footer_start > file_size {
-                return Err(Box::new(vortex::error::vortex_err!(
-                    "Vortex footer start {} exceeds file size {}",
-                    footer_start,
-                    file_size
-                )));
-            }
-            if !footer.encryption_specs().is_empty()
-                && file_size - footer_start > MAX_UNAUTHENTICATED_FOOTER_BYTES
-            {
-                return Err(Box::new(vortex::error::vortex_err!(
-                    "Encrypted Vortex footer ({} bytes) exceeds 64 MiB reader budget",
-                    file_size - footer_start
-                )));
-            }
-
-            // The Milvus V2 writer places the ZoneMap segments before the footer.
-            // Include them in the tail read hint so the initial read caches them.
-            let mut tail_start = footer_start;
-            let root = unwrap_data_layout(footer.layout())?;
-            if root.encoding_id().as_ref() == LAYOUT_ID {
-                let mut zones = Vec::new();
-                collect_layout_segment_ids(&root.child(1)?, &mut zones)?;
-                for segment_id in zones {
-                    tail_start = tail_start.min(footer.segment_map()[segment_id].offset);
-                }
-            }
-            let tail_size = file_size - tail_start;
-            let eof_size = vortex::file::EOF_SIZE as u64;
-            if tail_size < eof_size {
-                return Err(Box::new(vortex::error::vortex_err!(
-                    "Vortex footer tail size {} is smaller than EOF size {}",
-                    tail_size,
-                    eof_size
-                )));
-            }
-            let footer_size = tail_size - eof_size;
-
-            return Ok(crate::vortex_ffi::VortexWriteSummary {
-                file_size,
-                footer_size,
-            });
+            // Take ownership before finish so every error drops the handle and
+            // aborts the stream immediately, even if C++ retains the failed writer.
+            let writer_handle = self
+                .writer_handle
+                .take()
+                .ok_or_else(|| vortex_err!("Missing Vortex writer handle"))?;
+            let summary = VORTEX_RT.block_on(w.finish())?;
+            return Ok(commit_writer(
+                writer_handle,
+                summary.footer(),
+                summary.size(),
+            )?);
         }
         Ok(crate::vortex_ffi::VortexWriteSummary {
             file_size: 0,
@@ -1928,7 +1980,10 @@ pub(crate) fn vortex_probe_footer_offset(
     if offset < VORTEX_HEADER_SIZE || offset > ps_start {
         bail!("Invalid Vortex footer offset {offset}");
     }
-    if has_key_retriever && file_size - offset > MAX_UNAUTHENTICATED_FOOTER_BYTES {
+    if has_key_retriever
+        && file_size - offset > MAX_UNAUTHENTICATED_FOOTER_BYTES
+        && !is_plaintext_footer_extension(Buffer::copy_from(ps_and_eof), file_size, offset)
+    {
         bail!("Vortex footer read exceeds 64 MiB including EOF");
     }
     Ok(offset)
@@ -1963,12 +2018,13 @@ async fn open_file_impl(
     if footer_size > 0 {
         // Hints may cover additional ZoneMap segments. For keyed opens, keep the
         // initial speculative read within the unauthenticated footer budget.
-        let initial_read_size =
-            if enforce_footer_budget && footer_size > MAX_UNAUTHENTICATED_FOOTER_BYTES - vortex_eof_size() {
-                256 * 1024
-            } else {
-                footer_size as usize + vortex::file::EOF_SIZE
-            };
+        let initial_read_size = if enforce_footer_budget
+            && footer_size > MAX_UNAUTHENTICATED_FOOTER_BYTES - vortex_eof_size()
+        {
+            256 * 1024
+        } else {
+            footer_size as usize + vortex::file::EOF_SIZE
+        };
         open_options = open_options.with_initial_read_size(initial_read_size);
     }
     let tracker = key_retriever.map(|core| {

@@ -112,9 +112,10 @@ TEST(FFISegmentEncryptionTest, DerivedStreamsSurviveIndependentParentDestroyWith
 
   LoonProperties w_props{};
   LoonProperties r_props{};
-  const char* w_keys[] = {"fs.storage_type", "fs.root_path", "writer.policy",     "writer.format",
+  const char* w_keys[] = {"fs.storage_type",   "fs.root_path",   "writer.policy",   "writer.format",
                           "writer.enc.enable", "writer.enc.key", "writer.enc.meta", "writer.enc.algorithm"};
-  const char* w_vals[] = {"local", root.c_str(), "single", "vortex", "true", k1_b64.c_str(), "ffi-seg-k1", "AES_GCM_V1"};
+  const char* w_vals[] = {"local", root.c_str(),   "single",     "vortex",
+                          "true",  k1_b64.c_str(), "ffi-seg-k1", "AES_GCM_V1"};
   ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_properties_create(w_keys, w_vals, 8, &w_props)));
   ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_properties_create(w_keys, w_vals, 4, &r_props)));
 
@@ -140,11 +141,13 @@ TEST(FFISegmentEncryptionTest, DerivedStreamsSurviveIndependentParentDestroyWith
     ArrowSchema c_schema{};
     ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
     LoonSegmentWriterHandle bad_wh = 0;
-    auto rc = loon_segment_writer_new_with_keyretriever(&c_schema, &bad_wcfg, &w_props, TestSegmentCKeyRetriever, &bad_wh);
+    auto rc =
+        loon_segment_writer_new_with_keyretriever(&c_schema, &bad_wcfg, &w_props, TestSegmentCKeyRetriever, &bad_wh);
     EXPECT_FALSE(loon_ffi_is_success(&rc));
     EXPECT_EQ(rc.err_code, LOON_INVALID_ARGS);
     loon_ffi_free_result(&rc);
-    if (c_schema.release) c_schema.release(&c_schema);
+    if (c_schema.release)
+      c_schema.release(&c_schema);
   }
 
   // 2. Write encrypted single-CG Vortex segment with mixed TEXT + BINARY LOB columns.
@@ -168,9 +171,10 @@ TEST(FFISegmentEncryptionTest, DerivedStreamsSurviveIndependentParentDestroyWith
   ArrowSchema c_schema{};
   ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
   LoonSegmentWriterHandle wh = 0;
-  ASSERT_NO_FATAL_FAILURE(
-      AssertFfiOk(loon_segment_writer_new_with_keyretriever(&c_schema, &w_cfg, &w_props, TestSegmentCKeyRetriever, &wh)));
-  if (c_schema.release) c_schema.release(&c_schema);
+  ASSERT_NO_FATAL_FAILURE(AssertFfiOk(
+      loon_segment_writer_new_with_keyretriever(&c_schema, &w_cfg, &w_props, TestSegmentCKeyRetriever, &wh)));
+  if (c_schema.release)
+    c_schema.release(&c_schema);
 
   arrow::Int64Builder id_b;
   arrow::StringBuilder text_b;
@@ -238,7 +242,8 @@ TEST(FFISegmentEncryptionTest, DerivedStreamsSurviveIndependentParentDestroyWith
     ASSERT_TRUE(arrow::ExportSchema(*schema, &rs1).ok());
     ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_segment_reader_open_with_keyretriever(
         seg_path.c_str(), version, manifest_size, &rs1, nullptr, 0, &r_cfg, &r_props, TestSegmentCKeyRetriever, &rh1)));
-    if (rs1.release) rs1.release(&rs1);
+    if (rs1.release)
+      rs1.release(&rs1);
 
     ArrowArrayStream stream1{};
     ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_segment_reader_get_stream(rh1, &stream1)));
@@ -251,7 +256,8 @@ TEST(FFISegmentEncryptionTest, DerivedStreamsSurviveIndependentParentDestroyWith
     std::shared_ptr<arrow::RecordBatch> rb;
     while (true) {
       ASSERT_TRUE((*imported)->ReadNext(&rb).ok());
-      if (!rb) break;
+      if (!rb)
+        break;
       ASSERT_TRUE(rb->ValidateFull().ok());
       EXPECT_EQ(rb->column(1)->type_id(), arrow::Type::STRING);
       EXPECT_EQ(rb->column(2)->type_id(), arrow::Type::BINARY);
@@ -267,7 +273,8 @@ TEST(FFISegmentEncryptionTest, DerivedStreamsSurviveIndependentParentDestroyWith
     ASSERT_TRUE(arrow::ExportSchema(*schema, &rs2).ok());
     ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_segment_reader_open_with_keyretriever(
         seg_path.c_str(), version, manifest_size, &rs2, nullptr, 0, &r_cfg, &r_props, TestSegmentCKeyRetriever, &rh2)));
-    if (rs2.release) rs2.release(&rs2);
+    if (rs2.release)
+      rs2.release(&rs2);
 
     ArrowArrayStream stream2{};
     ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_segment_reader_get_filtered_stream(rh2, "id >= 7", &stream2)));
@@ -280,7 +287,8 @@ TEST(FFISegmentEncryptionTest, DerivedStreamsSurviveIndependentParentDestroyWith
     std::shared_ptr<arrow::RecordBatch> rb;
     while (true) {
       ASSERT_TRUE((*imported)->ReadNext(&rb).ok());
-      if (!rb) break;
+      if (!rb)
+        break;
       ASSERT_TRUE(rb->ValidateFull().ok());
       EXPECT_EQ(rb->column(1)->type_id(), arrow::Type::STRING);
       EXPECT_EQ(rb->column(2)->type_id(), arrow::Type::BINARY);
@@ -324,7 +332,7 @@ TEST(FFISegmentEncryptionTest, CompactionPartialRewriteKeyRotationAndPoisonedArr
   LoonProperties k1_props{};
   LoonProperties k3_props{};
   LoonProperties rd_props{};
-  const char* enc_keys[] = {"fs.storage_type", "fs.root_path", "writer.policy",     "writer.format",
+  const char* enc_keys[] = {"fs.storage_type",   "fs.root_path",   "writer.policy",   "writer.format",
                             "writer.enc.enable", "writer.enc.key", "writer.enc.meta", "writer.enc.algorithm"};
   const char* k1_vals[] = {"local", root.c_str(), "single", "vortex", "true", k1_b64.c_str(), "rot-k1", "AES_GCM_V1"};
   const char* k3_vals[] = {"local", root.c_str(), "single", "vortex", "true", k3_b64.c_str(), "rot-k3", "AES_GCM_V1"};
@@ -354,7 +362,8 @@ TEST(FFISegmentEncryptionTest, CompactionPartialRewriteKeyRotationAndPoisonedArr
   ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
   LoonSegmentWriterHandle src_wh = 0;
   ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_segment_writer_new(&c_schema, &src_wcfg, &k1_props, &src_wh)));
-  if (c_schema.release) c_schema.release(&c_schema);
+  if (c_schema.release)
+    c_schema.release(&c_schema);
 
   arrow::Int64Builder id_b;
   arrow::StringBuilder text_b;
@@ -377,8 +386,8 @@ TEST(FFISegmentEncryptionTest, CompactionPartialRewriteKeyRotationAndPoisonedArr
   LoonTransactionHandle src_txn = 0;
   int64_t src_ver = 0;
   int64_t src_msize = -1;
-  ASSERT_NO_FATAL_FAILURE(
-      AssertFfiOk(loon_transaction_open(src_seg.c_str(), &rd_props, -1, -1, LOON_TRANSACTION_RESOLVE_FAIL, 1, &src_txn)));
+  ASSERT_NO_FATAL_FAILURE(AssertFfiOk(
+      loon_transaction_open(src_seg.c_str(), &rd_props, -1, -1, LOON_TRANSACTION_RESOLVE_FAIL, 1, &src_txn)));
   ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_transaction_append_files(src_txn, src_out.column_groups)));
   for (size_t i = 0; i < src_out.num_lob_files; ++i) {
     ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_transaction_add_lob_file(src_txn, &src_out.lob_files[i])));
@@ -395,10 +404,11 @@ TEST(FFISegmentEncryptionTest, CompactionPartialRewriteKeyRotationAndPoisonedArr
   src_rcfg.num_lob_columns = 2;
   LoonSegmentReaderHandle src_rh = 0;
   ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
-  ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_segment_reader_open_with_keyretriever(
-      src_seg.c_str(), src_ver, src_msize, &c_schema, nullptr, 0, &src_rcfg, &rd_props, TestSegmentCKeyRetriever,
-      &src_rh)));
-  if (c_schema.release) c_schema.release(&c_schema);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertFfiOk(loon_segment_reader_open_with_keyretriever(src_seg.c_str(), src_ver, src_msize, &c_schema, nullptr, 0,
+                                                             &src_rcfg, &rd_props, TestSegmentCKeyRetriever, &src_rh)));
+  if (c_schema.release)
+    c_schema.release(&c_schema);
 
   LoonChunkReaderHandle cr = 0;
   ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_segment_reader_get_chunk_reader(src_rh, 0, nullptr, 0, &cr)));
@@ -432,7 +442,8 @@ TEST(FFISegmentEncryptionTest, CompactionPartialRewriteKeyRotationAndPoisonedArr
   LoonSegmentWriterHandle dst_wh = 0;
   ASSERT_NO_FATAL_FAILURE(AssertFfiOk(
       loon_segment_writer_new_with_keyretriever(&c_schema, &dst_wcfg, &k3_props, TestSegmentCKeyRetriever, &dst_wh)));
-  if (c_schema.release) c_schema.release(&c_schema);
+  if (c_schema.release)
+    c_schema.release(&c_schema);
 
   ArrowArray rw_arr{};
   ASSERT_TRUE(arrow::ExportRecordBatch(*rewrite_batch, &rw_arr).ok());
@@ -443,8 +454,8 @@ TEST(FFISegmentEncryptionTest, CompactionPartialRewriteKeyRotationAndPoisonedArr
   LoonTransactionHandle dst_txn = 0;
   int64_t dst_ver = 0;
   int64_t dst_msize = -1;
-  ASSERT_NO_FATAL_FAILURE(
-      AssertFfiOk(loon_transaction_open(dst_seg.c_str(), &rd_props, -1, -1, LOON_TRANSACTION_RESOLVE_FAIL, 1, &dst_txn)));
+  ASSERT_NO_FATAL_FAILURE(AssertFfiOk(
+      loon_transaction_open(dst_seg.c_str(), &rd_props, -1, -1, LOON_TRANSACTION_RESOLVE_FAIL, 1, &dst_txn)));
   ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_transaction_append_files(dst_txn, dst_out.column_groups)));
   for (size_t i = 0; i < dst_out.num_lob_files; ++i) {
     ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_transaction_add_lob_file(dst_txn, &dst_out.lob_files[i])));
@@ -459,10 +470,11 @@ TEST(FFISegmentEncryptionTest, CompactionPartialRewriteKeyRotationAndPoisonedArr
   g_b64_keys.erase("rot-k1");
   LoonSegmentReaderHandle dst_rh = 0;
   ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
-  ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_segment_reader_open_with_keyretriever(
-      dst_seg.c_str(), dst_ver, dst_msize, &c_schema, nullptr, 0, &src_rcfg, &rd_props, TestSegmentCKeyRetriever,
-      &dst_rh)));
-  if (c_schema.release) c_schema.release(&c_schema);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertFfiOk(loon_segment_reader_open_with_keyretriever(dst_seg.c_str(), dst_ver, dst_msize, &c_schema, nullptr, 0,
+                                                             &src_rcfg, &rd_props, TestSegmentCKeyRetriever, &dst_rh)));
+  if (c_schema.release)
+    c_schema.release(&c_schema);
 
   ArrowArrayStream dst_stream{};
   ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_segment_reader_get_stream(dst_rh, &dst_stream)));
@@ -484,7 +496,8 @@ TEST(FFISegmentEncryptionTest, CompactionPartialRewriteKeyRotationAndPoisonedArr
     // rot-k1 was erased from g_b64_keys, so rewriting K1 refs fails KMS!
     ASSERT_NO_FATAL_FAILURE(AssertFfiOk(loon_segment_writer_new_with_keyretriever(
         &c_schema, &poison_wcfg, &k3_props, TestSegmentCKeyRetriever, &poison_wh)));
-    if (c_schema.release) c_schema.release(&c_schema);
+    if (c_schema.release)
+      c_schema.release(&c_schema);
 
     ArrowArray fail_arr{};
     ASSERT_TRUE(arrow::ExportRecordBatch(*rewrite_batch, &fail_arr).ok());

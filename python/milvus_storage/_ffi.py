@@ -260,6 +260,7 @@ _ffi.cdef(
     // ==================== Writer C Interface ====================
     typedef uintptr_t LoonWriterHandle;
 
+    bool loon_writer_supports_vortex_encryption(void);
     LoonFFIResult loon_writer_new(const char* base_path,
                                   struct ArrowSchema* schema,
                                   const LoonProperties* properties,

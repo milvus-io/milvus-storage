@@ -11,6 +11,8 @@
 #include <arrow/record_batch.h>
 
 #include "common/key_retriever_c.h"
+#include "milvus-storage/filesystem/ffi/filesystem_internal.h"
+#include "milvus-storage/filesystem/fs.h"
 #include "runtime/bridge_util.h"
 
 namespace milvus_storage::vortex {
@@ -194,7 +196,7 @@ arrow::Result<Scalar> cast(Scalar scalar, DType dtype) {
 
 }  // namespace scalar
 
-arrow::Result<VortexWriter> VortexWriter::Open(uint8_t* fs_rawptr,
+arrow::Result<VortexWriter> VortexWriter::Open(const std::shared_ptr<arrow::fs::FileSystem>& fs,
                                                const std::string& path,
                                                bool enable_stats,
                                                uint32_t format_version,
@@ -204,9 +206,12 @@ arrow::Result<VortexWriter> VortexWriter::Open(uint8_t* fs_rawptr,
                                                const std::string& raw_key,
                                                const std::string& enc_meta) {
   try {
-    return VortexWriter(ffi::open_writer(fs_rawptr, rust::Str(path), enable_stats, format_version, row_group_size,
-                                         enable_zstd, enc_enable,
-                                         {reinterpret_cast<const uint8_t*>(raw_key.data()), raw_key.size()},
+    if (!fs) {
+      return arrow::Status::Invalid("Vortex writer requires a filesystem");
+    }
+    return VortexWriter(ffi::open_writer(std::make_shared<FileSystemWrapper>(fs), IsLocalFileSystem(fs),
+                                         rust::Str(path), enable_stats, format_version, row_group_size, enable_zstd,
+                                         enc_enable, {reinterpret_cast<const uint8_t*>(raw_key.data()), raw_key.size()},
                                          {reinterpret_cast<const uint8_t*>(enc_meta.data()), enc_meta.size()}));
   } catch (const std::invalid_argument& e) {
     return arrow::Status::Invalid("Invalid Vortex path: ", e.what());

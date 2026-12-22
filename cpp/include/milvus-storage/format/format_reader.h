@@ -58,8 +58,14 @@ struct ChunkColumnStatistics {
   std::shared_ptr<const ChunkBloomFilter> bloom_filter;
 };
 
-// Metadata and returned raw keys are binary strings. Callbacks may run concurrently
-// and must keep external resources alive for all accepted asynchronous requests.
+// Metadata and returned raw AES keys are binary strings. Vortex and C++ Parquet
+// accept 16, 24 or 32 bytes and Rust Parquet accepts 16 or 32 bytes.
+// Return an empty string if the key is unavailable. C++ Parquet treats thrown
+// exceptions as an unavailable key. Vortex reports a generic callback failure.
+// Rust Parquet may include std::exception::what() in diagnostics, so never
+// include keys or other sensitive data in exception messages.
+// Callbacks may run concurrently. Keep external resources alive through all
+// derived readers and streams and until all accepted asynchronous requests finish.
 // Use bounded timeouts. Do not wait on the storage Tokio runtime or the executor
 // performing a synchronous LOB open from within a callback.
 using KeyRetriever = std::function<std::string(const std::string&)>;

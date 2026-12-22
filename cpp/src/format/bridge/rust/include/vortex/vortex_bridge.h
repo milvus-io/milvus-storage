@@ -21,6 +21,9 @@
 
 namespace arrow {
 class RecordBatchReader;
+namespace fs {
+class FileSystem;
+}  // namespace fs
 }  // namespace arrow
 
 namespace milvus_storage::vortex {
@@ -189,7 +192,7 @@ using VortexAsyncCallback = void (*)(void* ctx, ArrowArrayStream* out_stream, co
 
 class VortexWriter {
   public:
-  static arrow::Result<VortexWriter> Open(uint8_t* fs_rawptr,
+  static arrow::Result<VortexWriter> Open(const std::shared_ptr<arrow::fs::FileSystem>& fs,
                                           const std::string& path,
                                           bool enable_stats,
                                           uint32_t format_version,
