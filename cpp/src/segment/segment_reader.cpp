@@ -30,6 +30,20 @@
 
 namespace milvus_storage::segment {
 
+static arrow::Result<std::shared_ptr<arrow::Array>> ResolveLobColumn(lob_column::LobColumnReader& reader,
+                                                                     const std::shared_ptr<arrow::Array>& column,
+                                                                     arrow::Type::type type) {
+  auto refs = std::dynamic_pointer_cast<arrow::BinaryArray>(column);
+  if (!refs) {
+    return arrow::Status::Invalid("expected BinaryArray for LOB column reference");
+  }
+  ARROW_ASSIGN_OR_RAISE(auto values, reader.ReadArrowArray(refs));
+  if (type == arrow::Type::STRING) {
+    return values->View(arrow::utf8());
+  }
+  return values;
+}
+
 // wrapper that auto-resolves LOB references (TEXT or BINARY) in each batch
 class LobResolvingRecordBatchReader : public arrow::RecordBatchReader {
   public:
@@ -56,12 +70,9 @@ class LobResolvingRecordBatchReader : public arrow::RecordBatchReader {
     for (int i = 0; i < storage_batch->num_columns(); i++) {
       auto it = lob_readers_.find(i);
       if (it != lob_readers_.end()) {
-        auto ref_array = std::dynamic_pointer_cast<arrow::BinaryArray>(storage_batch->column(i));
-        if (!ref_array) {
-          return arrow::Status::Invalid("expected BinaryArray for LOB column reference");
-        }
-        ARROW_ASSIGN_OR_RAISE(auto resolved_array, it->second->ReadArrowArray(ref_array));
-        columns.push_back(std::static_pointer_cast<arrow::Array>(resolved_array));
+        ARROW_ASSIGN_OR_RAISE(auto resolved, ResolveLobColumn(*it->second, storage_batch->column(i),
+                                                              resolved_schema_->field(i)->type()->id()));
+        columns.push_back(std::move(resolved));
       } else {
         columns.push_back(storage_batch->column(i));
       }
@@ -261,12 +272,9 @@ class SegmentReaderImpl : public SegmentReader {
       auto it = lob_readers_.find(i);
       if (it != lob_readers_.end()) {
         // LOB column: resolve LOBReference to actual data (utf8 text or binary)
-        auto ref_array = std::dynamic_pointer_cast<arrow::BinaryArray>(storage_batch->column(i));
-        if (!ref_array) {
-          return arrow::Status::Invalid("expected BinaryArray for LOB column reference");
-        }
-        ARROW_ASSIGN_OR_RAISE(auto resolved_array, it->second->ReadArrowArray(ref_array));
-        columns.push_back(std::static_pointer_cast<arrow::Array>(resolved_array));
+        ARROW_ASSIGN_OR_RAISE(auto resolved, ResolveLobColumn(*it->second, storage_batch->column(i),
+                                                              extracted_schema_->field(i)->type()->id()));
+        columns.push_back(std::move(resolved));
       } else {
         // regular column: use directly
         columns.push_back(storage_batch->column(i));
@@ -324,8 +332,7 @@ BuildSchemasForExtraction(const std::shared_ptr<arrow::Schema>& original_schema,
       // LOB column: extracted schema keeps original type (utf8 for TEXT, binary for BINARY LOB),
       // storage schema always uses binary for LOBReferences
       extracted_fields.push_back(field);  // keep original type
-      auto storage_field = arrow::field(field->name(), arrow::binary(), field->nullable(), field->metadata()->Copy());
-      storage_fields.push_back(storage_field);
+      storage_fields.push_back(field->WithType(arrow::binary()));
       lob_column_indices.push_back(extracted_idx);
     } else {
       // regular column: same in both schemas

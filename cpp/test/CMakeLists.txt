@@ -40,7 +40,7 @@ endif()
 
 
 target_link_libraries(
-  milvus_test PRIVATE milvus-storage GTest::gtest opentelemetry-cpp::opentelemetry_trace
+  milvus_test PRIVATE milvus-storage storage_logical_proto GTest::gtest opentelemetry-cpp::opentelemetry_trace
 )
 
 # Separate process: Talon's protocol capability policy is initialized once.
