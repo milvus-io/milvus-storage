@@ -40,6 +40,7 @@ use lance_core::utils::deletion::DeletionVector;
 use lance_encoding::version::LanceFileVersion;
 
 use crate::lance_ffi::{LanceColumnMemoryEstimate, LanceDataStorageFormat};
+use crate::lance_fingerprint::LanceFingerprint;
 
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
@@ -427,9 +428,42 @@ impl BlockingDataset {
             .find(|f| f.id == id)
             .cloned()
     }
-}
 
-impl BlockingDataset {
+    pub fn explore_fragments(&self) -> Result<Vec<crate::lance_ffi::LanceFragmentInfo>> {
+        let manifest = self.inner.manifest();
+        let root = self.inner.uri();
+        if manifest.fragments.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fingerprints = LanceFingerprint::new(manifest, root)?;
+        // Readers look up fragments by ID, so each ID must identify exactly one file set.
+        let mut ids = HashSet::with_capacity(manifest.fragments.len());
+        manifest
+            .fragments
+            .iter()
+            .map(|fragment| {
+                if !ids.insert(fragment.id) {
+                    return Err(LanceError::invalid_input(format!(
+                        "Duplicate Lance fragment ID {}",
+                        fragment.id
+                    )));
+                }
+                let row_count = fragment.num_rows().ok_or_else(|| {
+                    LanceError::invalid_input(format!(
+                        "Fragment {} has no row count metadata",
+                        fragment.id
+                    ))
+                })? as u64;
+                let fingerprint = fingerprints.calculate(fragment, row_count)?;
+                Ok(crate::lance_ffi::LanceFragmentInfo {
+                    id: fragment.id,
+                    row_count,
+                    fingerprint,
+                })
+            })
+            .collect()
+    }
+
     pub fn io_stats_incremental(&self) -> crate::lance_ffi::LanceIOStats {
         let stats = self.object_store.io_stats_incremental();
         crate::lance_ffi::LanceIOStats {

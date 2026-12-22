@@ -153,7 +153,7 @@ std::vector<FileInfo> BlockingDeltaSnapshot::Files() const {
   std::vector<FileInfo> result;
   result.reserve(planned.size());
   for (const auto& file : planned) {
-    result.push_back(FileInfo{std::string(file.path), file.file_size, file.row_count});
+    result.push_back(FileInfo{std::string(file.path), file.file_size, file.row_count, std::string(file.fingerprint)});
   }
   return result;
 }

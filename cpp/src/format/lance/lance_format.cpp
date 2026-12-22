@@ -44,7 +44,7 @@ arrow::Result<ExploreResult> LanceFormat::explore(const std::string& explore_dir
   // discovery. The actual version is persisted below for exact-version reads.
   ARROW_ASSIGN_OR_RAISE(auto dataset, lance::BlockingDataset::Open(
                                           lance_base_uri, fs, lance::ToReaderOptions(fs_config), requested_version));
-  ARROW_ASSIGN_OR_RAISE(auto fragment_ids, dataset->GetAllFragmentIds());
+  ARROW_ASSIGN_OR_RAISE(auto fragments, dataset->ExploreFragments());
   const auto dataset_version = dataset->Version();
   if (dataset_version == 0 || dataset_version > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
       (requested_version != 0 && requested_version != dataset_version)) {
@@ -52,18 +52,19 @@ arrow::Result<ExploreResult> LanceFormat::explore(const std::string& explore_dir
   }
 
   std::vector<api::ColumnGroupFile> files;
-  for (auto frag_id : fragment_ids) {
-    ARROW_ASSIGN_OR_RAISE(auto row_count, dataset->GetFragmentRowCount(frag_id));
+  files.reserve(fragments.size());
+  for (const auto& fragment : fragments) {
     // Store Milvus-format URI (scheme://address/bucket/key) so the reader
     // can resolve the right extfs.<alias>.* by address+bucket. The reader
     // strips address back to standard form before handing to Lance.
     api::ColumnGroupFile file{
-        lance::MakeLanceUri(lance::ToMilvusLanceUri(lance_base_uri, fs_config.address), frag_id),
+        lance::MakeLanceUri(lance::ToMilvusLanceUri(lance_base_uri, fs_config.address), fragment.id),
         0,
-        static_cast<int64_t>(row_count),
+        static_cast<int64_t>(fragment.row_count),
         {},
     };
     file.Set(lance::kDatasetVersionProperty, dataset_version);
+    file.Set(api::kPropertyFingerprint, std::string(fragment.fingerprint));
     files.emplace_back(std::move(file));
   }
 

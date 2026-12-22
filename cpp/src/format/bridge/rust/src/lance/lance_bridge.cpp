@@ -184,6 +184,11 @@ arrow::Status BlockingDataset::CreateScalarIndex(const std::string& uri,
   });
 }
 
+arrow::Result<rust::Vec<ffi::LanceFragmentInfo>> BlockingDataset::ExploreFragments() const {
+  return CatchRustResult<rust::Vec<ffi::LanceFragmentInfo>>("Failed to explore Lance fragments",
+                                                            [&]() { return impl_->explore_fragments(); });
+}
+
 arrow::Result<std::vector<uint64_t>> BlockingDataset::GetAllFragmentIds() const {
   return CatchRustResult<std::vector<uint64_t>>("Failed to get Lance fragment IDs", [&]() {
     auto fragment_ids = impl_->get_all_fragment_ids();

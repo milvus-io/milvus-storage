@@ -32,6 +32,7 @@ struct FileInfo {
   std::string path;
   uint64_t file_size;
   uint64_t row_count;
+  std::string fingerprint;
 };
 
 // Reader-owned metadata retains this handle. Rust owns the engine, pinned

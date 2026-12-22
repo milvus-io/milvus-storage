@@ -33,6 +33,7 @@ arrow::Result<ExploreResult> DeltaLakeFormat::explore(const std::string& explore
     api::ColumnGroupFile file{std::move(path), 0, static_cast<int64_t>(info.row_count), {}};
     file.Set(api::kPropertyFileSize, info.file_size);
     file.Set(api::kPropertyMetadata, descriptor);
+    file.Set(api::kPropertyFingerprint, info.fingerprint);
     files.push_back(std::move(file));
   }
   return ExploreResult{std::move(files), static_cast<int64_t>(snapshot_version)};
