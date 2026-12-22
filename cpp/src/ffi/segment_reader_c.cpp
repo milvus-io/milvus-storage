@@ -13,8 +13,6 @@
 // limitations under the License.
 
 #include "milvus-storage/ffi_c.h"
-#include "ffi/key_retriever.h"
-#include "ffi/segment_config.h"
 #include "milvus-storage/ffi_internal/bridge.h"
 #include "milvus-storage/ffi_internal/result.h"
 #include "milvus-storage/filesystem/fs.h"
@@ -29,9 +27,7 @@ using namespace milvus_storage::api;
 using namespace milvus_storage::segment;
 
 static arrow::Result<SegmentReaderConfig> ConvertReaderConfig(
-    const LoonSegmentReaderConfig* config,
-    const arrow::Schema& schema,
-    const std::shared_ptr<const api::Properties>& properties) {
+    const LoonSegmentReaderConfig* config, const std::shared_ptr<const api::Properties>& properties) {
   SegmentReaderConfig cpp_config;
   cpp_config.properties = properties;
 
@@ -39,34 +35,29 @@ static arrow::Result<SegmentReaderConfig> ConvertReaderConfig(
     cpp_config.read_buffer_size = static_cast<size_t>(config->read_buffer_size);
   }
 
-  ARROW_RETURN_NOT_OK(ConvertLobColumns(schema, config->lob_columns, config->num_lob_columns, /*for_write=*/false,
-                                        properties, cpp_config.lob_columns));
+  for (size_t i = 0; i < config->num_lob_columns; i++) {
+    const auto& tc = config->lob_columns[i];
+    lob_column::LobColumnConfig lob_config;
+    lob_config.field_id = tc.field_id;
+    if (tc.lob_base_path) {
+      lob_config.lob_base_path = tc.lob_base_path;
+    }
+    lob_config.properties = properties;
+    cpp_config.lob_columns[tc.field_id] = lob_config;
+  }
+
   return cpp_config;
 }
 
 LoonFFIResult loon_segment_reader_open(const char* segment_path,
                                        int64_t version,
-                                       int64_t manifest_size,
+                                       const int64_t manifest_size,
                                        ArrowSchema* schema_raw,
                                        const char** needed_columns,
                                        int64_t num_columns,
                                        const LoonSegmentReaderConfig* config,
                                        const LoonProperties* properties,
                                        LoonSegmentReaderHandle* out_handle) {
-  return loon_segment_reader_open_with_keyretriever(segment_path, version, manifest_size, schema_raw, needed_columns,
-                                                    num_columns, config, properties, nullptr, out_handle);
-}
-
-LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* segment_path,
-                                                         int64_t version,
-                                                         int64_t manifest_size,
-                                                         ArrowSchema* schema_raw,
-                                                         const char** needed_columns,
-                                                         int64_t num_columns,
-                                                         const LoonSegmentReaderConfig* config,
-                                                         const LoonProperties* properties,
-                                                         const char* (*key_retriever)(const char* metadata),
-                                                         LoonSegmentReaderHandle* out_handle) {
   if (!segment_path || !schema_raw || !config || !properties || !out_handle) {
     RETURN_ERROR(LOON_INVALID_ARGS,
                  "Invalid arguments: segment_path, schema_raw, config, properties, and out_handle must not be null");
@@ -86,12 +77,9 @@ LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* segment_pat
     auto schema = schema_result.ValueOrDie();
 
     // convert config
-    auto config_result = ConvertReaderConfig(config, *schema, props_map);
-    RETURN_ARROW_ERROR_IF(config_result.status(),
-                          config_result.status().IsInvalid() ? LOON_INVALID_ARGS : LOON_ARROW_ERROR,
-                          config_result.status().ToString());
-    auto cpp_config = std::move(config_result).ValueOrDie();
-    cpp_config.key_retriever = WrapCKeyRetriever(key_retriever);
+    auto config_result = ConvertReaderConfig(config, props_map);
+    RETURN_ARROW_ERROR_IF(config_result.status(), LOON_ARROW_ERROR, config_result.status().ToString());
+    auto cpp_config = config_result.ValueOrDie();
 
     // build needed columns
     std::vector<std::string> columns;
@@ -118,13 +106,10 @@ LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* segment_pat
 
     // open reader from manifest
     auto reader_result = SegmentReader::Open(fs, manifest, schema, columns, cpp_config);
-    RETURN_ARROW_ERROR_IF(reader_result.status(),
-                          reader_result.status().IsInvalid() ? LOON_INVALID_ARGS : LOON_ARROW_ERROR,
-                          reader_result.status().ToString());
+    RETURN_ARROW_ERROR_IF(reader_result.status(), LOON_ARROW_ERROR, reader_result.status().ToString());
 
     auto reader = std::move(reader_result).ValueOrDie();
-    auto* holder = new std::shared_ptr<SegmentReader>(std::move(reader));
-    *out_handle = reinterpret_cast<LoonSegmentReaderHandle>(holder);
+    *out_handle = reinterpret_cast<LoonSegmentReaderHandle>(reader.release());
 
     RETURN_SUCCESS();
   } catch (std::exception& e) {
@@ -140,8 +125,12 @@ LoonFFIResult loon_segment_reader_get_stream(LoonSegmentReaderHandle handle, Arr
   }
 
   try {
-    auto* holder = reinterpret_cast<std::shared_ptr<SegmentReader>*>(handle);
-    auto status = arrow::ExportRecordBatchReader(*holder, out_stream);
+    auto* reader = reinterpret_cast<SegmentReader*>(handle);
+
+    // SegmentReader implements arrow::RecordBatchReader, export as stream.
+    // Use a no-op destructor since the handle is owned externally (destroyed via loon_segment_reader_destroy).
+    auto status = arrow::ExportRecordBatchReader(
+        std::shared_ptr<arrow::RecordBatchReader>(reader, [](arrow::RecordBatchReader*) {}), out_stream);
     RETURN_ARROW_ERROR_IF(status, LOON_ARROW_ERROR, status.ToString());
 
     RETURN_SUCCESS();
@@ -166,7 +155,7 @@ LoonFFIResult loon_segment_reader_take(LoonSegmentReaderHandle handle,
   }
 
   try {
-    const auto& reader = *reinterpret_cast<std::shared_ptr<SegmentReader>*>(handle);
+    auto* reader = reinterpret_cast<SegmentReader*>(handle);
 
     std::vector<int64_t> indices(row_indices, row_indices + num_indices);
     size_t par = parallelism > 0 ? static_cast<size_t>(parallelism) : 1;
@@ -196,7 +185,7 @@ LoonFFIResult loon_segment_reader_get_filtered_stream(LoonSegmentReaderHandle ha
   }
 
   try {
-    const auto& reader = *reinterpret_cast<std::shared_ptr<SegmentReader>*>(handle);
+    auto* reader = reinterpret_cast<SegmentReader*>(handle);
     std::string pred = predicate ? predicate : "";
 
     auto result = reader->GetStream(pred);
@@ -224,7 +213,7 @@ LoonFFIResult loon_segment_reader_get_chunk_reader(LoonSegmentReaderHandle handl
   }
 
   try {
-    const auto& reader = *reinterpret_cast<std::shared_ptr<SegmentReader>*>(handle);
+    auto* reader = reinterpret_cast<SegmentReader*>(handle);
 
     std::shared_ptr<std::vector<std::string>> columns;
     if (needed_columns && num_columns > 0) {
@@ -250,6 +239,6 @@ LoonFFIResult loon_segment_reader_get_chunk_reader(LoonSegmentReaderHandle handl
 
 void loon_segment_reader_destroy(LoonSegmentReaderHandle handle) {
   if (handle) {
-    delete reinterpret_cast<std::shared_ptr<SegmentReader>*>(handle);
+    delete reinterpret_cast<SegmentReader*>(handle);
   }
 }

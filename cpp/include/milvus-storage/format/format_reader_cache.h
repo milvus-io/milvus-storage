@@ -37,6 +37,11 @@
 
 namespace milvus_storage {
 
+namespace api {
+template <typename ReaderT>
+class ColumnGroupFileReader;
+}
+
 namespace deltalake {
 class DeltaLakeFormatReader;
 }
@@ -95,8 +100,12 @@ class FormatReaderMetadataCache final : public std::enable_shared_from_this<Form
   folly::SemiFuture<MetadataResult> get_or_open_async(const std::string& key, const AsyncMetadataLoader& load_fn);
 
   private:
-  // Force callers through Make() so shared_from_this() is always valid.
-  FormatReaderMetadataCache() = default;
+  // Only the file opener can own a private cache. Neither the cache nor its
+  // loaders escape to callers that can supply a different KeyRetriever.
+  friend class api::ColumnGroupFileReader<ReaderT>;
+  explicit FormatReaderMetadataCache(bool reader_local = false) : reader_local_(reader_local) {}
+  const bool reader_local_;
+  arrow::Status validate(const MetadataPtr& metadata) const;
 
   struct Entry {
     MetadataPtr metadata;
@@ -168,7 +177,8 @@ class MetadataCache final {
 
   [[nodiscard]] bool enabled() const { return enabled_; }
 
-  // Decide before lookup so credential-bound reads cannot reuse even a warm entry.
+  // Decide before lookup so credential-bound reads cannot join a shared flight
+  // or reuse a warm entry. The column group still owns its open file state.
   [[nodiscard]] MetadataCache for_read(const std::shared_ptr<const api::Properties>& properties,
                                        const KeyRetriever& key_retriever) const {
     if (key_retriever || has_writer_encryption_key(properties) || !enabled_ ||

@@ -359,12 +359,13 @@ class DelayedOpenFS final : public arrow::fs::FileSystem {
     return inner_->OpenInputStream(p);
   }
   arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(const std::string& p) override {
-    if (!first_open_triggered_.exchange(true)) {
+    if (open_count_.fetch_add(1) == 0) {
       started_->post();
       release_->wait();
     }
     return inner_->OpenInputFile(p);
   }
+  int open_count() const { return open_count_.load(); }
   arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenOutputStream(
       const std::string& p, const std::shared_ptr<const arrow::KeyValueMetadata>& m) override {
     return inner_->OpenOutputStream(p, m);
@@ -378,7 +379,7 @@ class DelayedOpenFS final : public arrow::fs::FileSystem {
   std::shared_ptr<arrow::fs::FileSystem> inner_;
   std::shared_ptr<folly::Baton<>> started_;
   std::shared_ptr<folly::Baton<>> release_;
-  std::atomic<bool> first_open_triggered_{false};
+  std::atomic<int> open_count_{0};
 };
 
 class VortexEncryptionTest : public ::testing::Test {
@@ -764,7 +765,8 @@ TEST_F(VortexEncryptionTest, TokioExecutionBoundariesFourControls) {
   ASSERT_STATUS_OK(control1_status);
   EXPECT_TRUE(control3_status.IsIOError()) << control3_status;
   EXPECT_TRUE(control4_status.IsIOError()) << control4_status;
-  // Async open + clone + large window switch + take_async + sync get_chunks: strictly 1 KMS call for async_reader!
+  // The clone, large-window scan, take and subsequent chunk read share this open and key.
+  EXPECT_EQ(delayed_fs->open_count(), 1);
   EXPECT_EQ(kms_calls.load() - calls_before_async, 1);
 }
 

@@ -164,8 +164,6 @@ class Properties:
                     f"Property keys and values must be strings, "
                     f"got {type(key).__name__}: {type(value).__name__}"
                 )
-            if "\x00" in key or "\x00" in value:
-                raise InvalidArgumentError("Property keys and values cannot contain NUL characters")
 
         # Convert to C arrays
         # cffi requires char* to be created individually

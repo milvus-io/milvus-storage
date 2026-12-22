@@ -243,7 +243,6 @@ TEST_F(SegmentReaderTextTest, ReadBinaryLobPreservesType) {
   auto version = WriteTestData(3);
   auto manifest = OpenManifest(writer_config_.segment_path, version);
   auto field = schema_->field(1)->WithType(arrow::binary());
-  reader_config_.lob_columns.at(101).data_type = lob_column::LobDataType::kBinary;
   auto result = SegmentReader::Open(fs_, manifest, arrow::schema({field}), {"content"}, reader_config_);
   ASSERT_TRUE(result.ok()) << result.status();
   auto reader = std::move(result).ValueOrDie();

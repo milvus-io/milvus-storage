@@ -577,15 +577,10 @@ arrow::Result<std::shared_ptr<ParquetFormatReader>> ParquetFormatReader::MetaTra
   const auto file_size = file.Get<uint64_t>(api::kPropertyFileSize);
   const auto footer_size = file.Get<uint64_t>(api::kPropertyFooterSize);
 
-  std::shared_ptr<::parquet::FileMetaData> parquet_metadata;
-  if (!metadata->payload.key_retriever) {
-    parquet_metadata = metadata->payload.parquet_metadata;
-  }
-
-  ARROW_ASSIGN_OR_RAISE(
-      auto file_reader,
-      create_parquet_file_reader(metadata->payload.fs, metadata->path, metadata->payload.properties,
-                                 metadata->payload.key_retriever, std::move(parquet_metadata), file_size, footer_size));
+  ARROW_ASSIGN_OR_RAISE(auto file_reader,
+                        create_parquet_file_reader(metadata->payload.fs, metadata->path, metadata->payload.properties,
+                                                   metadata->payload.key_retriever, metadata->payload.parquet_metadata,
+                                                   file_size, footer_size));
 
   auto reader =
       std::make_shared<ParquetFormatReader>(metadata->payload.fs, metadata->path, metadata->payload.properties,

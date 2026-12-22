@@ -324,7 +324,7 @@ TEST(FormatReaderCacheEncryptionTest, SharedPropertiesWithWriterKeyBypassColdAnd
   }
 }
 
-TEST(FormatReaderCacheEncryptionTest, EncryptedVortexReusesOneOpenPerReaderAcrossRefillsAndTasks) {
+void VerifyEncryptedVortexReuse(bool wrap_in_paimon, bool cache_enabled = true) {
   ASSERT_AND_ASSIGN(auto dir, arrow::internal::TemporaryDir::Make("vortex-reader-reuse-"));
   const std::string root = dir->path().ToString();
   ASSERT_AND_ASSIGN(auto schema, CreateTestSchema({true, true, true, false}));
@@ -347,8 +347,14 @@ TEST(FormatReaderCacheEncryptionTest, EncryptedVortexReusesOneOpenPerReaderAcros
   const auto& cg = cgs->front();
   ASSERT_EQ(cg->files.size(), 1u);
 
+  if (wrap_in_paimon) {
+    cg->format = LOON_FORMAT_PAIMON_TABLE;
+    cg->files.front().properties[api::kPropertyMetadata] =
+        R"({"version":1,"read_path":"direct-file","record_count":64,"data_format":"vortex","deletion_file":null})";
+  }
+
   // Force one logical chunk per packed-reader refill, even with prefetch enabled.
-  ASSERT_EQ(api::SetValue(props, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
+  props[PROPERTY_READER_METADATA_CACHE_ENABLE] = cache_enabled;
   ASSERT_EQ(api::SetValue(props, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "8"), std::nullopt);
   ASSERT_EQ(api::SetValue(props, PROPERTY_READER_RECORD_BATCH_MAX_SIZE, "1"), std::nullopt);
   auto read_props = std::make_shared<const api::Properties>(props);
@@ -399,9 +405,26 @@ TEST(FormatReaderCacheEncryptionTest, EncryptedVortexReusesOneOpenPerReaderAcros
   check_chunk(second_chunks.front(), indices[1]);
   EXPECT_EQ(calls.load(), 2);
 
+  // Lazy reads may only reuse a handle with caching enabled. With caching
+  // disabled, use one task per take to count fresh opens deterministically.
+  ASSERT_AND_ASSIGN(auto lazy, api::ColumnGroupLazyReader::create(schema, cg, read_props, *columns, retrieve, cache));
+  ASSERT_AND_ASSIGN(auto taken, lazy->take({0, 16, 32, 48}, cache_enabled ? 2 : 1));
+  ASSERT_EQ(taken->num_rows(), 4);
+  EXPECT_EQ(calls.load(), 3);
+  ASSERT_AND_ASSIGN(auto first_row, lazy->take({0}));
+  EXPECT_TRUE(first_row->column(0)->chunk(0)->Equals(batch->column(0)->Slice(0, 1)));
+  EXPECT_EQ(calls.load(), cache_enabled ? 3 : 4);
+  ASSERT_AND_ASSIGN(auto last, lazy->take_async({.file_index = 0, .file_offsets = {63}}).get());
+  EXPECT_TRUE(last->column(0)->chunk(0)->Equals(batch->column(0)->Slice(63, 1)));
+  EXPECT_EQ(calls.load(), cache_enabled ? 3 : 5);
+
   // A second caller must authenticate independently while the first reader is live.
   using Vortex = vortex::VortexFormatReader;
   EXPECT_FALSE(cache.get<Vortex>()->get(Vortex::MetaTrait::cache_key(cg->files.front(), read_props)).has_value());
+  if (wrap_in_paimon) {
+    using Paimon = paimon::PaimonFormatReader;
+    EXPECT_FALSE(cache.get<Paimon>()->get(Paimon::MetaTrait::cache_key(cg->files.front(), read_props)).has_value());
+  }
   std::atomic<int> other_calls{0};
   auto denied = api::ColumnGroupReader::create(
       schema, cg, *columns, read_props,
@@ -412,6 +435,92 @@ TEST(FormatReaderCacheEncryptionTest, EncryptedVortexReusesOneOpenPerReaderAcros
       "", cache);
   EXPECT_FALSE(denied.ok());
   EXPECT_EQ(other_calls.load(), 1);
+}
+
+TEST(FormatReaderCacheEncryptionTest, EncryptedVortexReusesOneOpenPerReaderAcrossRefillsAndTasks) {
+  VerifyEncryptedVortexReuse(false);
+}
+
+TEST(FormatReaderCacheEncryptionTest, PaimonDirectVortexReusesOneOpenPerReaderAcrossRefillsAndTasks) {
+  VerifyEncryptedVortexReuse(true);
+}
+
+TEST(FormatReaderCacheEncryptionTest, CacheOffReusesEagerVortexButReopensForEachLazyTake) {
+  VerifyEncryptedVortexReuse(false, false);
+  VerifyEncryptedVortexReuse(true, false);
+}
+
+TEST(FormatReaderCacheEncryptionTest, NewOperationsReauthorizeAndOldReadersKeepTheirRegistration) {
+  ASSERT_AND_ASSIGN(auto dir, arrow::internal::TemporaryDir::Make("reader-registration-"));
+  const auto root = dir->path().ToString();
+  ASSERT_AND_ASSIGN(auto schema, CreateTestSchema({true, true, true, false}));
+  ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema, 0, false, 64, 4, 24, {true, true, true, false}));
+  api::Properties props;
+  ASSERT_EQ(api::SetValue(props, PROPERTY_FS_STORAGE_TYPE, "local"), std::nullopt);
+  ASSERT_EQ(api::SetValue(props, PROPERTY_FS_ROOT_PATH, root.c_str()), std::nullopt);
+  const std::string key(16, 'v');
+  for (const std::string backend : {"vortex", "cpp", "rust"}) {
+    SCOPED_TRACE(backend);
+    const std::string format = backend == "vortex" ? LOON_FORMAT_VORTEX : LOON_FORMAT_PARQUET;
+    auto writer_props = props;
+    writer_props[PROPERTY_WRITER_ENC_ENABLE] = true;
+    writer_props[PROPERTY_WRITER_ENC_KEY] = arrow::util::base64_encode(key);
+    writer_props[PROPERTY_WRITER_ENC_META] = std::string("reader-registration");
+    writer_props[PROPERTY_WRITER_ENC_ALGORITHM] = std::string(ENCRYPTION_ALGORITHM_AES_GCM_V1);
+    ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema));
+    auto writer = api::Writer::create(root + "/" + backend, schema, std::move(policy),
+                                      std::make_shared<const api::Properties>(writer_props));
+    ASSERT_STATUS_OK(writer->write(batch));
+    ASSERT_AND_ASSIGN(auto groups, writer->close());
+    if (format == LOON_FORMAT_PARQUET) {
+      props[PROPERTY_READER_PARQUET_BACKEND] = backend;
+    }
+    for (bool enabled : {false, true}) {
+      SCOPED_TRACE(enabled);
+      props[PROPERTY_READER_METADATA_CACHE_ENABLE] = enabled;
+      auto owner = api::Reader::create(groups, schema, nullptr, std::make_shared<const api::Properties>(props));
+      std::atomic<bool> allow{true};
+      std::atomic<int> allowed{0};
+      std::atomic<int> denied{0};
+      owner->set_keyretriever([&](const std::string&) {
+        if (!allow.load()) {
+          ++denied;
+          return std::string{};
+        }
+        ++allowed;
+        return key;
+      });
+      // A cold open must not decrypt a footer once for metadata and again
+      // for the task reader. Each new public operation authorizes once.
+      ASSERT_AND_ASSIGN(auto old, owner->get_chunk_reader(0));
+      EXPECT_EQ(allowed.load(), 1);
+      ASSERT_AND_ASSIGN(auto async_reader, owner->get_chunk_reader_async(0).get());
+      EXPECT_EQ(allowed.load(), 2);
+      ASSERT_AND_ASSIGN(auto taken, owner->take({0}));
+      EXPECT_EQ(allowed.load(), 3);
+      ASSERT_AND_ASSIGN(auto async_taken, owner->take_async({0}).get());
+      EXPECT_EQ(allowed.load(), 4);
+      EXPECT_TRUE(taken->Equals(*async_taken));
+
+      allow = false;
+      EXPECT_FALSE(owner->get_record_batch_reader().ok());
+      EXPECT_FALSE(owner->get_chunk_reader_async(0).get().ok());
+      EXPECT_FALSE(owner->take({0}).ok());
+      EXPECT_FALSE(owner->take_async({0}).get().ok());
+      EXPECT_GE(denied.load(), 4);
+
+      allow = true;
+      auto started = owner->get_chunk_reader_async(0);
+      owner->set_keyretriever([](const std::string&) { return std::string{}; });
+      EXPECT_FALSE(owner->get_chunk_reader(0).ok());
+      ASSERT_AND_ASSIGN(auto previous, std::move(started).get());
+      for (auto* reader : {old.get(), async_reader.get(), previous.get()}) {
+        ASSERT_AND_ASSIGN(auto chunks, reader->get_chunks_async({0}).get());
+        ASSERT_EQ(chunks.size(), 1u);
+        EXPECT_TRUE(chunks.front()->Equals(*batch));
+      }
+    }
+  }
 }
 
 TEST(FormatReaderCacheEncryptionTest, EncryptedVortexMetadataIsNonCacheableAndSingleKmsInChain) {
@@ -510,6 +619,18 @@ TEST(FormatReaderCacheEncryptionTest, EncryptedVortexMetadataIsNonCacheableAndSi
 
   auto unauth_cg = api::ColumnGroupReader::create(schema, cg, {"id"}, read_props_ptr, nullptr, "", shared_cache);
   EXPECT_FALSE(unauth_cg.ok());
+
+  // A keyed reader cannot join the caller's outstanding same-file load.
+  using Cache = FormatReaderMetadataCache<Vortex>;
+  folly::Promise<Cache::MetadataResult> pending;
+  auto flight = shared_cache.get<Vortex>()
+                    ->get_or_open_async(Vortex::MetaTrait::cache_key(file), [&] { return pending.getSemiFuture(); })
+                    .via(&folly::InlineExecutor::instance());
+  auto private_open = api::ColumnGroupReader::create_async(schema, cg, {"id"}, read_props_ptr, kr, "", shared_cache)
+                          .via(&folly::InlineExecutor::instance());
+  pending.setValue(arrow::Status::IOError("unrelated load"));
+  EXPECT_FALSE(std::move(flight).get().ok());
+  EXPECT_TRUE(std::move(private_open).get().ok());
 
   // Paimon direct-file wrapping an encrypted Vortex file: single KMS call across load_metadata -> create_from_metadata
   // AND propagates child_metadata->cacheable == false to block cache publication!

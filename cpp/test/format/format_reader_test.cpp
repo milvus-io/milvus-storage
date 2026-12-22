@@ -139,6 +139,8 @@ class ExtensionTypeRegistrationGuard {
 struct FileSystemReadStats {
   std::atomic<int> open_path_count{0};
   std::atomic<int> open_info_count{0};
+  std::atomic<int> close_count{0};
+  folly::Baton<> first_close;
   std::atomic<int> async_read_into_count{0};
   std::atomic<int> async_get_size_count{0};
   std::atomic<int64_t> first_async_read_position{-1};
@@ -263,7 +265,13 @@ class AsyncCountingRandomAccessFile final : public arrow::io::RandomAccessFile,
                                 std::shared_ptr<PendingAsyncOpenState> pending_open = nullptr)
       : file_(std::move(file)), stats_(std::move(stats)), pending_open_(std::move(pending_open)) {}
 
-  arrow::Status Close() override { return file_->Close(); }
+  arrow::Status Close() override {
+    ARROW_RETURN_NOT_OK(file_->Close());
+    if (stats_->close_count.fetch_add(1) == 0) {
+      stats_->first_close.post();
+    }
+    return arrow::Status::OK();
+  }
   arrow::Status Abort() override { return file_->Abort(); }
   arrow::Result<int64_t> Tell() const override { return file_->Tell(); }
   bool closed() const override { return file_->closed(); }
@@ -2729,7 +2737,7 @@ TEST_P(FormatReaderTest, VortexOpenAsyncReadsUncachedZoneMaps) {
   }
 }
 
-TEST_P(FormatReaderTest, VortexReadWithRangeAsyncCreatesLargeWindowViewSynchronously) {
+TEST_P(FormatReaderTest, VortexReadWithRangeAsyncSharesOneHandleAcrossWindows) {
   std::string format = GetParam();
   if (format != LOON_FORMAT_VORTEX) {
     GTEST_SKIP() << "Test vortex only.";
@@ -2748,28 +2756,28 @@ TEST_P(FormatReaderTest, VortexReadWithRangeAsyncCreatesLargeWindowViewSynchrono
       /*needed_columns=*/std::vector<std::string>{}, file.Get<uint64_t>(api::kPropertyFileSize),
       file.Get<uint64_t>(api::kPropertyFooterSize));
 
-  const auto caller_thread = std::this_thread::get_id();
   ASSERT_STATUS_OK(std::move(reader->open_async()).get());
-  const auto open_count_before_read =
-      stats->open_path_count.load(std::memory_order_relaxed) + stats->open_info_count.load(std::memory_order_relaxed);
+  auto open_count = [&] { return stats->open_path_count.load() + stats->open_info_count.load(); };
+  ASSERT_EQ(open_count(), 1);
 
-  // The large coalescing window uses a separate cached Vortex view. Creating
-  // that view opens one reader handle on the caller thread but reuses the
-  // loaded footer; the range I/O and collection still run on Tokio.
-  auto future = reader->read_with_range_async(0, test_batch_->num_rows());
-
-  EXPECT_EQ(
-      stats->open_path_count.load(std::memory_order_relaxed) + stats->open_info_count.load(std::memory_order_relaxed),
-      open_count_before_read + 1);
-  EXPECT_EQ(stats->get_open_thread(), caller_thread);
-
-  ASSERT_AND_ASSIGN(auto batch_reader, std::move(future).get());
-  ASSERT_AND_ASSIGN(auto batches, batch_reader->ToRecordBatches());
-  int64_t row_count = 0;
-  for (const auto& batch : batches) {
-    row_count += batch->num_rows();
+  // Both the first and cached large-window scans share the small-window reader.
+  for (int i = 0; i < 2; ++i) {
+    auto range = reader->read_with_range_async(0, test_batch_->num_rows());
+    EXPECT_EQ(open_count(), 1);
+    auto take = reader->take_async({0});
+    ASSERT_AND_ASSIGN(auto stream, std::move(range).get());
+    ASSERT_AND_ASSIGN(auto table, stream->ToTable());
+    EXPECT_TRUE(table->column(0)->Equals(arrow::ChunkedArray(test_batch_->column(0))));
+    ASSERT_AND_ASSIGN(auto first, std::move(take).get());
+    EXPECT_TRUE(first->column(0)->Equals(arrow::ChunkedArray(test_batch_->column(0)->Slice(0, 1))));
+    EXPECT_EQ(open_count(), 1);
+    EXPECT_EQ(stats->close_count.load(), 0);
   }
-  EXPECT_EQ(row_count, test_batch_->num_rows());
+
+  reader.reset();
+  // The last segment source can be released asynchronously on Tokio.
+  ASSERT_TRUE(stats->first_close.try_wait_for(std::chrono::seconds(5)));
+  EXPECT_EQ(stats->close_count.load(), 1);
 }
 
 TEST_P(FormatReaderTest, VortexOpenAsyncReturnsFailureThroughFuture) {
@@ -2902,8 +2910,7 @@ TEST_P(FormatReaderTest, TalonStreamSwitchesToOriginAfterOpen) {
 
       const auto origin_before_read = root_metrics->GetReadCount();
       if (format == LOON_FORMAT_VORTEX) {
-        // Take uses the original small-window stream. Range reads below open a
-        // large-window view from the same filesystem and cached footer.
+        // Take and range reads use different windows over the same reader handle.
         ASSERT_AND_ASSIGN(auto first, reader->take_async({0}).via(&executor).get());
         ASSERT_EQ(first->num_rows(), 1);
         EXPECT_TRUE(first->column(0)->Equals(arrow::ChunkedArray(batch->column(0)->Slice(0, 1))));

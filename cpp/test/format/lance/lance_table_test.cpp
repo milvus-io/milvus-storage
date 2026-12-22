@@ -68,6 +68,7 @@
 #include "milvus-storage/format/lance/lance_table_writer.h"
 #include "milvus-storage/format/lance/lance_table_reader.h"
 #include "milvus-storage/format/column_group_reader.h"
+#include "milvus-storage/format/column_group_lazy_reader.h"
 #include "milvus-storage/format/lance/lance_common.h"
 #include "milvus-storage/reader.h"
 #include "test_env.h"
@@ -1681,6 +1682,109 @@ TEST_F(LanceBasicTest, MissingDatasetSnapshotVersionResolvesLatestAndSharesIt) {
   EXPECT_EQ(first_metadata->payload.dataset.get(), second_metadata->payload.dataset.get());
 }
 
+TEST_F(LanceBasicTest, LegacyColumnGroupKeepsSnapshotAcrossTasksWithoutSharedMetadata) {
+  if (IsCloudEnv()) {
+    GTEST_SKIP() << "This regression uses the local Lance fixture.";
+  }
+
+  auto props = std::make_shared<const api::Properties>(properties_);
+  auto group = std::make_shared<api::ColumnGroup>();
+  group->format = LOON_FORMAT_LANCE_TABLE;
+  group->columns = schema_->field_names();
+  for (int64_t start : {0, 64}) {
+    ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema_, start, false, 64));
+    LanceTableWriter writer(base_path_, schema_, props);
+    ASSERT_STATUS_OK(writer.Write(batch));
+    ASSERT_AND_ASSIGN(auto file, writer.Close());
+    file.properties.erase(kDatasetVersionProperty);
+    group->files.push_back(std::move(file));
+  }
+  auto zero_version = std::make_shared<api::ColumnGroup>(*group);
+  for (auto& file : zero_version->files) {
+    file.Set(kDatasetVersionProperty, uint64_t{0});
+  }
+
+  struct Readers {
+    std::unique_ptr<api::ColumnGroupReader> chunks;
+    std::unique_ptr<api::ColumnGroupLazyReader> lazy;
+  };
+  std::vector<Readers> readers;
+  MetadataCache shared;
+  ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_LOGICAL_CHUNK_ROWS, "8"), std::nullopt);
+  for (bool enabled : {false, true}) {
+    for (std::string_view credential : {"none", "writer_key", "retriever"}) {
+      if (enabled && credential == "none") {
+        continue;  // This combination uses the caller's shared cache.
+      }
+      auto config = properties_;
+      config[PROPERTY_READER_METADATA_CACHE_ENABLE] = enabled;
+      KeyRetriever retrieve;
+      if (credential == "writer_key") {
+        config[PROPERTY_WRITER_ENC_KEY] = std::string("MDEyMzQ1Njc4OWFiY2RlZg==");
+      } else if (credential == "retriever") {
+        retrieve = [](const std::string&) {
+          ADD_FAILURE() << "Lance must not request an encryption key";
+          return std::string{};
+        };
+      }
+      auto read_props = std::make_shared<const api::Properties>(config);
+      for (const auto& manifest : {group, zero_version}) {
+        ASSERT_AND_ASSIGN(
+            auto chunks,
+            enabled ? api::ColumnGroupReader::create_async(schema_, manifest, {"id"}, read_props, retrieve, "", shared)
+                          .get()
+                    : api::ColumnGroupReader::create(schema_, manifest, {"id"}, read_props, retrieve, "", shared));
+        ASSERT_EQ(chunks->total_number_of_chunks(), 16u);
+        ASSERT_AND_ASSIGN(auto lazy,
+                          api::ColumnGroupLazyReader::create(schema_, manifest, read_props, {"id"}, retrieve, shared));
+        // Only the first fragment is touched before the deletion.
+        ASSERT_AND_ASSIGN(auto first, lazy->take({0}));
+        ASSERT_EQ(first->num_rows(), 1);
+        readers.push_back({std::move(chunks), std::move(lazy)});
+      }
+    }
+  }
+
+  ASSERT_AND_ASSIGN(auto parsed_uri, ParseLanceUri(group->files.front().path));
+  ArrowFileSystemConfig config;
+  ASSERT_STATUS_OK(ArrowFileSystemConfig::create_file_system_config(props, config));
+  ASSERT_AND_ASSIGN(auto options, ToWriterOptions(config));
+  ASSERT_STATUS_OK(BlockingDataset::DeleteRows(ToStandardLanceUri(parsed_uri.first), "id = 0 OR id = 64", options));
+
+  for (auto& [chunks, lazy] : readers) {
+    ASSERT_AND_ASSIGN(auto bulk, chunks->get_chunks({0, 8}, 2));
+    ASSERT_EQ(bulk.size(), 2u);
+    auto tasks =
+        api::ChunkTask::Build({0, 8}, [&](int64_t i) -> const api::ChunkInfo& { return chunks->get_chunk_info(i); });
+    ASSERT_EQ(tasks.size(), 2u);
+    for (size_t i = 0; i < tasks.size(); ++i) {
+      ASSERT_AND_ASSIGN(auto single, chunks->get_chunk(i * 8));
+      ASSERT_AND_ASSIGN(auto async, chunks->get_chunks_async(tasks[i]).get());
+      ASSERT_EQ(async.size(), 1u);
+      ASSERT_EQ(single->num_rows(), 8);
+      auto ids = std::static_pointer_cast<arrow::Int64Array>(single->column(0));
+      for (int j = 0; j < 8; ++j) {
+        EXPECT_EQ(ids->Value(j), i * 64 + j);
+      }
+      EXPECT_TRUE(bulk[i]->Equals(*single));
+      EXPECT_TRUE(async.front()->Equals(*single));
+    }
+    ASSERT_AND_ASSIGN(auto second, lazy->take_async({.file_index = 1, .file_offsets = {0}}).get());
+    ASSERT_EQ(second->num_rows(), 1);
+    EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(second->column(0)->chunk(0))->Value(0), 64);
+  }
+
+  EXPECT_FALSE(
+      shared.get<LanceTableReader>()->get(LanceTableReader::MetaTrait::cache_key(group->files[0])).has_value());
+  for (size_t i = 0; i < group->files.size(); ++i) {
+    EXPECT_FALSE(group->files[i].properties.contains(kDatasetVersionProperty));
+    EXPECT_EQ(zero_version->files[i].properties.at(kDatasetVersionProperty), "0");
+  }
+  ASSERT_AND_ASSIGN(auto fresh, api::ColumnGroupReader::create(schema_, group, {"id"}, props, nullptr));
+  ASSERT_AND_ASSIGN(auto after, fresh->get_chunk(0));
+  EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(after->column(0))->Value(0), 1);
+}
+
 TEST_F(LanceBasicTest, LatestVersionFallbackDoesNotReadDatasetManifest) {
   if (IsCloudEnv()) {
     GTEST_SKIP() << "Focused latest-version test uses the local Lance fixture.";
@@ -1996,6 +2100,31 @@ TEST_F(LanceBasicTest, SameFragmentMetadataIsReusedWithinReaderCache) {
   ASSERT_AND_ASSIGN(auto second_metadata, cache->get_or_open(key, load_metadata));
   EXPECT_EQ(metadata_load_count, 1);
   EXPECT_EQ(first_metadata.get(), second_metadata.get());
+}
+
+TEST_F(LanceBasicTest, LegacyColumnGroupCacheOffReloadsFragmentMetadata) {
+  if (IsCloudEnv()) {
+    GTEST_SKIP() << "Focused metadata-cache test uses the local Lance fixture.";
+  }
+
+  properties_[PROPERTY_READER_METADATA_CACHE_ENABLE] = false;
+  auto props = std::make_shared<const api::Properties>(properties_);
+  LanceTableWriter writer(base_path_, schema_, props);
+  ASSERT_STATUS_OK(writer.Write(test_batch_));
+  ASSERT_AND_ASSIGN(auto file, writer.Close());
+  file.properties.erase(kDatasetVersionProperty);
+
+  using Trait = LanceTableReader::MetaTrait;
+  ASSERT_AND_ASSIGN(auto snapshot, Trait::load_metadata(file, props, {}));
+  ASSERT_AND_ASSIGN(auto async_snapshot, Trait::load_metadata_async(file, props, {}).get());
+  ASSERT_EQ(snapshot->payload.dataset, async_snapshot->payload.dataset);
+  EXPECT_EQ(snapshot->payload.fragment_metadata_cache, nullptr);
+  EXPECT_EQ(async_snapshot->payload.fragment_metadata_cache, nullptr);
+  ASSERT_AND_ASSIGN(auto first, Trait::create_from_metadata(snapshot, file, schema_, {}, ""));
+  ASSERT_AND_ASSIGN(auto second, Trait::create_from_metadata_async(snapshot, file, schema_, {}, "").get());
+  // Each fragment load imports its own schema from the same manifest.
+  EXPECT_NE(first->get_schema(), second->get_schema());
+  EXPECT_TRUE(first->get_schema()->Equals(*second->get_schema()));
 }
 
 TEST_F(LanceBasicTest, TestBasic) {

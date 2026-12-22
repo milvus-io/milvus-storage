@@ -274,7 +274,7 @@ arrow::Result<IcebergFormatReader::MetaTrait::MetadataPtr> IcebergFormatReader::
                         build_logical_row_group_infos(physical_row_groups, *sorted_deletions));
 
   auto metadata = std::make_shared<Metadata>();
-  metadata->cacheable = !key_retriever && !has_writer_encryption_key(properties) && data_cacheable;
+  metadata->cacheable = data_cacheable;
   metadata->cache_key = cache_key(file, properties);
   metadata->path = std::move(data_path);
   metadata->file_schema = std::move(file_schema);

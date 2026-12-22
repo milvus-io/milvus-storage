@@ -285,113 +285,6 @@ static void test_segment_error_handling(void) {
   loon_segment_reader_destroy(0);
 }
 
-static const char* test_segment_c_key_retriever(const char* metadata) {
-  if (metadata && strcmp(metadata, "seg-c-key-v1") == 0) {
-    /* Base64 of 16-byte raw key "0123456789abcdef" */
-    return "MDEyMzQ1Njc4OWFiY2RlZg==";
-  }
-  return NULL;
-}
-
-static void test_segment_cmek_c_api_basic(void) {
-  LoonFFIResult rc;
-  LoonProperties pp;
-  LoonProperties read_pp;
-  LoonSegmentWriterHandle writer = 0;
-  LoonSegmentReaderHandle reader = 0;
-  LoonTransactionHandle txn = 0;
-  LoonSegmentWriteOutput output;
-  int64_t committed_version = 0;
-  int64_t manifest_size = -1;
-  struct ArrowSchema* schema = NULL;
-  struct ArrowArray* array = NULL;
-  struct ArrowArrayStream stream;
-  LoonSegmentWriterConfig writer_config;
-  LoonSegmentReaderConfig reader_config;
-
-  const char* enc_keys[500] = {"writer.policy",  "writer.format",   "writer.enc.enable",
-                               "writer.enc.key", "writer.enc.meta", "writer.enc.algorithm"};
-  const char* enc_vals[500] = {"single", "vortex", "true", "MDEyMzQ1Njc4OWFiY2RlZg==", "seg-c-key-v1", "AES_GCM_V1"};
-  size_t enc_count = init_test_props(enc_keys, enc_vals, 6, 500, SEGMENT_TEST_ROOT_PATH);
-
-  const char* rd_keys[500] = {"writer.policy", "writer.format"};
-  const char* rd_vals[500] = {"single", "vortex"};
-  size_t rd_count = init_test_props(rd_keys, rd_vals, 2, 500, SEGMENT_TEST_ROOT_PATH);
-
-  rc = loon_properties_create((const char* const*)enc_keys, (const char* const*)enc_vals, enc_count, &pp);
-  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
-  rc = loon_properties_create((const char* const*)rd_keys, (const char* const*)rd_vals, rd_count, &read_pp);
-  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
-
-  clean_segment_test_path(&read_pp);
-
-  /* Validate LOON_INVALID_ARGS on null lob_columns with non-zero count. */
-  memset(&writer_config, 0, sizeof(writer_config));
-  writer_config.segment_path = SEGMENT_TEST_BASE_PATH;
-  writer_config.lob_columns = NULL;
-  writer_config.num_lob_columns = 1;
-  schema = create_test_struct_schema();
-  rc = loon_segment_writer_new_with_keyretriever(schema, &writer_config, &pp, test_segment_c_key_retriever, &writer);
-  ck_assert(!loon_ffi_is_success(&rc));
-  ck_assert_int_eq(rc.err_code, loon_errcode_invalid_args);
-  loon_ffi_free_result(&rc);
-  release_schema(schema);
-
-  /* Write encrypted Vortex segment via new C FFI writer entry. */
-  memset(&writer_config, 0, sizeof(writer_config));
-  writer_config.segment_path = SEGMENT_TEST_BASE_PATH;
-  memset(&output, 0, sizeof(output));
-
-  schema = create_test_struct_schema();
-  rc = loon_segment_writer_new_with_keyretriever(schema, &writer_config, &pp, test_segment_c_key_retriever, &writer);
-  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
-  release_schema(schema);
-
-  array = create_segment_test_array();
-  rc = loon_segment_writer_write(writer, array);
-  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
-  release_array(array);
-
-  rc = loon_segment_writer_close(writer, &output);
-  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
-
-  rc = loon_transaction_open(SEGMENT_TEST_BASE_PATH, &read_pp, -1, -1, LOON_TRANSACTION_RESOLVE_FAIL, 1, &txn);
-  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
-  rc = loon_transaction_append_files(txn, output.column_groups);
-  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
-  rc = loon_transaction_commit(txn, &committed_version, &manifest_size);
-  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
-  ck_assert_int_gt(manifest_size, 0);
-
-  loon_transaction_destroy(txn);
-  loon_segment_writer_destroy(writer);
-  loon_segment_write_output_free(&output);
-  loon_column_groups_destroy(output.column_groups);
-
-  /* Open encrypted segment via new C FFI reader entry with real manifest_size,
-     export stream, destroy parent handle BEFORE consuming stream. */
-  memset(&reader_config, 0, sizeof(reader_config));
-  schema = create_test_struct_schema();
-  rc =
-      loon_segment_reader_open_with_keyretriever(SEGMENT_TEST_BASE_PATH, committed_version, manifest_size, schema, NULL,
-                                                 0, &reader_config, &read_pp, test_segment_c_key_retriever, &reader);
-  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
-  release_schema(schema);
-
-  memset(&stream, 0, sizeof(stream));
-  rc = loon_segment_reader_get_stream(reader, &stream);
-  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
-
-  /* Destroy parent SegmentReader handle before consuming exported stream. */
-  loon_segment_reader_destroy(reader);
-  assert_stream_first_batch(&stream, 5);
-  stream.release(&stream);
-
-  clean_segment_test_path(&read_pp);
-  loon_properties_free(&pp);
-  loon_properties_free(&read_pp);
-}
-
 static void test_packed_writer_basic(void) {
   LoonFFIResult rc;
   LoonProperties pp;
@@ -469,7 +362,6 @@ static void test_packed_writer_error_handling(void) {
 void run_segment_suite(void) {
   RUN_TEST(test_segment_writer_reader_basic);
   RUN_TEST(test_segment_error_handling);
-  RUN_TEST(test_segment_cmek_c_api_basic);
   RUN_TEST(test_packed_writer_basic);
   RUN_TEST(test_packed_writer_error_handling);
 }

@@ -1346,9 +1346,7 @@ impl VortexWriter {
 pub(crate) struct VortexFile {
     inner: vortex::file::VortexFile,
     resolved_key: Option<Arc<EncryptionKey>>,
-    fswrapper: crate::filesystem_c::ThreadSafePtr<c_void>,
-    path: String,
-    file_size: u64,
+    read_source: Arc<ObjectStoreReadSourceCpp>,
     default_window: CoalescingWindowKey,
     views_by_window: Mutex<HashMap<CoalescingWindowKey, vortex::file::VortexFile>>,
     split_lengths: OnceCell<Box<[u64]>>,
@@ -1436,18 +1434,9 @@ impl VortexFile {
         &self,
         window: &crate::vortex_ffi::CoalescingWindow,
     ) -> Result<vortex::file::VortexFile> {
-        let read_source = ObjectStoreReadSourceCpp::new(
-            self.fswrapper.as_ptr(),
-            &self.path,
-            self.file_size,
-            to_vortex_coalesce_window(window),
-            VORTEX_RT.handle(),
-            false,
-        )
-        .map_err(VortexError::from)?;
-
-        // Other coalescing views already have the parsed footer and only read data.
-        read_source.start_data_reads();
+        let read_source = self
+            .read_source
+            .with_coalesce_config(to_vortex_coalesce_window(window));
         let footer = self.inner.footer().clone();
         let mut options = VORTEX_SESSION.open_options().with_footer(footer);
         if let Some(key) = &self.resolved_key {
@@ -2049,9 +2038,7 @@ async fn open_file_impl(
     Ok(Box::new(VortexFile {
         inner: file,
         resolved_key,
-        fswrapper: crate::filesystem_c::ThreadSafePtr::new(fswrapper_addr as *mut c_void),
-        path,
-        file_size,
+        read_source,
         default_window: CoalescingWindowKey::from_ffi(&default_window),
         views_by_window: Mutex::new(HashMap::new()),
         split_lengths: OnceCell::new(),
@@ -2059,7 +2046,7 @@ async fn open_file_impl(
 }
 
 /// # Safety
-/// The C++ fs_holder_ must outlive vxfile_: coalescing windows reuse fswrapper_ptr.
+/// The C++ fs_holder_ must outlive vxfile_: the read source borrows fswrapper_ptr.
 /// Key callback addresses transfer ownership per FfiKeyRetrieverCore::take.
 pub(crate) unsafe fn open_file(
     fswrapper_ptr: *mut u8,

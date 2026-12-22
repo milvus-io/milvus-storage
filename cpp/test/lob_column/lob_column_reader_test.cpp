@@ -16,7 +16,6 @@
 #include <arrow/array.h>
 #include <arrow/array/builder_binary.h>
 #include <arrow/filesystem/localfs.h>
-#include <arrow/util/key_value_metadata.h>
 #include <boost/filesystem.hpp>
 
 #include <random>
@@ -34,12 +33,10 @@
 #include <vector>
 
 #include "test_env.h"
-#include "milvus-storage/common/constants.h"
 #include "milvus-storage/lob_column/lob_column_manager.h"
 #include "milvus-storage/lob_column/lob_column_writer.h"
 #include "milvus-storage/lob_column/lob_column_reader.h"
 #include "milvus-storage/lob_column/lob_reference.h"
-#include "milvus-storage/segment/segment_writer.h"
 
 namespace milvus_storage::lob_column {
 
@@ -1202,59 +1199,6 @@ TEST_F(LobColumnReaderTest, TakeEmptyIndices) {
 }
 
 // ==================== ReadArrowArray Tests ====================
-
-TEST_F(LobColumnReaderTest, ReadAndRewriteLegacyAndCurrentBinaryLobs) {
-  api::Properties props;
-  props[PROPERTY_FS_STORAGE_TYPE] = std::string(LOON_FS_TYPE_LOCAL);
-  props[PROPERTY_FS_ROOT_PATH] = test_dir_;
-  props[PROPERTY_WRITER_POLICY] = std::string(LOON_COLUMN_GROUP_POLICY_SINGLE);
-  props[PROPERTY_WRITER_FORMAT] = std::string(LOON_FORMAT_VORTEX);
-  config_.properties = std::make_shared<const api::Properties>(std::move(props));
-
-  // The old C writer used the default text config even for a binary field.
-  std::string legacy(64, 'a');
-  legacy[1] = '\0';
-  const auto old_ref = WriteTestData({legacy}).front();
-  ASSERT_AND_ASSIGN(auto text_reader, CreateLobColumnReader(fs_, config_));
-
-  config_.data_type = LobDataType::kBinary;
-  const std::string binary(64, static_cast<char>(0xff));
-  const auto new_ref = WriteTestData({binary}).front();
-  ASSERT_TRUE(IsLOBReference(old_ref.data()));
-  ASSERT_TRUE(IsLOBReference(new_ref.data()));
-  EXPECT_TRUE(text_reader->ReadData(new_ref.data(), new_ref.size()).status().IsInvalid());
-
-  const std::vector<EncodedRef> refs{{old_ref.data(), old_ref.size()}, {new_ref.data(), new_ref.size()}};
-  arrow::BinaryBuilder builder;
-  for (const auto& ref : refs) {
-    ASSERT_STATUS_OK(builder.Append(ref.data, ref.size));
-  }
-  std::shared_ptr<arrow::BinaryArray> encoded;
-  ASSERT_STATUS_OK(builder.Finish(&encoded));
-  ASSERT_AND_ASSIGN(auto reader, CreateLobColumnReader(fs_, config_));
-  ASSERT_AND_ASSIGN(auto values, reader->ReadArrowArray(encoded));
-  EXPECT_EQ(values->GetView(0), legacy);
-  EXPECT_EQ(values->GetView(1), binary);
-  ASSERT_AND_ASSIGN(auto views, reader->ReadBatchViewsAsync(refs).via(&executor_).get());
-  EXPECT_EQ(views.values, (std::vector<std::string_view>{legacy, binary}));
-
-  auto schema = arrow::schema({
-      arrow::field("blob", arrow::binary(), true, arrow::key_value_metadata({ARROW_FIELD_ID_KEY}, {"100"})),
-  });
-  segment::SegmentWriterConfig rewrite;
-  rewrite.segment_path = test_dir_ + "/rewritten";
-  rewrite.properties = config_.properties;
-  rewrite.lob_columns[100] = config_;
-  rewrite.lob_columns[100].rewrite_mode = true;
-  ASSERT_AND_ASSIGN(auto writer, segment::SegmentWriter::Create(fs_, schema, rewrite));
-  ASSERT_STATUS_OK(writer->Write(arrow::RecordBatch::Make(schema, 2, {encoded})));
-  ASSERT_AND_ASSIGN(auto output, writer->Close());
-  ASSERT_EQ(output.lob_files.size(), 1);
-  const auto file_id = boost::filesystem::path(output.lob_files.front().path).stem().string();
-  EXPECT_TRUE(text_reader->Take(file_id, {0}).status().IsInvalid());
-  ASSERT_AND_ASSIGN(auto rewritten, reader->Take(file_id, {0, 1}));
-  EXPECT_EQ(rewritten, (std::vector<std::string>{legacy, binary}));
-}
 
 // test ReadArrowArray with mixed data
 TEST_F(LobColumnReaderTest, ReadArrowArrayMixed) {

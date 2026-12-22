@@ -13,8 +13,6 @@
 // limitations under the License.
 
 #include "milvus-storage/ffi_c.h"
-#include "ffi/key_retriever.h"
-#include "ffi/segment_config.h"
 #include "milvus-storage/ffi_internal/arrow_import.h"
 #include "milvus-storage/ffi_internal/bridge.h"
 #include "milvus-storage/ffi_internal/result.h"
@@ -32,9 +30,7 @@ using namespace milvus_storage::segment;
 
 // helper to convert FFI config to C++ config
 static arrow::Result<SegmentWriterConfig> ConvertWriterConfig(
-    const LoonSegmentWriterConfig* config,
-    const arrow::Schema& schema,
-    const std::shared_ptr<const api::Properties>& properties) {
+    const LoonSegmentWriterConfig* config, const std::shared_ptr<const api::Properties>& properties) {
   SegmentWriterConfig cpp_config;
 
   if (!config->segment_path) {
@@ -43,8 +39,23 @@ static arrow::Result<SegmentWriterConfig> ConvertWriterConfig(
   cpp_config.segment_path = config->segment_path;
   cpp_config.properties = properties;
 
-  ARROW_RETURN_NOT_OK(ConvertLobColumns(schema, config->lob_columns, config->num_lob_columns, /*for_write=*/true,
-                                        properties, cpp_config.lob_columns));
+  // convert TEXT column configs
+  for (size_t i = 0; i < config->num_lob_columns; i++) {
+    const auto& tc = config->lob_columns[i];
+    lob_column::LobColumnConfig text_config;
+    text_config.field_id = tc.field_id;
+    if (tc.lob_base_path) {
+      text_config.lob_base_path = tc.lob_base_path;
+    }
+    text_config.inline_threshold = tc.inline_threshold > 0 ? tc.inline_threshold : 256;
+    text_config.max_lob_file_bytes = tc.max_lob_file_bytes > 0 ? tc.max_lob_file_bytes : 64 * 1024 * 1024;
+    text_config.flush_threshold_bytes = tc.flush_threshold_bytes > 0 ? tc.flush_threshold_bytes : 16 * 1024 * 1024;
+    text_config.rewrite_mode = tc.rewrite_mode;
+    text_config.properties = properties;
+
+    cpp_config.lob_columns[tc.field_id] = text_config;
+  }
+
   return cpp_config;
 }
 
@@ -52,14 +63,6 @@ LoonFFIResult loon_segment_writer_new(ArrowSchema* schema_raw,
                                       const LoonSegmentWriterConfig* config,
                                       const LoonProperties* properties,
                                       LoonSegmentWriterHandle* out_handle) {
-  return loon_segment_writer_new_with_keyretriever(schema_raw, config, properties, nullptr, out_handle);
-}
-
-LoonFFIResult loon_segment_writer_new_with_keyretriever(ArrowSchema* schema_raw,
-                                                        const LoonSegmentWriterConfig* config,
-                                                        const LoonProperties* properties,
-                                                        const char* (*key_retriever)(const char* metadata),
-                                                        LoonSegmentWriterHandle* out_handle) {
   if (!schema_raw || !config || !properties || !out_handle) {
     RETURN_ERROR(LOON_INVALID_ARGS,
                  "Invalid arguments: schema_raw, config, properties, and out_handle must not be null");
@@ -79,12 +82,9 @@ LoonFFIResult loon_segment_writer_new_with_keyretriever(ArrowSchema* schema_raw,
     auto schema = schema_result.ValueOrDie();
 
     // convert config
-    auto config_result = ConvertWriterConfig(config, *schema, props_map);
-    RETURN_ARROW_ERROR_IF(config_result.status(),
-                          config_result.status().IsInvalid() ? LOON_INVALID_ARGS : LOON_ARROW_ERROR,
-                          config_result.status().ToString());
-    auto cpp_config = std::move(config_result).ValueOrDie();
-    cpp_config.key_retriever = WrapCKeyRetriever(key_retriever);
+    auto config_result = ConvertWriterConfig(config, props_map);
+    RETURN_ARROW_ERROR_IF(config_result.status(), LOON_ARROW_ERROR, config_result.status().ToString());
+    auto cpp_config = config_result.ValueOrDie();
 
     // resolve filesystem from properties via the fs cache
     auto fs_result = FilesystemCache::getInstance().get(props_map, cpp_config.segment_path);
@@ -93,9 +93,7 @@ LoonFFIResult loon_segment_writer_new_with_keyretriever(ArrowSchema* schema_raw,
 
     // create segment writer
     auto writer_result = SegmentWriter::Create(fs, schema, cpp_config);
-    RETURN_ARROW_ERROR_IF(writer_result.status(),
-                          writer_result.status().IsInvalid() ? LOON_INVALID_ARGS : LOON_ARROW_ERROR,
-                          writer_result.status().ToString());
+    RETURN_ARROW_ERROR_IF(writer_result.status(), LOON_ARROW_ERROR, writer_result.status().ToString());
 
     auto writer = std::move(writer_result).ValueOrDie();
     *out_handle = reinterpret_cast<LoonSegmentWriterHandle>(writer.release());
@@ -116,8 +114,7 @@ LoonFFIResult loon_segment_writer_write(LoonSegmentWriterHandle handle, ArrowArr
   try {
     auto* writer = reinterpret_cast<SegmentWriter*>(handle);
 
-    // Always consume the array, even when Write will return a latched error.
-    auto rb_result = ImportWriterBatch(array, writer->GetInputSchema());
+    auto rb_result = ImportWriterBatch(array, writer->GetOriginalSchema());
     if (!rb_result.ok()) {
       RETURN_ARROW_ERROR(rb_result.status(), LOON_ARROW_ERROR, rb_result.status().ToString());
     }

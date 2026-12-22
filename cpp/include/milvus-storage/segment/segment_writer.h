@@ -27,7 +27,6 @@
 #include <vector>
 
 #include "milvus-storage/column_groups.h"
-#include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/lob_column/lob_column_manager.h"
@@ -55,9 +54,6 @@ struct SegmentWriterConfig {
   //   - LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED: group by column name patterns
   //   - LOON_COLUMN_GROUP_POLICY_SIZE_BASED: group by column sizes
   std::shared_ptr<const api::Properties> properties = std::make_shared<const api::Properties>();
-
-  // Default key retriever for historical LOB references in rewrite mode.
-  KeyRetriever key_retriever = nullptr;
 };
 
 // output returned by SegmentWriter::Close()
@@ -139,18 +135,13 @@ class SegmentWriter {
                                                               const std::shared_ptr<arrow::Schema>& schema,
                                                               const SegmentWriterConfig& config);
 
-  // Write a batch matching GetInputSchema(), replacing LOB values with references.
-  // Correct and retry only failures known to come from input prechecks (schema,
-  // batch layout, LOB nullability or array validation). Decoding rewrite references
-  // and validating the decoded values happen after these checks.
-  // Once processing starts, the first failure from Write, Flush or Close persists
-  // across all three calls. Call Abort() and start over, including when unsure
-  // which stage failed. The status code alone cannot distinguish the stages.
+  // write a RecordBatch
+  // TEXT columns are automatically extracted and written to LOB files
+  // the LOBReferences are stored in the Parquet files
   virtual arrow::Status Write(const std::shared_ptr<arrow::RecordBatch>& batch) = 0;
 
   // flush all buffered data to storage
   // this does not close the writer or commit the transaction
-  // On failure, call Abort() without retrying.
   virtual arrow::Status Flush() = 0;
 
   // close the writer and return write output
@@ -160,10 +151,11 @@ class SegmentWriter {
   //   - rows_written: total rows written
   //   - text_summaries: encoder counters by TEXT field ID
   // does NOT commit manifest — caller must use Transaction to commit
-  // On failure, call Abort() without retrying or committing.
   virtual arrow::Result<SegmentWriteOutput> Close() = 0;
 
-  // Stop writing without committing. Cleanup of uncommitted files is best effort.
+  // abort the writer and clean up all created files
+  // this will delete any LOB files and Parquet files that were created
+  // does NOT commit the transaction
   virtual arrow::Status Abort() = 0;
 
   // get the number of rows written so far
@@ -178,11 +170,7 @@ class SegmentWriter {
   // get the original schema
   virtual std::shared_ptr<arrow::Schema> GetOriginalSchema() const = 0;
 
-  // Fields in rewrite mode receive binary LOB references instead of logical values.
-  virtual std::shared_ptr<arrow::Schema> GetInputSchema() const { return GetOriginalSchema(); }
-
-  // True after a successful Close() or Abort(). A failed writer can still
-  // return false, so this cannot establish whether it is safe to retry.
+  // check if the writer is closed
   virtual bool IsClosed() const = 0;
 
   protected:

@@ -3,8 +3,7 @@ Reader classes for milvus-storage.
 """
 
 import base64
-import threading
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 import numpy as np
 
@@ -22,24 +21,6 @@ from ._ffi import (
 )
 from .exceptions import InvalidArgumentError, ResourceError
 from .properties import Properties
-
-# PyArrow can move the C stream into another reader, so the callback belongs
-# to the native stream's lifetime. Its private_data address survives moves.
-_FFI = get_ffi()
-_STREAM_KEEPALIVES: Dict[int, Tuple[Any, Any]] = {}
-_STREAM_KEEPALIVES_LOCK = threading.Lock()
-
-
-@_FFI.callback("void(struct ArrowArrayStream*)")
-def _release_stream_keepalive(stream_ptr):
-    priv_addr = int(_FFI.cast("uintptr_t", stream_ptr.private_data))
-    with _STREAM_KEEPALIVES_LOCK:
-        entry = _STREAM_KEEPALIVES.pop(priv_addr, None)
-    if entry is not None:
-        orig_release, cb = entry
-        # Destruction can wait for a worker using cb. Keep it alive and run
-        # the native destructor outside the registry lock.
-        orig_release(stream_ptr)
 
 
 class ChunkMetadataType:
@@ -116,7 +97,7 @@ class ChunkReader:
         >>> chunk = chunk_reader.get_chunk(5)  # Get 5th chunk
     """
 
-    def __init__(self, handle, callback_keepalive=None):
+    def __init__(self, handle):
         """
         Initialize ChunkReader (internal use).
 
@@ -126,7 +107,6 @@ class ChunkReader:
         self._lib = get_library().lib
         self._ffi = get_ffi()
         self._handle = handle
-        self._callback_keepalive = callback_keepalive
         self._closed = False
 
     def get_number_of_chunks(self) -> int:
@@ -364,7 +344,6 @@ class ChunkReader:
         """Close the chunk reader and free resources."""
         if not self._closed and self._handle is not None:
             self._lib.loon_chunk_reader_destroy(self._handle)
-            self._callback_keepalive = None
             self._handle = None
             self._closed = True
 
@@ -432,7 +411,6 @@ class Reader:
         self._lib = get_library().lib
         self._ffi = get_ffi()
         self._handle = None
-        self._key_retriever_callback = None
         self._closed = False
 
         # Import pyarrow lazily
@@ -519,22 +497,10 @@ class Reader:
         result = self._lib.loon_get_record_batch_reader(self._handle, predicate_bytes, c_stream)
         check_result(result)
 
-        cb = self._key_retriever_callback
-        if cb is not None:
-            priv_addr = int(self._ffi.cast("uintptr_t", c_stream.private_data))
-            with _STREAM_KEEPALIVES_LOCK:
-                _STREAM_KEEPALIVES[priv_addr] = (c_stream.release, cb)
-            c_stream.release = _release_stream_keepalive
+        # Import to PyArrow
+        import pyarrow as pa  # type: ignore
 
-        try:
-            import pyarrow as pa  # type: ignore
-
-            return pa.RecordBatchReader._import_from_c(int(self._ffi.cast("uintptr_t", c_stream)))
-        except BaseException:
-            # A failed import may already have moved the stream to Arrow.
-            if c_stream.release != self._ffi.NULL:
-                c_stream.release(c_stream)
-            raise
+        return pa.RecordBatchReader._import_from_c(int(self._ffi.cast("uintptr_t", c_stream)))
 
     def take(
         self,
@@ -665,30 +631,21 @@ class Reader:
         )
         check_result(result)
 
-        return ChunkReader(chunk_handle[0], callback_keepalive=self._key_retriever_callback)
+        return ChunkReader(chunk_handle[0])
 
     def set_key_retriever(self, key_retriever) -> None:
         """
         Set a key retriever callback for dynamic key retrieval.
 
-        Register before calling scan(), take() or get_chunk_reader(). Do not
-        change the callback concurrently with reads. Scan streams and chunk
-        readers retain their callback even after the parent reader closes.
-        Keep its external resources available until all of them are released.
-
-        Calls for one registration are serialized. Use a bounded timeout for
-        key lookups. To avoid deadlock, never synchronously read from this
-        reader or its derived streams or chunk readers inside the callback.
+        This is used for KMS (Key Management System) integration to dynamically
+        retrieve encryption keys based on metadata.
 
         Args:
-            key_retriever: A callable accepting UTF-8 metadata as str and returning
-                raw AES key bytes or None if unavailable. Vortex and C++ Parquet
-                accept 16, 24 or 32 bytes. Rust Parquet accepts 16 or 32 bytes.
-                The binding encodes str results as UTF-8 and handles Base64.
-
-        Metadata containing NUL or invalid UTF-8 never reaches the callback.
-        Missing or invalid keys and callback exceptions cause read failures.
-        The original Python exception and its message are discarded.
+            key_retriever: A callable that takes metadata (str) and returns the
+                          raw AES key as bytes (16, 24 or 32 bytes), or None if
+                          unavailable. For compatibility, str results are
+                          encoded as UTF-8. The binding handles Base64 encoding
+                          for the C interface; do not encode the key yourself.
 
         Raises:
             ResourceError: If reader is closed
@@ -707,32 +664,33 @@ class Reader:
         if not callable(key_retriever):
             raise InvalidArgumentError("key_retriever must be callable")
 
-        # The native wrapper serializes each registration through Base64 decoding.
-        # Each closure owns its result buffer independently of the parent Reader.
-        ffi = self._ffi
-        last_result = [None]
-
-        @ffi.callback("const char* (const char*)")
+        # Create C callback wrapper
+        @self._ffi.callback("const char* (const char*)")
         def c_key_retriever(metadata_ptr):
             try:
-                metadata = ffi.string(metadata_ptr).decode("utf-8")
+                metadata = self._ffi.string(metadata_ptr).decode("utf-8")
                 result = key_retriever(metadata)
                 if result is None:
-                    return ffi.NULL
+                    return self._ffi.NULL
+                # The C callback carries text; encode raw keys before crossing
+                # it so embedded NUL bytes are preserved.
                 result_bytes = result if isinstance(result, bytes) else result.encode("utf-8")
-                last_result[0] = ffi.new("char[]", base64.b64encode(result_bytes))
-                return last_result[0]
+                c_str = self._ffi.new("char[]", base64.b64encode(result_bytes))
+                # Store reference to prevent GC
+                self._key_result = c_str
+                return c_str
             except Exception:
-                return ffi.NULL
+                return self._ffi.NULL
+
+        # Store callback reference to prevent garbage collection
+        self._key_retriever_callback = c_key_retriever
 
         self._lib.loon_reader_set_keyretriever(self._handle, c_key_retriever)
-        self._key_retriever_callback = c_key_retriever
 
     def close(self) -> None:
         """Close the reader and free resources."""
         if not self._closed and self._handle is not None:
             self._lib.loon_reader_destroy(self._handle)
-            self._key_retriever_callback = None
             self._handle = None
             self._closed = True
 

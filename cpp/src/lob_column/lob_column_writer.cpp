@@ -18,7 +18,7 @@
 #include <arrow/type.h>
 #include <arrow/util/key_value_metadata.h>
 
-#include <limits>
+#include <numeric>
 
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/lob_column/lob_reference.h"
@@ -56,16 +56,6 @@ class LobColumnWriterImpl : public LobColumnWriter {
       return arrow::Status::Invalid("writer is closed");
     }
 
-    if (!data && data_size != 0) {
-      return arrow::Status::Invalid("null LOB data with nonzero size");
-    }
-    // Both external values and inline references (including their flag)
-    // must fit the signed 32-bit offsets used by BinaryArray.
-    constexpr auto max_size = std::numeric_limits<int32_t>::max();
-    if (data_size > max_size || (data_size == max_size && data_size < config_.inline_threshold)) {
-      return arrow::Status::Invalid("LOB value exceeds the 32-bit size limit");
-    }
-
     // check if data should be stored inline
     if (data_size < config_.inline_threshold) {
       stats_.inline_entries++;
@@ -76,9 +66,6 @@ class LobColumnWriterImpl : public LobColumnWriter {
     }
 
     // data is too large, store as LOB
-    if (current_file_rows_ > std::numeric_limits<int32_t>::max()) {
-      return arrow::Status::Invalid("LOB row offset exceeds the 32-bit limit");
-    }
     ARROW_RETURN_NOT_OK(EnsureVortexWriter());
 
     // get current row offset in the LOB file
@@ -115,9 +102,31 @@ class LobColumnWriterImpl : public LobColumnWriter {
     results.reserve(items.size());
 
     for (const auto& [data, data_size] : items) {
-      ARROW_ASSIGN_OR_RAISE(auto ref, WriteData(data, data_size));
-      results.push_back(std::move(ref));
+      if (data_size < config_.inline_threshold) {
+        results.push_back(EncodeInlineData(data, data_size));
+        stats_.inline_entries++;
+      } else {
+        ARROW_RETURN_NOT_OK(EnsureVortexWriter());
+
+        int32_t row_offset = static_cast<int32_t>(current_file_rows_);
+        ARROW_RETURN_NOT_OK(pending_builder_.Append(data, static_cast<int32_t>(data_size)));
+        pending_bytes_ += data_size;
+        current_file_rows_++;
+
+        results.push_back(EncodeLOBReference(current_file_id_, row_offset));
+        stats_.lob_entries++;
+
+        if (pending_bytes_ >= config_.flush_threshold_bytes) {
+          ARROW_RETURN_NOT_OK(FlushPending());
+          ARROW_RETURN_NOT_OK(MaybeRollFile());
+        }
+      }
+
+      stats_.total_entries++;
+      stats_.total_bytes += data_size;
     }
+
+    written_rows_ += items.size();
     return results;
   }
 
@@ -227,7 +236,7 @@ class LobColumnWriterImpl : public LobColumnWriter {
     }
 
     // Enable Vortex Zstd compression for TEXT LOB files unless explicitly configured.
-    auto writer_properties = config_.properties;
+    auto writer_properties = config_.properties ? config_.properties : std::make_shared<const api::Properties>();
     if (config_.data_type == LobDataType::kText &&
         writer_properties->find(PROPERTY_WRITER_VORTEX_ENABLE_ZSTD) == writer_properties->end()) {
       auto props = *writer_properties;
@@ -337,20 +346,7 @@ class LobColumnWriterImpl : public LobColumnWriter {
 // factory function to create LobColumnWriter
 arrow::Result<std::unique_ptr<LobColumnWriter>> CreateLobColumnWriter(std::shared_ptr<arrow::fs::FileSystem> fs,
                                                                       const LobColumnConfig& config) {
-  if (!fs || config.lob_base_path.empty()) {
-    return arrow::Status::Invalid("LOB writer requires a filesystem and a non-empty lob_base_path");
-  }
-  if (!config.inline_threshold || !config.max_lob_file_bytes || !config.flush_threshold_bytes) {
-    return arrow::Status::Invalid("LOB writer thresholds must be positive");
-  }
-
-  auto normalized = config;
-  if (!normalized.properties) {
-    normalized.properties = std::make_shared<const api::Properties>();
-  }
-  // File creation is lazy. Check Vortex encryption and Postscript limits upfront.
-  ARROW_RETURN_NOT_OK(vortex::ValidateEncryptionProperties(normalized.properties, /*reject_disabled_params=*/true));
-  return std::make_unique<LobColumnWriterImpl>(std::move(fs), normalized);
+  return std::make_unique<LobColumnWriterImpl>(std::move(fs), config);
 }
 
 }  // namespace milvus_storage::lob_column

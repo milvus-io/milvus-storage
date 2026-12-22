@@ -714,7 +714,6 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
  * the same registration, even via a derived stream or chunk reader. Use a
  * bounded timeout and keep the callback alive until all associated handles
  * and streams have been released.
- * These rules also apply to the SegmentReader and SegmentWriter entry points.
  *
  * This is a setup-only API and is not thread-safe with read operations. Call it
  * before creating record batch readers, chunk readers, or calling take.
@@ -1022,7 +1021,7 @@ void loon_reset_context(void);
 /// opaque handle for SegmentWriter
 typedef uintptr_t LoonSegmentWriterHandle;
 
-/// LOB configuration. The schema determines the data type (UTF-8 or binary, 32-bit offsets).
+/// configuration for TEXT column
 typedef struct LoonLobColumnConfig {
   const char* lob_base_path;      // base path for LOB files
   int64_t field_id;               // field ID
@@ -1035,8 +1034,8 @@ typedef struct LoonLobColumnConfig {
 /// configuration for SegmentWriter
 typedef struct LoonSegmentWriterConfig {
   const char* segment_path;          // segment path for manifest and data
-  LoonLobColumnConfig* lob_columns;  // LOB column configurations
-  size_t num_lob_columns;            // number of LOB columns
+  LoonLobColumnConfig* lob_columns;  // TEXT column configurations
+  size_t num_lob_columns;            // number of TEXT columns
 } LoonSegmentWriterConfig;
 
 /// Encoder counters for one TEXT column. A failed write can advance the encoder
@@ -1072,29 +1071,10 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_new(struct ArrowSchema* schema,
                                                  LoonSegmentWriterHandle* out_handle);
 
 /**
- * @brief Creates a writer with a callback for historical LOB keys in rewrite mode.
- * Follow loon_reader_set_keyretriever callback rules. Keep key_retriever
- * valid until the writer is closed or destroyed. Use distinct metadata for
- * each key version and make the old LOB files available at lob_base_path.
- */
-FFI_EXPORT LoonFFIResult loon_segment_writer_new_with_keyretriever(struct ArrowSchema* schema,
-                                                                   const LoonSegmentWriterConfig* config,
-                                                                   const LoonProperties* properties,
-                                                                   const char* (*key_retriever)(const char* metadata),
-                                                                   LoonSegmentWriterHandle* out_handle);
-
-/**
  * @brief Writes a record batch to the segment
  *
- * Supply the original schema's physical layout except for rewrite_mode
- * columns, which must use binary LOB references with 32-bit offsets.
  * Imports top-level columns with independent ownership, without copying buffers.
  * For a valid handle and non-null array, consumes array on success and failure.
- * Retry with a freshly exported array only after a known import or input
- * validation failure before column processing. Errors during processing
- * (including rewrite decoding) prevent further writes, flushes and close.
- * The error code alone cannot distinguish these cases. If processing failed
- * or the stage is uncertain, call loon_segment_writer_destroy and start over.
  *
  * @param handle SegmentWriter handle
  * @param array Arrow array representing the record batch
@@ -1104,8 +1084,6 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_write(LoonSegmentWriterHandle handl
 
 /**
  * @brief Flushes pending data to storage
- *
- * On failure, call loon_segment_writer_destroy without retrying or closing.
  *
  * @param handle SegmentWriter handle
  * @return result of FFI
@@ -1117,8 +1095,6 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_flush(LoonSegmentWriterHandle handl
  *
  * Commit the column groups and LOB files via Transaction. Look up TEXT summaries
  * by field_id and copy them before destroying the writer.
- * On failure, call loon_segment_writer_destroy without retrying or committing.
- * Output export can fail after the underlying writer has closed.
  *
  * @param handle SegmentWriter handle
  * @param out_output Write output populated on success
@@ -1128,8 +1104,6 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_close(LoonSegmentWriterHandle handl
 
 /**
  * @brief Destroys a SegmentWriter handle
- *
- * Destruction aborts an open writer. File cleanup is best effort.
  *
  * @param handle SegmentWriter handle to destroy
  */
@@ -1151,8 +1125,8 @@ typedef uintptr_t LoonSegmentReaderHandle;
 
 /// configuration for SegmentReader
 typedef struct LoonSegmentReaderConfig {
-  LoonLobColumnConfig* lob_columns;  ///< LOB column configurations (reuses SegmentWriter's struct)
-  size_t num_lob_columns;            ///< number of LOB columns
+  LoonLobColumnConfig* lob_columns;  ///< TEXT column configurations (reuses SegmentWriter's struct)
+  size_t num_lob_columns;            ///< number of TEXT columns
   int64_t read_buffer_size;          ///< read buffer size (0 = default 64MB)
 } LoonSegmentReaderConfig;
 
@@ -1182,23 +1156,6 @@ FFI_EXPORT LoonFFIResult loon_segment_reader_open(const char* segment_path,
                                                   const LoonSegmentReaderConfig* config,
                                                   const LoonProperties* properties,
                                                   LoonSegmentReaderHandle* out_handle);
-
-/**
- * @brief Opens a segment with a shared key retriever for the main table and LOBs.
- * Follow loon_reader_set_keyretriever callback rules. Keep key_retriever valid
- * until the reader and all derived ArrowArrayStream and LoonChunkReaderHandle
- * instances are released, including filtered streams that outlive the reader.
- */
-FFI_EXPORT LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* segment_path,
-                                                                    int64_t version,
-                                                                    int64_t manifest_size,
-                                                                    struct ArrowSchema* schema,
-                                                                    const char** needed_columns,
-                                                                    int64_t num_columns,
-                                                                    const LoonSegmentReaderConfig* config,
-                                                                    const LoonProperties* properties,
-                                                                    const char* (*key_retriever)(const char* metadata),
-                                                                    LoonSegmentReaderHandle* out_handle);
 
 /**
  * @brief Gets an ArrowArrayStream from the SegmentReader

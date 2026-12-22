@@ -53,6 +53,7 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
     using Metadata = FormatReaderMetadata<Payload>;
     using MetadataPtr = std::shared_ptr<const Metadata>;
 
+    static bool can_reuse_handle(const api::ColumnGroupFile&) { return true; }
     static std::string cache_key(const api::ColumnGroupFile& file,
                                  const std::shared_ptr<const api::Properties>& properties = nullptr);
 
