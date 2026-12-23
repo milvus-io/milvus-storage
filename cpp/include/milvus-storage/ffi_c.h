@@ -709,15 +709,20 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
                                          LoonReaderHandle* out_handle);
 
 /**
- * @brief Sets a key retriever callback for dynamic key retrieval
- * use to the KMS(key management system) integration.
+ * @brief Registers a callback to retrieve decryption keys by metadata.
  *
- * The callback receives key metadata and returns the standard padded Base64
- * encoding of the raw AES key (C++ backend: 16, 24 or 32 bytes; Rust: 16 or 32 bytes). Its returned string is
- * borrowed and must remain valid until this adapter has copied it; storage
- * does not free it. Null or invalid encoding means no usable key and fails
- * encrypted reads. The adapter decodes before passing the key to the native
- * C++ reader, whose callback continues to return raw binary key bytes.
+ * The callback receives NUL-terminated metadata and returns a borrowed
+ * standard padded Base64 AES key (16, 24 or 32 raw bytes for
+ * C++ Parquet, 16 or 32 for Rust Parquet). Return NULL for an unavailable
+ * key or callback error. Never throw across the C boundary. NULL, empty or
+ * invalid keys fail decryption.
+ *
+ * Each registration serializes its callbacks, including reading the borrowed
+ * result, which must remain valid until the next call for that registration.
+ * Synchronize shared buffers across registrations. Never synchronously reenter
+ * the same registration, even via a derived stream or chunk reader. Use a
+ * bounded timeout and keep the callback alive until all associated handles
+ * and streams have been released.
  *
  * This is a setup-only API and is not thread-safe with read operations. Call it
  * before creating record batch readers, chunk readers, or calling take.

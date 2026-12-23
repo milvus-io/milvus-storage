@@ -27,8 +27,8 @@ use parquet_arrow_array::{
 use parquet_arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 
 use crate::TOKIO_RT;
+use crate::key_retriever_ffi::FfiKeyRetrieverCore;
 use crate::lance_ffi::FileSystemWrapper;
-use crate::parquet_encryption::CKeyRetriever;
 use crate::parquet_ffi::{ParquetBloomFilterLocation, ParquetReaderConfig, ParquetRowGroupStat};
 use crate::parquet_io::{
     FilesystemParquetReader, PrebufferConfig, catch_ffi_panic, coalesce_ranges,
@@ -74,28 +74,21 @@ unsafe fn spawn_parquet_async(
 }
 
 /// Transfers ownership of an optional C++ key-retriever callback into a Rust
-/// `CKeyRetriever` immediately so its drop callback is always invoked on every
+/// `FfiKeyRetrieverCore` immediately so its drop callback is always invoked on every
 /// exit path (including config validation failures).
 fn take_key_retriever(
     config: &ParquetReaderConfig,
 ) -> Result<Option<Arc<FileDecryptionProperties>>> {
-    if config.key_retriever_ctx == 0
-        && config.key_retrieve_fn == 0
-        && config.key_free_fn == 0
-        && config.key_drop_ctx_fn == 0
-    {
-        return Ok(None);
-    }
-    if config.key_retrieve_fn == 0 || config.key_free_fn == 0 || config.key_drop_ctx_fn == 0 {
-        bail!("incomplete key retriever callbacks for Rust Parquet reader");
-    }
     let retriever = unsafe {
-        CKeyRetriever::new(
-            config.key_retriever_ctx as *mut c_void,
-            std::mem::transmute(config.key_retrieve_fn),
-            std::mem::transmute(config.key_free_fn),
-            std::mem::transmute(config.key_drop_ctx_fn),
-        )
+        FfiKeyRetrieverCore::take(
+            config.key_retriever_ctx,
+            config.key_retrieve_fn,
+            config.key_free_fn,
+            config.key_drop_ctx_fn,
+        )?
+    };
+    let Some(retriever) = retriever else {
+        return Ok(None);
     };
     let props = FileDecryptionProperties::with_key_retriever(Arc::new(retriever)).build()?;
     Ok(Some(props))
@@ -837,6 +830,7 @@ pub unsafe fn take_parquet_reader_handle(handle: u64) -> Box<RustParquetReader> 
 mod tests {
     use super::*;
     use crate::filesystem_opendal::tests::LocalOperatorFixture;
+    use crate::key_retriever_ffi::KEY_NOT_FOUND;
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::WriterProperties;
     use parquet_arrow_array::builder::{Int32Builder, ListBuilder, MapBuilder, StringBuilder};
@@ -845,6 +839,85 @@ mod tests {
     use parquet_arrow_schema::{DataType, Field, Fields, Schema};
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn config_with_key_retriever(drops: &AtomicUsize) -> ParquetReaderConfig {
+        unsafe extern "C" fn retrieve(
+            _: *mut c_void,
+            _: *const u8,
+            _: usize,
+            _: *mut *mut u8,
+            _: *mut usize,
+            _: *mut *mut u8,
+            _: *mut usize,
+        ) -> i32 {
+            KEY_NOT_FOUND
+        }
+        unsafe extern "C" fn free(_: *mut u8, _: usize) {}
+        unsafe extern "C" fn record_drop(ctx: *mut c_void) {
+            unsafe { &*ctx.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
+        }
+
+        ParquetReaderConfig {
+            hole_size_limit: 1,
+            range_size_limit: 2,
+            key_retriever_ctx: ptr::from_ref(drops) as usize,
+            key_retrieve_fn: retrieve as *const () as usize,
+            key_free_fn: free as *const () as usize,
+            key_drop_ctx_fn: record_drop as *const () as usize,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn key_retriever_drops_context_only_after_last_owner() {
+        let drops = AtomicUsize::new(0);
+        let config = config_with_key_retriever(&drops);
+        // The counter outlives both owners. No callback allocates a buffer.
+        let core = unsafe {
+            FfiKeyRetrieverCore::take(
+                config.key_retriever_ctx,
+                config.key_retrieve_fn,
+                config.key_free_fn,
+                config.key_drop_ctx_fn,
+            )
+        }
+        .unwrap()
+        .unwrap();
+        let first = Arc::new(core);
+        let last = Arc::clone(&first);
+        drop(first);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        last.retrieve_with(b"id", |result| {
+            assert_eq!(result.unwrap_err().0, KEY_NOT_FOUND);
+        });
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(last);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn invalid_prebuffer_config_drops_key_retriever_once() {
+        let drops = AtomicUsize::new(0);
+        let mut config = config_with_key_retriever(&drops);
+        config.hole_size_limit = 0;
+        let err = prepare_open_reader(cxx::SharedPtr::null(), "", config)
+            .err()
+            .expect("invalid prebuffer config");
+        assert!(err.to_string().contains("hole size limit"), "{err}");
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn rejected_async_open_drops_key_retriever_once() {
+        let drops = AtomicUsize::new(0);
+        let config = config_with_key_retriever(&drops);
+        // A null completion callback rejects submission before any filesystem I/O.
+        let err = unsafe { open_parquet_reader_async(cxx::SharedPtr::null(), "", config, 0, 0) }
+            .unwrap_err();
+        assert!(err.to_string().contains("null async callback"), "{err}");
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
 
     fn write_parquet_batch(batch: &RecordBatch, row_group_size: usize) -> Bytes {
         let props = WriterProperties::builder()
