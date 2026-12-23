@@ -41,9 +41,31 @@ std::string JoinContextAndMessage(std::string_view context, std::string_view mes
   return result;
 }
 
+/// Returns the message without the marker in [begin, end) and the "; " that follows it.
+std::string RemoveMarker(std::string_view message, size_t begin, size_t end) {
+  if (end < message.size() && message[end] == ';') {
+    ++end;
+  }
+  if (end < message.size() && message[end] == ' ') {
+    ++end;
+  }
+  std::string result;
+  result.reserve(message.size());
+  result.append(message.substr(0, begin));
+  result.append(message.substr(end));
+  return result;
+}
+
 }  // namespace
 
 arrow::Status MakeBridgeErrorStatus(std::string_view message) {
+  if (auto panic_pos = message.find(kPanicMarker); panic_pos != std::string_view::npos) {
+    // An FFI error code in the message decides about a panic too.
+    const auto panic_message = RemoveMarker(message, panic_pos, panic_pos + kPanicMarker.size());
+    return panic_message.find(kFFIErrorCodeMarker) == std::string::npos ? arrow::Status::Invalid(panic_message)
+                                                                        : MakeBridgeErrorStatus(panic_message);
+  }
+
   auto marker_pos = message.find(kFFIErrorCodeMarker);
   if (marker_pos == std::string_view::npos) {
     return arrow::Status::IOError(message);
@@ -64,17 +86,7 @@ arrow::Status MakeBridgeErrorStatus(std::string_view message) {
     return arrow::Status::IOError(message);
   }
 
-  auto message_start = code_end;
-  if (message_start < message.size() && message[message_start] == ';') {
-    ++message_start;
-  }
-  if (message_start < message.size() && message[message_start] == ' ') {
-    ++message_start;
-  }
-  std::string clean_message;
-  clean_message.reserve(message.size());
-  clean_message.append(message.substr(0, marker_pos));
-  clean_message.append(message.substr(message_start));
+  std::string clean_message = RemoveMarker(message, marker_pos, code_end);
   if (clean_message.empty()) {
     clean_message = "Unknown FFI error";
   }
@@ -103,7 +115,8 @@ arrow::Status MakeBridgeErrorStatus(std::string_view context, const arrow::Statu
   if (status.ok()) {
     return status;
   }
-  if (status.message().find(kFFIErrorCodeMarker) != std::string::npos) {
+  if (status.message().find(kFFIErrorCodeMarker) != std::string::npos ||
+      status.message().find(kPanicMarker) != std::string::npos) {
     return MakeBridgeErrorStatus(context, status.message());
   }
   return status.WithMessage(JoinContextAndMessage(context, status.message()));

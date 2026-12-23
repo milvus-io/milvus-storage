@@ -218,6 +218,25 @@ TEST(FFIInternalResultTest, RestoresStatusFromFFIErrorMessage) {
   EXPECT_TRUE(ordinary.IsIOError());
   EXPECT_EQ(ExtendStatusDetail::UnwrapStatus(ordinary), nullptr);
   EXPECT_EQ(ordinary.message(), "ordinary FFI failure");
+
+  // A retry panics again, and callers retry an IOError.
+  auto panic = MakeBridgeErrorStatus("read range", "LanceError(Internal): __RUST_PANICKED__; Lance panicked: oops");
+  EXPECT_TRUE(panic.IsInvalid()) << panic.ToString();
+  EXPECT_EQ(panic.message(), "read range: LanceError(Internal): Lance panicked: oops");
+  auto stream_panic = MakeBridgeErrorStatus("read next", arrow::Status::IOError("__RUST_PANICKED__; Lance panicked"));
+  EXPECT_TRUE(stream_panic.IsInvalid()) << stream_panic.ToString();
+  EXPECT_EQ(stream_panic.message(), "read next: Lance panicked");
+
+  // Lance panics on some storage errors because it unwraps them. Their FFI error code decides.
+  auto throttled = MakeBridgeErrorStatus(
+      "__RUST_PANICKED__; Lance panicked: called `Result::unwrap()` on an `Err` value: Generic { store: "
+      "\"filesystem_c\", source: __LOON_FFI_ERRCODE__=109; read range: throttled }");
+  auto throttled_detail = ExtendStatusDetail::UnwrapStatus(throttled);
+  ASSERT_NE(throttled_detail, nullptr);
+  EXPECT_TRUE(throttled_detail->retryable());
+  EXPECT_EQ(throttled.message(),
+            "Lance panicked: called `Result::unwrap()` on an `Err` value: Generic { store: \"filesystem_c\", source: "
+            "read range: throttled }");
 }
 
 TEST(FFIInternalResultTest, AsyncReadCallbackPreservesExtendStatusCode) {

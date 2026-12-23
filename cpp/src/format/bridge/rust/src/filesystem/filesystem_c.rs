@@ -345,7 +345,6 @@ unsafe extern "C" {
 
 pub(crate) const LOON_FFI_ERRCODE_MARKER: &str = "__LOON_FFI_ERRCODE__=";
 
-#[derive(Debug)]
 pub struct LoonFFIError {
     pub err_code: i32,
     context: String,
@@ -359,6 +358,13 @@ impl std::fmt::Display for LoonFFIError {
             "{LOON_FFI_ERRCODE_MARKER}{}; {}: {}",
             self.err_code, self.context, self.message
         )
+    }
+}
+
+// A panic on an unwrapped error has its Debug text, which needs the marker too.
+impl std::fmt::Debug for LoonFFIError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
     }
 }
 
@@ -1116,6 +1122,7 @@ mod tests {
             error.to_string(),
             "__LOON_FFI_ERRCODE__=109; read range: throttled"
         );
+        assert_eq!(format!("{error:?}"), error.to_string());
     }
 
     #[test]

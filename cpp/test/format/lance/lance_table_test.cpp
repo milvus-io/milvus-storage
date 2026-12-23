@@ -21,8 +21,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1630,6 +1633,158 @@ TEST_F(LanceBasicTest, ConcurrentMetadataLoadsShareSameDatasetSnapshot) {
   for (size_t i = 1; i < metadata.size(); ++i) {
     EXPECT_EQ(metadata[0]->payload.dataset.get(), metadata[i]->payload.dataset.get());
   }
+}
+
+// Lance trusts what it reads from a file, such as offsets and type names, and panics on
+// some values that a corrupt file has. Only the call must fail then: a panic that reaches
+// C++ aborts the process. The error is Invalid, because callers retry an IOError.
+TEST_F(LanceBasicTest, CorruptFileFailsOnlyTheCall) {
+  if (IsCloudEnv()) {
+    GTEST_SKIP() << "Focused corruption test uses the local Lance fixture.";
+  }
+  auto* subtree = dynamic_cast<arrow::fs::SubTreeFileSystem*>(fs_.get());
+  ASSERT_NE(subtree, nullptr);
+
+  const auto properties = std::make_shared<const api::Properties>(properties_);
+  ASSERT_AND_ASSIGN(auto batch, CreateTestData(schema_, 0, false, 5000));
+  LanceTableWriter writer(base_path_, schema_, properties);
+  ASSERT_STATUS_OK(writer.Write(batch));
+  ASSERT_AND_ASSIGN(auto written_file, writer.Close());
+
+  std::string manifest_path;
+  std::string data_path;
+  const auto dataset_path = boost::filesystem::path(subtree->base_path()) / arrow_base_path_;
+  for (boost::filesystem::recursive_directory_iterator it(dataset_path), end; it != end; ++it) {
+    if (it->path().extension() == ".manifest") {
+      manifest_path = it->path().string();
+    } else if (it->path().extension() == ".lance") {
+      data_path = it->path().string();
+    }
+  }
+  ASSERT_FALSE(manifest_path.empty());
+  ASSERT_FALSE(data_path.empty());
+
+  // Runs call while bytes replace those that end distance bytes before the end of the file.
+  const auto with_corruption = [](const std::string& path, int64_t distance, const std::string& bytes,
+                                  const auto& call) -> arrow::Status {
+    const auto size = static_cast<int64_t>(bytes.size());
+    const auto offset = static_cast<int64_t>(boost::filesystem::file_size(path)) - distance - size;
+    std::string original(bytes.size(), 0);
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    file.seekg(offset).read(original.data(), size);
+    file.seekp(offset).write(bytes.data(), size).flush();
+    EXPECT_TRUE(file.good()) << path;
+    auto status = call();
+    file.seekp(offset).write(original.data(), size).flush();
+    EXPECT_TRUE(file.good()) << path;
+    return status;
+  };
+
+  const auto is_panic = [](const arrow::Status& status) {
+    EXPECT_EQ(status.message().find("__RUST_PANICKED__"), std::string::npos) << status.ToString();
+    return status.message().find("Lance panicked: ") != std::string::npos;
+  };
+
+  // A manifest file ends with the position of the manifest in it, two version numbers and a
+  // magic number. This position leaves no room for the manifest.
+  LanceFormat format;
+  const auto explore = [&] { return format.explore(base_path_, properties).status(); };
+  const uint64_t position = boost::filesystem::file_size(manifest_path) - 1;
+  const std::string position_bytes(reinterpret_cast<const char*>(&position), sizeof(position));
+  const auto explored = with_corruption(manifest_path, 8, position_bytes, explore);
+  EXPECT_TRUE(is_panic(explored) && explored.IsInvalid()) << explored.ToString();
+  ASSERT_STATUS_OK(explore());
+
+  // Explore does not look at the type names of the fields. The last one in the file belongs to
+  // the manifest, an earlier one to the transaction that the file also holds.
+  std::ifstream manifest_file(manifest_path, std::ios::binary);
+  const std::string manifest{std::istreambuf_iterator<char>(manifest_file), std::istreambuf_iterator<char>()};
+  const auto type_name = manifest.rfind("int64");
+  ASSERT_NE(type_name, std::string::npos);
+  const auto type_name_distance = static_cast<int64_t>(manifest.size() - type_name - 5);
+  for (const bool async : {false, true}) {
+    const auto open = [&]() -> arrow::Status {
+      ARROW_ASSIGN_OR_RAISE(auto files, format.explore(base_path_, properties));
+      return async ? format.create_reader_async(schema_, files[0], properties, {}, nullptr).get().status()
+                   : format.create_reader(schema_, files[0], properties, {}, nullptr).status();
+    };
+    const auto opened = with_corruption(manifest_path, type_name_distance, "int65", open);
+    EXPECT_TRUE(is_panic(opened) && opened.IsInvalid()) << opened.ToString();
+    ASSERT_STATUS_OK(open());
+  }
+
+  ArrowFileSystemConfig fs_config;
+  ASSERT_STATUS_OK(ArrowFileSystemConfig::create_file_system_config(properties, fs_config));
+  ASSERT_AND_ASSIGN(auto lance_uri, BuildLanceBaseUri(fs_config, base_path_));
+  LanceTableReader reader(fs_, ToMilvusLanceUri(lance_uri, fs_config.address), 0, schema_, properties);
+  ASSERT_STATUS_OK(reader.open());
+  for (const bool async : {false, true}) {
+    const auto read = [&]() -> arrow::Status {
+      ARROW_ASSIGN_OR_RAISE(auto rows, async ? reader.read_with_range_async(0, batch->num_rows()).get()
+                                             : reader.read_with_range(0, batch->num_rows()));
+      return rows->ToRecordBatches().status();
+    };
+    // The repetition index of the last page lies within this distance from the end of the file.
+    // Its entries are 16 bytes long and aligned.
+    int panics = 0;
+    for (int64_t distance = boost::filesystem::file_size(data_path) % 16; distance < 4096; distance += 16) {
+      const auto status = with_corruption(data_path, distance, std::string(16, '\xFF'), read);
+      if (is_panic(status)) {
+        ++panics;
+        EXPECT_TRUE(status.IsInvalid()) << status.ToString();
+      }
+    }
+    EXPECT_GT(panics, 0) << "Lance reports these corrupt pages as errors now: corrupt another page";
+    // The file starts with the first page. Lance decodes it in a task of its own and returns the
+    // panic of that task as an error.
+    const auto start = static_cast<int64_t>(boost::filesystem::file_size(data_path)) - 16;
+    const auto decoded = with_corruption(data_path, start, std::string(16, '\xFF'), read);
+    EXPECT_TRUE(is_panic(decoded) && decoded.IsInvalid()) << decoded.ToString();
+    EXPECT_NE(decoded.message().find(" panicked with message "), std::string::npos) << decoded.ToString();
+    ASSERT_STATUS_OK(read());
+  }
+}
+
+// C++ code can continue an async call on the runtime thread that completed it. Tokio does not
+// allow a blocking call there: it panics before it polls the future. Only the call must fail.
+TEST_F(LanceBasicTest, BlockingCallOnRuntimeThreadFails) {
+  if (IsCloudEnv()) {
+    GTEST_SKIP() << "Focused runtime test uses the local Lance fixture.";
+  }
+
+  const auto properties = std::make_shared<const api::Properties>(properties_);
+  LanceTableWriter writer(base_path_, schema_, properties);
+  ASSERT_STATUS_OK(writer.Write(test_batch_));
+  ASSERT_AND_ASSIGN(auto written_file, writer.Close());
+
+  ArrowFileSystemConfig fs_config;
+  ASSERT_STATUS_OK(ArrowFileSystemConfig::create_file_system_config(properties, fs_config));
+  ASSERT_AND_ASSIGN(auto lance_uri, BuildLanceBaseUri(fs_config, base_path_));
+  LanceTableReader reader(fs_, ToMilvusLanceUri(lance_uri, fs_config.address), 0, schema_, properties);
+  ASSERT_STATUS_OK(reader.open());
+  ASSERT_AND_ASSIGN(auto rows, reader.read_with_range(0, test_batch_->num_rows()));
+
+  std::shared_ptr<arrow::RecordBatch> batch;
+  const auto blocking_calls = [&]() -> std::array<arrow::Status, 2> {
+    return {reader.read_with_range(0, 1).status(), rows->ReadNext(&batch)};
+  };
+
+  std::promise<std::array<arrow::Status, 2>> promise;
+  std::function<void()> continuation = [&] { promise.set_value(blocking_calls()); };
+  ASSERT_STATUS_OK(BlockingDataset::ResolveLatestVersionAsync(
+      lance_uri, fs_, ToReaderOptions(fs_config),
+      [](void* context, uint64_t, const char*) { (*static_cast<std::function<void()>*>(context))(); }, &continuation));
+  for (const auto& status : promise.get_future().get()) {
+    EXPECT_TRUE(status.IsInvalid()) << status.ToString();
+    EXPECT_NE(status.message().find("Lance panicked: Cannot start a runtime"), std::string::npos) << status.ToString();
+  }
+
+  // The runtime and the stream still work.
+  for (const auto& status : blocking_calls()) {
+    ASSERT_STATUS_OK(status);
+  }
+  ASSERT_NE(batch, nullptr);
+  EXPECT_EQ(batch->num_rows(), test_batch_->num_rows());
 }
 
 TEST_F(LanceBasicTest, FailedDatasetOpenDoesNotPoisonGlobalCache) {
