@@ -339,8 +339,8 @@ class TalonBrokerRequestTest : public ::testing::Test {
       if (membership) {
         EXPECT_TRUE(descriptor.empty());  // Shared discovery must not carry request options.
         EXPECT_TRUE(wire_namespace.empty());
-        // Control schema 6, MembershipList: one serving worker at this listener.
-        body = {6, 0, 5, 0, 0, 0};
+        // Control schema 7, MembershipList: one serving worker at this listener.
+        body = {7, 0, 5, 0, 0, 0};
         auto append_u64 = [&body](uint64_t value) {
           for (int i = 0; i < 8; ++i) body.push_back(static_cast<uint8_t>(value >> (8 * i)));
         };
@@ -348,10 +348,11 @@ class TalonBrokerRequestTest : public ::testing::Test {
           append_u64(value.size());
           body.insert(body.end(), value.begin(), value.end());
         };
-        append_u64(1);      // topology token
-        append_u64(1);      // state token
-        append_u64(30000);  // discovery freshness
-        append_u64(1);      // worker count
+        append_u64(1);                    // topology token
+        append_u64(1);                    // state token
+        append_u64(30000);                // discovery freshness
+        body.insert(body.end(), {0, 0});  // zone_affinity=false, client_zone=None
+        append_u64(1);                    // worker count
         append_string("worker");
         body.insert(body.end(), {0, 0, 2, 0, 0, 0});  // no zone, not retired, Serving
         append_string("instance");
@@ -372,10 +373,10 @@ class TalonBrokerRequestTest : public ::testing::Test {
           body = {0x5a};
         } else if (operation == Operation::Load) {
           EXPECT_EQ(payload[metadata_end + 2], 19);  // LoadBlock
-          body = {6, 0, 6, 0, 0, 0, 1, 0};           // Ack(ok=true, detail=None)
+          body = {7, 0, 6, 0, 0, 0, 1, 0};           // Ack(ok=true, detail=None)
         } else if (operation == Operation::BatchLoad) {
           EXPECT_EQ(payload[metadata_end + 2], 20);  // BatchLoad
-          body = {6, 0, 21, 0, 0, 0};                // BatchLoadResult with no failures
+          body = {7, 0, 21, 0, 0, 0};                // BatchLoadResult with no failures
           body.resize(14, 0);
         } else {
           EXPECT_EQ(payload[metadata_end + 2], 8);  // StatObject
@@ -386,7 +387,7 @@ class TalonBrokerRequestTest : public ::testing::Test {
           const auto backend = std::find(backend_schemes.begin(), backend_schemes.end(), scheme);
           ASSERT_NE(backend, backend_schemes.end());
           EXPECT_EQ(payload[metadata_end + 6], static_cast<uint8_t>(std::distance(backend_schemes.begin(), backend)));
-          body = {6, 0, 9, 0, 0, 0};  // ObjectStat(size=0, version="")
+          body = {7, 0, 9, 0, 0, 0};  // ObjectStat(size=0, version="")
           body.resize(22, 0);
         }
       }
@@ -3697,7 +3698,7 @@ class HoldingTalonCoordinator {
       std::vector<uint8_t> body;
       if (membership) {
         // Same membership payload as TalonBrokerRequestTest::CaptureRequest.
-        body = {6, 0, 5, 0, 0, 0};
+        body = {7, 0, 5, 0, 0, 0};
         auto append_u64 = [&body](uint64_t value) {
           for (int i = 0; i < 8; ++i) {
             body.push_back(static_cast<uint8_t>(value >> (8 * i)));
@@ -3707,10 +3708,11 @@ class HoldingTalonCoordinator {
           append_u64(value.size());
           body.insert(body.end(), value.begin(), value.end());
         };
-        append_u64(1);      // topology token
-        append_u64(1);      // state token
-        append_u64(30000);  // discovery freshness
-        append_u64(1);      // worker count
+        append_u64(1);                    // topology token
+        append_u64(1);                    // state token
+        append_u64(30000);                // discovery freshness
+        body.insert(body.end(), {0, 0});  // zone_affinity=false, client_zone=None
+        append_u64(1);                    // worker count
         append_string("worker");
         body.insert(body.end(), {0, 0, 2, 0, 0, 0});  // no zone, not retired, Serving
         append_string("instance");
