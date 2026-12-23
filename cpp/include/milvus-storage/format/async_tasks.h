@@ -62,6 +62,8 @@ struct ChunkTask {
     // Pack complete chunks in file order. Return false without modifying tasks
     // when projected stored-byte sizes are unavailable.
     bool split_by_bytes(std::vector<ChunkTask>& tasks, uint64_t target_bytes) const;
+    // Append splits for a positive byte target. Discard the pending plan on failure.
+    bool split_by_bytes(const ChunkTask& task, uint64_t target_bytes, std::vector<ChunkTask>& out) const;
 
  private:
     std::function<const ChunkInfo&(int64_t)> get_chunk_info_;
@@ -71,6 +73,22 @@ struct ChunkTask {
   // provide sorted, unique, validated chunk indices.
   static std::vector<ChunkTask> Build(const std::vector<int64_t>& chunk_indices,
                                       const std::function<const ChunkInfo&(int64_t)>& get_chunk_info);
+};
+
+// File and chunk numbers are local to a reader. Only the packed scan needs
+// the group index to split and dispatch a round across readers.
+struct GroupedChunkTask {
+  size_t reader_index;
+  ChunkTask task;
+
+  struct SplitTraits {
+    std::vector<ChunkTask::SplitTraits> reader_traits;
+
+    [[nodiscard]] size_t size(const GroupedChunkTask& task) const;
+    [[nodiscard]] bool can_split(const GroupedChunkTask& task) const;
+    [[nodiscard]] GroupedChunkTask split(GroupedChunkTask& left) const;
+    bool split_by_bytes(std::vector<GroupedChunkTask>& tasks, uint64_t target_bytes) const;
+  };
 };
 
 // One take task belongs to one column-group reader and one file. Row indices
