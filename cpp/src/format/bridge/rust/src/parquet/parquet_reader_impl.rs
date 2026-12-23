@@ -584,8 +584,13 @@ impl RustParquetMetadata {
                 bail!("Parquet projected column index out of range: {col_idx} >= {num_cols}");
             }
             let size = row_group.column(col_idx).compressed_size();
-            if size < 0 {
-                bail!("Invalid Parquet projected column byte size");
+            // A failed column-key lookup can leave a zero-length placeholder.
+            // Cache loads visit all leaves here before publishing the footer.
+            if size < 0 || (size == 0 && row_group.num_rows() > 0) {
+                bail!(
+                    "Invalid Parquet column chunk metadata [row_group={rg_idx}, column={col_idx}, num_rows={}, compressed_size={size}]",
+                    row_group.num_rows()
+                );
             }
             total = total
                 .checked_add(size as u64)

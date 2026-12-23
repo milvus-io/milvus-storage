@@ -1295,6 +1295,20 @@ TEST_P(FormatReaderTest, RustParquetReaderSyncAsyncRangeTakeProjectionAndClone) 
   EXPECT_TRUE(empty_rgs.empty());
   EXPECT_EQ(empty_reader->get_schema()->num_fields(), nested_schema->num_fields());
 
+  // Arrow C++ writes a physical zero-row group for an empty table. Its column chunks can have zero bytes.
+  const auto zero_group_path = base_path_ + "/zero_row_group.parquet";
+  ASSERT_AND_ASSIGN(auto empty_table, arrow::Table::MakeEmpty(nested_schema));
+  ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(zero_group_path));
+  const auto props = ::parquet::WriterProperties::Builder().disable_dictionary()->build();
+  ASSERT_STATUS_OK(::parquet::arrow::WriteTable(*empty_table, arrow::default_memory_pool(), sink, 1, props));
+  ASSERT_STATUS_OK(sink->Close());
+  const api::ColumnGroupFile zero_group_file{zero_group_path, 0, 0};
+  ASSERT_AND_ASSIGN(auto zero_group_reader,
+                    FormatReader::create(nested_schema, LOON_FORMAT_PARQUET, zero_group_file, rust_props, {}, nullptr));
+  ASSERT_AND_ASSIGN(auto zero_groups, zero_group_reader->get_chunk_metadatas());
+  ASSERT_EQ(zero_groups.size(), 1);
+  EXPECT_EQ(zero_groups[0].read_size, 0);
+
   auto missing_reader = std::make_shared<parquet::ParquetRustFormatReader>(
       fs_, base_path_ + "/does_not_exist.parquet", rust_props, std::vector<std::string>{}, nullptr);
   EXPECT_FALSE(missing_reader->open_async().get().ok());
@@ -1670,6 +1684,85 @@ TEST_P(FormatReaderTest, RustParquetReaderEncryptionCompatibilityAndRejections) 
     ASSERT_FALSE(status.ok());
     EXPECT_NE(status.ToString().find(expected_msg), std::string::npos) << status.ToString();
   }
+
+  // parquet-rs can return a footer with an empty column chunk if just the first row group's key lookup fails.
+  const auto column_path = base_path_ + "/independent_column_key.parquet";
+  const std::string footer_key(16, 'f');
+  const std::string column_key(16, 'c');
+  {
+    ::parquet::FileEncryptionProperties::Builder encryption(footer_key);
+    ::parquet::ColumnEncryptionProperties::Builder column("id");
+    encryption.encrypted_columns({{"id", column.key(column_key)->key_metadata("column")->build()}});
+    ::parquet::WriterProperties::Builder props;
+    props.encryption(encryption.footer_key_metadata("footer")->build());
+    ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(column_path));
+    ASSERT_AND_ASSIGN(auto writer,
+                      ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink, props.build()));
+    ASSERT_STATUS_OK(writer->WriteTable(*expected_table, 16));
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+  }
+  using Trait = parquet::ParquetRustFormatReader::MetaTrait;
+  const api::ColumnGroupFile file{column_path, 0, batch->num_rows()};
+  const auto cache_key = Trait::cache_key(file, rust_props);
+  folly::CPUThreadPoolExecutor executor(2);
+  for (const bool async : {false, true}) {
+    SCOPED_TRACE(async);
+    std::atomic<int> column_lookups{0};
+    auto retriever = [&](const std::string& id) {
+      if (id == "column" && ++column_lookups == 1) {
+        throw milvus::SegcoreError(milvus::StorageTransientError, "column key unavailable");
+      }
+      return id == "column" ? column_key : footer_key;
+    };
+    const auto cache = FormatReaderMetadataCache<parquet::ParquetRustFormatReader>::Make();
+    auto load = [&] {
+      if (async) {
+        return cache
+            ->get_or_open_async(cache_key, [&] { return Trait::load_metadata_async(file, rust_props, retriever); })
+            .get();
+      }
+      return cache->get_or_open(cache_key, [&] { return Trait::load_metadata(file, rust_props, retriever); });
+    };
+    const auto failed = load();
+    ASSERT_FALSE(failed.ok());
+    EXPECT_NE(failed.status().message().find(column_path), std::string::npos) << failed.status();
+    EXPECT_NE(failed.status().message().find("row_group=0, column=0"), std::string::npos) << failed.status();
+    EXPECT_NE(failed.status().message().find("compressed_size=0"), std::string::npos) << failed.status();
+    EXPECT_FALSE(cache->get(cache_key).has_value());
+    ASSERT_AND_ASSIGN(auto metadata, load());
+    ASSERT_EQ(metadata->row_group_infos.size(), 2);
+    ASSERT_AND_ASSIGN(auto reader, Trait::create_from_metadata(metadata, file, schema, {"id"}, ""));
+    // A page-key failure must affect only one read, even when a clone shares the same decryptor.
+    ASSERT_AND_ASSIGN(auto clone, reader->clone_reader());
+    column_lookups = 0;
+    auto first = reader->take_async({15, 16}).via(&executor);
+    auto second = clone->take_async({15, 16}).via(&executor);
+    const auto left = std::move(first).get();
+    const auto right = std::move(second).get();
+    ASSERT_NE(left.ok(), right.ok()) << left.status() << " / " << right.status();
+    const auto& failed_read = left.ok() ? right : left;
+    EXPECT_EQ(ToSegcoreError(failed_read.status()).get_error_code(), milvus::StorageTransientError);
+    const auto& rows = left.ok() ? *left : *right;
+    EXPECT_TRUE(rows->column(0)->Equals(*expected_table->column(0)->Slice(15, 2)));
+    ASSERT_AND_ASSIGN(auto cached, load());
+    EXPECT_EQ(cached, metadata);
+    ASSERT_AND_ASSIGN(auto range, reader->read_with_range(0, batch->num_rows()));
+    ASSERT_AND_ASSIGN(auto table, range->ToTable());
+    EXPECT_TRUE(table->column(0)->Equals(*expected_table->column(0)));
+  }
+
+  // A direct reader validates its projection. A cache entry must be usable for every column.
+  for (const auto& invalid_key : {std::string(), std::string(24, 'x')}) {
+    auto retriever = [&](const std::string& id) { return id == "column" ? invalid_key : footer_key; };
+    const auto result = FormatReader::create(schema, LOON_FORMAT_PARQUET, file, rust_props, {"id"}, retriever);
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().message().find("compressed_size=0"), std::string::npos) << result.status();
+    ASSERT_AND_ASSIGN(auto reader,
+                      FormatReader::create(schema, LOON_FORMAT_PARQUET, file, rust_props, {"name"}, retriever));
+    ASSERT_AND_ASSIGN(auto chunk, reader->get_chunk(0));
+    EXPECT_TRUE(chunk->column(0)->Equals(*names->Slice(0, 16)));
+  }
 }
 
 TEST_P(FormatReaderTest, ParquetOpenRejectsMismatchedRowGroupMetadataAcrossBackends) {
@@ -1821,8 +1914,15 @@ TEST_P(FormatReaderTest, RustParquetColdCacheKeyedAsyncOpenWithInlineExecutor) {
 
   auto rust_props = std::make_shared<api::Properties>(properties_);
   ASSERT_EQ(SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
-  auto retriever = [raw_key](const std::string&) { return raw_key; };
-
+  std::atomic<int> key_calls{0};
+  auto retriever = [&](const std::string&) {
+    ++key_calls;
+    return raw_key;
+  };
+  const auto observable = std::dynamic_pointer_cast<Observable>(fs_);
+  ASSERT_NE(observable, nullptr);
+  ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
+  using Trait = parquet::ParquetRustFormatReader::MetaTrait;
   const auto main_thread = std::this_thread::get_id();
   for (const auto& path : {enc_path, plain_path}) {
     SCOPED_TRACE(path);
@@ -1834,6 +1934,7 @@ TEST_P(FormatReaderTest, RustParquetColdCacheKeyedAsyncOpenWithInlineExecutor) {
     // so the Tokio completion thread runs create_from_metadata_async inline.
     ASSERT_AND_ASSIGN(auto base_meta,
                       parquet::ParquetRustFormatReader::MetaTrait::load_metadata(file, rust_props, retriever));
+    ASSERT_NE(base_meta->payload.rust_metadata, nullptr);
     auto stats = std::make_shared<FileSystemReadStats>();
     auto pending = std::make_shared<PendingAsyncOpenState>();
     auto counting_fs = std::make_shared<AsyncCountingFileSystem>(fs_, stats, pending);
@@ -1883,6 +1984,34 @@ TEST_P(FormatReaderTest, RustParquetColdCacheKeyedAsyncOpenWithInlineExecutor) {
         << "create_from_metadata_async did not execute inline on the Tokio completion thread";
     ASSERT_AND_ASSIGN(auto chunk, reader->get_chunk(0));
     EXPECT_TRUE(chunk->Equals(*batch));
+
+    // Also load asynchronously without a size hint and reopen from the same parsed footer.
+    file.properties.erase(api::kPropertyFileSize);
+    folly::CPUThreadPoolExecutor executor(2);
+    key_calls = 0;
+    ASSERT_AND_ASSIGN(auto metadata, Trait::load_metadata_async(file, rust_props, retriever).via(&executor).get());
+    ASSERT_NE(metadata->payload.rust_metadata, nullptr);
+    const auto reads = metrics->GetReadCount();
+    const auto refs = metadata->payload.rust_metadata.use_count();
+    ASSERT_AND_ASSIGN(auto first, Trait::create_from_metadata(metadata, file, schema, {"id"}, ""));
+    ASSERT_AND_ASSIGN(auto second,
+                      Trait::create_from_metadata_async(metadata, file, schema, {"id"}, "").via(&executor).get());
+    ASSERT_AND_ASSIGN(auto clone, first->clone_reader());
+    EXPECT_EQ(metadata->payload.rust_metadata.use_count(), refs + 3);
+    EXPECT_EQ(metrics->GetReadCount(), reads);
+    EXPECT_EQ(key_calls, path == enc_path ? 1 : 0);
+
+    // Independent readers must outlive both the cache entry and the reader they cloned.
+    metadata.reset();
+    first.reset();
+    auto left = second->take_async({0, 2}).via(&executor);
+    auto right = clone->read_with_range_async(0, 3).via(&executor);
+    ASSERT_AND_ASSIGN(auto taken, std::move(left).get());
+    EXPECT_TRUE(taken->column(0)->Equals(arrow::ChunkedArray(arrow::ArrayVector{arr->Slice(0, 1), arr->Slice(2, 1)})));
+    second.reset();
+    ASSERT_AND_ASSIGN(auto range, std::move(right).get());
+    ASSERT_AND_ASSIGN(auto table, range->ToTable());
+    EXPECT_TRUE(table->column(0)->Equals(arrow::ChunkedArray(arr)));
   }
 }
 
@@ -3138,7 +3267,8 @@ TEST_P(FormatReaderTest, TalonFilesystemSuppliesFooterOnly) {
     ASSERT_NO_FATAL_FAILURE(verify_data(reader));
     talon_before_open = talon_metrics->GetReadCount();
     ASSERT_AND_ASSIGN(auto clone, reader->clone_reader());
-    EXPECT_EQ(talon_metrics->GetReadCount() > talon_before_open, encrypted);
+    const bool cpp_encrypted = encrypted && std::dynamic_pointer_cast<parquet::ParquetFormatReader>(reader);
+    EXPECT_EQ(talon_metrics->GetReadCount() > talon_before_open, cpp_encrypted);
     ASSERT_NO_FATAL_FAILURE(verify_data(clone));
 
     talon_before_open = talon_metrics->GetReadCount();
@@ -3146,10 +3276,9 @@ TEST_P(FormatReaderTest, TalonFilesystemSuppliesFooterOnly) {
         auto async_reader,
         FormatReader::create_async(read_schema, format, file, props, columns, key_retriever).via(&executor).get());
     EXPECT_GT(talon_metrics->GetReadCount(), talon_before_open);
-    ASSERT_NO_FATAL_FAILURE(verify_data(async_reader, !encrypted));
+    ASSERT_NO_FATAL_FAILURE(verify_data(async_reader, !cpp_encrypted));
 
     auto verify_cached_data = [&]<typename ReaderT>() {
-      const bool rereads_footer = encrypted && std::is_same_v<ReaderT, parquet::ParquetRustFormatReader>;
       talon_before_open = talon_metrics->GetReadCount();
       ASSERT_AND_ASSIGN(auto sync_metadata, FormatReader::load_metadata<ReaderT>(file, props, key_retriever));
       EXPECT_GT(talon_metrics->GetReadCount(), talon_before_open);
@@ -3161,15 +3290,15 @@ TEST_P(FormatReaderTest, TalonFilesystemSuppliesFooterOnly) {
       talon_before_open = talon_metrics->GetReadCount();
       ASSERT_AND_ASSIGN(auto cached,
                         FormatReader::create_from_metadata<ReaderT>(sync_metadata, file, read_schema, columns, ""));
-      EXPECT_EQ(talon_metrics->GetReadCount() > talon_before_open, rereads_footer);
+      EXPECT_EQ(talon_metrics->GetReadCount(), talon_before_open);
       ASSERT_NO_FATAL_FAILURE(verify_data(cached));
       talon_before_open = talon_metrics->GetReadCount();
       ASSERT_AND_ASSIGN(auto async_cached,
                         ReaderT::MetaTrait::create_from_metadata_async(async_metadata, file, read_schema, columns, "")
                             .via(&executor)
                             .get());
-      EXPECT_EQ(talon_metrics->GetReadCount() > talon_before_open, rereads_footer);
-      ASSERT_NO_FATAL_FAILURE(verify_data(async_cached, !encrypted));
+      EXPECT_EQ(talon_metrics->GetReadCount(), talon_before_open);
+      ASSERT_NO_FATAL_FAILURE(verify_data(async_cached, !cpp_encrypted));
     };
     if (format == LOON_FORMAT_PARQUET) {
       ASSERT_AND_ASSIGN(auto backend, parquet::GetReaderBackend(props));

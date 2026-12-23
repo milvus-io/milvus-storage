@@ -14,10 +14,13 @@
 #include <arrow/util/compression.h>
 #include <arrow/util/key_value_metadata.h>
 #include <fmt/format.h>
+#include <folly/Try.h>
 #include <folly/futures/Promise.h>
 #include <parquet/properties.h>
 
 #include "milvus-storage/common/config.h"
+#include "milvus-storage/common/extend_status.h"
+#include "milvus-storage/ffi_internal/result.h"
 #include "runtime/bridge_util.h"
 
 namespace milvus_storage::parquet {
@@ -85,8 +88,17 @@ int32_t retrieve_key_trampoline(void* ctx_raw,
     if (!ctx || !ctx->callback) {
       return kKeyGenericError;
     }
-    std::string meta(reinterpret_cast<const char*>(meta_ptr), meta_ptr ? meta_len : 0);
-    std::string key = ctx->callback(meta);
+    const std::string meta(reinterpret_cast<const char*>(meta_ptr), meta_ptr ? meta_len : 0);
+    const auto retrieved = folly::makeTryWith([&] { return ctx->callback(meta); });
+    if (retrieved.hasException()) {
+      // Preserve the retry classification for errors propagated by parquet-rs.
+      const auto status = StatusFromException(retrieved.exception().to_exception_ptr());
+      const auto message =
+          fmt::format("{}{}; {}", kFFIErrorCodeMarker, FFIErrorCodeFromExtendStatus(status), status.message());
+      (void)copy_bytes_to_buffer(message, out_err, out_err_len);
+      return kKeyGenericError;
+    }
+    const auto& key = retrieved.value();
     if (key.empty()) {
       return kKeyNotFound;
     }

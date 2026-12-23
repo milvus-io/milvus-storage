@@ -2747,6 +2747,30 @@ TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
   ASSERT_GE(called_keyretriever, 1);
   EXPECT_EQ(GetValueNoError<std::string>(std::make_shared<const api::Properties>(properties), PROPERTY_WRITER_ENC_KEY),
             encoded_key);
+
+  ASSERT_EQ(SetValue(properties, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
+  ASSERT_EQ(SetValue(properties, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
+  auto rust_reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties));
+  std::atomic<int> lookups{0};
+  rust_reader->set_keyretriever([&](const std::string&) {
+    ++lookups;
+    return key;
+  });
+  folly::CPUThreadPoolExecutor executor(2);
+  auto open = rust_reader->get_chunk_reader_async(0).via(&executor);
+  auto take = rust_reader->take_async({0}, 1).via(&executor);
+  ASSERT_AND_ASSIGN(auto original, std::move(open).get());
+  ASSERT_AND_ASSIGN(auto row, std::move(take).get());
+  EXPECT_EQ(row->num_rows(), 1);
+  EXPECT_EQ(lookups, 1);
+
+  // A new registration gets a fresh cache. Existing readers keep the original metadata.
+  rust_reader->set_keyretriever([](const std::string&) { return std::string(32, 'x'); });
+  EXPECT_FALSE(rust_reader->get_chunk_reader_async(0).via(&executor).get().ok());
+  rust_reader->set_keyretriever(nullptr);
+  EXPECT_FALSE(rust_reader->get_chunk_reader(0).ok());
+  ASSERT_AND_ASSIGN(auto original_chunk, original->get_chunk(0));
+  EXPECT_TRUE(original_chunk->Equals(*test_batch_));
 }
 
 TEST_P(APIWriterReaderTest, DisabledMetadataCacheReopensEncryptedParquetMetadata) {
