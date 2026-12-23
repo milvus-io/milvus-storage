@@ -431,7 +431,7 @@ arrow::Result<Source> Prepare(const Layout& layout, const std::filesystem::path&
       return arrow::Status::Invalid("Missing Talon filesystem metrics");
     }
   }
-  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetBackend(props));
+  ARROW_ASSIGN_OR_RAISE(auto backend, parquet::GetReaderBackend(props));
   KeyRetriever key;
   if (layout.encrypted) {
     key = [](const std::string& meta) -> std::string { return meta == kKeyMetadata ? kKey : ""; };

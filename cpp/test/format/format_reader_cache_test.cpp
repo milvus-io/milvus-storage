@@ -1567,7 +1567,7 @@ TEST_P(FormatReaderMetadataCacheIOTest, RustParquetTakePrunesPagesAndSharesOffse
   api::Properties reader_properties = root_properties;
   const auto bucket_root = root + "/" + talon_config.bucket_name;
   ASSERT_EQ(api::SetValue(reader_properties, PROPERTY_FS_ROOT_PATH, bucket_root.c_str()), std::nullopt);
-  ASSERT_EQ(api::SetValue(reader_properties, PROPERTY_PARQUET_BACKEND, "rust"), std::nullopt);
+  ASSERT_EQ(api::SetValue(reader_properties, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
   auto props = std::make_shared<const api::Properties>(reader_properties);
   ASSERT_AND_ASSIGN(auto bucket_fs, GetFileSystem(props));
   ASSERT_STATUS_OK(bucket_fs->CreateDir("data"));
