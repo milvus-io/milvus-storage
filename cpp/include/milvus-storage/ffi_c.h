@@ -718,10 +718,12 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
  * invalid keys fail decryption. Metadata containing NUL is rejected without
  * calling the callback.
  *
- * The returned string must remain valid until the adapter has copied it.
- * Storage does not free it. The adapter decodes the key before passing the
- * raw bytes to the native reader. Keep the callback alive until all
- * associated handles and streams have been released.
+ * Each registration serializes its callbacks, including reading the borrowed
+ * result, which must remain valid until the next call for that registration.
+ * Synchronize shared buffers across registrations. Never synchronously reenter
+ * the same registration, even via a derived stream or chunk reader. Use a
+ * bounded timeout and keep the callback alive until all associated handles
+ * and streams have been released.
  *
  * This is a setup-only API and is not thread-safe with read operations. Call it
  * before creating record batch readers, chunk readers, or calling take.

@@ -14,22 +14,26 @@
 
 #pragma once
 
-#include <string>
-#include <utility>
+#include <memory>
+#include <mutex>
 
 #include "milvus-storage/common/encryption_util.h"
 #include "milvus-storage/format/format_reader.h"
 
 namespace milvus_storage {
 
+// Serialize the callback and the copy of its borrowed result across all
+// readers derived from one registration.
+template <typename Mutex = std::mutex>
 inline KeyRetriever WrapCKeyRetriever(const char* (*cb)(const char*)) {
   if (!cb) {
     return {};
   }
-  return [cb](const std::string& metadata) -> std::string {
+  return [cb, mutex = std::make_shared<Mutex>()](const std::string& metadata) -> std::string {
     if (metadata.find('\0') != std::string::npos) {
       return {};
     }
+    std::lock_guard lock(*mutex);
     const char* result = cb(metadata.c_str());
     if (!result) {
       return {};
