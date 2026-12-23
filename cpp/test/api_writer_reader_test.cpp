@@ -56,6 +56,7 @@
 #include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/column_group_writer.h"
 #include "milvus-storage/manifest.h"
+#include "milvus-storage/thread_pool.h"
 #include "milvus-storage/transaction/transaction.h"
 #include "test_env.h"
 
@@ -71,6 +72,13 @@ constexpr int32_t kPrebufferFixedBinaryWidth = 2048;
 constexpr int64_t kPrebufferSmallHoleLimit = 1;
 constexpr int64_t kPrebufferLargeHoleLimit = 128LL * 1024;
 constexpr int64_t kPrebufferRangeSizeLimit = 64LL * 1024 * 1024;
+
+class CountingTaskObserver final : public folly::ThreadPoolExecutor::TaskObserver {
+  public:
+  void taskEnqueued(const folly::ThreadPoolExecutor::TaskInfo&) noexcept override { ++count; }
+
+  std::atomic<size_t> count{0};
+};
 
 class CountingExecutor final : public folly::Executor {
   public:
@@ -127,7 +135,7 @@ class SyncOnlyReader final : public Reader {
   [[nodiscard]] std::shared_ptr<ColumnGroups> get_column_groups() const override { return nullptr; }
 
   [[nodiscard]] arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> get_record_batch_reader(
-      const std::string& /*predicate*/) const override {
+      const std::string& /*predicate*/, folly::Executor::KeepAlive<>, size_t) const override {
     return nullptr;
   }
 
@@ -1702,7 +1710,14 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithMultipleRowGroups) {
 
   // Read and verify row alignment across multiple row groups
   auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
-  auto batch_reader_result = reader->get_record_batch_reader();
+  auto storage_pool = ThreadPoolHolder::GetThreadPool(parallelism_);
+  auto observer = std::make_unique<CountingTaskObserver>();
+  const auto* storage_tasks = observer.get();
+  storage_pool->addTaskObserver(std::move(observer));
+  CountingExecutor executor;
+  auto batch_reader_result = reader->get_record_batch_reader("", &executor, parallelism_);
+  const auto open_count = executor.add_count();
+  EXPECT_GT(open_count, 0);
   ASSERT_TRUE(batch_reader_result.ok()) << batch_reader_result.status().ToString();
   auto batch_reader = std::move(batch_reader_result).ValueOrDie();
 
@@ -1730,6 +1745,8 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithMultipleRowGroups) {
 
   EXPECT_EQ(total_rows, batch_size);
   EXPECT_GT(batch_count, 1);
+  EXPECT_GT(executor.add_count(), open_count);
+  EXPECT_EQ(storage_tasks->count.load(), 0);
 }
 
 TEST_P(VortexWriterBufferTest, V2BoundsRetainedInputBuffers) {
