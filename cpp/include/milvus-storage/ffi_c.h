@@ -687,6 +687,31 @@ FFI_EXPORT void loon_chunk_reader_destroy(LoonChunkReaderHandle reader);
 
 // ==================== Reader C Interface ====================
 
+/**
+ * @brief Opens a sequential logical reader for a pinned V3 segment
+ *
+ * All inputs are borrowed only for the duration of this call.
+ *
+ * @param column_groups Column groups from the pinned manifest
+ * @param properties Filesystem properties used to open the manifest
+ * @param segment_base_path Nonempty segment directory without the manifest filename or its _metadata directory
+ * @param collection_schema Serialized Milvus CollectionSchema protobuf bytes
+ * @param schema_size Number of bytes in collection_schema
+ * @param field_ids Unique top-level field IDs in output order (use the parent ID for a struct array)
+ * @param num_field_ids Number of field IDs (must be greater than zero)
+ * @param out_stream Empty ArrowArrayStream to populate. On success, the caller must move or release the stream
+ *                   exactly once. On failure, the release callback is NULL.
+ * @return 0 on success, otherwise an error code
+ */
+FFI_EXPORT LoonFFIResult loon_logical_reader_open(const LoonColumnGroups* column_groups,
+                                                  const LoonProperties* properties,
+                                                  const char* segment_base_path,
+                                                  const char* collection_schema,
+                                                  size_t schema_size,
+                                                  const int64_t* field_ids,
+                                                  size_t num_field_ids,
+                                                  struct ArrowArrayStream* out_stream);
+
 /// Opaque handle for Reader
 typedef uintptr_t LoonReaderHandle;
 

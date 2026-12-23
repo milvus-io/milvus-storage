@@ -1,0 +1,191 @@
+name: "pinned\000schema"
+fields {
+  fieldID: 100
+  name: "f100"
+  data_type: Int64
+  nullable: true
+}
+fields {
+  fieldID: 101
+  name: "f101"
+  data_type: VarChar
+  nullable: true
+}
+fields {
+  fieldID: 108
+  name: "f108"
+  data_type: Text
+  nullable: true
+}
+fields {
+  fieldID: 109
+  name: "f109"
+  data_type: JSON
+  nullable: true
+}
+fields {
+  fieldID: 1099511627776
+  name: "f1099511627776"
+  data_type: Int64
+  nullable: true
+}
+fields {
+  fieldID: 110
+  name: "encoded"
+  data_type: Array
+  element_type: Int32
+  nullable: true
+}
+fields {
+  fieldID: 111
+  name: "native"
+  data_type: Array
+  element_type: Int32
+  nullable: true
+  element_nullable: true
+}
+struct_array_fields {
+  fieldID: 102
+  name: "items"
+  fields {
+    fieldID: 103
+    name: "score"
+    data_type: Array
+    element_type: Int32
+    nullable: true
+  }
+  fields {
+    fieldID: 104
+    name: "items[tags]"
+    data_type: Array
+    element_type: Array
+    nullable: true
+    type_schema {
+      array_element {
+        array_element {
+          leaf_type: Int64
+          nullable: true
+        }
+        nullable: true
+      }
+      nullable: true
+    }
+    element_nullable: true
+  }
+  fields {
+    fieldID: 120
+    name: "float0"
+    data_type: ArrayOfVector
+    type_params {
+      key: "dim"
+      value: "2"
+    }
+    element_type: FloatVector
+    nullable: true
+  }
+  fields {
+    fieldID: 121
+    name: "float1"
+    data_type: ArrayOfVector
+    type_params {
+      key: "dim"
+      value: "2"
+    }
+    element_type: FloatVector
+    nullable: true
+    element_nullable: true
+  }
+  fields {
+    fieldID: 122
+    name: "half0"
+    data_type: ArrayOfVector
+    type_params {
+      key: "dim"
+      value: "2"
+    }
+    element_type: Float16Vector
+    nullable: true
+  }
+  fields {
+    fieldID: 123
+    name: "half1"
+    data_type: ArrayOfVector
+    type_params {
+      key: "dim"
+      value: "2"
+    }
+    element_type: Float16Vector
+    nullable: true
+    element_nullable: true
+  }
+  fields {
+    fieldID: 124
+    name: "bfloat0"
+    data_type: ArrayOfVector
+    type_params {
+      key: "dim"
+      value: "2"
+    }
+    element_type: BFloat16Vector
+    nullable: true
+  }
+  fields {
+    fieldID: 125
+    name: "bfloat1"
+    data_type: ArrayOfVector
+    type_params {
+      key: "dim"
+      value: "2"
+    }
+    element_type: BFloat16Vector
+    nullable: true
+    element_nullable: true
+  }
+  fields {
+    fieldID: 126
+    name: "int80"
+    data_type: ArrayOfVector
+    type_params {
+      key: "dim"
+      value: "2"
+    }
+    element_type: Int8Vector
+    nullable: true
+  }
+  fields {
+    fieldID: 127
+    name: "int81"
+    data_type: ArrayOfVector
+    type_params {
+      key: "dim"
+      value: "2"
+    }
+    element_type: Int8Vector
+    nullable: true
+    element_nullable: true
+  }
+  fields {
+    fieldID: 128
+    name: "packed0"
+    data_type: ArrayOfVector
+    type_params {
+      key: "dim"
+      value: "16"
+    }
+    element_type: BinaryVector
+    nullable: true
+  }
+  fields {
+    fieldID: 129
+    name: "packed1"
+    data_type: ArrayOfVector
+    type_params {
+      key: "dim"
+      value: "16"
+    }
+    element_type: BinaryVector
+    nullable: true
+    element_nullable: true
+  }
+  nullable: true
+}

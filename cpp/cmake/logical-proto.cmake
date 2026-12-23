@@ -49,3 +49,17 @@ set_target_properties(storage_logical_proto PROPERTIES
 target_link_libraries(storage_logical_proto PRIVATE protobuf::protobuf)
 target_link_libraries(milvus-storage PRIVATE storage_logical_proto)
 target_include_directories(storage_logical_proto INTERFACE "${wire_dir}")
+
+# The shared binding fixtures are absent from standalone Conan source packages.
+set(fixture_dir "${CMAKE_CURRENT_LIST_DIR}/../../tests/fixtures/logical_reader")
+if(EXISTS "${fixture_dir}/collection.textproto")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${fixture_dir}/collection.textproto")
+  execute_process(
+    COMMAND "${Protobuf_PROTOC_EXECUTABLE}" --proto_path=.
+            --encode=milvus_storage.wire.schema.CollectionSchema storage_schema.proto
+    WORKING_DIRECTORY "${wire_dir}"
+    INPUT_FILE "${fixture_dir}/collection.textproto"
+    OUTPUT_FILE "${wire_dir}/collection.pb.tmp"
+    COMMAND_ERROR_IS_FATAL ANY)
+  file(RENAME "${wire_dir}/collection.pb.tmp" "${fixture_dir}/collection.pb")
+endif()

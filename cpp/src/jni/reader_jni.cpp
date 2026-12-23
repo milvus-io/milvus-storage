@@ -22,11 +22,19 @@
 #include <arrow/buffer.h>
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
+#include <arrow/c/helpers.h>
 #include <arrow/record_batch.h>
 #include <cassert>
 #include <memory>
 #include <string>
 #include <vector>
+
+// Keep physical JNI calls usable with a storage library predating logical reads.
+#ifdef __APPLE__
+extern "C" decltype(loon_logical_reader_open) loon_logical_reader_open __attribute__((weak_import));
+#else
+#pragma weak loon_logical_reader_open
+#endif
 
 using namespace milvus_storage::api;
 using namespace milvus_storage;
@@ -64,6 +72,17 @@ struct RecordBatchReaderHolder {
   int64_t copied_bytes = 0;
 };
 
+// A list or struct can start at zero while a child still references a slice.
+bool HasOffset(const arrow::ArrayData& data) {
+  if (data.offset != 0)
+    return true;
+  for (const auto& child : data.child_data) {
+    if (HasOffset(*child))
+      return true;
+  }
+  return false;
+}
+
 // Count only top-level buffers for a cheap diagnostic estimate. This omits
 // child arrays (e.g. FixedSizeList embeddings) and dictionaries, so it can
 // undercount substantially; do not use it for precise memory accounting.
@@ -74,6 +93,33 @@ int64_t BufferBytes(const arrow::Array& array) {
       bytes += buffer->size();
   }
   return bytes;
+}
+
+// Arrow Java 14 and 18.1 ignore offsets on import. Materialize only affected columns.
+arrow::Status ExportNextLogicalBatch(RecordBatchReaderHolder& holder, ArrowArray* out) {
+  ARROW_ASSIGN_OR_RAISE(auto batch, holder.reader->Next());
+  if (!batch) {
+    out->release = nullptr;
+    return arrow::Status::OK();
+  }
+
+  arrow::ArrayVector columns;
+  for (int i = 0; i < batch->num_columns(); ++i) {
+    const auto& column = batch->column(i);
+    if (!HasOffset(*column->data()))
+      continue;
+    if (columns.empty())
+      columns = batch->columns();
+    ARROW_ASSIGN_OR_RAISE(columns[i], arrow::Concatenate({column}, arrow::default_memory_pool()));
+    ++holder.copies;
+    holder.copied_bytes += BufferBytes(*columns[i]);
+  }
+  if (!columns.empty())
+    batch = arrow::RecordBatch::Make(batch->schema(), batch->num_rows(), std::move(columns));
+
+  ARROW_RETURN_NOT_OK(arrow::ExportRecordBatch(*batch, out));
+  ++holder.batches;
+  return arrow::Status::OK();
 }
 
 // Importing each ArrowArray transfers its release callback, but the outer
@@ -254,6 +300,91 @@ extern "C" void loon_record_batch_reader_destroy(LoonRecordBatchReaderHandle han
 // definition below makes the linkage uniform and prevents silent mismatches
 // that surface as `UnsatisfiedLinkError` only at runtime.
 extern "C" {
+
+JNIEXPORT jlong JNICALL Java_io_milvus_storage_MilvusStorageReader_logicalReaderOpen(JNIEnv* env,
+                                                                                     jobject,
+                                                                                     jlong groups,
+                                                                                     jlong properties,
+                                                                                     jstring path,
+                                                                                     jbyteArray schema,
+                                                                                     jlongArray ids,
+                                                                                     jlong out_schema) {
+  return Guard<jlong>(env, 0, [&]() -> jlong {
+    if (!loon_logical_reader_open) {
+      Throw(env, "java/lang/UnsupportedOperationException", "Native storage library lacks loon_logical_reader_open");
+      return 0;
+    }
+    if (!groups || !properties || !schema || !ids || !out_schema) {
+      ThrowArgument(env, "Expected column groups, properties, schema bytes, field IDs and output schema");
+      return 0;
+    }
+    ScopedUtf8 segment(env, path);
+    if (!segment.valid())
+      return 0;
+    const auto size = env->GetArrayLength(schema);
+    const auto count = env->GetArrayLength(ids);
+    if (!size || !count) {
+      ThrowArgument(env, "CollectionSchema and field IDs must be nonempty");
+      return 0;
+    }
+    std::vector<jbyte> bytes(size);
+    std::vector<jlong> selection(count);
+    env->GetByteArrayRegion(schema, 0, size, bytes.data());
+    if (env->ExceptionCheck())
+      return 0;
+    env->GetLongArrayRegion(ids, 0, count, selection.data());
+    if (env->ExceptionCheck())
+      return 0;
+    std::vector<int64_t> fields(selection.begin(), selection.end());
+    ArrowArrayStream stream{};
+    // Import moves the callback. Release it here only if the move did not happen.
+    std::unique_ptr<ArrowArrayStream, decltype(&ArrowArrayStreamRelease)> cleanup(&stream, ArrowArrayStreamRelease);
+    auto result = loon_logical_reader_open(
+        reinterpret_cast<const LoonColumnGroups*>(groups), reinterpret_cast<const LoonProperties*>(properties),
+        segment.get(), reinterpret_cast<const char*>(bytes.data()), size, fields.data(), count, &stream);
+    if (!CheckResult(env, result))
+      return 0;
+    auto reader = arrow::ImportRecordBatchReader(&stream);
+    if (!reader.ok()) {
+      ThrowArrowStatus(env, reader.status());
+      return 0;
+    }
+    auto holder = std::make_unique<RecordBatchReaderHolder>();
+    holder->reader = std::move(reader).ValueOrDie();
+    auto status = arrow::ExportSchema(*holder->reader->schema(), reinterpret_cast<ArrowSchema*>(out_schema));
+    if (!status.ok()) {
+      ThrowArrowStatus(env, status);
+      return 0;
+    }
+    return reinterpret_cast<jlong>(holder.release());
+  });
+}
+
+JNIEXPORT jboolean JNICALL Java_io_milvus_storage_MilvusStorageReader_logicalReaderReadNext(JNIEnv* env,
+                                                                                            jobject,
+                                                                                            jlong handle,
+                                                                                            jlong array_addr) {
+  return Guard<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+    if (!handle || !array_addr) {
+      ThrowArgument(env, "Logical reader and output array must not be null");
+      return JNI_FALSE;
+    }
+    auto* holder = reinterpret_cast<RecordBatchReaderHolder*>(handle);
+    auto* out_array = reinterpret_cast<ArrowArray*>(array_addr);
+    auto status = ExportNextLogicalBatch(*holder, out_array);
+    if (!status.ok()) {
+      ThrowArrowStatus(env, status);
+      return JNI_FALSE;
+    }
+    return out_array->release ? JNI_TRUE : JNI_FALSE;
+  });
+}
+
+JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageReader_logicalReaderDestroy(JNIEnv* env,
+                                                                                       jobject,
+                                                                                       jlong handle) {
+  GuardVoid(env, [&] { delete reinterpret_cast<RecordBatchReaderHolder*>(handle); });
+}
 
 JNIEXPORT jlong JNICALL Java_io_milvus_storage_MilvusStorageReader_readerNew(JNIEnv* env,
                                                                              jobject obj,

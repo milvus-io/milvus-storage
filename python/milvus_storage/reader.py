@@ -3,7 +3,7 @@ Reader classes for milvus-storage.
 """
 
 import base64
-from typing import TYPE_CHECKING, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
 
 import numpy as np
 
@@ -358,6 +358,63 @@ class ChunkReader:
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Context manager exit."""
         self.close()
+
+
+def open_logical_reader(
+    column_groups: "ColumnGroups",
+    segment_base_path: str,
+    collection_schema: bytes,
+    field_ids: Sequence[int],
+    properties: Optional[Dict[str, str]] = None,
+) -> "pa.RecordBatchReader":
+    """Open an ordered projection of one pinned V3 segment as a PyArrow stream.
+
+    Supply the manifest's segment directory and filesystem properties, serialized
+    CollectionSchema bytes and unique top-level IDs (parent IDs for structs).
+    Inputs may be released after open. Use the returned reader as a context
+    manager, including on cancellation. Imported batches outlive the reader.
+    """
+    import pyarrow as pa
+
+    ffi = get_ffi()
+    try:
+        native_open = get_library().lib.loon_logical_reader_open
+    except AttributeError as exc:
+        raise ResourceError(
+            "Logical reads require a native milvus-storage library with loon_logical_reader_open"
+        ) from exc
+
+    if not isinstance(segment_base_path, str) or "\x00" in segment_base_path:
+        raise InvalidArgumentError("Expected a segment directory without NUL bytes")
+    if not isinstance(collection_schema, bytes):
+        raise InvalidArgumentError("Expected serialized CollectionSchema bytes")
+    ids = list(field_ids)
+    if not ids or any(isinstance(i, bool) or not isinstance(i, int) for i in ids):
+        raise InvalidArgumentError("Expected a nonempty sequence of integer field IDs")
+    try:
+        selection = ffi.new("int64_t[]", ids)
+    except OverflowError as exc:
+        raise InvalidArgumentError("Field IDs must fit signed int64") from exc
+
+    props = Properties(properties)
+    stream = ffi.new("struct ArrowArrayStream*")
+    try:
+        result = native_open(
+            column_groups._get_c_ptr(),
+            props._get_c_properties(),
+            segment_base_path.encode("utf-8"),
+            collection_schema,
+            len(collection_schema),
+            selection,
+            len(ids),
+            stream,
+        )
+        check_result(result)
+        return pa.RecordBatchReader._import_from_c(int(ffi.cast("uintptr_t", stream)))
+    finally:
+        # Arrow clears release when it moves the stream, even on some failures.
+        if stream.release != ffi.NULL:
+            stream.release(stream)
 
 
 class Reader:

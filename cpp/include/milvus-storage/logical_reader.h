@@ -30,7 +30,11 @@ namespace milvus_storage::api {
 // CollectionSchema and a nonempty ordered selection of unique top-level IDs.
 // Every projection requires the nonempty segment directory from the pinned manifest.
 // Use the same path and filesystem properties used to open that manifest.
-// Relative paths use fs.* properties. Absolute storage URIs require matching extfs.* properties.
+// Relative segment paths use fs.*. External segments require a canonical URI
+// such as s3://endpoint/bucket/segment and matching extfs.* properties.
+// Relative group keys inherit the segment filesystem. For external segments,
+// the exact normalized <segment-key>/_data/ prefix takes precedence over URI
+// parsing. Use a full URI to select a file in another bucket.
 // TEXT reads resolve inline and external values to UTF-8 using the sibling
 // lobs/<field_id> directories.
 // Request a struct array by parent ID. All siblings are read together.

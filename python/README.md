@@ -69,6 +69,57 @@ Reader(
 - `take(indices: Union[List[int], np.ndarray], parallelism: int = 1) -> pa.RecordBatch` - Random access *(not yet implemented)*
 - `get_chunk_reader(column_group_id: int) -> ChunkReader` - Get chunk reader for column group
 
+### Logical reads from a pinned V3 manifest
+
+Use `open_logical_reader` for a sequential, unfiltered scan. Pass the segment
+directory used to open the pinned manifest, its filesystem properties, and the
+exact serialized Milvus `CollectionSchema` bytes for that snapshot. For example,
+given a pinned version, schema and properties, read struct 102 and timestamp 1
+in that order.
+
+```python
+from milvus_storage import ColumnGroups, Transaction, open_logical_reader
+
+segment = "partition/segment"
+with Transaction(segment, properties, read_version=version) as transaction:
+    manifest = transaction.get_manifest()
+
+with ColumnGroups.from_list(manifest.column_groups) as groups:
+    reader = open_logical_reader(groups, segment, schema_bytes, [102, 1], properties)
+
+with reader:
+    projected_schema = reader.schema
+    for batch in reader:
+        process(batch)
+```
+
+Every projection requires a nonempty directory. Remove the
+`/_metadata/manifest-<version>.avro` suffix. Relative segment keys use `fs.*`.
+For external segments, use a canonical URI such as
+`s3://endpoint/bucket/segment` with matching `extfs.<alias>.*` properties.
+The logical reader rejects shorthand segment bases such as
+`s3:/bucket/segment` and `s3:bucket/segment`, even when every file is qualified.
+
+Relative group files inherit the segment filesystem. For an external
+segment, the reader treats a file path starting with the normalized
+segment key followed by `/_data/` as a literal object key, even if it
+contains a colon. For example, `p:bucket/seg/_data/ids.parquet` belongs
+to segment `s3://endpoint/bucket/p%3Abucket/seg`. To read a file from
+another bucket, use its full URI, such as `s3://endpoint/other/ids.parquet`.
+
+Select unique signed 64-bit top-level IDs, including any hidden fields you
+need. IDs 0 and 1 select RowID and Timestamp. Select a struct by its parent
+ID. Top-level names are decimal IDs. Nested fields retain their short names
+and declaration order. TEXT becomes UTF-8. Use the pinned schema to interpret
+binary vector bytes. The reader preserves physical row order and leaves
+deletes, filtering and vector decoding to the caller.
+
+The call consumes its inputs synchronously. PyArrow owns the returned
+`RecordBatchReader`. Close it on early exit or cancellation. Batches and the
+schema remain valid after close. A batch with zero rows is valid, and only
+iterator exhaustion signals EOF. Opening a logical reader with an older
+native library raises `ResourceError`. Existing `Reader` calls remain available.
+
 ### Properties
 
 Configuration properties for milvus-storage.
@@ -90,7 +141,11 @@ Configuration properties for milvus-storage.
 
 ## Testing
 
-Run tests with pytest:
+Run `make -C cpp python-lib` from the repository root first. It generates the
+[logical reader fixture](../tests/fixtures/logical_reader/README.md) in
+`tests/fixtures/logical_reader/`.
+
+Run tests from the Python directory:
 
 ```bash
 # Install dev dependencies
