@@ -249,6 +249,8 @@ typedef struct LoonStatsLog {
   const char*** stat_metadata_values;  // Array of metadata value arrays per stat
   uint32_t* stat_metadata_counts;      // Count of metadata entries per stat
   uint32_t num_stats;
+  int64_t* file_sizes;    ///< Total file bytes per stat key, 0 if unknown
+  int64_t* memory_sizes;  ///< Total uncompressed bytes per stat key, 0 if unknown
 } LoonStatsLog;
 
 /**
@@ -321,7 +323,23 @@ typedef struct LoonVoeGroup {
   size_t num_fields;
   const char* const* files;
   size_t num_files;
+  int64_t file_size;  ///< Total file bytes for the group, or 0 if unknown
 } LoonVoeGroup;
+
+#define LOON_MANIFEST_FILE_COLUMN_GROUP (1U << 0)
+#define LOON_MANIFEST_FILE_DELTA_LOG (1U << 1)
+#define LOON_MANIFEST_FILE_STATS (1U << 2)
+#define LOON_MANIFEST_FILE_INDEX (1U << 3)
+#define LOON_MANIFEST_FILE_LOB (1U << 4)
+#define LOON_MANIFEST_FILE_VOE (1U << 5)  // File size only.
+
+// Totals include known sizes. Each mask is the OR of LOON_MANIFEST_FILE_* types with missing sizes.
+typedef struct LoonManifestSummary {
+  int64_t file_size;
+  int64_t memory_size;
+  uint32_t file_size_missing_mask;
+  uint32_t memory_size_missing_mask;
+} LoonManifestSummary;
 
 /**
  * @brief C structure representing a Manifest
@@ -345,6 +363,7 @@ typedef struct LoonManifest {
   LoonIndexes indexes;
   LoonVoeGroup* voe_groups;
   size_t num_voe_groups;
+  LoonManifestSummary summary;  ///< Backup and restore preserve the supplied totals and missing size masks.
 } LoonManifest;
 
 /**
@@ -909,6 +928,10 @@ FFI_EXPORT LoonFFIResult loon_transaction_open(const char* base_path,
  */
 FFI_EXPORT LoonFFIResult loon_transaction_get_manifest(LoonTransactionHandle handle, LoonManifest** out_manifest);
 
+/** Copy the read snapshot's known byte totals without exporting the full manifest. */
+FFI_EXPORT LoonFFIResult loon_transaction_get_manifest_summary(LoonTransactionHandle handle,
+                                                               LoonManifestSummary* out_summary);
+
 /**
  * @brief Get the read version of the transaction
  *
@@ -996,12 +1019,14 @@ FFI_EXPORT LoonFFIResult loon_transaction_add_delta_log(LoonTransactionHandle ha
                                                         const LoonProperties* properties);
 
 /**
- * @brief Add a stat entry to the transaction updates
+ * @brief Add or replace one stat entry, preserving other keys
  *
  * @param handle Transaction handle
  * @param key Stat key (e.g., "pk.delete", "bloomfilter", "bm25")
  * @param files Array of file paths for this stat
  * @param files_len Number of files in the array
+ * @param file_size Nonnegative total file bytes for this key, or 0 if unknown
+ * @param memory_size Nonnegative total uncompressed bytes for this key, or 0 if unknown
  * @param metadata_keys Array of metadata key strings (NULL if no metadata)
  * @param metadata_values Array of metadata value strings (NULL if no metadata)
  * @param metadata_len Number of metadata key-value pairs
@@ -1011,6 +1036,8 @@ FFI_EXPORT LoonFFIResult loon_transaction_update_stat(LoonTransactionHandle hand
                                                       const char* key,
                                                       const char* const* files,
                                                       size_t files_len,
+                                                      int64_t file_size,
+                                                      int64_t memory_size,
                                                       const char* const* metadata_keys,
                                                       const char* const* metadata_values,
                                                       size_t metadata_len);

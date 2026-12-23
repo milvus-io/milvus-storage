@@ -605,6 +605,10 @@ static int DoDescribe(int argc, char** argv) {
 
     // Build folly::dynamic tree
     folly::dynamic root = folly::dynamic::object("path", manifest_path)("version", manifest->version());
+    const auto& summary = manifest->summary();
+    root["summary"] = folly::dynamic::object("file_size", summary.file_size)("memory_size", summary.memory_size)(
+        "file_size_missing_mask", summary.file_size_missing_mask)("memory_size_missing_mask",
+                                                                  summary.memory_size_missing_mask);
 
     // Column groups
     folly::dynamic cg_arr = folly::dynamic::array;
@@ -650,7 +654,8 @@ static int DoDescribe(int argc, char** argv) {
       for (auto& p : stat.paths) paths.push_back(p);
       folly::dynamic meta = folly::dynamic::object;
       for (auto& [mk, mv] : stat.metadata) meta[mk] = mv;
-      stats_obj[key] = folly::dynamic::object("paths", std::move(paths))("metadata", std::move(meta));
+      stats_obj[key] = folly::dynamic::object("paths", std::move(paths))("file_size", stat.file_size)(
+          "memory_size", stat.memory_size)("metadata", std::move(meta));
     }
     root["stats"] = std::move(stats_obj);
 

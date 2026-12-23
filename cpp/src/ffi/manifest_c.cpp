@@ -51,6 +51,8 @@ LoonFFIResult loon_manifest_serialize(const LoonManifest* manifest, uint8_t** ou
     std::shared_ptr<Manifest> cpp_manifest;
     const auto import_status = milvus_storage::manifest_import(manifest, &cpp_manifest);
     RETURN_ARROW_ERROR_IF(import_status, LOON_LOGICAL_ERROR, import_status.ToString());
+    const auto summary_status = cpp_manifest->ComputeSummary().status();
+    RETURN_ARROW_ERROR_IF(summary_status, LOON_ARROW_ERROR, summary_status.ToString());
 
     // Expose the written range without str()'s copy or C++20 stringbuf::view(),
     // which is unavailable in some supported standard libraries (e.g. GCC 10).
@@ -86,6 +88,8 @@ LoonFFIResult loon_manifest_deserialize(const uint8_t* data, const size_t size, 
     auto manifest = std::make_shared<Manifest>();
     const auto status = manifest->deserialize(stream);
     RETURN_ARROW_ERROR_IF(status, LOON_ARROW_ERROR, status.ToString());
+    const auto summary_status = manifest->ComputeSummary().status();
+    RETURN_ARROW_ERROR_IF(summary_status, LOON_ARROW_ERROR, summary_status.ToString());
 
     // Backup/restore must fail if the FFI representation would lose metadata.
     for (const auto& delta : manifest->deltaLogs()) {
@@ -200,6 +204,22 @@ LoonFFIResult loon_transaction_get_manifest(LoonTransactionHandle handle, LoonMa
   }
 
   RETURN_UNREACHABLE();
+}
+
+LoonFFIResult loon_transaction_get_manifest_summary(LoonTransactionHandle handle, LoonManifestSummary* out_summary) {
+  if (!handle || !out_summary) {
+    RETURN_ERROR(LOON_INVALID_ARGS, "Transaction handle and summary output are required");
+  }
+  try {
+    const auto manifest = reinterpret_cast<Transaction*>(handle)->GetManifest();
+    RETURN_ARROW_ERROR_IF(manifest.status(), LOON_LOGICAL_ERROR, manifest.status().ToString());
+    const auto& summary = (*manifest)->summary();
+    *out_summary = {summary.file_size, summary.memory_size, summary.file_size_missing_mask,
+                    summary.memory_size_missing_mask};
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
 }
 
 LoonFFIResult loon_transaction_get_read_version(LoonTransactionHandle handle, int64_t* out_read_version) {
@@ -318,6 +338,8 @@ LoonFFIResult loon_transaction_update_stat(LoonTransactionHandle handle,
                                            const char* key,
                                            const char* const* files,
                                            size_t files_len,
+                                           int64_t file_size,
+                                           int64_t memory_size,
                                            const char* const* metadata_keys,
                                            const char* const* metadata_values,
                                            size_t metadata_len) {
@@ -327,7 +349,9 @@ LoonFFIResult loon_transaction_update_stat(LoonTransactionHandle handle,
   try {
     auto* cpp_transaction = reinterpret_cast<Transaction*>(handle);
 
-    Statistics stat;
+    Statistics stat({}, file_size, memory_size);
+    const auto size_status = stat.ValidateSizes(key);
+    RETURN_ARROW_ERROR_IF(size_status, LOON_INVALID_ARGS, size_status.ToString());
     stat.paths.reserve(files_len);
     for (size_t i = 0; i < files_len; ++i) {
       if (files[i]) {
@@ -441,7 +465,7 @@ LoonFFIResult loon_transaction_add_voe_group(LoonTransactionHandle handle, LoonV
     VoeGroup cpp_group;
     const auto import_status = milvus_storage::voe_group_import(group, &cpp_group);
     RETURN_ARROW_ERROR_IF(import_status, LOON_INVALID_ARGS, import_status.ToString());
-    cpp_transaction->AddVoeGroup(std::move(cpp_group.fields), std::move(cpp_group.files));
+    cpp_transaction->AddVoeGroup(std::move(cpp_group.fields), std::move(cpp_group.files), cpp_group.file_size);
     RETURN_SUCCESS();
   } catch (const std::exception& e) {
     RETURN_EXCEPTION(e.what());
@@ -504,6 +528,8 @@ void loon_manifest_destroy(LoonManifest* cmanifest) {
   cmanifest->delta_logs.num_delta_logs = 0;
 
   // Destroy stats
+  delete[] cmanifest->stats.file_sizes;
+  delete[] cmanifest->stats.memory_sizes;
   if (cmanifest->stats.stat_keys) {
     for (uint32_t i = 0; i < cmanifest->stats.num_stats; i++) {
       delete[] const_cast<char*>(cmanifest->stats.stat_keys[i]);

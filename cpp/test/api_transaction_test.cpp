@@ -237,7 +237,7 @@ TEST_F(TransactionTest, IndexPathsSurviveIndependentCommits) {
         auto transaction = open();
         ASSERT_NE(transaction, nullptr);
         if (update == 0) {
-          transaction->UpdateStat("bloom", Statistics{{"bloom.bin"}, {{"fpp", "0.01"}}});
+          transaction->UpdateStat("bloom", Statistics{{"bloom.bin"}, 128, 256, {{"fpp", "0.01"}}});
         } else if (update == 1) {
           transaction->AddDeltaLog({"delete.parquet", DeltaLogType::PRIMARY_KEY, 7, 0, 0});
         } else if (update == 2) {
@@ -257,6 +257,8 @@ TEST_F(TransactionTest, IndexPathsSurviveIndependentCommits) {
         ASSERT_NE(reopened, nullptr);
         ASSERT_AND_ASSIGN(auto manifest, reopened->GetManifest());
         EXPECT_EQ(manifest->stats().at("bloom").paths[0], segment + "/_stats/bloom.bin");
+        EXPECT_EQ(manifest->stats().at("bloom").file_size, 128);
+        EXPECT_EQ(manifest->stats().at("bloom").memory_size, 256);
         if (update >= 1) {
           ASSERT_EQ(manifest->deltaLogs().size(), 1);
           EXPECT_EQ(manifest->deltaLogs()[0].num_entries, 7);
@@ -271,7 +273,7 @@ TEST_F(TransactionTest, ApplyUpdatesValidatesOnlyAddedIndexPaths) {
   manifest->indexes().push_back(Index{.path = "../existing", .index_id = 1});
   // Applying stats/delta updates does not revalidate retained metadata.
   Updates metadata;
-  metadata.UpdateStat("bloom", Statistics{{"bloom.bin"}, {}});
+  metadata.UpdateStat("bloom", Statistics{{"bloom.bin"}, 0, 0});
   metadata.AddDeltaLog({"delete.parquet", DeltaLogType::PRIMARY_KEY, 7, 0, 0});
   ASSERT_AND_ASSIGN(auto retained, applyUpdates(manifest, metadata));
   ASSERT_EQ(retained->indexes().size(), 1);
@@ -1107,7 +1109,7 @@ TEST_F(TransactionTest, IndexInvalidationUsesFieldID) {
           txn->AppendFiles({group({"102", "104"}, false), group({"103"}, false), group({"105"}, false),
                             group({"external_name"}, false)});
         } else if (update == 2) {
-          txn->UpdateStat("bloom", Statistics{{"bloom.bin"}, {}});
+          txn->UpdateStat("bloom", Statistics{{"bloom.bin"}, 0, 0});
         } else if (update == 3) {
           txn->AddDeltaLog({"delete.parquet", DeltaLogType::PRIMARY_KEY, 1, 0, 0});
         } else {
@@ -1312,12 +1314,84 @@ TEST_F(TransactionTest, IndexMultipleColumnsDeprecationTest) {
   }
 }
 
+TEST_F(TransactionTest, SummaryReflectsFinalSnapshot) {
+  auto empty = std::make_shared<Manifest>();
+  auto group = std::make_shared<ColumnGroup>();
+  group->columns = {"100", "101"};
+  group->format = LOON_FORMAT_PARQUET;
+  group->files = {
+      {.path = "data",
+       .properties = {{kPropertyFileSize, "100"}, {kPropertyColumnUncompressedSizes, R"({"100":200,"101":300})"}}}};
+  Updates first;
+  first.AppendFiles({group});
+  first.AddDeltaLog({"delete", DeltaLogType::PRIMARY_KEY, 1, 11, 22});
+  first.UpdateStat("bloom", Statistics{{"a", "b"}, 7, 9});
+  first.AddIndex(
+      {.column_name = "100", .path = "idx", .field_id = 100, .index_id = 1, .serialized_size = 20, .mem_size = 30});
+  first.AddLobFile({"lob", 101, 2, 2, 80, 90});
+  first.AddVoeGroup({0, {100, 101}, {"x", "y"}, {}, 3});
+  ASSERT_AND_ASSIGN(auto v1, applyUpdates(empty, first));
+  EXPECT_EQ(v1->summary().file_size, 221);
+  EXPECT_EQ(v1->summary().memory_size, 651);
+  EXPECT_EQ(v1->summary().file_size_missing_mask, 0);
+  EXPECT_EQ(v1->summary().memory_size_missing_mask, 0);
+
+  // The physical file remains, but only the surviving column contributes to memory.
+  Updates replace;
+  replace.DropColumn("100");
+  replace.DropVoeField(100);
+  replace.UpdateStat("bloom", Statistics{{"replacement"}, 5, 6});
+  ASSERT_AND_ASSIGN(auto v2, applyUpdates(v1, replace));
+  EXPECT_EQ(v2->summary().file_size, 199);
+  EXPECT_EQ(v2->summary().memory_size, 418);
+  EXPECT_EQ(v1->summary().file_size, 221);
+  EXPECT_EQ(v1->summary().memory_size, 651);
+
+  Updates retire;
+  retire.DropVoeField(101);
+  retire.DropColumn("101");
+  ASSERT_AND_ASSIGN(auto v3, applyUpdates(v2, retire));
+  EXPECT_EQ(v3->summary().file_size, 96);
+  EXPECT_EQ(v3->summary().memory_size, 118);
+  EXPECT_EQ(v3->summary().file_size_missing_mask, 0);
+  EXPECT_EQ(v3->summary().memory_size_missing_mask, 0);
+}
+
+TEST_F(TransactionTest, SummaryMissingMasksTrackOnlyLiveFiles) {
+  auto group = std::make_shared<ColumnGroup>();
+  group->columns = {"100", "101"};
+  group->files = {
+      {.path = "data", .properties = {{kPropertyFileSize, "10"}, {kPropertyColumnUncompressedSizes, R"({"100":0})"}}}};
+  Updates first;
+  first.AppendFiles({group});
+  first.AddDeltaLog({"delete", DeltaLogType::PRIMARY_KEY, 3, 0, 20});
+  first.UpdateStat("bloom", Statistics{{"a", "b"}, 30, 0});
+  first.AddIndex({.column_name = "101", .path = "idx", .field_id = 101, .serialized_size = 0, .mem_size = 40});
+  first.AddLobFile({"lob", 100, 2, 2, 50, 0});
+  first.AddVoeGroup({0, {101}, {"offsets"}});
+  ASSERT_AND_ASSIGN(auto v1, applyUpdates(std::make_shared<Manifest>(), first));
+  EXPECT_EQ(v1->summary().file_size, 90);
+  EXPECT_EQ(v1->summary().memory_size, 60);
+  EXPECT_EQ(v1->summary().file_size_missing_mask, DELTA_LOG | INDEX | VOE);
+  EXPECT_EQ(v1->summary().memory_size_missing_mask, COLUMN_GROUP | STATS | LOB);
+
+  Updates next;
+  next.DropColumn("101");
+  next.DropVoeField(101);
+  next.UpdateStat("bloom", Statistics{{"replacement"}, 5, 6});
+  ASSERT_AND_ASSIGN(auto v2, applyUpdates(v1, next));
+  EXPECT_EQ(v2->summary().file_size_missing_mask, DELTA_LOG);
+  EXPECT_EQ(v2->summary().memory_size_missing_mask, LOB);
+  EXPECT_EQ(v2->summary().file_size, 65);
+  EXPECT_EQ(v2->summary().memory_size, 26);
+}
+
 TEST_F(TransactionTest, VoeGroupPublication) {
   ASSERT_AND_ASSIGN(auto initial, Transaction::Open(fs_, base_path_));
-  ASSERT_AND_ASSIGN(auto v1, initial->AddVoeGroup({101, 102}, {"a", "b"}).Commit());
+  ASSERT_AND_ASSIGN(auto v1, initial->AddVoeGroup({101, 102}, {"a", "b"}, 123).Commit());
   ASSERT_AND_ASSIGN(auto move, Transaction::Open(fs_, base_path_, v1));
   ASSERT_AND_ASSIGN(auto old, move->GetManifest());
-  move->DropVoeField(101).AddVoeGroup({101}, {"json"}).UpdateStat("json", Statistics{});
+  move->DropVoeField(101).AddVoeGroup({101}, {"json"}).UpdateStat("json", Statistics{{}, 0, 0});
   ASSERT_AND_ASSIGN(auto v2, move->Commit());
   EXPECT_EQ(old->voeGroups().at(0).fields, (std::vector<int64_t>{101, 102}));
 
@@ -1325,6 +1399,10 @@ TEST_F(TransactionTest, VoeGroupPublication) {
   ASSERT_AND_ASSIGN(auto next, Transaction::Open(fs_, base_path_, v2));
   ASSERT_AND_ASSIGN(auto current, next->GetManifest());
   const auto& groups = current->voeGroups();
+  EXPECT_EQ(current->summary().file_size, 123);
+  EXPECT_EQ(current->summary().memory_size, 0);
+  EXPECT_EQ(current->summary().file_size_missing_mask, VOE);
+  EXPECT_EQ(current->summary().memory_size_missing_mask, 0);
   ASSERT_EQ(groups.size(), 2);
   EXPECT_EQ(groups[0].fields, std::vector<int64_t>{102});
   EXPECT_EQ(groups[0].files, old->voeGroups()[0].files);
@@ -1461,16 +1539,21 @@ TEST_F(TransactionTest, LobFilesPreservedAcrossTransactions) {
     ASSERT_AND_ASSIGN(auto manifest, CreateSampleManifest("/dummy2.parquet"));
     txn->AppendFiles(manifest->columnGroups());
     txn->AddLobFile({partition_path_ + "/lobs/101/_data/field101_002.vortex", 101, 2000, 1800, 2097152, 4194304});
+    ASSERT_AND_ASSIGN(auto previous, txn->GetManifest());
+    txn->AddLobFile(previous->lobFiles().at(0));
     ASSERT_AND_ASSIGN(auto version, txn->Commit());
     ASSERT_EQ(version, 2);
   }
 
-  // Verify both LOB files are present
+  // Keep all three references but charge for the two physical files.
   {
     ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_));
     ASSERT_AND_ASSIGN(auto manifest, txn->GetManifest());
 
-    ASSERT_EQ(manifest->lobFiles().size(), 2);
+    ASSERT_EQ(manifest->lobFiles().size(), 3);
+    EXPECT_EQ(manifest->lobFiles()[0].path, manifest->lobFiles()[2].path);
+    EXPECT_EQ(manifest->summary().file_size, 1048576 + 2097152);
+    EXPECT_EQ(manifest->summary().memory_size, 2097152 + 4194304);
     EXPECT_EQ(manifest->lobFiles()[0].total_rows, 1000);
     EXPECT_EQ(manifest->lobFiles()[1].total_rows, 2000);
   }

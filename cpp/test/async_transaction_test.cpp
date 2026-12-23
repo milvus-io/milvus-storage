@@ -324,7 +324,7 @@ TEST(AsyncTransactionTest, RetryFromFixedVersionAfterLostCommitResponseDoesNotDu
     group->files = {{.path = file, .start_index = 0, .end_index = 3}};
     begun.transaction->AppendFiles({group});
     begun.transaction->AddDeltaLog({delta, DeltaLogType::PRIMARY_KEY, 3, 0, 0});
-    const Statistics stats{{fs->path + "/_stats/bloom"}, {{"rows", "3"}}};
+    const Statistics stats{{fs->path + "/_stats/bloom"}, 123, 456, {{"rows", "3"}}};
     begun.transaction->UpdateStat("bloom_filter.100", stats);
     fs->close_error = MakeExtendError(ExtendStatusCode::StorageTransientTimeout, "response lost", "request-id");
     auto failed = CommitFFI(begun.transaction.get(), async);
@@ -355,6 +355,8 @@ TEST(AsyncTransactionTest, RetryFromFixedVersionAfterLostCommitResponseDoesNotDu
     EXPECT_EQ((*manifest)->deltaLogs()[0].num_entries, 3);
     ASSERT_EQ((*manifest)->stats().size(), 1);
     EXPECT_EQ((*manifest)->stats().at("bloom_filter.100").paths, stats.paths);
+    EXPECT_EQ((*manifest)->stats().at("bloom_filter.100").file_size, stats.file_size);
+    EXPECT_EQ((*manifest)->stats().at("bloom_filter.100").memory_size, stats.memory_size);
     EXPECT_EQ((*manifest)->stats().at("bloom_filter.100").metadata.at("rows"), "3");
   }
 }

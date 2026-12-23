@@ -13,6 +13,7 @@ import pytest
 from milvus_storage import (
     ExternalTable,
     Manifest,
+    ManifestFileType,
     Transaction,
     Writer,
     destroy_column_groups,
@@ -97,6 +98,9 @@ def test_transaction_get_manifest(temp_dir, properties):
         assert isinstance(manifest.column_groups, list)
         assert isinstance(manifest.delta_logs, list)
         assert isinstance(manifest.stats, list)
+        assert manifest.summary.file_size == manifest.summary.memory_size == 0
+        assert manifest.summary.file_size_missing_mask == 0
+        assert manifest.summary.memory_size_missing_mask == 0
 
 
 def test_transaction_repr(temp_dir, properties):
@@ -202,7 +206,11 @@ def test_transaction_add_delta_log(temp_dir, sample_schema, properties):
         assert isinstance(version, int)
 
     with Transaction(temp_dir, properties=properties, read_version=version) as txn:
-        first, second = txn.get_manifest().delta_logs
+        manifest = txn.get_manifest()
+        first, second = manifest.delta_logs
+        assert txn.get_manifest_summary() == manifest.summary
+        assert manifest.summary.file_size_missing_mask == ManifestFileType.DELTA_LOG
+        assert manifest.summary.memory_size_missing_mask == ManifestFileType.DELTA_LOG
         assert first.file_size == 2**32 + 1
         assert first.memory_size == 2**33 + 1
         assert first.properties == delta_properties
@@ -256,19 +264,61 @@ def test_transaction_update_stat(temp_dir, sample_schema, properties):
 
     with Transaction(temp_dir, properties=properties) as txn:
         txn.append_files(column_groups)
-        txn.update_stat("bloomfilter", ["stats/bloom_001.bin", "stats/bloom_002.bin"])
+        txn.update_stat(
+            "bloomfilter",
+            ["stats/bloom_001.bin", "stats/bloom_002.bin"],
+            file_size=2**32 + 1,
+            memory_size=2**33 + 1,
+            metadata={"version": "1"},
+        )
         version = txn.commit()
 
         assert isinstance(version, int)
 
+    with Transaction(temp_dir, properties=properties, read_version=version) as txn:
+        txn.update_stat("bm25", ["stats/bm25.bin"], file_size=0, memory_size=0)
+        version = txn.commit()
+
+    with Transaction(temp_dir, properties=properties, read_version=version) as txn:
+        manifest = txn.get_manifest()
+        stats = {stat.key: stat for stat in manifest.stats}
+        previous = manifest.summary
+        assert previous.file_size_missing_mask == ManifestFileType.STATS
+        assert previous.memory_size_missing_mask == ManifestFileType.STATS
+        assert len(stats["bloomfilter"].files) == 2
+        assert stats["bloomfilter"].file_size == 2**32 + 1
+        assert stats["bloomfilter"].memory_size == 2**33 + 1
+        assert stats["bloomfilter"].metadata == {"version": "1"}
+        assert stats["bm25"].file_size == stats["bm25"].memory_size == 0
+        txn.update_stat("bloomfilter", ["new.bin"], file_size=128, memory_size=512)
+        version = txn.commit()
+
+    with Transaction(temp_dir, properties=properties, read_version=version) as txn:
+        manifest = txn.get_manifest()
+        stats = {stat.key: stat for stat in manifest.stats}
+        assert manifest.summary.file_size == previous.file_size - (2**32 + 1) + 128
+        assert manifest.summary.memory_size == previous.memory_size - (2**33 + 1) + 512
+        assert len(stats) == 2
+        assert len(stats["bloomfilter"].files) == 1
+        assert stats["bloomfilter"].file_size == 128
+        assert stats["bloomfilter"].memory_size == 512
+        assert stats["bloomfilter"].metadata == {}
+        assert stats["bm25"].file_size == stats["bm25"].memory_size == 0
+
     destroy_column_groups(column_groups)
 
 
-def test_transaction_update_stat_empty_key(temp_dir, properties):
-    """Test updating stat with empty key raises error."""
+def test_transaction_update_stat_invalid_arguments(temp_dir, properties):
+    """Reject empty keys, missing sizes and negative sizes."""
     with Transaction(temp_dir, properties=properties) as txn:
         with pytest.raises(InvalidArgumentError):
-            txn.update_stat("", ["file.bin"])
+            txn.update_stat("", ["file.bin"], file_size=0, memory_size=0)
+        with pytest.raises(TypeError):
+            txn.update_stat("key", ["file.bin"])
+        with pytest.raises(InvalidArgumentError, match="file_size"):
+            txn.update_stat("key", ["file.bin"], file_size=-1, memory_size=0)
+        with pytest.raises(InvalidArgumentError, match="memory_size"):
+            txn.update_stat("key", ["file.bin"], file_size=0, memory_size=-1)
 
 
 # ============================================================================

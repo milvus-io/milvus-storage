@@ -275,7 +275,8 @@ arrow::Result<std::shared_ptr<Manifest>> applyUpdates(const std::shared_ptr<Mani
           return arrow::Status::Invalid("Duplicate VOE field ID: ", field);
         }
       }
-      groups.push_back({static_cast<int64_t>(groups.size()), group.fields, group.files, group.properties});
+      groups.push_back(group);
+      groups.back().group_id = static_cast<int64_t>(groups.size() - 1);
     }
   }
 
@@ -304,6 +305,8 @@ arrow::Result<std::shared_ptr<Manifest>> applyUpdates(const std::shared_ptr<Mani
     cgs.push_back(cg);
   }
 
+  // Sum the resolved snapshot once, after replacements, drops and index invalidation.
+  ARROW_ASSIGN_OR_RAISE(base->summary(), base->ComputeSummary());
   return base;
 }
 
@@ -574,8 +577,8 @@ Transaction& Transaction::DropVoeField(int64_t field_id) {
   return *this;
 }
 
-Transaction& Transaction::AddVoeGroup(std::vector<int64_t> fields, std::vector<std::string> files) {
-  updates_.AddVoeGroup({0, std::move(fields), std::move(files)});
+Transaction& Transaction::AddVoeGroup(std::vector<int64_t> fields, std::vector<std::string> files, int64_t file_size) {
+  updates_.AddVoeGroup({0, std::move(fields), std::move(files), {}, file_size});
   return *this;
 }
 

@@ -300,6 +300,9 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
 
     // Value-initialize to ensure all pointers are nullptr
     *out_cmanifest = new LoonManifest{};
+    const auto& summary = manifest->summary();
+    (*out_cmanifest)->summary = {summary.file_size, summary.memory_size, summary.file_size_missing_mask,
+                                 summary.memory_size_missing_mask};
     (*out_cmanifest)->column_groups.column_group_array = nullptr;
     (*out_cmanifest)->column_groups.num_of_column_groups = 0;
     (*out_cmanifest)->delta_logs.delta_log_paths = nullptr;
@@ -366,11 +369,15 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
       (*out_cmanifest)->stats.stat_metadata_keys = new const char** [num_stats] {};
       (*out_cmanifest)->stats.stat_metadata_values = new const char** [num_stats] {};
       (*out_cmanifest)->stats.stat_metadata_counts = new uint32_t[num_stats];
+      (*out_cmanifest)->stats.file_sizes = new int64_t[num_stats];
+      (*out_cmanifest)->stats.memory_sizes = new int64_t[num_stats];
       (*out_cmanifest)->stats.num_stats = num_stats;
 
       size_t idx = 0;
       for (const auto& [key, stat] : stats) {
         (*out_cmanifest)->stats.stat_keys[idx] = copy_string(key);
+        (*out_cmanifest)->stats.file_sizes[idx] = stat.file_size;
+        (*out_cmanifest)->stats.memory_sizes[idx] = stat.memory_size;
 
         // Copy file paths
         size_t num_files = stat.paths.size();
@@ -405,6 +412,7 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
         const auto& group = groups[i];
         auto& out = (*out_cmanifest)->voe_groups[i];
         out.group_id = group.group_id;
+        out.file_size = group.file_size;
         if (group.fields.empty() && group.files.empty()) {
           continue;
         }
@@ -500,6 +508,10 @@ arrow::Status voe_group_import(const LoonVoeGroup& in_group, api::VoeGroup* out_
     return arrow::Status::Invalid("VOE group requires fields and files");
   }
   VoeGroup group;
+  if (in_group.file_size < 0) {
+    return arrow::Status::Invalid("VOE group file_size must be nonnegative");
+  }
+  group.file_size = in_group.file_size;
   group.fields.assign(in_group.fields, in_group.fields + in_group.num_fields);
   group.files.reserve(in_group.num_files);
   for (size_t i = 0; i < in_group.num_files; ++i) {
@@ -545,10 +557,13 @@ arrow::Status manifest_import(const LoonManifest* cmanifest,
   }
 
   // Import stats
+  if (cmanifest->stats.num_stats > 0 && (!cmanifest->stats.file_sizes || !cmanifest->stats.memory_sizes)) {
+    return arrow::Status::Invalid("Missing stat file or memory sizes");
+  }
   std::map<std::string, Statistics> stats;
   for (uint32_t i = 0; i < cmanifest->stats.num_stats; i++) {
     std::string key(cmanifest->stats.stat_keys[i]);
-    Statistics stat;
+    Statistics stat({}, cmanifest->stats.file_sizes[i], cmanifest->stats.memory_sizes[i]);
     stat.paths.reserve(cmanifest->stats.stat_file_counts[i]);
     for (uint32_t j = 0; j < cmanifest->stats.stat_file_counts[i]; j++) {
       stat.paths.emplace_back(cmanifest->stats.stat_files[i][j]);
@@ -624,6 +639,9 @@ arrow::Status manifest_import(const LoonManifest* cmanifest,
 
   // Create Manifest
   auto manifest = std::make_shared<Manifest>(std::move(cgs), delta_logs, stats, indexes, lob_files);
+  const auto& summary = cmanifest->summary;
+  manifest->summary() = {summary.file_size, summary.memory_size, summary.file_size_missing_mask,
+                         summary.memory_size_missing_mask};
   const size_t count = cmanifest->num_voe_groups;
   if (count && !cmanifest->voe_groups) {
     return arrow::Status::Invalid("Missing VOE group array");
@@ -635,6 +653,9 @@ arrow::Status manifest_import(const LoonManifest* cmanifest,
     auto& group = groups.emplace_back();
     if (source.num_fields || source.num_files) {
       ARROW_RETURN_NOT_OK(voe_group_import(source, &group));
+    } else {
+      // Preserve the supplied size so serialization can reject nonzero sizes for retired groups.
+      group.file_size = source.file_size;
     }
     group.group_id = source.group_id;
   }
@@ -682,7 +703,11 @@ std::string manifest_debug_string(const LoonManifest* cmanifest) {
     return "LoonManifest(null)";
   }
 
-  std::string result = "LoonManifest:\n";
+  const auto& summary = cmanifest->summary;
+  std::string result = fmt::format(
+      "LoonManifest:\n  Summary: file_size={}, memory_size={}, file_size_missing_mask={}, "
+      "memory_size_missing_mask={}\n",
+      summary.file_size, summary.memory_size, summary.file_size_missing_mask, summary.memory_size_missing_mask);
 
   // Column groups
   result += "  " + column_groups_debug_string(&cmanifest->column_groups);
@@ -710,9 +735,11 @@ std::string manifest_debug_string(const LoonManifest* cmanifest) {
   result += fmt::format("  Stats(num_stats={}):\n", cmanifest->stats.num_stats);
   for (uint32_t i = 0; i < cmanifest->stats.num_stats; i++) {
     uint32_t num_metadata = cmanifest->stats.stat_metadata_counts ? cmanifest->stats.stat_metadata_counts[i] : 0;
-    result += fmt::format("    Stat[{}]: key={}, num_files={}, num_metadata={}\n", i,
-                          cmanifest->stats.stat_keys[i] ? cmanifest->stats.stat_keys[i] : "(null)",
-                          cmanifest->stats.stat_file_counts[i], num_metadata);
+    result += fmt::format(
+        "    Stat[{}]: key={}, num_files={}, file_size={}, memory_size={}, num_metadata={}\n", i,
+        cmanifest->stats.stat_keys[i] ? cmanifest->stats.stat_keys[i] : "(null)", cmanifest->stats.stat_file_counts[i],
+        cmanifest->stats.file_sizes ? std::to_string(cmanifest->stats.file_sizes[i]) : "(null)",
+        cmanifest->stats.memory_sizes ? std::to_string(cmanifest->stats.memory_sizes[i]) : "(null)", num_metadata);
     for (uint32_t j = 0; j < cmanifest->stats.stat_file_counts[i]; j++) {
       result += fmt::format("      file[{}]: {}\n", j,
                             cmanifest->stats.stat_files[i][j] ? cmanifest->stats.stat_files[i][j] : "(null)");

@@ -516,12 +516,19 @@ static void test_update_stat(void) {
 
   // Add stat with multiple files
   const char* stat_files1[] = {"file1.parquet", "file2.parquet", "file3.parquet"};
-  rc = loon_transaction_update_stat(tranhandle, "stat_key_1", stat_files1, 3, NULL, NULL, 0);
+  rc = loon_transaction_update_stat(tranhandle, "bad-file", stat_files1, 3, -1, 0, NULL, NULL, 0);
+  ck_assert_int_eq(rc.err_code, LOON_INVALID_ARGS);
+  loon_ffi_free_result(&rc);
+  rc = loon_transaction_update_stat(tranhandle, "bad-memory", stat_files1, 3, 0, -1, NULL, NULL, 0);
+  ck_assert_int_eq(rc.err_code, LOON_INVALID_ARGS);
+  loon_ffi_free_result(&rc);
+  rc = loon_transaction_update_stat(tranhandle, "stat_key_1", stat_files1, 3, INT64_C(5000000000), INT64_C(6000000000),
+                                    NULL, NULL, 0);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
   // Add another stat
   const char* stat_files2[] = {"other_file1.parquet"};
-  rc = loon_transaction_update_stat(tranhandle, "stat_key_2", stat_files2, 1, NULL, NULL, 0);
+  rc = loon_transaction_update_stat(tranhandle, "stat_key_2", stat_files2, 1, 0, 0, NULL, NULL, 0);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
   // Commit
@@ -540,10 +547,23 @@ static void test_update_stat(void) {
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
   // Verify stats are in the manifest
+  LoonManifestSummary summary = {0};
+  rc = loon_transaction_get_manifest_summary(read_transaction, &summary);
+  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
+  ck_assert_int_eq(summary.file_size, INT64_C(5000000000));
+  ck_assert_int_eq(summary.memory_size, INT64_C(6000000000));
+  ck_assert_int_eq(summary.file_size_missing_mask, LOON_MANIFEST_FILE_STATS);
+  ck_assert_int_eq(summary.memory_size_missing_mask, LOON_MANIFEST_FILE_STATS);
+  ck_assert_int_eq(cmanifest->summary.file_size, summary.file_size);
+  ck_assert_int_eq(cmanifest->summary.memory_size, summary.memory_size);
+  ck_assert_int_eq(cmanifest->summary.file_size_missing_mask, summary.file_size_missing_mask);
+  ck_assert_int_eq(cmanifest->summary.memory_size_missing_mask, summary.memory_size_missing_mask);
   ck_assert_int_eq(cmanifest->stats.num_stats, 2);
   ck_assert(cmanifest->stats.stat_keys != NULL);
   ck_assert(cmanifest->stats.stat_files != NULL);
   ck_assert(cmanifest->stats.stat_file_counts != NULL);
+  ck_assert(cmanifest->stats.file_sizes != NULL);
+  ck_assert(cmanifest->stats.memory_sizes != NULL);
 
   // Note: stats are stored in a map so order might vary
   // Find and verify each stat
@@ -552,6 +572,8 @@ static void test_update_stat(void) {
     if (strcmp(cmanifest->stats.stat_keys[i], "stat_key_1") == 0) {
       found_stat1 = 1;
       ck_assert_int_eq(cmanifest->stats.stat_file_counts[i], 3);
+      ck_assert_int_eq(cmanifest->stats.file_sizes[i], INT64_C(5000000000));
+      ck_assert_int_eq(cmanifest->stats.memory_sizes[i], INT64_C(6000000000));
       ck_assert_msg(strstr(cmanifest->stats.stat_files[i][0], "file1.parquet") != NULL,
                     "Expected path %s to contain file1.parquet", cmanifest->stats.stat_files[i][0]);
       ck_assert_msg(strstr(cmanifest->stats.stat_files[i][1], "file2.parquet") != NULL,
@@ -561,6 +583,8 @@ static void test_update_stat(void) {
     } else if (strcmp(cmanifest->stats.stat_keys[i], "stat_key_2") == 0) {
       found_stat2 = 1;
       ck_assert_int_eq(cmanifest->stats.stat_file_counts[i], 1);
+      ck_assert_int_eq(cmanifest->stats.file_sizes[i], 0);
+      ck_assert_int_eq(cmanifest->stats.memory_sizes[i], 0);
       ck_assert_msg(strstr(cmanifest->stats.stat_files[i][0], "other_file1.parquet") != NULL,
                     "Expected path %s to contain other_file1.parquet", cmanifest->stats.stat_files[i][0]);
     }
@@ -596,12 +620,12 @@ static void test_update_stat_with_metadata(void) {
   const char* files[] = {"bloom1.parquet", "bloom2.parquet"};
   const char* meta_keys[] = {"version", "build_id", "memory_size"};
   const char* meta_vals[] = {"3", "42", "1048576"};
-  rc = loon_transaction_update_stat(tranhandle, "bloom_filter.100", files, 2, meta_keys, meta_vals, 3);
+  rc = loon_transaction_update_stat(tranhandle, "bloom_filter.100", files, 2, 512, 1024, meta_keys, meta_vals, 3);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
   // Add stat with files only (no metadata)
   const char* bm25_files[] = {"bm25_stats.bin"};
-  rc = loon_transaction_update_stat(tranhandle, "bm25.101", bm25_files, 1, NULL, NULL, 0);
+  rc = loon_transaction_update_stat(tranhandle, "bm25.101", bm25_files, 1, 0, 0, NULL, NULL, 0);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
   // Commit and read back
@@ -622,6 +646,8 @@ static void test_update_stat_with_metadata(void) {
     if (strcmp(cmanifest->stats.stat_keys[i], "bloom_filter.100") == 0) {
       // Verify files
       ck_assert_int_eq(cmanifest->stats.stat_file_counts[i], 2);
+      ck_assert_int_eq(cmanifest->stats.file_sizes[i], 512);
+      ck_assert_int_eq(cmanifest->stats.memory_sizes[i], 1024);
       ck_assert_msg(strstr(cmanifest->stats.stat_files[i][0], "bloom1.parquet") != NULL,
                     "Expected bloom1.parquet in %s", cmanifest->stats.stat_files[i][0]);
 
@@ -720,16 +746,16 @@ static void test_transaction_error_handling(void) {
   loon_ffi_free_result(&rc);
 
   // Test null arguments for loon_transaction_update_stat
-  rc = loon_transaction_update_stat(0, "key", NULL, 0, NULL, NULL, 0);
+  rc = loon_transaction_update_stat(0, "key", NULL, 0, 0, 0, NULL, NULL, 0);
   ck_assert(!loon_ffi_is_success(&rc));
   loon_ffi_free_result(&rc);
 
-  rc = loon_transaction_update_stat((LoonTransactionHandle)1, NULL, NULL, 0, NULL, NULL, 0);
+  rc = loon_transaction_update_stat((LoonTransactionHandle)1, NULL, NULL, 0, 0, 0, NULL, NULL, 0);
   ck_assert(!loon_ffi_is_success(&rc));
   loon_ffi_free_result(&rc);
 
   const char* files[] = {"file1"};
-  rc = loon_transaction_update_stat((LoonTransactionHandle)1, "key", NULL, 1, NULL, NULL, 0);
+  rc = loon_transaction_update_stat((LoonTransactionHandle)1, "key", NULL, 1, 0, 0, NULL, NULL, 0);
   ck_assert(!loon_ffi_is_success(&rc));
   loon_ffi_free_result(&rc);
 
@@ -923,6 +949,8 @@ static void test_manifest_serialization_round_trip(void) {
   const char* stat_paths[] = {"source/_stats/bloom.bin"};
   const char** stat_files[] = {stat_paths};
   uint32_t stat_counts[] = {1};
+  int64_t stat_file_sizes[] = {256};
+  int64_t stat_memory_sizes[] = {1024};
   const char* metadata_keys[] = {"version"};
   const char* metadata_values[] = {"7"};
   const char** stat_metadata_keys[] = {metadata_keys};
@@ -960,15 +988,18 @@ static void test_manifest_serialization_round_trip(void) {
                          .num_properties = 1};
   const int64_t voe_fields[] = {100, 101};
   const char* voe_files[] = {"a", "b"};
-  LoonVoeGroup voe[] = {{0, NULL, 0, NULL, 0}, {1, voe_fields, 2, voe_files, 2}};
+  LoonVoeGroup voe[] = {{0, NULL, 0, NULL, 0, 0}, {1, voe_fields, 2, voe_files, 2, 32}};
   const LoonManifest manifest = {
       .column_groups = {&group, 1},
       .delta_logs = {delta_paths, delta_entries, 1, delta_file_sizes, delta_memory_sizes, delta_properties},
-      .stats = {stat_keys, stat_files, stat_counts, stat_metadata_keys, stat_metadata_values, stat_counts, 1},
+      .stats = {stat_keys, stat_files, stat_counts, stat_metadata_keys, stat_metadata_values, stat_counts, 1,
+                stat_file_sizes, stat_memory_sizes},
       .lob_files = {&lob, 1},
       .indexes = {&index, 1},
       .voe_groups = voe,
-      .num_voe_groups = 2};
+      .num_voe_groups = 2,
+      // Use distinct values to verify that backup and restore preserve the supplied summary.
+      .summary = {INT64_C(5000000001), INT64_C(6000000002), LOON_MANIFEST_FILE_VOE, LOON_MANIFEST_FILE_INDEX}};
   uint8_t* data = NULL;
   size_t size = 0;
   LoonFFIResult rc = loon_manifest_serialize(&manifest, &data, &size);
@@ -1008,6 +1039,8 @@ static void test_manifest_serialization_round_trip(void) {
   ck_assert_str_eq(restored->stats.stat_keys[0], "bloom_filter.100");
   ck_assert_int_eq(restored->stats.stat_file_counts[0], 1);
   ck_assert_str_eq(restored->stats.stat_files[0][0], "source/_stats/bloom.bin");
+  ck_assert_int_eq(restored->stats.file_sizes[0], 256);
+  ck_assert_int_eq(restored->stats.memory_sizes[0], 1024);
   ck_assert_int_eq(restored->stats.stat_metadata_counts[0], 1);
   ck_assert_str_eq(restored->stats.stat_metadata_keys[0][0], "version");
   ck_assert_str_eq(restored->stats.stat_metadata_values[0][0], "7");
@@ -1023,9 +1056,15 @@ static void test_manifest_serialization_round_trip(void) {
   ck_assert_str_eq(restored->lob_files.files[0].property_values[0], "42");
   ck_assert_int_eq(restored->indexes.num_indexes, 1);
   ck_assert_int_eq(restored->num_voe_groups, 2);
+  ck_assert_int_eq(restored->voe_groups[1].file_size, 32);
+  ck_assert_int_eq(restored->summary.file_size, manifest.summary.file_size);
+  ck_assert_int_eq(restored->summary.memory_size, manifest.summary.memory_size);
+  ck_assert_int_eq(restored->summary.file_size_missing_mask, manifest.summary.file_size_missing_mask);
+  ck_assert_int_eq(restored->summary.memory_size_missing_mask, manifest.summary.memory_size_missing_mask);
   ck_assert_int_eq(restored->voe_groups[0].group_id, 0);
   ck_assert_int_eq(restored->voe_groups[0].num_fields, 0);
   ck_assert_int_eq(restored->voe_groups[0].num_files, 0);
+  ck_assert_int_eq(restored->voe_groups[0].file_size, 0);
   ck_assert(restored->voe_groups[0].fields == NULL);
   ck_assert(restored->voe_groups[0].files == NULL);
   ck_assert_int_eq(restored->voe_groups[1].group_id, 1);
@@ -1062,6 +1101,20 @@ static void test_manifest_serialization_round_trip(void) {
   ck_assert(!loon_ffi_is_success(&rc));
   ck_assert(data == NULL);
   ck_assert_int_eq(size, 0);
+  loon_ffi_free_result(&rc);
+
+  missing_sizes = manifest;
+  missing_sizes.stats.file_sizes = NULL;
+  rc = loon_manifest_serialize(&missing_sizes, &data, &size);
+  ck_assert(!loon_ffi_is_success(&rc));
+  ck_assert(data == NULL && size == 0);
+  loon_ffi_free_result(&rc);
+
+  missing_sizes = manifest;
+  missing_sizes.stats.memory_sizes = NULL;
+  rc = loon_manifest_serialize(&missing_sizes, &data, &size);
+  ck_assert(!loon_ffi_is_success(&rc));
+  ck_assert(data == NULL && size == 0);
   loon_ffi_free_result(&rc);
 
   delta_entries_properties[0].value = NULL;
@@ -1114,6 +1167,16 @@ static void test_manifest_serialization_errors(void) {
   ck_assert(!loon_ffi_is_success(&rc));
   ck_assert(data == NULL && size == 0);
   loon_ffi_free_result(&rc);
+
+  LoonVoeGroup retired = {0};
+  invalid_voe.voe_groups = &retired;
+  for (int64_t file_size = -1; file_size <= 1; file_size += 2) {
+    retired.file_size = file_size;
+    rc = loon_manifest_serialize(&invalid_voe, &data, &size);
+    ck_assert_int_eq(rc.err_code, loon_errcode_arrow);
+    ck_assert(data == NULL && size == 0);
+    loon_ffi_free_result(&rc);
+  }
 
   rc = loon_manifest_deserialize(NULL, 1, &restored);
   ck_assert_int_eq(rc.err_code, loon_errcode_invalid_args);

@@ -300,9 +300,9 @@ class Transaction {
   Transaction& AddDeltaLog(const DeltaLog& delta_log);
 
   /**
-   * @brief Add a stat entry to the transaction updates
+   * @brief Add or replace one stat entry, preserving other keys
    * @param key Stat key (e.g., "pk.delete", "bloomfilter", "bm25")
-   * @param stat Statistics containing file paths and optional metadata
+   * @param stat All file paths, total file and memory sizes in bytes, and optional metadata for this key
    * @return Reference to this transaction for method chaining
    */
   Transaction& UpdateStat(const std::string& key, const Statistics& stat);
@@ -333,7 +333,7 @@ class Transaction {
   Transaction& DropVoeField(int64_t field_id);
 
   // Commit assigns the next group ID. Supply coverage for all final rows.
-  Transaction& AddVoeGroup(std::vector<int64_t> fields, std::vector<std::string> files);
+  Transaction& AddVoeGroup(std::vector<int64_t> fields, std::vector<std::string> files, int64_t file_size = 0);
 
   private:
   friend struct AsyncManifestOperation;
