@@ -16,6 +16,8 @@
 #include <arrow/util/thread_pool.h>
 #include <arrow/buffer.h>
 #include <arrow/io/memory.h>
+#include <arrow/memory_pool.h>
+#include <arrow/util/cancel.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -27,6 +29,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -56,6 +59,7 @@
 #include <aws/s3/model/CompleteMultipartUploadRequest.h>
 
 #include "milvus-storage/thread_pool.h"
+#include "milvus-storage/filesystem/async_output_stream.h"
 #include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/filesystem/upload_conditional.h"
 #include "milvus-storage/filesystem/upload_sizable.h"
@@ -374,6 +378,11 @@ class S3ResponseServer {
   std::string endpoint() const { return "127.0.0.1:" + std::to_string(acceptor_.local_endpoint().port()); }
   size_t requests() const { return requests_.load(); }
   bool only_gets() const { return only_gets_.load(); }
+  bool last_request_create_only() const { return last_request_create_only_.load(); }
+  std::vector<std::string> TakePutBodies() {
+    std::lock_guard lock(put_mutex_);
+    return std::move(put_bodies_);
+  }
 
   private:
   void Accept() {
@@ -412,6 +421,11 @@ class S3ResponseServer {
       if (parser_->get().method() != boost::beast::http::verb::get) {
         only_gets_ = false;
       }
+      if (parser_->get().method() == boost::beast::http::verb::put) {
+        std::lock_guard lock(put_mutex_);
+        put_bodies_.push_back(std::move(parser_->get().body()));
+      }
+      last_request_create_only_ = parser_->get()[boost::beast::http::field::if_none_match] == "*";
       const auto index = requests_.fetch_add(1);
       auto& response = responses_[std::min(index, responses_.size() - 1)];
       response.keep_alive(false);
@@ -435,8 +449,11 @@ class S3ResponseServer {
   boost::beast::http::response<boost::beast::http::empty_body> continue_response_{boost::beast::http::status::continue_,
                                                                                   11};
   std::vector<Response> responses_;
+  std::mutex put_mutex_;
+  std::vector<std::string> put_bodies_;
   std::atomic<size_t> requests_{0};
   std::atomic<bool> only_gets_{true};
+  std::atomic<bool> last_request_create_only_{false};
   std::thread thread_;
 };
 
@@ -702,37 +719,182 @@ TEST_P(S3ReadResponseTest, ReadsMultiplePartsAndPreservesLaterErrors) {
 
 INSTANTIATE_TEST_SUITE_P(SdkAndCrt, S3ReadResponseTest, ::testing::Bool());
 
-// Both SDK and CRT uploads preserve service errors and permit cleanup afterward.
+static S3Options CrtUploadOptions(const S3ResponseServer& server) {
+  auto options = S3Options::FromAccessKey("ak", "sk");
+  options.region = "us-east-1";
+  options.scheme = "http";
+  options.endpoint_override = server.endpoint();
+  options.cloud_provider = kCloudProviderAWS;
+  options.use_crt = true;
+  // Exercise the CRT output stream with native metadata operations disabled.
+  options.retry_strategy = S3RetryStrategy::GetAwsDefaultRetryStrategy(0);
+  options.multi_part_upload_size = 5 * 1024 * 1024;
+  return options;
+}
+
+TEST_F(S3UnitTest, ExistingOutputFactoriesSupportAsyncFlushAndAbort) {
+  namespace http = boost::beast::http;
+  S3ResponseServer server({http::response<http::string_body>{http::status::ok, 11}});
+  arrow::StopSource stop;
+  ASSERT_OK_AND_ASSIGN(auto executor, arrow::internal::ThreadPool::Make(1));
+  ASSERT_OK_AND_ASSIGN(
+      auto fs, S3FileSystem::Make(CrtUploadOptions(server), arrow::io::IOContext(executor.get(), stop.token())));
+  ASSERT_OK_AND_ASSIGN(auto stream, fs->OpenOutputStream("bucket/abort", nullptr));
+  auto async = std::dynamic_pointer_cast<AsyncOutputStream>(stream);
+  ASSERT_NE(async, nullptr);
+  ASSERT_OK(stream->Write("buffered", 8));
+  ASSERT_OK(async->FlushAsync().status());
+  ASSERT_OK(stream->Flush());
+  auto aborted = async->AbortAsync();
+  ASSERT_TRUE(aborted.Wait(5));
+  ASSERT_OK(aborted.status());
+  EXPECT_TRUE(stream->closed());
+
+  ASSERT_OK_AND_ASSIGN(auto conditional, fs->OpenConditionalOutputStream("bucket/conditional", nullptr));
+  ASSERT_NE(std::dynamic_pointer_cast<AsyncOutputStream>(conditional), nullptr);
+  ASSERT_OK(conditional->Abort());
+  for (const int64_t part_size : {-1LL, 0LL, 512LL * 1024 * 1024 + 1, 5LL * 1024 * 1024 * 1024}) {
+    const auto status = fs->OpenOutputStreamWithUploadSize("bucket/key", nullptr, part_size).status();
+    EXPECT_TRUE(status.IsInvalid()) << status;
+  }
+  ASSERT_OK_AND_ASSIGN(auto sized, fs->OpenOutputStreamWithUploadSize("bucket/cancel", nullptr, 6 * 1024 * 1024));
+  ASSERT_NE(std::dynamic_pointer_cast<AsyncOutputStream>(sized), nullptr);
+  ASSERT_OK(sized->Write(arrow::Buffer::FromString("data")));
+  stop.RequestStop();
+  auto closed = sized->CloseAsync();
+  ASSERT_TRUE(closed.Wait(5));
+  EXPECT_TRUE(closed.status().IsCancelled());
+  EXPECT_EQ(server.requests(), 0);
+  ASSERT_OK_AND_ASSIGN(const auto metrics, fs->GetMetrics(kOriginMetricsSource));
+  ASSERT_NE(metrics, nullptr);
+  EXPECT_EQ(metrics->GetMultiPartUploadCreated(), 0);
+  EXPECT_EQ(metrics->GetWriteCount(), 0);
+}
+
+TEST_F(S3UnitTest, SinglePutBelowPartSizeAndMultipartAtBoundary) {
+  namespace http = boost::beast::http;
+  using Response = http::response<http::string_body>;
+  constexpr int part_size = 10 * 1024 * 1024;
+  ASSERT_OK_AND_ASSIGN(auto executor, arrow::internal::ThreadPool::Make(1));
+  for (const int size : {0, 4, part_size - 1, part_size, part_size + 1}) {
+    SCOPED_TRACE(size);
+    const bool multipart = size >= part_size;
+    const int puts = size > part_size ? 2 : 1;
+    Response ok{http::status::ok, 11};
+    ok.set(http::field::etag, "\"etag\"");
+    const size_t request_count = puts + (multipart ? 2 : 0);
+    std::vector<Response> responses(request_count, ok);
+    if (multipart) {
+      responses.front().body() =
+          "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>";
+      responses.back().body() = "<CompleteMultipartUploadResult><ETag>etag</ETag></CompleteMultipartUploadResult>";
+    }
+    S3ResponseServer server(std::move(responses));
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    ASSERT_OK_AND_ASSIGN(auto fs,
+                         S3FileSystem::Make(CrtUploadOptions(server), arrow::io::IOContext(&pool, executor.get())));
+    const auto condition = arrow::key_value_metadata({"If-None-Match"}, {"*"});
+    ASSERT_OK_AND_ASSIGN(auto stream, fs->OpenOutputStreamWithUploadSize("bucket/object", condition, part_size));
+    EXPECT_EQ(pool.num_allocations(), 0);
+    std::string expected(size, 'c');
+    if (size == 4) {
+      ASSERT_OK(stream->Write(arrow::Buffer::FromString(expected)));
+    } else if (size > 0) {
+      std::string prefix = "ab";
+      expected.replace(0, prefix.size(), prefix);
+      ASSERT_OK(stream->Write(arrow::Buffer::Wrap(prefix.data(), prefix.size())));
+      ASSERT_OK(stream->Flush());
+      prefix[0] = 'x';
+      ASSERT_OK(stream->Write(expected.data() + prefix.size(), expected.size() - prefix.size()));
+    }
+    EXPECT_EQ(pool.bytes_allocated(), size > 0 && !multipart ? part_size : 0);
+    ASSERT_OK_AND_ASSIGN(const auto position, stream->Tell());
+    EXPECT_EQ(position, size);
+    ASSERT_OK(stream->CloseAsync().status());
+    EXPECT_EQ(pool.num_allocations(), size > 0 ? 1 : 0);
+    EXPECT_EQ(pool.bytes_allocated(), 0);
+    ASSERT_OK_AND_ASSIGN(const auto metrics, fs->GetMetrics(kOriginMetricsSource));
+    ASSERT_NE(metrics, nullptr);
+    EXPECT_EQ(metrics->GetMultiPartUploadCreated(), multipart ? 1 : 0);
+    EXPECT_EQ(metrics->GetMultiPartUploadFinished(), multipart ? 1 : 0);
+    EXPECT_EQ(metrics->GetWriteCount(), puts);
+    EXPECT_EQ(metrics->GetWriteBytes(), size);
+    EXPECT_EQ(metrics->GetFailedCount(), 0);
+    EXPECT_EQ(server.requests(), request_count);
+    // The condition must reach PutObject or CompleteMultipartUpload, whichever publishes the object.
+    EXPECT_TRUE(server.last_request_create_only());
+    auto bodies = server.TakePutBodies();
+    ASSERT_EQ(bodies.size(), puts);
+    // The one-byte tail may arrive before the first part.
+    if (puts == 2 && bodies.front().size() == 1) {
+      std::swap(bodies.front(), bodies.back());
+    }
+    EXPECT_EQ(expected.compare(0, part_size, bodies.front()), 0);
+    if (puts == 2) {
+      EXPECT_EQ(bodies.back(), "c");
+    }
+  }
+}
+
+TEST_F(S3UnitTest, FailedMultipartCreationCountsAttemptAndFailure) {
+  namespace http = boost::beast::http;
+  http::response<http::string_body> denied{http::status::forbidden, 11};
+  denied.body() = "<Error><Code>AccessDenied</Code></Error>";
+  S3ResponseServer server({std::move(denied)});
+  const auto options = CrtUploadOptions(server);
+  ASSERT_OK_AND_ASSIGN(auto executor, arrow::internal::ThreadPool::Make(1));
+  ASSERT_OK_AND_ASSIGN(auto fs, S3FileSystem::Make(options, arrow::io::IOContext(executor.get())));
+  ASSERT_OK_AND_ASSIGN(auto stream, fs->OpenOutputStream("bucket/object", nullptr));
+  auto status = stream->Write(arrow::Buffer::FromString(std::string(options.multi_part_upload_size, 'a')));
+  if (status.ok()) {
+    status = stream->CloseAsync().status();
+  }
+  EXPECT_FALSE(status.ok());
+  ASSERT_OK_AND_ASSIGN(const auto metrics, fs->GetMetrics(kOriginMetricsSource));
+  ASSERT_NE(metrics, nullptr);
+  EXPECT_EQ(metrics->GetMultiPartUploadCreated(), 1);
+  EXPECT_EQ(metrics->GetMultiPartUploadFinished(), 0);
+  EXPECT_EQ(metrics->GetWriteCount(), 0);
+  EXPECT_EQ(metrics->GetWriteBytes(), 0);
+  EXPECT_EQ(metrics->GetFailedCount(), 1);
+}
+
 TEST_F(S3UnitTest, UploadErrorsPreserveServiceDetails) {
   namespace http = boost::beast::http;
   for (const auto& [http_status, code, expected] :
        {std::tuple{http::status::forbidden, "AccessDenied", ExtendStatusCode::AwsErrorAccessDenied},
+        std::tuple{http::status::conflict, "ConditionalRequestConflict", ExtendStatusCode::AwsErrorConflict},
         std::tuple{http::status::precondition_failed, "PreconditionFailed",
-                   ExtendStatusCode::AwsErrorPreConditionFailed}}) {
-    SCOPED_TRACE(code);
+                   ExtendStatusCode::AwsErrorPreConditionFailed},
+        std::tuple{http::status::conflict, "", ExtendStatusCode::AwsErrorConflict},
+        std::tuple{http::status::precondition_failed, "", ExtendStatusCode::AwsErrorPreConditionFailed}}) {
+    SCOPED_TRACE(::testing::Message() << "HTTP " << static_cast<int>(http_status) << " code=" << code);
     http::response<http::string_body> response{http_status, 11};
-    response.set(http::field::content_type, "application/xml");
-    response.body() = std::string("<Error><Code>") + code + "</Code><Message>upload rejected</Message></Error>";
+    response.set("x-amz-request-id", "upload-request-id");
+    if (*code) {
+      response.set(http::field::content_type, "application/xml");
+      response.body() = std::string("<Error><Code>") + code + "</Code><Message>upload rejected</Message></Error>";
+    }
     S3ResponseServer server({std::move(response)});
-    auto options = S3Options::FromAccessKey("ak", "sk");
-    options.region = "us-east-1";
-    options.scheme = "http";
-    options.endpoint_override = server.endpoint();
-    options.retry_strategy = S3RetryStrategy::GetAwsDefaultRetryStrategy(0);
+    auto options = CrtUploadOptions(server);
     options.connect_timeout = 2;
     options.request_timeout = 5;
     ASSERT_AND_ASSIGN(auto fs, S3FileSystem::Make(options));
-    ASSERT_AND_ASSIGN(auto stream, fs->OpenOutputStream("bucket/object", nullptr));
+    ASSERT_AND_ASSIGN(auto stream, fs->OpenConditionalOutputStream("bucket/object", nullptr));
     ASSERT_STATUS_OK(stream->Write(arrow::Buffer::FromString("data")));
     const auto status = stream->CloseAsync().status();
     ASSERT_FALSE(status.ok());
     const auto detail = ExtendStatusDetail::UnwrapStatus(status);
-    ASSERT_NE(detail, nullptr);
+    ASSERT_NE(detail, nullptr) << status;
     EXPECT_EQ(detail->code(), expected);
-    EXPECT_NE(status.message().find("upload rejected"), std::string::npos);
+    EXPECT_NE(status.message().find("upload-request-id"), std::string::npos);
+    if (*code) {
+      EXPECT_NE(status.message().find("upload rejected"), std::string::npos);
+    }
     ASSERT_AND_ASSIGN(auto metrics, fs->GetMetrics(kOriginMetricsSource));
     EXPECT_EQ(metrics->GetFailedCount(), 1);
     EXPECT_EQ(server.requests(), 1);
+    EXPECT_TRUE(server.last_request_create_only());
     ASSERT_STATUS_OK(stream->Abort());
   }
 }

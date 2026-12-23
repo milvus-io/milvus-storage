@@ -1919,7 +1919,7 @@ class CustomOutputStream final : public arrow::io::OutputStream, public AsyncOut
   std::shared_ptr<UploadState> upload_state_;
 };
 
-// CRT consumes streaming input and owns multipart scheduling and cleanup.
+// Delay the request until the first part fills or Close knows the object size.
 class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutputStream {
   public:
   explicit S3CrtOutputStream(const arrow::io::IOContext& io_context)
@@ -1942,6 +1942,8 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
       return arrow::Status::Invalid("CRT upload part size must be between 1 and ", max_part_size, " bytes, got ",
                                     part_size);
     }
+    part_size_ = part_size;
+    use_crc32c_checksum_ = options.use_crc32c_checksum;
     ARROW_ASSIGN_OR_RAISE(upload_->lease, crt_holder->Acquire());
     if (!upload_->lease->GetUnderlyingS3Client()) {
       return arrow::Status::Invalid("SDK CRT client has no underlying native client");
@@ -1951,7 +1953,7 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
     request.SetBucket(ToAwsString(path.bucket));
     request.SetKey(ToAwsString(path.key));
     ARROW_RETURN_NOT_OK(SetUploadMetadata(&request, metadata, options.default_metadata));
-    // CRT streams always use multipart; GCS ignores generation preconditions there.
+    // GCS ignores generation preconditions if the stream grows into a multipart upload.
     // Do not return NotImplemented: manifest writers would fall back to a
     // non-atomic existence check followed by an unconditional upload.
     if (request.GetAdditionalCustomHeaders().count("x-goog-if-generation-match")) {
@@ -1977,37 +1979,13 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
     if (!upload_->message || !upload_->message->SetPath(Aws::Crt::ByteCursorFromCString(target.c_str()))) {
       return arrow::Status::Invalid("Cannot construct S3 upload request target");
     }
-    // SDK conversion attaches a body stream; async writes must be the only data source.
+    // Remove the SDK body stream before supplying either a fixed body or async writes.
     aws_http_message_set_body_stream(upload_->message->GetUnderlyingMessage(), nullptr);
     const auto url = uri.GetURIString();
     auto cursor = aws_byte_cursor_from_array(url.data(), url.size());
     if (aws_uri_init_parse(&upload_->endpoint, aws_default_allocator(), &cursor)) {
       return arrow::Status::Invalid("Cannot parse S3 upload endpoint");
     }
-    aws_s3_checksum_config checksum{};
-    checksum.checksum_algorithm = AWS_SCA_CRC32C;
-    checksum.location = AWS_SCL_TRAILER;
-    aws_s3_meta_request_options config{};
-    config.type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT;
-    config.part_size = part_size;
-    config.message = upload_->message->GetUnderlyingMessage();
-    config.endpoint = &upload_->endpoint;
-    config.send_using_async_writes = true;
-    config.checksum_config = options.use_crc32c_checksum ? &checksum : nullptr;
-    config.headers_callback = UploadState::Headers;
-    config.progress_callback = UploadState::Progress;
-    config.telemetry_callback = UploadState::Telemetry;
-    config.finish_callback = UploadState::Finish;
-    config.shutdown_callback = UploadState::Shutdown;
-    auto callback = std::make_unique<std::shared_ptr<UploadState>>(upload_);
-    config.user_data = callback.get();
-    // Publish the handle before a completion callback can retire it.
-    std::lock_guard lock(upload_->mutex);
-    upload_->meta = aws_s3_client_make_meta_request(upload_->lease->GetUnderlyingS3Client(), &config);
-    if (!upload_->meta) {
-      return arrow::Status::IOError("CRT rejected S3 upload: ", aws_error_str(aws_last_error()));
-    }
-    callback.release();
     return arrow::Status::OK();
   }
 
@@ -2102,6 +2080,9 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
       aws_s3_request_type type;
       aws_s3_request_metrics_get_request_type(request_metrics, &type);
       switch (type) {
+        case AWS_S3_REQUEST_TYPE_PUT_OBJECT:
+          metrics.IncrementWriteCount();
+          break;
         case AWS_S3_REQUEST_TYPE_CREATE_MULTIPART_UPLOAD:
           metrics.IncrementMultiPartUploadCreated();
           break;
@@ -2132,11 +2113,13 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
           if (upload.status.ok()) {
             if (result->error_code == AWS_ERROR_S3_CANCELED) {
               upload.status = arrow::Status::Cancelled("S3 upload aborted");
-            } else if (result->error_response_body) {
+            } else if (result->error_response_body || result->error_code == AWS_ERROR_S3_INVALID_RESPONSE_STATUS) {
+              // Conditional writes can return 409/412 with only a status and request ID.
               auto response = Aws::MakeShared<Aws::Http::Standard::StandardHttpResponse>("s3-upload", upload.http);
               response->SetResponseCode(static_cast<Aws::Http::HttpResponseCode>(result->response_status));
-              response->GetResponseBody().write(reinterpret_cast<const char*>(result->error_response_body->buffer),
-                                                result->error_response_body->len);
+              if (const auto* body = result->error_response_body; body && body->len > 0) {
+                response->GetResponseBody().write(reinterpret_cast<const char*>(body->buffer), body->len);
+              }
               if (result->error_response_headers) {
                 const auto* headers = result->error_response_headers;
                 for (size_t i = 0; i < aws_http_headers_count(headers); ++i) {
@@ -2147,10 +2130,7 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
                   }
                 }
               }
-              auto error = Aws::Client::S3CrtErrorMarshaller().Marshall(*response);
-              error.SetResponseCode(response->GetResponseCode());
-              error.SetResponseHeaders(response->GetHeaders());
-              upload.status = ErrorToStatus("PutObject", error);
+              upload.status = ErrorToStatus("PutObject", Aws::Client::S3CrtErrorMarshaller().BuildAWSError(response));
             } else {
               const auto message = fmt::format("CRT S3 upload failed: {} (HTTP {})", aws_error_str(result->error_code),
                                                result->response_status);
@@ -2177,14 +2157,19 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
       aws_s3_meta_request_release(meta);
     }
 
+    void ReleaseResources() {
+      message.reset();
+      http.reset();
+      body.reset();
+      lease = S3CrtClientLease();
+    }
+
     static void Shutdown(void* user) noexcept {
       S3CrtCallbackScope callback_scope;
       std::unique_ptr<std::shared_ptr<UploadState>> callback(static_cast<std::shared_ptr<UploadState>*>(user));
       auto& upload = **callback;
       // Only shutdown guarantees that CRT no longer uses the request resources.
-      upload.message.reset();
-      upload.http.reset();
-      upload.lease = S3CrtClientLease();
+      upload.ReleaseResources();
       upload.completed.MarkFinished(upload.status);
     }
 
@@ -2242,12 +2227,53 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
     std::shared_ptr<Aws::Http::HttpRequest> http;
     std::shared_ptr<Aws::Crt::Http::HttpRequest> message;
     aws_uri endpoint{};
+    std::shared_ptr<Buffer> body;
     const arrow::StopToken token;
     std::shared_ptr<FilesystemMetrics> metrics;
     std::atomic<int64_t> bytes{0};
     arrow::Status status;
     Future<> completed = Future<>::Make();
   };
+
+  arrow::Status StartUpload(const bool multipart) {
+    aws_s3_checksum_config checksum{};
+    checksum.checksum_algorithm = AWS_SCA_CRC32C;
+    checksum.location = AWS_SCL_TRAILER;
+    aws_s3_meta_request_options config{};
+    if (multipart) {
+      config.type = AWS_S3_META_REQUEST_TYPE_PUT_OBJECT;
+      config.part_size = part_size_;
+      config.send_using_async_writes = true;
+    } else {
+      // CRT borrows the fixed body across retries until Shutdown.
+      config.type = AWS_S3_META_REQUEST_TYPE_DEFAULT;
+      config.operation_name = aws_byte_cursor_from_c_str("PutObject");
+      upload_->body = std::move(prefix_);
+      if (upload_->body) {
+        config.request_body = aws_byte_cursor_from_array(upload_->body->data(), pos_);
+      }
+      upload_->bytes = pos_;
+    }
+    config.message = upload_->message->GetUnderlyingMessage();
+    config.endpoint = &upload_->endpoint;
+    config.checksum_config = use_crc32c_checksum_ ? &checksum : nullptr;
+    config.headers_callback = UploadState::Headers;
+    config.progress_callback = UploadState::Progress;
+    config.telemetry_callback = UploadState::Telemetry;
+    config.finish_callback = UploadState::Finish;
+    config.shutdown_callback = UploadState::Shutdown;
+    auto callback = std::make_unique<std::shared_ptr<UploadState>>(upload_);
+    config.user_data = callback.get();
+    // Publish the handle before a completion callback can retire it.
+    std::lock_guard lock(upload_->mutex);
+    upload_->meta = aws_s3_client_make_meta_request(upload_->lease->GetUnderlyingS3Client(), &config);
+    if (!upload_->meta) {
+      return arrow::Status::IOError("CRT rejected S3 upload: ", aws_error_str(aws_last_error()));
+    }
+    started_ = true;
+    callback.release();
+    return arrow::Status::OK();
+  }
 
   arrow::Status RecordWriteStatus(arrow::Status status) {
     if (!closing_) {
@@ -2299,6 +2325,24 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
     if (nbytes == 0) {
       return arrow::Status::OK();
     }
+    if (pos_ + nbytes < part_size_) {
+      if (!prefix_) {
+        ARROW_ASSIGN_OR_RAISE(prefix_, arrow::AllocateBuffer(part_size_, io_context_.pool()));
+      }
+      std::memcpy(prefix_->mutable_data() + pos_, data, nbytes);
+      pos_ += nbytes;
+      return arrow::Status::OK();
+    }
+    if (!started_) {
+      ARROW_RETURN_NOT_OK(StartUpload(/*multipart=*/true));
+      if (prefix_) {
+        // Only the earlier bytes pass through Storage's buffer. The crossing write
+        // and every later write go directly to CRT, one pending write at a time.
+        write_future_ = upload_->Write(arrow::SliceBuffer(prefix_, 0, pos_), false);
+        prefix_.reset();
+        ARROW_RETURN_NOT_OK(WaitForWrite());
+      }
+    }
     std::shared_ptr<Buffer> buffer = owned_buffer;
     if (!buffer) {
       // Raw Write waits for consumption before returning to its caller.
@@ -2322,8 +2366,15 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
               status = MakeExtendError(ExtendStatusCode::StorageTransientNetwork,
                                        fmt::format("Injected fault: {}", FIUKEY_S3FS_WRITER_CLOSE_FAIL),
                                        fmt::format("Injected fault: {}", FIUKEY_S3FS_WRITER_CLOSE_FAIL)));
-    FIU_DO_ON(FIUKEY_S3FS_COMPLETE_UPLOAD_FAIL,
-              status = arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_S3FS_COMPLETE_UPLOAD_FAIL)));
+    if (started_) {
+      FIU_DO_ON(FIUKEY_S3FS_COMPLETE_UPLOAD_FAIL,
+                status = arrow::Status::IOError(fmt::format("Injected fault: {}", FIUKEY_S3FS_COMPLETE_UPLOAD_FAIL)));
+    } else if (status.ok()) {
+      status = StartUpload(/*multipart=*/false);
+      if (status.ok()) {
+        return close_future_ = upload_->completed;
+      }
+    }
     if (!status.ok()) {
       upload_->Cancel();
       return close_future_ =
@@ -2355,6 +2406,12 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
   }
 
   Future<> WaitForUpload() {
+    if (!started_) {
+      // No shutdown callback will run for a buffered abort or a rejected request.
+      prefix_.reset();
+      upload_->ReleaseResources();
+      return Future<>::MakeFinished();
+    }
     return write_future_.Then([upload = upload_] { return upload->completed; },
                               [upload = upload_](const arrow::Status&) { return upload->completed; });
   }
@@ -2377,6 +2434,10 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
 
   const arrow::io::IOContext io_context_;
   std::shared_ptr<UploadState> upload_;
+  int64_t part_size_ = 0;
+  bool use_crc32c_checksum_ = false;
+  bool started_ = false;
+  std::shared_ptr<Buffer> prefix_;
   arrow::Status status_;
   bool closing_ = false;
   int64_t pos_ = 0;
