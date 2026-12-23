@@ -95,7 +95,12 @@ static arrow::Result<std::vector<ChunkMetadata>> create_row_group_infos_from_rus
                       "[path={}, row_group={}, metadata_rows={}, footer_rows={}]",
                       path, i, info.end_offset - info.start_offset, actual_rows));
     }
-    ARROW_ASSIGN_OR_RAISE(row_group_infos[i].read_size, metadata->RowGroupCompressedSize(i, column_indices));
+    const auto read_size = metadata->RowGroupCompressedSize(i, column_indices);
+    if (!read_size.ok()) {
+      const auto& status = read_size.status();
+      return status.WithMessage(status.message(), " [path=", path, "]");
+    }
+    row_group_infos[i].read_size = *read_size;
   }
   return row_group_infos;
 }

@@ -1295,6 +1295,20 @@ TEST_P(FormatReaderTest, RustParquetReaderSyncAsyncRangeTakeProjectionAndClone) 
   EXPECT_TRUE(empty_rgs.empty());
   EXPECT_EQ(empty_reader->get_schema()->num_fields(), nested_schema->num_fields());
 
+  // Arrow C++ writes a physical zero-row group for an empty table. Its column chunks can have zero bytes.
+  const auto zero_group_path = base_path_ + "/zero_row_group.parquet";
+  ASSERT_AND_ASSIGN(auto empty_table, arrow::Table::MakeEmpty(nested_schema));
+  ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(zero_group_path));
+  const auto props = ::parquet::WriterProperties::Builder().disable_dictionary()->build();
+  ASSERT_STATUS_OK(::parquet::arrow::WriteTable(*empty_table, arrow::default_memory_pool(), sink, 1, props));
+  ASSERT_STATUS_OK(sink->Close());
+  const api::ColumnGroupFile zero_group_file{zero_group_path, 0, 0};
+  ASSERT_AND_ASSIGN(auto zero_group_reader,
+                    FormatReader::create(nested_schema, LOON_FORMAT_PARQUET, zero_group_file, rust_props, {}, nullptr));
+  ASSERT_AND_ASSIGN(auto zero_groups, zero_group_reader->get_chunk_metadatas());
+  ASSERT_EQ(zero_groups.size(), 1);
+  EXPECT_EQ(zero_groups[0].read_size, 0);
+
   auto missing_reader = std::make_shared<parquet::ParquetRustFormatReader>(
       fs_, base_path_ + "/does_not_exist.parquet", rust_props, std::vector<std::string>{}, nullptr);
   EXPECT_FALSE(missing_reader->open_async().get().ok());
@@ -1669,6 +1683,85 @@ TEST_P(FormatReaderTest, RustParquetReaderEncryptionCompatibilityAndRejections) 
     auto status = reader->open_async().via(&exec).get();
     ASSERT_FALSE(status.ok());
     EXPECT_NE(status.ToString().find(expected_msg), std::string::npos) << status.ToString();
+  }
+
+  // parquet-rs can return a footer with an empty column chunk if just the first row group's key lookup fails.
+  const auto column_path = base_path_ + "/independent_column_key.parquet";
+  const std::string footer_key(16, 'f');
+  const std::string column_key(16, 'c');
+  {
+    ::parquet::FileEncryptionProperties::Builder encryption(footer_key);
+    ::parquet::ColumnEncryptionProperties::Builder column("id");
+    encryption.encrypted_columns({{"id", column.key(column_key)->key_metadata("column")->build()}});
+    ::parquet::WriterProperties::Builder props;
+    props.encryption(encryption.footer_key_metadata("footer")->build());
+    ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(column_path));
+    ASSERT_AND_ASSIGN(auto writer,
+                      ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink, props.build()));
+    ASSERT_STATUS_OK(writer->WriteTable(*expected_table, 16));
+    ASSERT_STATUS_OK(writer->Close());
+    ASSERT_STATUS_OK(sink->Close());
+  }
+  using Trait = parquet::ParquetRustFormatReader::MetaTrait;
+  const api::ColumnGroupFile file{column_path, 0, batch->num_rows()};
+  const auto cache_key = Trait::cache_key(file, rust_props);
+  folly::CPUThreadPoolExecutor executor(2);
+  for (const bool async : {false, true}) {
+    SCOPED_TRACE(async);
+    std::atomic<int> column_lookups{0};
+    auto retriever = [&](const std::string& id) {
+      if (id == "column" && ++column_lookups == 1) {
+        throw milvus::SegcoreError(milvus::StorageTransientError, "column key unavailable");
+      }
+      return id == "column" ? column_key : footer_key;
+    };
+    const auto cache = FormatReaderMetadataCache<parquet::ParquetRustFormatReader>::Make();
+    auto load = [&] {
+      if (async) {
+        return cache
+            ->get_or_open_async(cache_key, [&] { return Trait::load_metadata_async(file, rust_props, retriever); })
+            .get();
+      }
+      return cache->get_or_open(cache_key, [&] { return Trait::load_metadata(file, rust_props, retriever); });
+    };
+    const auto failed = load();
+    ASSERT_FALSE(failed.ok());
+    EXPECT_NE(failed.status().message().find(column_path), std::string::npos) << failed.status();
+    EXPECT_NE(failed.status().message().find("row_group=0, column=0"), std::string::npos) << failed.status();
+    EXPECT_NE(failed.status().message().find("compressed_size=0"), std::string::npos) << failed.status();
+    EXPECT_FALSE(cache->get(cache_key).has_value());
+    ASSERT_AND_ASSIGN(auto metadata, load());
+    ASSERT_EQ(metadata->row_group_infos.size(), 2);
+    ASSERT_AND_ASSIGN(auto reader, Trait::create_from_metadata(metadata, file, schema, {"id"}, ""));
+    // A page-key failure must affect only one read, even when a clone shares the same decryptor.
+    ASSERT_AND_ASSIGN(auto clone, reader->clone_reader());
+    column_lookups = 0;
+    auto first = reader->take_async({15, 16}).via(&executor);
+    auto second = clone->take_async({15, 16}).via(&executor);
+    const auto left = std::move(first).get();
+    const auto right = std::move(second).get();
+    ASSERT_NE(left.ok(), right.ok()) << left.status() << " / " << right.status();
+    const auto& failed_read = left.ok() ? right : left;
+    EXPECT_EQ(ToSegcoreError(failed_read.status()).get_error_code(), milvus::StorageTransientError);
+    const auto& rows = left.ok() ? *left : *right;
+    EXPECT_TRUE(rows->column(0)->Equals(*expected_table->column(0)->Slice(15, 2)));
+    ASSERT_AND_ASSIGN(auto cached, load());
+    EXPECT_EQ(cached, metadata);
+    ASSERT_AND_ASSIGN(auto range, reader->read_with_range(0, batch->num_rows()));
+    ASSERT_AND_ASSIGN(auto table, range->ToTable());
+    EXPECT_TRUE(table->column(0)->Equals(*expected_table->column(0)));
+  }
+
+  // A direct reader validates its projection. A cache entry must be usable for every column.
+  for (const auto& invalid_key : {std::string(), std::string(24, 'x')}) {
+    auto retriever = [&](const std::string& id) { return id == "column" ? invalid_key : footer_key; };
+    const auto result = FormatReader::create(schema, LOON_FORMAT_PARQUET, file, rust_props, {"id"}, retriever);
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().message().find("compressed_size=0"), std::string::npos) << result.status();
+    ASSERT_AND_ASSIGN(auto reader,
+                      FormatReader::create(schema, LOON_FORMAT_PARQUET, file, rust_props, {"name"}, retriever));
+    ASSERT_AND_ASSIGN(auto chunk, reader->get_chunk(0));
+    EXPECT_TRUE(chunk->column(0)->Equals(*names->Slice(0, 16)));
   }
 }
 

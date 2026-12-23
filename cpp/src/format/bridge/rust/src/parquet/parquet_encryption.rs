@@ -4,6 +4,7 @@
 use parquet::encryption::decrypt::{FileDecryptionProperties, KeyRetriever};
 use parquet::errors::{ParquetError, Result};
 use std::ffi::c_void;
+use std::io::{self, Write};
 use std::ptr;
 use std::sync::Arc;
 
@@ -128,6 +129,9 @@ impl KeyRetriever for CKeyRetriever {
         };
         let result = if status == KEY_OK && !key_ptr.is_null() {
             validate_key_length(key_len)
+                .inspect_err(|error| {
+                    let _ = writeln!(io::stderr(), "Warning: {error}");
+                })
                 .map(|()| unsafe { std::slice::from_raw_parts(key_ptr, key_len) }.to_vec())
         } else {
             let native_detail = if !err_ptr.is_null() && err_len > 0 {
@@ -143,6 +147,9 @@ impl KeyRetriever for CKeyRetriever {
                 KEY_NOT_FOUND => "Rust Parquet key not found",
                 _ => "Rust Parquet key retrieval failed",
             };
+            // parquet-rs may suppress column-key errors. Keep key material and
+            // arbitrary callback diagnostics out of the log.
+            let _ = writeln!(io::stderr(), "Warning: {reason} (callback status {status})");
             let message = match native_detail {
                 Some(detail) => format!("{reason}: {detail}"),
                 None => reason.to_owned(),
