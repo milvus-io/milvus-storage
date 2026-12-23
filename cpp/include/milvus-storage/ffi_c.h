@@ -715,8 +715,7 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
  * standard padded Base64 AES key (16, 24 or 32 raw bytes for
  * C++ Parquet, 16 or 32 for Rust Parquet). Return NULL for an unavailable
  * key or callback error. Never throw across the C boundary. NULL, empty or
- * invalid keys fail decryption. Metadata containing NUL is rejected without
- * calling the callback.
+ * invalid keys fail decryption.
  *
  * Each registration serializes its callbacks, including reading the borrowed
  * result, which must remain valid until the next call for that registration.

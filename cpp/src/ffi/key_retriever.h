@@ -30,9 +30,6 @@ inline KeyRetriever WrapCKeyRetriever(const char* (*cb)(const char*)) {
     return {};
   }
   return [cb, mutex = std::make_shared<Mutex>()](const std::string& metadata) -> std::string {
-    if (metadata.find('\0') != std::string::npos) {
-      return {};
-    }
     std::lock_guard lock(*mutex);
     const char* result = cb(metadata.c_str());
     if (!result) {

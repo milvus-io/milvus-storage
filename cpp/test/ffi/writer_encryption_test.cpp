@@ -113,7 +113,7 @@ TEST(FFIKeyRetriever, CopiesBorrowedKeyBeforeUnlock) {
   EXPECT_EQ(key, std::string(16, 'A'));
 }
 
-TEST(FFIKeyRetriever, CopiesSerializeBorrowedResultsAndRejectEmbeddedNul) {
+TEST(FFIKeyRetriever, CopiesSerializeBorrowedResults) {
   static std::atomic_flag active;
   static std::atomic<int> calls;
   static std::string borrowed;
@@ -135,9 +135,6 @@ TEST(FFIKeyRetriever, CopiesSerializeBorrowedResultsAndRejectEmbeddedNul) {
     active.clear();
     return result;
   });
-
-  EXPECT_TRUE(registration(std::string("a\0b", 3)).empty());
-  EXPECT_EQ(calls.load(), 0);
 
   constexpr int kReaders = 4;
   constexpr int kRounds = 64;
