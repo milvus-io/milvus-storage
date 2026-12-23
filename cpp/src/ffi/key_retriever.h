@@ -23,12 +23,13 @@
 namespace milvus_storage {
 
 // Serialize the callback and the copy of its borrowed result across all
-// readers derived from one registration, including asynchronous LOB reads.
+// readers derived from one registration.
+template <typename Mutex = std::mutex>
 inline KeyRetriever WrapCKeyRetriever(const char* (*cb)(const char*)) {
   if (!cb) {
     return {};
   }
-  return [cb, mutex = std::make_shared<std::mutex>()](const std::string& metadata) -> std::string {
+  return [cb, mutex = std::make_shared<Mutex>()](const std::string& metadata) -> std::string {
     if (metadata.find('\0') != std::string::npos) {
       return {};
     }

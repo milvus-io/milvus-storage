@@ -13,9 +13,12 @@
 // limitations under the License.
 
 #include <gtest/gtest.h>
+#include <array>
 #include <atomic>
+#include <barrier>
 #include <filesystem>
 #include <optional>
+#include <thread>
 #include <vector>
 #include <arrow/c/bridge.h>
 #include <arrow/type.h>
@@ -29,6 +32,7 @@
 #include <parquet/file_reader.h>
 #include <parquet/metadata.h>
 
+#include "ffi/key_retriever.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/ffi_internal/ffi_error_code.h"
 
@@ -81,6 +85,78 @@ void AssertSuccess(LoonFFIResult result) {
   ASSERT_TRUE(success) << message;
 }
 }  // namespace
+
+TEST(FFIKeyRetriever, CopiesBorrowedKeyBeforeUnlock) {
+  static constexpr auto original = std::to_array("QUFBQUFBQUFBQUFBQUFBQQ==");     // 16 x 'A'
+  static constexpr auto replacement = std::to_array("QkJCQkJCQkJCQkJCQkJCQg==");  // 16 x 'B'
+  static auto borrowed = original;
+  static bool unlocked;
+  unlocked = false;
+
+  // Model immediate reuse by the next caller without racing or invalidating the pointer.
+  struct ReusingMutex {
+    void lock() {}
+    void unlock() noexcept {
+      borrowed = replacement;
+      unlocked = true;
+    }
+  };
+  auto registration = milvus_storage::WrapCKeyRetriever<ReusingMutex>([](const char*) -> const char* {
+    borrowed = original;
+    return borrowed.data();
+  });
+
+  const auto key = registration("key-id");
+  EXPECT_TRUE(unlocked);
+  EXPECT_NE(borrowed, original);
+  EXPECT_EQ(borrowed, replacement);
+  EXPECT_EQ(key, std::string(16, 'A'));
+}
+
+TEST(FFIKeyRetriever, CopiesSerializeBorrowedResultsAndRejectEmbeddedNul) {
+  static std::atomic_flag active;
+  static std::atomic<int> calls;
+  static std::string borrowed;
+  calls = 0;
+  auto registration = milvus_storage::WrapCKeyRetriever([](const char* metadata) -> const char* {
+    ++calls;
+    if (active.test_and_set()) {
+      ADD_FAILURE() << "callbacks overlapped across copies of one registration";
+      return nullptr;
+    }
+    // All callers request the same key per round. Only the first updates the
+    // buffer, so even a missing wrapper lock cannot race a borrowed read.
+    const auto encoded = arrow::util::base64_encode(std::string(16, *metadata));
+    if (borrowed != encoded) {
+      borrowed = encoded;
+    }
+    std::this_thread::yield();
+    const char* result = borrowed.c_str();
+    active.clear();
+    return result;
+  });
+
+  EXPECT_TRUE(registration(std::string("a\0b", 3)).empty());
+  EXPECT_EQ(calls.load(), 0);
+
+  constexpr int kReaders = 4;
+  constexpr int kRounds = 64;
+  std::barrier start(kReaders);
+  std::vector<std::thread> readers;
+  for (int i = 0; i < kReaders; ++i) {
+    readers.emplace_back([registration, &start] {
+      for (int round = 0; round < kRounds; ++round) {
+        const char id = 'A' + round % 26;
+        start.arrive_and_wait();
+        EXPECT_EQ(registration(std::string(1, id)), std::string(16, id));
+      }
+    });
+  }
+  for (auto& reader : readers) {
+    reader.join();
+  }
+  EXPECT_EQ(calls.load(), kReaders * kRounds);
+}
 
 class FFIParquetWriterBackend : public ::testing::TestWithParam<const char*> {};
 INSTANTIATE_TEST_SUITE_P(Backend, FFIParquetWriterBackend, ::testing::Values("", "cpp", "rust"));

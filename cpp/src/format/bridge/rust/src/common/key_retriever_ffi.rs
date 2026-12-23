@@ -74,8 +74,11 @@ impl Drop for NativeBuffer {
 
 impl FfiKeyRetrieverCore {
     /// # Safety
-    /// Each nonzero address must be a valid function of the corresponding ABI
-    /// and meet the callback requirements of `new`. Takes ownership of context.
+    /// Each nonzero callback address must point to a function with the matching
+    /// signature and ABI that meets the requirements of `new`. The opaque data
+    /// pointer `context` must be valid for the supplied callbacks. For a non-null
+    /// context, the caller must provide a valid `drop_context_fn` and transfer
+    /// ownership of the context even if the callback table is incomplete.
     pub(crate) unsafe fn take(
         context: usize,
         retrieve_fn: usize,
