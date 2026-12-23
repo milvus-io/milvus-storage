@@ -15,6 +15,7 @@
 #include "milvus-storage/reader.h"
 
 #include <cstdio>
+#include <exception>
 #include <mutex>
 #include <memory>
 #include <numeric>
@@ -156,12 +157,15 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
       predicate_.clear();
     }
 
-    // Create chunk readers for all column groups before waiting for their opens.
+    // Use synchronous metadata loading so a scan cannot wait on an async
+    // metadata leader whose executor is driven by the blocked caller.
     std::vector<folly::SemiFuture<arrow::Result<std::unique_ptr<ColumnGroupReader>>>> opens;
     opens.reserve(column_groups_.size());
     for (const auto& group : column_groups_) {
-      opens.push_back(ColumnGroupReader::create_async(schema_, group, needed_columns_, properties_,
-                                                      key_retriever_callback_, predicate_, metadata_cache_));
+      opens.push_back(folly::makeSemiFuture().deferValue([this, group](folly::Unit) {
+        return ColumnGroupReader::create(schema_, group, needed_columns_, properties_, key_retriever_callback_,
+                                         predicate_, metadata_cache_);
+      }));
     }
     ARROW_ASSIGN_OR_RAISE(chunk_readers_, collect(std::move(opens)));
     bool already_set_total_rows = false;
@@ -570,15 +574,35 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
   // Both opens and reads must drain every child before reporting a failure.
   template <typename T>
   arrow::Result<std::vector<T>> collect(std::vector<folly::SemiFuture<arrow::Result<T>>> futures) const {
-    auto future = folly::collectAll(std::move(futures));
-    auto results = executor_ ? std::move(future).via(executor_).get() : std::move(future).get();
-    ARROW_RETURN_NOT_OK(CheckAsyncResults(results));
-    std::vector<T> values;
-    values.reserve(results.size());
-    for (auto& result : results) {
-      values.push_back(std::move(result.value()).ValueOrDie());
+    if (executor_) {
+      // Submit each deferred task separately so an executor rejection becomes
+      // a child result, and collectAll can still wait for every accepted task.
+      for (auto& future : futures) {
+        if (future.isReady()) {
+          continue;
+        }
+        try {
+          future = folly::via(executor_, [future = std::move(future), executor = executor_]() mutable {
+                     // Already on the selected executor. Avoid a second initial submission.
+                     return std::move(future).viaInlineUnsafe(std::move(executor));
+                   }).semi();
+        } catch (...) {
+          future = folly::makeSemiFuture(arrow::Result<T>(StatusFromException(std::current_exception())));
+        }
+      }
     }
-    return values;
+    try {
+      auto results = folly::collectAll(std::move(futures)).get();
+      ARROW_RETURN_NOT_OK(CheckAsyncResults(results));
+      std::vector<T> values;
+      values.reserve(results.size());
+      for (auto& result : results) {
+        values.push_back(std::move(result.value()).ValueOrDie());
+      }
+      return values;
+    } catch (...) {
+      return StatusFromException(std::current_exception());
+    }
   }
 
   private:

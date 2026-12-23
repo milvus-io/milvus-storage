@@ -94,7 +94,7 @@ The implemented solution has four parts.
    `ChunkTask` or `TakeTask`; they no longer expose a separate
    `get_natural_tasks()` interface or make async-path parallelism decisions.
 4. **Let the format own native execution.** Async random reads return composed
-   `SemiFuture`s. Packed scans bind their selected executor at fan-in. Parquet generator work inherits
+   `SemiFuture`s. Packed scans submit each deferred task on their selected executor. Parquet generator work inherits
    the executor from the consumed Folly chain, Vortex scan orchestration and
    collection run on the shared Tokio runtime, and formats without native async
    support use the synchronous ready-future fallback.
@@ -757,11 +757,18 @@ not call `folly::via()`.
 batched read rounds. Otherwise, the configured Storage reader pool supplies both; with
 at most one worker, the calling thread drives the read.
 
+Column groups are opened in parallel using the existing synchronous
+`ColumnGroupReader::create()` on the selected executor. The synchronous metadata
+lookup can load independently of an outstanding async leader that depends on the
+calling thread to make progress. Subsequent read tasks reuse the cached metadata.
+
 `PackedRecordBatchReader::load_internal()` retains its row-offset heap and batch
 memory limit. It builds the tasks for every participating column group, splits
 the combined list, and calls `get_chunks_async()` on each selected group. The
 scan waits for all tasks and appends the results in chunk order. The original
 cursor progression and single-group predicate `get_chunk()` path are preserved.
+Each task is submitted independently so executor rejection is reported as a
+child failure. The scan waits for all accepted tasks before returning an error.
 
 ## Result Ordering
 
