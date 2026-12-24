@@ -504,7 +504,7 @@ LoonFFIResult loon_transaction_add_voe_group(LoonTransactionHandle handle, LoonV
     VoeGroup cpp_group;
     const auto import_status = milvus_storage::voe_group_import(group, &cpp_group);
     RETURN_ARROW_ERROR_IF(import_status, LOON_INVALID_ARGS, import_status.ToString());
-    cpp_transaction->AddVoeGroup(std::move(cpp_group.fields), std::move(cpp_group.files), cpp_group.file_size);
+    cpp_transaction->AddVoeGroup(std::move(cpp_group));
     RETURN_SUCCESS();
   } catch (const std::exception& e) {
     RETURN_EXCEPTION(e.what());
@@ -531,6 +531,14 @@ LoonFFIResult loon_transaction_add_lob_file(LoonTransactionHandle handle, const 
   RETURN_UNREACHABLE();
 }
 
+static void destroy_manifest_properties(const LoonProperties& properties) {
+  for (size_t i = 0; i < properties.count; ++i) {
+    delete[] properties.properties[i].key;
+    delete[] properties.properties[i].value;
+  }
+  delete[] properties.properties;
+}
+
 void loon_manifest_destroy(LoonManifest* cmanifest) {
   if (!cmanifest) {
     return;
@@ -555,12 +563,7 @@ void loon_manifest_destroy(LoonManifest* cmanifest) {
   delete[] cmanifest->delta_logs.memory_sizes;
   if (cmanifest->delta_logs.properties) {
     for (uint32_t i = 0; i < cmanifest->delta_logs.num_delta_logs; ++i) {
-      const auto& properties = cmanifest->delta_logs.properties[i];
-      for (size_t j = 0; j < properties.count; ++j) {
-        delete[] properties.properties[j].key;
-        delete[] properties.properties[j].value;
-      }
-      delete[] properties.properties;
+      destroy_manifest_properties(cmanifest->delta_logs.properties[i]);
     }
     delete[] cmanifest->delta_logs.properties;
   }
@@ -634,6 +637,7 @@ void loon_manifest_destroy(LoonManifest* cmanifest) {
       delete[] group.files[j];
     }
     delete[] group.files;
+    destroy_manifest_properties(group.properties);
   }
   delete[] cmanifest->voe_groups;
 

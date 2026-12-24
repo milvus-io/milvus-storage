@@ -988,7 +988,8 @@ static void test_manifest_serialization_round_trip(void) {
                          .num_properties = 1};
   const int64_t voe_fields[] = {100, 101};
   const char* voe_files[] = {"a", "b"};
-  LoonVoeGroup voe[] = {{0, NULL, 0, NULL, 0, 0}, {1, voe_fields, 2, voe_files, 2, 32}};
+  LoonProperty voe_props[] = {{"key", "value"}, {"extra", "kept"}};
+  LoonVoeGroup voe[] = {{0}, {1, voe_fields, 2, voe_files, 2, 32, {voe_props, 2}}};
   const LoonManifest manifest = {
       .column_groups = {&group, 1},
       .delta_logs = {delta_paths, delta_entries, 1, delta_file_sizes, delta_memory_sizes, delta_properties},
@@ -1072,6 +1073,11 @@ static void test_manifest_serialization_round_trip(void) {
   ck_assert_int_eq(restored->voe_groups[1].fields[1], 101);
   ck_assert_int_eq(restored->voe_groups[1].num_files, 2);
   ck_assert_str_eq(restored->voe_groups[1].files[1], "b");
+  ck_assert_int_eq(restored->voe_groups[0].properties.count, 0);
+  const LoonProperties* restored_props = &restored->voe_groups[1].properties;
+  ck_assert_int_eq(restored_props->count, 2);
+  ck_assert_str_eq(loon_properties_get(restored_props, "key"), "value");
+  ck_assert_str_eq(loon_properties_get(restored_props, "extra"), "kept");
   const LoonIndexInfo* restored_index = &restored->indexes.indexes[0];
   ck_assert_str_eq(restored_index->column_name, "vector");
   ck_assert_str_eq(restored_index->index_name, "vector_idx");

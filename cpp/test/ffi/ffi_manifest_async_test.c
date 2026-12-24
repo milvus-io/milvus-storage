@@ -250,7 +250,8 @@ static void test_async_commit_roundtrip(void) {
   loon_ffi_free_result(&result);
   const int64_t fields[] = {100};
   const char* voe_files[] = {"validity", "offsets"};
-  LoonVoeGroup voe = {0, fields, 1, voe_files, 2, 32};
+  LoonProperty voe_property = {"key", "value"};
+  LoonVoeGroup voe = {0, fields, 1, voe_files, 2, 32, {&voe_property, 1}};
   result = loon_transaction_add_voe_group(transaction, voe);
   ck_assert_int_eq(result.err_code, 0);
   loon_ffi_free_result(&result);
@@ -301,6 +302,9 @@ static void test_async_commit_roundtrip(void) {
   ck_assert_int_eq(manifest->stats.num_stats, 1);
   ck_assert_int_eq(manifest->stats.file_sizes[0], 128);
   ck_assert_int_eq(manifest->stats.memory_sizes[0], 256);
+  ck_assert_int_eq(manifest->num_voe_groups, 1);
+  ck_assert_int_eq(manifest->voe_groups[0].properties.count, 1);
+  ck_assert_str_eq(loon_properties_get(&manifest->voe_groups[0].properties, "key"), "value");
   ck_assert_int_eq(manifest->summary.file_size, 512 + 128 + 128 + 32);
   ck_assert_int_eq(manifest->summary.memory_size, 1024 + 256 + 512);
   ck_assert_int_eq(manifest->summary.file_size_missing_mask,

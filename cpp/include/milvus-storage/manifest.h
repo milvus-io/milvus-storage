@@ -178,7 +178,7 @@ struct VoeGroup {
   int64_t group_id = 0;                             ///< Zero-based position in the manifest
   std::vector<int64_t> fields;                      ///< Field IDs covered in this snapshot
   std::vector<std::string> files;                   ///< Names on disk, full paths after ReadFrom
-  std::map<std::string, std::string> properties{};  ///< Reserved for future group metadata
+  std::map<std::string, std::string> properties{};  ///< Optional group metadata
   int64_t file_size = 0;                            ///< Total stored bytes for this group, or 0 if unknown
 };
 

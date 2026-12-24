@@ -342,7 +342,7 @@ class Transaction {
   Transaction& DropVoeField(int64_t field_id);
 
   // Commit assigns the next group ID. Supply coverage for all final rows.
-  Transaction& AddVoeGroup(std::vector<int64_t> fields, std::vector<std::string> files, int64_t file_size = 0);
+  Transaction& AddVoeGroup(VoeGroup group);
 
   private:
   friend struct AsyncManifestOperation;

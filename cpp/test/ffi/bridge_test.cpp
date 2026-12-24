@@ -335,6 +335,12 @@ TEST_F(BridgeTest, ExportImportManifestWithDeltaLogsAndStats) {
     EXPECT_TRUE(manifest_export(manifest, &exported).IsNotImplemented());
     EXPECT_EQ(exported, nullptr);
     loon_manifest_destroy(exported);
+
+    auto voe = std::make_shared<Manifest>();
+    voe->voeGroups().push_back({0, {100}, {"offsets"}, {{key, value}}});
+    EXPECT_TRUE(manifest_export(voe, &exported).IsNotImplemented());
+    EXPECT_EQ(exported, nullptr);
+    loon_manifest_destroy(exported);
   }
 }
 
