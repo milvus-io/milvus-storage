@@ -351,10 +351,10 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<BlockingDataset>>> LanceTableRea
           : folly::makeSemiFuture(arrow::Result<uint64_t>(version));
   return std::move(resolved_version)
       .deferValue(
-          [base_uri, filesystem, options, filesystem_key = fs_config.GetCacheKey()](
+          [base_uri, filesystem, options, filesystem_key = fs_config.GetCacheKey(), alias = fs_config.alias](
               arrow::Result<uint64_t> result) -> folly::SemiFuture<arrow::Result<std::shared_ptr<BlockingDataset>>> {
             FOLLY_ARROW_ASSIGN_OR_RAISE(const auto version, std::move(result));
-            return get_or_open_dataset_async(base_uri, filesystem, options, filesystem_key, version);
+            return get_or_open_dataset_async(base_uri, filesystem, options, filesystem_key, alias, version);
           });
 }
 
@@ -663,8 +663,8 @@ arrow::Result<LanceTableReader::MetaTrait::MetadataPtr> LanceTableReader::MetaTr
   // and one URI may resolve through filesystems with different credential
   // identities. A cache miss opens the exact resolved version so a concurrent
   // commit cannot change which snapshot is published under this key.
-  ARROW_ASSIGN_OR_RAISE(auto dataset,
-                        get_or_open_dataset(base_uri, fs, reader_options, fs_config.GetCacheKey(), dataset_version));
+  ARROW_ASSIGN_OR_RAISE(auto dataset, get_or_open_dataset(base_uri, fs, reader_options, fs_config.GetCacheKey(),
+                                                          fs_config.alias, dataset_version));
 
   auto fragment_metadata_cache = std::make_shared<FragmentMetadataCache>();
   ARROW_ASSIGN_OR_RAISE(auto fragment_metadata, fragment_metadata_cache->get_or_load(fragment_id, [&]() {
@@ -883,8 +883,8 @@ arrow::Status LanceTableReader::open() {
                             BlockingDataset::ResolveLatestVersion(lance_uri, filesystem_, reader_options));
     }
 
-    ARROW_ASSIGN_OR_RAISE(
-        dataset_, get_or_open_dataset(uri_, filesystem_, reader_options, fs_config.GetCacheKey(), dataset_version_));
+    ARROW_ASSIGN_OR_RAISE(dataset_, get_or_open_dataset(uri_, filesystem_, reader_options, fs_config.GetCacheKey(),
+                                                        fs_config.alias, dataset_version_));
   }
 
   ARROW_ASSIGN_OR_RAISE(auto metadata, load_fragment_metadata(fragment_id_, properties_, dataset_));

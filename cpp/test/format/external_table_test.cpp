@@ -22,9 +22,11 @@
 #include <chrono>
 
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <numeric>
 #include <sstream>
+#include <string_view>
 #include <type_traits>
 #include <unordered_set>
 #include <variant>
@@ -39,6 +41,7 @@
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/column_group_reader.h"
+#include "milvus-storage/format/deltalake/deltalake_format_reader.h"
 #include "milvus-storage/format/format.h"
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/format/lance/lance_common.h"
@@ -810,6 +813,48 @@ TEST_P(ExternalTableTest, WriteAndRead) {
   if (first_batch->num_rows() > 1) {
     ASSERT_EQ(id_array->Value(1), 1);
     ASSERT_DOUBLE_EQ(value_array->Value(1), 1.5);
+  }
+}
+
+TEST_P(ExternalTableTest, SnapshotCacheIsolatesExternalAliases) {
+  if (GetParam() == LOON_FORMAT_ICEBERG_TABLE) {
+    GTEST_SKIP() << "Only Lance and Delta cache table snapshots.";
+  }
+  ASSERT_AND_ASSIGN(auto result, CreateTestTable(GetParam(), 100));
+  const auto& file = result.cgfile;
+  auto first = std::make_shared<const api::Properties>(properties_);
+  auto other = std::make_shared<api::Properties>();
+  constexpr std::string_view prefix = "extfs.iam.";
+  for (const auto& [key, value] : properties_) {
+    (*other)[key.starts_with(prefix) ? "extfs.other." + key.substr(prefix.size()) : key] = value;
+  }
+  auto& filesystems = FilesystemCache::getInstance();
+  ASSERT_AND_ASSIGN(auto first_fs, filesystems.get(first, file.path));
+  ASSERT_AND_ASSIGN(auto other_fs, filesystems.get(other, file.path));
+  ASSERT_EQ(first_fs, other_fs);
+
+  auto load = [&](const std::shared_ptr<const api::Properties>& props) -> arrow::Result<std::shared_ptr<void>> {
+    if (GetParam() == LOON_FORMAT_LANCE_TABLE) {
+      ARROW_ASSIGN_OR_RAISE(auto meta, lance::LanceTableReader::MetaTrait::load_metadata(file, props, nullptr));
+      return meta->payload.dataset;
+    }
+    ARROW_ASSIGN_OR_RAISE(auto meta, deltalake::DeltaLakeFormatReader::MetaTrait::load_metadata(file, props, nullptr));
+    return meta->payload.table;
+  };
+  auto pending = std::async(std::launch::async, load, first);
+  ASSERT_AND_ASSIGN(auto b, load(other));
+  ASSERT_AND_ASSIGN(auto a, pending.get());
+  EXPECT_NE(a, b);
+  ASSERT_AND_ASSIGN(auto warm_a, load(first));
+  ASSERT_AND_ASSIGN(auto warm_b, load(other));
+  EXPECT_EQ(a, warm_a);
+  EXPECT_EQ(b, warm_b);
+  if (GetParam() == LOON_FORMAT_LANCE_TABLE) {
+    using Trait = lance::LanceTableReader::MetaTrait;
+    ASSERT_AND_ASSIGN(auto async_first, Trait::load_metadata_async(file, first, nullptr).get());
+    ASSERT_AND_ASSIGN(auto async_other, Trait::load_metadata_async(file, other, nullptr).get());
+    EXPECT_EQ(a, async_first->payload.dataset);
+    EXPECT_EQ(b, async_other->payload.dataset);
   }
 }
 

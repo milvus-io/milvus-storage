@@ -125,6 +125,7 @@ class LanceTableReader final : public FormatReader, public std::enable_shared_fr
       const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
       const StorageOptions& read_options,
       const std::string& filesystem_cache_key,
+      const std::string& filesystem_alias,
       uint64_t version);
 
   static folly::SemiFuture<arrow::Result<std::shared_ptr<BlockingDataset>>> get_or_open_dataset_async(
@@ -132,6 +133,7 @@ class LanceTableReader final : public FormatReader, public std::enable_shared_fr
       const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
       const StorageOptions& read_options,
       const std::string& filesystem_cache_key,
+      const std::string& filesystem_alias,
       uint64_t version);
 
   static folly::SemiFuture<arrow::Result<std::shared_ptr<BlockingDataset>>> load_dataset_async(

@@ -150,7 +150,9 @@ class DeltaTableContext {
 static arrow::Result<std::shared_ptr<DeltaTableContext>> GetTable(
     const SnapshotDescriptor& descriptor, const std::shared_ptr<const api::Properties>& properties) {
   ARROW_ASSIGN_OR_RAISE(auto location, ResolveLocation(descriptor.table_uri, properties));
-  const auto key = nlohmann::json::array({location.url, descriptor.snapshot_version, location.filesystem_key}).dump();
+  const auto key =
+      nlohmann::json::array({location.url, descriptor.snapshot_version, location.filesystem_key, location.config.alias})
+          .dump();
   static folly::Indestructible<TableContextCache> registry;
   return registry->Get(key, [&]() -> arrow::Result<std::shared_ptr<DeltaTableContext>> {
     auto table = std::make_shared<DeltaTableContext>();
