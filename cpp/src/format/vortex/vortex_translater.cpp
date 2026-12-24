@@ -15,16 +15,36 @@
 #include "milvus-storage/format/vortex/vortex_translater.h"
 
 #include <algorithm>
+#include <exception>
 #include <limits>
+#include <mutex>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
+#include <arrow/buffer.h>
 #include <arrow/io/interfaces.h>
+#include <arrow/util/future.h>
 #include <fmt/format.h>
+#include <folly/coro/AsyncScope.h>
+#include <folly/coro/BlockingWait.h>
+#include <folly/coro/Promise.h>
+#include <folly/coro/WithCancellation.h>
+
+#include "cachinglayer/LoadAdmissionController.h"
+#include "cachinglayer/LoadOverheadController.h"
+#include "cachinglayer/LoadScheduling.h"
+#include "cachinglayer/LocalFileIOPool.h"
+#include "cachinglayer/Manager.h"
+#include "common/OpContext.h"
+#include "milvus-storage/common/extend_status.h"
 
 #include "milvus-storage/filesystem/talon/talon_file_system.h"
+#include "milvus-storage/filesystem/util_internal.h"
 
 namespace milvus_storage::vortex {
+
+namespace cache = milvus::cachinglayer;
 
 namespace {
 
@@ -42,26 +62,18 @@ static int64_t ToResourceBytes(uint64_t bytes, const char* label) {
   return static_cast<int64_t>(bytes);
 }
 
-static uint64_t MergedByteSize(const std::vector<ByteRange>& flat_segment_ranges) {
-  uint64_t total = 0;
-  for (const auto& range : MergeByteRanges(flat_segment_ranges)) {
-    total = CheckedAddByteSize(total, range.length, "Merged vortex byte range size");
+static void CheckCellId(milvus::cachinglayer::cid_t cid, size_t count) {
+  if (cid < 0 || static_cast<size_t>(cid) >= count) {
+    throw std::out_of_range(fmt::format("Vortex cell id {} is out of range, num_cells={}", cid, count));
   }
-  return total;
 }
 
 static uint64_t PinnedByteSize(const VortexCellMeta& meta) {
-  return std::max(meta.storage_bytes, MergedByteSize(meta.flat_segment_ranges));
-}
-
-static std::vector<ByteRange> MergeCellByteRanges(const VortexCellMetas& cell_metas,
-                                                  const std::vector<milvus::cachinglayer::cid_t>& cids) {
-  std::vector<ByteRange> ranges;
-  for (auto cid : cids) {
-    const auto& meta = cell_metas[cid];
-    ranges.insert(ranges.end(), meta.flat_segment_ranges.begin(), meta.flat_segment_ranges.end());
+  uint64_t total = 0;
+  for (const auto& range : MergeByteRanges(meta.flat_segment_ranges)) {
+    total = CheckedAddByteSize(total, range.length, "Merged vortex byte range size");
   }
-  return MergeByteRanges(std::move(ranges));
+  return std::max(meta.storage_bytes, total);
 }
 
 }  // namespace
@@ -94,7 +106,11 @@ arrow::Result<std::unique_ptr<VortexTranslater>> VortexTranslater::Make(
     std::string source_path,
     std::shared_ptr<arrow::fs::FileSystem> sparse_fs,
     std::string sparse_path,
-    CacheWarmupPolicy cache_warmup_policy) {
+    CacheWarmupPolicy cache_warmup_policy,
+    std::optional<AsyncLoadOptions> async_load) {
+  if (async_load && async_load->read_window_bytes <= 0) {
+    return arrow::Status::Invalid("Vortex async read window must be positive");
+  }
   if (!source_fs) {
     return arrow::Status::Invalid("VortexTranslater requires a non-null source filesystem");
   }
@@ -110,36 +126,40 @@ arrow::Result<std::unique_ptr<VortexTranslater>> VortexTranslater::Make(
   }
 
   ARROW_ASSIGN_OR_RAISE(auto input_file, source_fs->OpenInputFile(source_path));
-  // This handle only fills data cells; the footer was opened separately.
-  (void)talon::internal::ControlTalonForFile(input_file.get(), false);
 
-  auto loader = [input_file, range_file,
-                 cell_metas](const std::vector<milvus::cachinglayer::cid_t>& cids) -> arrow::Status {
-    for (const auto& byte_range : MergeCellByteRanges(*cell_metas, cids)) {
-      ARROW_RETURN_NOT_OK(FillVortexRangeFile(input_file, range_file, byte_range.offset, byte_range.length));
-    }
-    return arrow::Status::OK();
-  };
-
-  const auto key = source_path;
-  return std::unique_ptr<VortexTranslater>(
-      new VortexTranslater(std::move(cell_metas), std::move(loader), std::move(range_file), key, cache_warmup_policy));
+  return std::unique_ptr<VortexTranslater>(new VortexTranslater(std::move(cell_metas), std::move(input_file),
+                                                                std::move(range_file), std::move(source_path),
+                                                                cache_warmup_policy, std::move(async_load)));
 }
 
 VortexTranslater::VortexTranslater(VortexCellMetasPtr cell_metas,
-                                   CellLoader cell_loader,
+                                   std::shared_ptr<arrow::io::RandomAccessFile> input_file,
                                    std::shared_ptr<VortexRangeFile> range_file,
                                    std::string key,
-                                   CacheWarmupPolicy cache_warmup_policy)
+                                   CacheWarmupPolicy cache_warmup_policy,
+                                   std::optional<AsyncLoadOptions> async_load)
     : cell_metas_(std::move(cell_metas)),
-      cell_loader_(std::move(cell_loader)),
+      input_file_(std::move(input_file)),
+      async_load_(std::move(async_load)),
       range_file_(std::move(range_file)),
       key_(std::move(key)),
       meta_(milvus::cachinglayer::StorageType::MEMORY,
             milvus::cachinglayer::CellIdMappingMode::IDENTICAL,
             milvus::cachinglayer::CellDataType::SCALAR_FIELD,
             cache_warmup_policy,
-            true) {}
+            true) {
+  // This handle only fills data cells. Open-only Talon uses the origin's capabilities.
+  if (talon::internal::ControlTalonForFile(input_file_.get(), false)) {
+    async_file_ = dynamic_cast<NonBlockingRandomAccessFile*>(input_file_.get());
+  }
+  // Only CacheSlots with eviction enabled reserve shared loading overhead.
+  if (async_load_ && cache::Manager::GetInstance().isEvictionEnabled()) {
+    meta_.loading_overhead_config = cache::LoadingOverheadConfig{
+        cache::LoadingOverheadGroupBinding{cache::LoadMemoryOverheadController::GetInstance().GetOrCreate(),
+                                           async_load_->read_window_bytes},
+        std::nullopt};
+  }
+}
 
 milvus::cachinglayer::cid_t VortexTranslater::cell_id_of(milvus::cachinglayer::uid_t uid) const { return uid; }
 
@@ -148,15 +168,14 @@ milvus::cachinglayer::LoadingResourceUsage VortexTranslater::estimated_loading_u
   uint64_t total = 0;
   const auto& cell_metas = *cell_metas_;
   for (auto cid : cids) {
-    if (cid < 0 || static_cast<size_t>(cid) >= cell_metas.size()) {
-      throw std::out_of_range(fmt::format("Vortex cell id {} is out of range, num_cells={}", cid, cell_metas.size()));
-    }
+    CheckCellId(cid, cell_metas.size());
     total = CheckedAddByteSize(total, PinnedByteSize(cell_metas[cid]), "Vortex cells byte size");
   }
   const auto bytes = ToResourceBytes(total, "Vortex cells byte size");
-  // TODO: Accept the caller's admission group and per-task scratch bound before
-  // accounting for pool-limited reads as shared overhead. Keep scratch private
-  // until admission covers its full lifetime.
+  // Only async reads hold the shared reservation through the last use of the buffer.
+  if (async_load_) {
+    return {{bytes, 0}, {}, {bytes, 0}};
+  }
   return {{bytes, 0}, {bytes, 0}, {0, 0}};
 }
 
@@ -164,35 +183,160 @@ int64_t VortexTranslater::cells_storage_bytes(const std::vector<milvus::cachingl
   uint64_t total = 0;
   const auto& cell_metas = *cell_metas_;
   for (auto cid : cids) {
-    if (cid < 0 || static_cast<size_t>(cid) >= cell_metas.size()) {
-      throw std::out_of_range(fmt::format("Vortex cell id {} is out of range, num_cells={}", cid, cell_metas.size()));
-    }
+    CheckCellId(cid, cell_metas.size());
     total = CheckedAddByteSize(total, cell_metas[cid].storage_bytes, "Vortex cells storage byte size");
   }
   return ToResourceBytes(total, "Vortex cells storage byte size");
 }
 
-std::vector<std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<VortexCellGuard>>> VortexTranslater::get_cells(
-    milvus::OpContext* ctx, const std::vector<milvus::cachinglayer::cid_t>& cids) {
-  (void)ctx;
+VortexTranslater::CellResults VortexTranslater::get_cells(milvus::OpContext* ctx,
+                                                          const std::vector<milvus::cachinglayer::cid_t>& cids) {
+  return folly::coro::blockingWait(LoadCells(ctx, cids));
+}
 
-  std::vector<std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<VortexCellGuard>>> cells;
-  cells.reserve(cids.size());
-  const auto& cell_metas = *cell_metas_;
-  for (auto cid : cids) {
-    if (cid < 0 || static_cast<size_t>(cid) >= cell_metas.size()) {
-      throw std::out_of_range(fmt::format("Vortex cell id {} is out of range, num_cells={}", cid, cell_metas.size()));
-    }
+folly::coro::Task<VortexTranslater::CellResults> VortexTranslater::LoadCells(
+    const milvus::OpContext* ctx, const std::vector<milvus::cachinglayer::cid_t>& cids) const try {
+  auto caller = co_await folly::coro::co_current_cancellation_token;
+  if (ctx) {
+    caller = folly::cancellation_token_merge(caller, ctx->cancellation_token);
   }
-  // Own the ranges before loading so failures also release partial writes.
-  for (auto cid : cids) {
+  // Only the cache translator boundary needs exceptions instead of Arrow statuses.
+  const auto check_status = [&](const arrow::Status& status = arrow::Status::OK()) {
+    const bool cancelled = caller.isCancellationRequested() || status.IsCancelled();
+    if (cancelled || !status.ok()) {
+      throw cancelled ? milvus::SegcoreError(milvus::ErrorCode::FollyCancel, "Vortex cell load cancelled")
+                      : ToSegcoreError(status);
+    }
+  };
+  check_status();
+  size_t range_count = 0;
+  for (const auto cid : cids) {
+    CheckCellId(cid, cell_metas_->size());
+    range_count += (*cell_metas_)[cid].flat_segment_ranges.size();
+  }
+  // Validate the whole request before creating guards: their destructors punch the ranges.
+  CellResults cells;
+  cells.reserve(cids.size());
+  std::vector<ByteRange> ranges;
+  ranges.reserve(range_count);
+  for (const auto cid : cids) {
+    const auto& segments = (*cell_metas_)[cid].flat_segment_ranges;
+    ranges.insert(ranges.end(), segments.begin(), segments.end());
     cells.emplace_back(cid, std::make_unique<VortexCellGuard>(cell_metas_, static_cast<uint64_t>(cid), range_file_));
   }
-  auto status = cell_loader_(cids);
-  if (!status.ok()) {
-    throw std::runtime_error(status.ToString());
+  ranges = MergeByteRanges(std::move(ranges));
+  if (!async_load_ || ranges.empty()) {
+    for (const auto& range : ranges) {
+      check_status(FillVortexRangeFile(input_file_, range_file_, range.offset, range.length));
+    }
+    co_return cells;
   }
-  return cells;
+
+  auto& admission = cache::LoadAdmissionController::GetInstance();
+  const auto priority = admission.ResolvePriority(ctx, async_load_->priority);
+  const auto sequence = ctx ? ctx->sequence_id : 0;
+  auto executor = cache::ResolveLoadExecutor({}, priority, sequence);
+  folly::CancellationSource stop;
+  const auto token = folly::cancellation_token_merge(caller, stop.getToken());
+  std::once_flag first;
+  std::exception_ptr failure;
+  // Publish the cause before cancelling peers, whose admission waits may then fail.
+  const auto record_failure = [&] {
+    std::call_once(first, [&] { failure = std::current_exception(); });
+    stop.requestCancellation();
+  };
+  auto read_window = [&](int64_t offset, int64_t length, cache::LoadAdmissionLease lease) -> folly::coro::Task<void> {
+    // The lease must cover the remote buffer until the local write completes.
+    (void)lease;
+    try {
+      if (token.isCancellationRequested()) {
+        co_return;
+      }
+      const auto& io = input_file_->io_context();
+      auto buffer = arrow::AllocateBuffer(length, io.pool());
+      check_status(buffer.status());
+      std::shared_ptr<arrow::Buffer> data = std::move(buffer).ValueOrDie();
+      auto* out = data->mutable_data();
+      auto [promise, future] = folly::coro::makePromiseContract<void>();
+      // Arrow's default ReadAsync does not catch exceptions thrown on its I/O worker.
+      auto blocking_read = [this, offset, length, out]() -> arrow::Result<int64_t> {
+        try {
+          return input_file_->ReadAt(offset, length, out);
+        } catch (...) {
+          return StatusFromException(std::current_exception());
+        }
+      };
+      auto read = async_file_ ? async_file_->ReadAtAsyncInto(offset, length, out)
+                              : arrow::DeferNotOk(arrow::io::internal::SubmitIO(io, std::move(blocking_read)));
+      try {
+        read.AddCallback(
+            [completion = std::move(promise)](const arrow::Result<int64_t>&) mutable { completion.setValue(); });
+        co_await folly::coro::co_withCancellation(folly::CancellationToken{}, std::move(future));
+      } catch (...) {
+        record_failure();
+        // Callback registration can fail after submission. Keep the lease until the read drains.
+        read.Wait();
+        co_return;
+      }
+      const auto& result = read.result();
+      check_status(result.status());
+      if (*result != length) {
+        check_status(arrow::Status::IOError("Short Vortex read at ", offset, ", expected ", length, ", got ", *result));
+      }
+      if (token.isCancellationRequested()) {
+        co_return;
+      }
+      auto write = [&] {
+        // A queued local write may outlive cancellation or a sibling's failure.
+        if (token.isCancellationRequested()) {
+          return;
+        }
+        check_status(range_file_->WriteAt(offset, data));
+      };
+      if (async_load_->use_local_io_pool) {
+        co_await cache::RunLocalFileIOAsync(write, priority);
+      } else {
+        write();
+      }
+    } catch (...) {
+      record_failure();
+    }
+  };
+
+  folly::coro::AsyncScope scope;
+  try {
+    for (const auto& range : ranges) {
+      if (range.offset > INT64_MAX || range.length > INT64_MAX - range.offset) {
+        check_status(arrow::Status::Invalid("Vortex range exceeds Arrow IO limits"));
+      }
+      auto offset = static_cast<int64_t>(range.offset);
+      const auto end = offset + static_cast<int64_t>(range.length);
+      while (offset < end && !token.isCancellationRequested()) {
+        const auto length = std::min(end - offset, async_load_->read_window_bytes);
+        auto lease = co_await admission.AcquireAsync({static_cast<size_t>(length), 1}, priority, token, sequence);
+        if (token.isCancellationRequested()) {
+          break;
+        }
+        scope.add(folly::coro::co_withExecutor(executor.copy(), read_window(offset, length, std::move(lease))));
+        offset += length;
+      }
+      if (token.isCancellationRequested()) {
+        break;
+      }
+    }
+  } catch (...) {
+    record_failure();
+  }
+  // Never punch partially written ranges while another window can still fill them.
+  co_await scope.joinAsync();
+  check_status();
+  if (failure) {
+    std::rethrow_exception(failure);
+  }
+  co_return cells;
+} catch (const std::bad_alloc& error) {
+  // Preserve native OOM just like Arrow OOM before query operators wrap it.
+  throw milvus::SegcoreError(milvus::ErrorCode::MemAllocateFailed, error.what());
 }
 
 }  // namespace milvus_storage::vortex

@@ -15,12 +15,17 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -39,9 +44,14 @@
 #include <arrow/record_batch.h>
 #include <arrow/util/base64.h>
 #include <arrow/util/io_util.h>
+#include <arrow/util/future.h>
 
 #include <boost/filesystem/operations.hpp>
+#include <folly/ScopeGuard.h>
+#include <folly/coro/BlockingWait.h>
 
+#include "cachinglayer/LoadAdmissionController.h"
+#include "common/OpContext.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/talon/talon_file_system_producer.h"
@@ -63,6 +73,8 @@ namespace {
 
 class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::RandomAccessFile {
   public:
+  std::function<arrow::Result<int64_t>()> on_read;
+
   void Resize(uint64_t size) override {
     std::lock_guard<std::mutex> lock(mutex_);
     data_.resize(size);
@@ -99,6 +111,9 @@ class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::Random
   }
 
   arrow::Result<int64_t> ReadAt(int64_t position, int64_t nbytes, void* out) const override {
+    if (on_read) {
+      return on_read();
+    }
     if (position < 0 || nbytes < 0) {
       return arrow::Status::Invalid("InMemoryVortexRangeFile::ReadAt requires non-negative position and size");
     }
@@ -199,8 +214,21 @@ class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::Random
   bool throw_write_failure_ = false;
 };
 
+class AsyncRangeFile : public InMemoryVortexRangeFile, public NonBlockingRandomAccessFile {
+  public:
+  using ReadFuture = arrow::Future<int64_t>;
+  std::function<ReadFuture(int64_t, int64_t, uint8_t*)> on_read_async;
+
+  ReadFuture ReadAtAsyncInto(int64_t offset, int64_t length, uint8_t* out) override {
+    return on_read_async(offset, length, out);
+  }
+  ReadFuture GetSizeAsync() override { return ReadFuture::MakeFinished(GetSize()); }
+};
+
 class InMemoryVortexRangeFileSystem : public arrow::fs::LocalFileSystem, public VortexRangeFileProvider {
   public:
+  std::shared_ptr<AsyncRangeFile> async_source;
+
   arrow::Result<std::shared_ptr<VortexRangeFile>> GetVortexRangeFile(const std::string& path) const override {
     return GetOrCreateFile(path);
   }
@@ -210,6 +238,9 @@ class InMemoryVortexRangeFileSystem : public arrow::fs::LocalFileSystem, public 
   }
 
   arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(const std::string& path) override {
+    if (async_source) {
+      return async_source;
+    }
     ARROW_ASSIGN_OR_RAISE(auto file, GetOrCreateFile(path));
     return std::static_pointer_cast<arrow::io::RandomAccessFile>(file);
   }
@@ -277,6 +308,126 @@ TEST(VortexTranslaterResourceTest, EstimatesRequestedCellsAndKeepsScratchPrivate
   EXPECT_EQ(usage.resident, (ResourceUsage{0, 0}));
   EXPECT_EQ(usage.private_overhead, (ResourceUsage{0, 0}));
   EXPECT_EQ(usage.shared_overhead, (ResourceUsage{0, 0}));
+}
+
+TEST(VortexTranslaterResourceTest, AsyncWindowsHoldAdmissionUntilReadDrains) {
+  auto& admission = milvus::cachinglayer::LoadAdmissionController::GetInstance();
+  const auto bytes = admission.CapacityBytes();
+  const auto slots = admission.CapacitySlots();
+  auto restore = folly::makeGuard([&] {
+    admission.SetCapacityBytes(bytes);
+    admission.SetCapacitySlots(slots);
+  });
+  admission.SetCapacityBytes(8);
+  admission.SetCapacitySlots(2);
+  auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  auto source = std::make_shared<AsyncRangeFile>();
+  fs->async_source = source;
+  ASSERT_AND_ASSIGN(auto sparse, fs->GetInMemoryFile("sparse"));
+  auto cells = std::make_shared<VortexCellMetas>(1);
+  cells->front().flat_segment_ranges = {{4, 4}, {0, 5}, {10, 1}};
+  ASSERT_AND_ASSIGN(auto loader, VortexTranslater::Make(cells, fs, "source", fs, "sparse",
+                                                        CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                                                        VortexTranslater::AsyncLoadOptions{.read_window_bytes = 4}));
+  const auto usage = loader->estimated_loading_usage({0});
+  EXPECT_EQ(usage.shared_overhead.memory_bytes, 9);
+  EXPECT_EQ(usage.private_overhead.memory_bytes, 0);
+
+  using ReadFuture = AsyncRangeFile::ReadFuture;
+  std::array<ReadFuture, 2> reads{ReadFuture::Make(), ReadFuture::Make()};
+  std::array<std::promise<void>, 2> issued;
+  std::atomic<int> attempts{0};
+  source->on_read_async = [&](int64_t offset, int64_t length, uint8_t*) {
+    ++attempts;
+    if ((offset != 0 && offset != 4) || length != 4) {
+      return ReadFuture::MakeFinished(arrow::Status::IOError("unexpected window"));
+    }
+    issued[offset / 4].set_value();
+    return reads[offset / 4];
+  };
+
+  folly::CancellationSource stop;
+  milvus::OpContext ctx(stop.getToken());
+  const std::vector<milvus::cachinglayer::cid_t> ids{0};
+  auto pending =
+      std::async(std::launch::async, [&] { return folly::coro::blockingWait(loader->get_cells_async(&ctx, ids)); });
+  for (auto& signal : issued) {
+    EXPECT_EQ(signal.get_future().wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  }
+  stop.requestCancellation();
+  EXPECT_EQ(pending.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  const milvus::cachinglayer::LoadAdmissionRequest spare{1, 1};
+  if (admission.TryAcquire(spare, milvus::LoadSchedulingPriority::High)) {
+    admission.Release(spare);
+    ADD_FAILURE() << "pending reads released admission before completing";
+  }
+  for (auto& read : reads) {
+    read.MarkFinished(4);
+  }
+  try {
+    (void)pending.get();
+    FAIL() << "expected cancellation";
+  } catch (const milvus::SegcoreError& error) {
+    EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
+  }
+  EXPECT_EQ(attempts.load(), 2);
+  EXPECT_TRUE(sparse->WriteRanges().empty());
+  const milvus::cachinglayer::LoadAdmissionRequest request{8, 2};
+  ASSERT_TRUE(admission.TryAcquire(request, milvus::LoadSchedulingPriority::High));
+  admission.Release(request);
+
+  // With one slot, cancelling the next window must not mask the failed read.
+  admission.SetCapacitySlots(1);
+  attempts = 0;
+  source->on_read_async = [&](int64_t, int64_t, uint8_t*) {
+    ++attempts;
+    return ReadFuture::MakeFinished(arrow::Status::OutOfMemory("first window"));
+  };
+  try {
+    (void)folly::coro::blockingWait(loader->get_cells_async(nullptr, ids));
+    FAIL() << "expected the first window failure";
+  } catch (const milvus::SegcoreError& error) {
+    EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::MemAllocateFailed);
+  }
+  EXPECT_EQ(attempts.load(), 1);
+}
+
+TEST(VortexTranslaterResourceTest, AsyncLoadCleansUpBeforeRetry) {
+  auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  ASSERT_AND_ASSIGN(auto source, fs->GetInMemoryFile("source"));
+  ASSERT_STATUS_OK(source->WriteAt(0, arrow::Buffer::FromString("abcdefgh")));
+  ASSERT_AND_ASSIGN(auto sparse, fs->GetInMemoryFile("sparse"));
+  auto cells = std::make_shared<VortexCellMetas>(1);
+  cells->front().flat_segment_ranges = {{0, 8}};
+  for (const bool local_io : {false, true}) {
+    VortexTranslater::AsyncLoadOptions options{.read_window_bytes = 4, .use_local_io_pool = local_io};
+    ASSERT_AND_ASSIGN(auto loader, VortexTranslater::Make(cells, fs, "source", fs, "sparse",
+                                                          CacheWarmupPolicy::CacheWarmupPolicy_Disable, options));
+    // This throws on the blocking file's I/O worker, not where the read is submitted.
+    source->on_read = []() -> arrow::Result<int64_t> { throw std::bad_alloc(); };
+    try {
+      (void)loader->get_cells(nullptr, {0});
+      FAIL() << "expected native allocation failure";
+    } catch (const milvus::SegcoreError& error) {
+      EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::MemAllocateFailed);
+    }
+    source->on_read = [] { return 3; };
+    EXPECT_THROW((void)loader->get_cells(nullptr, {0}), milvus::SegcoreError);
+    source->on_read = {};
+    sparse->FailWriteAt(4);
+    try {
+      (void)loader->get_cells(nullptr, {0});
+      FAIL() << "expected partial write failure";
+    } catch (const milvus::SegcoreError& error) {
+      EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::StorageError);
+    }
+    ASSERT_AND_ASSIGN(auto cleared, sparse->ReadAt(0, 8));
+    EXPECT_EQ(cleared->ToString(), std::string(8, '\0'));
+    sparse->FailWriteAt(-1);
+    auto pinned = loader->get_cells(nullptr, {0});
+    ASSERT_AND_ASSIGN(auto data, sparse->ReadAt(0, 8));
+    EXPECT_EQ(data->ToString(), "abcdefgh");
+  }
 }
 
 TEST(VortexTranslaterResourceTest, OpenOnlyPolicyDisablesDataHandleBeforeCellLoadsAndReloads) {
