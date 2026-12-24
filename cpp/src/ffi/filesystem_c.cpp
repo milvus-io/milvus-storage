@@ -541,7 +541,9 @@ LoonFFIResult loon_filesystem_reader_readat_async(FileSystemReaderHandle handle,
                              : async_file->ReadAtAsyncInto(offset, nbytes, out_data);
     future.AddCallback(
         [input_file, callback, user_data, nbytes, offset](const arrow::Result<int64_t>& read_result) mutable {
-          (void)input_file;
+          // Drop our shared_ptr before invoking callback so the caller's handle
+          // releases the final reference when it still owns the reader.
+          input_file.reset();
           if (read_result.ok()) {
             auto bytes_read = read_result.ValueOrDie();
             if (bytes_read != nbytes) {

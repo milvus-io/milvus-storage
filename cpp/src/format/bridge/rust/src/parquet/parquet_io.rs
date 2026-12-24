@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 
 use crate::TOKIO_RT;
 use crate::filesystem_c::*;
-use crate::filesystem_object_store::{read_object_store_async_via_ffi, read_object_store_blocking};
+use crate::filesystem_object_store::read_object_store_blocking;
 use crate::lance_ffi::FileSystemWrapper;
 use crate::parquet_encryption::build_reader_decryption_properties;
 
@@ -184,6 +184,37 @@ async fn read_footer_bytes(
     Ok(combined.freeze())
 }
 
+/// Wraps `ReaderHandle` so its final `Drop` (`Close()`) never blocks a Tokio
+/// async worker thread, regardless of which owner releases the last `Arc`.
+struct ParquetReaderHandle(Option<ReaderHandle>);
+
+impl ParquetReaderHandle {
+    fn new(handle: ReaderHandle) -> Self {
+        Self(Some(handle))
+    }
+
+    fn as_reader(&self) -> &ReaderHandle {
+        self.0.as_ref().expect("reader handle live until drop")
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.as_reader().as_ptr()
+    }
+}
+
+impl Drop for ParquetReaderHandle {
+    fn drop(&mut self) {
+        let Some(handle) = self.0.take() else {
+            return;
+        };
+        if tokio::task::try_id().is_some() {
+            let _ = TOKIO_RT.spawn_blocking(move || drop(handle));
+        } else {
+            drop(handle);
+        }
+    }
+}
+
 type FileSizeSender = oneshot::Sender<std::result::Result<u64, LoonFFIError>>;
 
 unsafe extern "C" fn file_size_callback(
@@ -197,27 +228,32 @@ unsafe extern "C" fn file_size_callback(
 
 /// Queries the file size from an open reader handle, preferring the native async
 /// path and falling back to a blocking call when the filesystem returns `NOT_SUPPORT`.
-async fn get_file_size_async(reader: Arc<ReaderHandle>) -> Result<u64> {
+async fn get_file_size_async(reader: Arc<ParquetReaderHandle>) -> Result<u64> {
     // Spawn on TOKIO_RT so `reader` stays alive until the native callback
     // finishes even if the caller drops this future after submission.
     TOKIO_RT
         .spawn(async move {
             let (sender, receiver) = oneshot::channel();
-            let submit_result = {
-                let callback_ctx: *mut FileSizeSender = Box::into_raw(Box::new(sender));
-                let mut status = unsafe {
-                    loon_filesystem_reader_get_size_async(
-                        reader.ptr,
-                        file_size_callback,
-                        callback_ctx.cast(),
-                    )
-                };
-                let result = check_loon_ffi_result(&mut status, "submit get size");
-                if result.is_err() {
-                    unsafe { drop(Box::from_raw(callback_ctx)) };
-                }
-                result
-            };
+            let submit_reader = reader.clone();
+            let submit_result = TOKIO_RT
+                .spawn_blocking(move || {
+                    let callback_ctx: *mut FileSizeSender = Box::into_raw(Box::new(sender));
+                    let mut status = unsafe {
+                        loon_filesystem_reader_get_size_async(
+                            submit_reader.as_ptr(),
+                            file_size_callback,
+                            callback_ctx.cast(),
+                        )
+                    };
+                    let result = check_loon_ffi_result(&mut status, "submit get size");
+                    if result.is_err() {
+                        unsafe { drop(Box::from_raw(callback_ctx)) };
+                    }
+                    result
+                })
+                .await
+                .map_err(to_parquet_error)?;
+
             let async_result = match submit_result {
                 Ok(()) => receiver.await.map_err(to_parquet_error)?,
                 Err(err) => Err(err),
@@ -243,9 +279,100 @@ async fn get_file_size_async(reader: Arc<ReaderHandle>) -> Result<u64> {
         .map_err(to_parquet_error)?
 }
 
+struct AsyncReadCallbackState {
+    sender: oneshot::Sender<Result<Bytes>>,
+    buffer: BytesMut,
+    expected_len: usize,
+}
+
+unsafe extern "C" fn parquet_async_read_callback(
+    user_data: *mut c_void,
+    mut result: LoonFFIResult,
+    _bytes_read: u64,
+) {
+    // SAFETY: a successful native submission transfers exactly one Box to an
+    // exactly-once callback; immediate submission failure is reclaimed by the
+    // submitter instead.
+    let AsyncReadCallbackState {
+        sender,
+        mut buffer,
+        expected_len,
+    } = *unsafe { Box::from_raw(user_data.cast::<AsyncReadCallbackState>()) };
+
+    let read_result = check_loon_ffi_result(&mut result, "async Parquet read failed")
+        .map_err(to_parquet_error)
+        .map(|()| {
+            // SAFETY: `loon_filesystem_reader_readat_async` reports success only
+            // after writing the exact `expected_len` bytes into `buffer`.
+            unsafe { buffer.set_len(expected_len) };
+            buffer.freeze()
+        });
+    let _ = sender.send(read_result);
+}
+
+async fn submit_ffi_read(
+    reader: &Arc<ParquetReaderHandle>,
+    range: Range<u64>,
+    is_footer_read: bool,
+    done_tx: oneshot::Sender<Result<Bytes>>,
+) -> Result<()> {
+    let length = range.end - range.start;
+    let expected_len = usize::try_from(length).map_err(to_parquet_error)?;
+    let submit_reader = reader.clone();
+    TOKIO_RT
+        .spawn_blocking(move || {
+            let mut buffer = BytesMut::with_capacity(expected_len);
+            let out_data = buffer.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+            let state_ptr = Box::into_raw(Box::new(AsyncReadCallbackState {
+                sender: done_tx,
+                buffer,
+                expected_len,
+            }));
+
+            let mut result = unsafe {
+                loon_filesystem_reader_readat_async(
+                    submit_reader.as_ptr(),
+                    range.start,
+                    length,
+                    out_data,
+                    is_footer_read,
+                    parquet_async_read_callback,
+                    state_ptr.cast::<c_void>(),
+                )
+            };
+            if result.err_code != 0 {
+                unsafe { drop(Box::from_raw(state_ptr)) };
+                check_loon_ffi_result(&mut result, "submit async Parquet read")
+                    .map_err(to_parquet_error)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(to_parquet_error)?
+}
+
+async fn read_range_async_via_ffi(
+    reader: Arc<ParquetReaderHandle>,
+    range: Range<u64>,
+    is_footer_read: bool,
+) -> Result<Bytes> {
+    // Detached waiter keeps `reader` alive until native completion even if the
+    // caller cancels its wait; the callback only sends the read result.
+    let waiter = TOKIO_RT.spawn(async move {
+        let (done_tx, done_rx) = oneshot::channel();
+        submit_ffi_read(&reader, range, is_footer_read, done_tx).await?;
+        let result = done_rx.await;
+        drop(reader);
+        result.map_err(|_| {
+            ParquetError::General("async Parquet read completion channel closed".into())
+        })?
+    });
+    waiter.await.map_err(to_parquet_error)?
+}
+
 #[derive(Clone)]
 pub(crate) struct FilesystemParquetReader {
-    reader: Arc<ReaderHandle>,
+    reader: Arc<ParquetReaderHandle>,
     supports_native_async: bool,
     reading_footer: bool,
     path: Path,
@@ -289,7 +416,7 @@ impl FilesystemParquetReader {
         Ok(Self {
             supports_native_async: reader.supports_async,
             reading_footer: !disable_talon_before_open,
-            reader: Arc::new(reader),
+            reader: Arc::new(ParquetReaderHandle::new(reader)),
             path: Path::from(path),
             file_size,
             footer_size_hint,
@@ -307,16 +434,14 @@ impl FilesystemParquetReader {
             return Ok(Bytes::new());
         }
         let reader = self.reader.clone();
-        let path = self.path.clone();
         if self.supports_native_async {
-            read_object_store_async_via_ffi(reader, path, range, self.reading_footer)
-                .await
-                .map_err(to_parquet_error)
+            read_range_async_via_ffi(reader, range, self.reading_footer).await
         } else {
+            let path = self.path.clone();
             let read_len = usize::try_from(range.end - range.start).map_err(to_parquet_error)?;
             TOKIO_RT
                 .spawn_blocking(move || {
-                    read_object_store_blocking(&reader, &path, range.start, read_len)
+                    read_object_store_blocking(reader.as_reader(), &path, range.start, read_len)
                 })
                 .await
                 .map_err(to_parquet_error)?
@@ -380,7 +505,7 @@ impl AsyncFileReader for FilesystemParquetReader {
             // the underlying reader's native async capability for subsequent data reads.
             self.reading_footer = false;
             self.supports_native_async =
-                unsafe { loon_filesystem_reader_control_talon(self.reader.ptr, false) };
+                unsafe { loon_filesystem_reader_control_talon(self.reader.as_ptr(), false) };
 
             if let Some(reader_options) = options {
                 metadata_reader = metadata_reader

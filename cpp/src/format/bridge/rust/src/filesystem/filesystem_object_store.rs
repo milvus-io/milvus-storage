@@ -112,7 +112,7 @@ unsafe extern "C" fn object_store_async_read_callback(
     }
 }
 
-pub(crate) async fn read_object_store_async_via_ffi(
+async fn read_object_store_async_via_ffi(
     reader: Arc<ReaderHandle>,
     location: ObjectPath,
     range: Range<u64>,
