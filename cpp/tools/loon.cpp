@@ -632,9 +632,14 @@ static int DoDescribe(int argc, char** argv) {
 
     // Delta logs
     folly::dynamic dl_arr = folly::dynamic::array;
-    for (auto& dl : manifest->deltaLogs()) {
+    for (const auto& dl : manifest->deltaLogs()) {
+      folly::dynamic properties = folly::dynamic::object;
+      for (const auto& [key, value] : dl.properties) {
+        properties[key] = value;
+      }
       dl_arr.push_back(
-          folly::dynamic::object("path", dl.path)("type", static_cast<int>(dl.type))("num_entries", dl.num_entries));
+          folly::dynamic::object("path", dl.path)("type", static_cast<int>(dl.type))("num_entries", dl.num_entries)(
+              "file_size", dl.file_size)("memory_size", dl.memory_size)("properties", std::move(properties)));
     }
     root["delta_logs"] = std::move(dl_arr);
 

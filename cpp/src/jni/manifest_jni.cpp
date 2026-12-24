@@ -14,7 +14,9 @@
 
 #include "milvus-storage/ffi_jni.h"
 #include "jni_raii.h"
+#include <boost/locale/encoding_utf.hpp>
 #include <memory>
+#include <string>
 #include <vector>
 
 using namespace milvus_storage::jni;
@@ -28,6 +30,35 @@ struct TransactionOwner {
       loon_transaction_destroy(handle);
   }
 };
+
+// GetStringUTFChars uses modified UTF-8. Avro strings require standard UTF-8,
+// and the C API cannot represent embedded NULs.
+bool ReadDeltaLogString(JNIEnv* env, jstring value, std::string& out) {
+  if (value == nullptr) {
+    Throw(env, "java/lang/IllegalArgumentException", "Delta log string must not be null");
+    return false;
+  }
+  const auto length = env->GetStringLength(value);
+  std::vector<jchar> chars(length);
+  if (length == 0) {
+    out.clear();
+    return true;
+  }
+  env->GetStringRegion(value, 0, length, chars.data());
+  if (env->ExceptionCheck())
+    return false;
+  try {
+    out = boost::locale::conv::utf_to_utf<char>(chars.data(), chars.data() + length, boost::locale::conv::stop);
+  } catch (const boost::locale::conv::conversion_error&) {
+    Throw(env, "java/lang/IllegalArgumentException", "Invalid UTF-16 in delta log string");
+    return false;
+  }
+  if (out.find('\0') != std::string::npos) {
+    Throw(env, "java/lang/IllegalArgumentException", "Delta log string contains an embedded NUL");
+    return false;
+  }
+  return true;
+}
 
 jlongArray OpenManifest(JNIEnv* env, jstring path, jlong properties, jlong version) {
   ScopedUtf8 p(env, path);
@@ -198,17 +229,42 @@ JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transacti
   });
 }
 
-JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transactionAddDeltaLog(
-    JNIEnv* env, jobject, jlong handle, jstring path, jlong entries) {
+JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transactionAddDeltaLog(JNIEnv* env,
+                                                                                              jobject,
+                                                                                              jlong handle,
+                                                                                              jstring path,
+                                                                                              jlong entries,
+                                                                                              jlong file_size,
+                                                                                              jlong memory_size,
+                                                                                              jobjectArray keys,
+                                                                                              jobjectArray values) {
   GuardVoid(env, [&] {
-    ScopedUtf8 p(env, path);
-    if (!p.valid())
+    std::string delta_path;
+    if (!ReadDeltaLogString(env, path, delta_path))
       return;
     if (entries < 0) {
       Throw(env, "java/lang/IllegalArgumentException", "Delta entry count must be nonnegative");
       return;
     }
-    CheckResult(env, loon_transaction_add_delta_log(static_cast<LoonTransactionHandle>(handle), p.get(), entries));
+    if (!keys || !values || env->GetArrayLength(keys) != env->GetArrayLength(values)) {
+      Throw(env, "java/lang/IllegalArgumentException", "Delta log property keys and values must have equal lengths");
+      return;
+    }
+    const auto count = env->GetArrayLength(keys);
+    std::vector<std::string> property_keys(count), property_values(count);
+    std::vector<LoonProperty> property_entries(count);
+    for (jsize i = 0; i < count; ++i) {
+      LocalRef<jstring> key(env, static_cast<jstring>(env->GetObjectArrayElement(keys, i)));
+      if (env->ExceptionCheck() || !ReadDeltaLogString(env, key.get(), property_keys[i]))
+        return;
+      LocalRef<jstring> value(env, static_cast<jstring>(env->GetObjectArrayElement(values, i)));
+      if (env->ExceptionCheck() || !ReadDeltaLogString(env, value.get(), property_values[i]))
+        return;
+      property_entries[i] = {property_keys[i].data(), property_values[i].data()};
+    }
+    const LoonProperties properties{property_entries.data(), property_entries.size()};
+    CheckResult(env, loon_transaction_add_delta_log(static_cast<LoonTransactionHandle>(handle), delta_path.c_str(),
+                                                    entries, file_size, memory_size, &properties));
   });
 }
 

@@ -203,9 +203,7 @@ class ExternalTable:
         check_result(result)
 
         c_manifest = manifest_ptr[0]
-        manifest = Manifest._from_c(c_manifest, ffi)
-
-        # Free C manifest
-        lib.loon_manifest_destroy(c_manifest)
-
-        return manifest
+        try:
+            return Manifest._from_c(c_manifest, ffi)
+        finally:
+            lib.loon_manifest_destroy(c_manifest)

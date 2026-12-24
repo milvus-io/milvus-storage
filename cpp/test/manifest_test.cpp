@@ -94,7 +94,7 @@ TEST_F(ManifestTest, KnownSizeSkipsMetadataLookup) {
     }
   };
   const auto path = get_manifest_filepath(base_path_, 1);
-  Manifest manifest({}, {{get_delta_filepath(base_path_, "delete"), DeltaLogType::PRIMARY_KEY, 7}});
+  Manifest manifest({}, {{get_delta_filepath(base_path_, "delete"), DeltaLogType::PRIMARY_KEY, 7, 0, 0}});
   int64_t size = -1;
   ASSERT_STATUS_OK(Manifest::WriteTo(fs_, path, manifest, &size));
   ASSERT_AND_ASSIGN(auto info, fs_->GetFileInfo(path));
@@ -263,12 +263,10 @@ TEST_F(ManifestTest, ColumnGroupsRoundTrip) {
 }
 
 TEST_F(ManifestTest, DeltaLogsRoundTrip) {
-  DeltaLog d1{
-      .path = get_delta_filepath(base_path_, "del1.parquet"), .type = DeltaLogType::PRIMARY_KEY, .num_entries = 50};
-  DeltaLog d2{
-      .path = get_delta_filepath(base_path_, "del2.parquet"), .type = DeltaLogType::POSITIONAL, .num_entries = 30};
-  DeltaLog d3{
-      .path = get_delta_filepath(base_path_, "del3.parquet"), .type = DeltaLogType::EQUALITY, .num_entries = 10};
+  const DeltaLog d1{get_delta_filepath(base_path_, "del1.parquet"), DeltaLogType::PRIMARY_KEY, 50, 0, 0};
+  DeltaLog d2{get_delta_filepath(base_path_, "del2.parquet"), DeltaLogType::POSITIONAL, 30, 5000000000, 6000000000};
+  d2.properties = {{"codec", "zstd"}};
+  const DeltaLog d3{get_delta_filepath(base_path_, "del3.parquet"), DeltaLogType::EQUALITY, 10, 512, 1024};
 
   Manifest manifest({}, {d1, d2, d3});
   auto read_back = RoundTrip(manifest);
@@ -276,10 +274,28 @@ TEST_F(ManifestTest, DeltaLogsRoundTrip) {
   ASSERT_EQ(read_back->deltaLogs().size(), 3);
   EXPECT_EQ(read_back->deltaLogs()[0].type, DeltaLogType::PRIMARY_KEY);
   EXPECT_EQ(read_back->deltaLogs()[0].num_entries, 50);
+  EXPECT_EQ(read_back->deltaLogs()[0].file_size, 0);
+  EXPECT_EQ(read_back->deltaLogs()[0].memory_size, 0);
+  EXPECT_TRUE(read_back->deltaLogs()[0].properties.empty());
   EXPECT_EQ(read_back->deltaLogs()[1].type, DeltaLogType::POSITIONAL);
   EXPECT_EQ(read_back->deltaLogs()[1].num_entries, 30);
+  EXPECT_EQ(read_back->deltaLogs()[1].file_size, d2.file_size);
+  EXPECT_EQ(read_back->deltaLogs()[1].memory_size, d2.memory_size);
+  EXPECT_EQ(read_back->deltaLogs()[1].properties, d2.properties);
   EXPECT_EQ(read_back->deltaLogs()[2].type, DeltaLogType::EQUALITY);
   EXPECT_EQ(read_back->deltaLogs()[2].num_entries, 10);
+  EXPECT_EQ(read_back->deltaLogs()[2].file_size, d3.file_size);
+  EXPECT_EQ(read_back->deltaLogs()[2].memory_size, d3.memory_size);
+  EXPECT_EQ(read_back->deltaLogs()[2].properties, d3.properties);
+
+  auto& delta = manifest.deltaLogs()[0];
+  for (auto* size : {&delta.file_size, &delta.memory_size}) {
+    *size = -1;
+    std::ostringstream output;
+    EXPECT_TRUE(manifest.serialize(output).IsInvalid());
+    EXPECT_TRUE(output.str().empty());
+    *size = 0;
+  }
 }
 
 TEST_F(ManifestTest, StatsRoundTrip) {
@@ -408,8 +424,7 @@ TEST_F(ManifestTest, FullManifestRoundTrip) {
   auto cg2 = MakeCG({"value", "vector"}, LOON_FORMAT_PARQUET,
                     {{.path = get_data_filepath(base_path_, "cg2.parquet"), .start_index = 0, .end_index = 1000}});
 
-  std::vector<DeltaLog> deltas = {
-      {.path = get_delta_filepath(base_path_, "del.parquet"), .type = DeltaLogType::PRIMARY_KEY, .num_entries = 20}};
+  std::vector<DeltaLog> deltas = {{get_delta_filepath(base_path_, "del.parquet"), DeltaLogType::PRIMARY_KEY, 20, 0, 0}};
 
   Statistics stat;
   stat.paths = {get_stats_filepath(base_path_, "bloom.bin")};
@@ -687,8 +702,7 @@ TEST_F(ManifestTest, ColumnGroupsXFormatsXFiles) {
                              .end_index = 3000,
                              .properties = {{api::kPropertyMetadata, std::string(1, '\x02')}}}});
 
-  DeltaLog delta{
-      .path = get_delta_filepath(base_path_, "del.parquet"), .type = DeltaLogType::POSITIONAL, .num_entries = 100};
+  const DeltaLog delta{get_delta_filepath(base_path_, "del.parquet"), DeltaLogType::POSITIONAL, 100, 0, 0};
 
   Statistics stat;
   stat.paths = {get_stats_filepath(base_path_, "bloom.bin")};

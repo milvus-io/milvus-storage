@@ -10,6 +10,8 @@ import org.apache.arrow.c.{ArrowArray, ArrowSchema, Data}
 import org.apache.arrow.memory.RootAllocator
 import org.apache.arrow.vector.{BigIntVector, VarCharVector, VectorSchemaRoot}
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType, Schema}
+import org.apache.avro.file.DataFileReader
+import org.apache.avro.generic.{GenericDatumReader, GenericRecord}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -122,6 +124,45 @@ class MilvusStorageJniRegressionTest extends AnyFunSuite with Matchers {
       } finally writerSchema.close()
       properties.free()
       allocator.close()
+      removeTree(work)
+    }
+  }
+
+  test("addDeltaLog validates sizes and preserves UTF-8 metadata") {
+    val work = Files.createTempDirectory("storage-jni-delta")
+    val properties = new MilvusStorageProperties()
+    val transaction = new MilvusStorageTransaction()
+    try {
+      val deltaDir = Files.createDirectories(work.resolve("segment/_delta"))
+      val delta = Files.write(deltaDir.resolve("delete-🧪.log"), "42\n".getBytes(UTF_8))
+      val deltaProperties = Map("codec" -> "zstd", "标签🗂" -> "删除🧪", "empty" -> "")
+      properties.create(Map("fs.storage_type" -> "local", "fs.root_path" -> work.toString))
+      transaction.begin("segment", properties)
+      intercept[IllegalArgumentException](transaction.addDeltaLog("bad.log", 1L, -1L, 0L))
+      intercept[IllegalArgumentException](transaction.addDeltaLog("bad.log", 1L, 0L, -1L))
+      intercept[IllegalArgumentException](transaction.addDeltaLog("bad.log", 1L, 0L, 0L, Map("key" -> "a\u0000b")))
+      intercept[IllegalArgumentException](transaction.addDeltaLog("bad.log", 1L, 0L, 0L, Map("a\u0000b" -> "value")))
+      transaction.addDeltaLog(delta.getFileName.toString, 1L, Files.size(delta), 6000000000L, deltaProperties)
+      transaction.addDeltaLog("marker", 0L, 0L, 0L)
+      val version = transaction.commit()
+
+      val file = work.resolve(s"segment/_metadata/manifest-$version.avro").toFile
+      val reader = new DataFileReader[GenericRecord](file, new GenericDatumReader[GenericRecord]())
+      try {
+        val logs = reader.next().get("delta_logs").asInstanceOf[java.util.List[GenericRecord]]
+        logs.size() shouldBe 2
+        logs.get(0).get("path").toString shouldBe delta.getFileName.toString
+        logs.get(0).get("file_size") shouldBe Files.size(delta)
+        logs.get(0).get("memory_size") shouldBe 6000000000L
+        val stored = logs.get(0).get("properties").asInstanceOf[java.util.Map[CharSequence, CharSequence]]
+        stored.asScala.map { case (key, value) => key.toString -> value.toString }.toMap shouldBe deltaProperties
+        logs.get(1).get("file_size") shouldBe 0L
+        logs.get(1).get("memory_size") shouldBe 0L
+        logs.get(1).get("properties").asInstanceOf[java.util.Map[_, _]].isEmpty shouldBe true
+      } finally reader.close()
+    } finally {
+      transaction.close()
+      properties.free()
       removeTree(work)
     }
   }

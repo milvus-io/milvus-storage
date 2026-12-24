@@ -248,8 +248,8 @@ TEST_F(ColumnGroupsTest, StatsRoundTrip) {
 
 TEST_F(ColumnGroupsTest, DeltaLogRoundTrip) {
   std::vector<DeltaLog> delta_logs;
-  delta_logs.push_back({base_path_ + "/_delta/pk_delete_1.bin", DeltaLogType::PRIMARY_KEY, 100});
-  delta_logs.push_back({base_path_ + "/_delta/pos_delete_2.bin", DeltaLogType::POSITIONAL, 50});
+  delta_logs.push_back({base_path_ + "/_delta/pk_delete_1.bin", DeltaLogType::PRIMARY_KEY, 100, 0, 0});
+  delta_logs.push_back({base_path_ + "/_delta/pos_delete_2.bin", DeltaLogType::POSITIONAL, 50, 0, 0});
 
   auto manifest = std::make_shared<Manifest>(test_cgs_, delta_logs, std::map<std::string, Statistics>());
 
@@ -267,7 +267,7 @@ TEST_F(ColumnGroupsTest, DeltaLogRoundTrip) {
 
 TEST_F(ColumnGroupsTest, AllFieldsRoundTrip) {
   std::vector<DeltaLog> delta_logs;
-  delta_logs.push_back({base_path_ + "/_delta/del.bin", DeltaLogType::EQUALITY, 10});
+  delta_logs.push_back({base_path_ + "/_delta/del.bin", DeltaLogType::EQUALITY, 10, 0, 0});
 
   std::map<std::string, Statistics> stats;
   Statistics stat;

@@ -107,7 +107,7 @@ class TransactionTest : public ::testing::Test {
 
 TEST_F(TransactionTest, CommitReturnsManifestSize) {
   ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
-  transaction->AddDeltaLog({get_delta_filepath(base_path_, "delete"), DeltaLogType::PRIMARY_KEY, 7});
+  transaction->AddDeltaLog({get_delta_filepath(base_path_, "delete"), DeltaLogType::PRIMARY_KEY, 7, 0, 0});
   int64_t size = -1;
   ASSERT_AND_ASSIGN(const auto version, transaction->Commit(&size));
   ASSERT_AND_ASSIGN(auto info, fs_->GetFileInfo(get_manifest_filepath(base_path_, version)));
@@ -239,7 +239,7 @@ TEST_F(TransactionTest, IndexPathsSurviveIndependentCommits) {
         if (update == 0) {
           transaction->UpdateStat("bloom", Statistics{{"bloom.bin"}, {{"fpp", "0.01"}}});
         } else if (update == 1) {
-          transaction->AddDeltaLog({"delete.parquet", DeltaLogType::PRIMARY_KEY, 7});
+          transaction->AddDeltaLog({"delete.parquet", DeltaLogType::PRIMARY_KEY, 7, 0, 0});
         } else if (update == 2) {
           auto replacement = expected.back();
           replacement.path = segment + "/_index/replacement";
@@ -272,7 +272,7 @@ TEST_F(TransactionTest, ApplyUpdatesValidatesOnlyAddedIndexPaths) {
   // Applying stats/delta updates does not revalidate retained metadata.
   Updates metadata;
   metadata.UpdateStat("bloom", Statistics{{"bloom.bin"}, {}});
-  metadata.AddDeltaLog({"delete.parquet", DeltaLogType::PRIMARY_KEY, 7});
+  metadata.AddDeltaLog({"delete.parquet", DeltaLogType::PRIMARY_KEY, 7, 0, 0});
   ASSERT_AND_ASSIGN(auto retained, applyUpdates(manifest, metadata));
   ASSERT_EQ(retained->indexes().size(), 1);
   EXPECT_EQ(retained->indexes()[0].path, "../existing");
@@ -1109,7 +1109,7 @@ TEST_F(TransactionTest, IndexInvalidationUsesFieldID) {
         } else if (update == 2) {
           txn->UpdateStat("bloom", Statistics{{"bloom.bin"}, {}});
         } else if (update == 3) {
-          txn->AddDeltaLog({"delete.parquet", DeltaLogType::PRIMARY_KEY, 1});
+          txn->AddDeltaLog({"delete.parquet", DeltaLogType::PRIMARY_KEY, 1, 0, 0});
         } else {
           txn->AddColumnGroup(group({"106"}, true));
         }
@@ -1227,12 +1227,7 @@ TEST_F(TransactionTest, IndexNotDeprecatedByDeltaLogTest) {
   {
     ASSERT_AND_ASSIGN(auto transaction, Transaction::Open(fs_, base_path_));
 
-    DeltaLog delta;
-    delta.path = base_path_ + "/_delta/delete_001.parquet";
-    delta.type = DeltaLogType::PRIMARY_KEY;
-    delta.num_entries = 100;
-
-    transaction->AddDeltaLog(delta);
+    transaction->AddDeltaLog({base_path_ + "/_delta/delete_001.parquet", DeltaLogType::PRIMARY_KEY, 100, 0, 0});
     ASSERT_AND_ASSIGN(auto committed_version, transaction->Commit());
     ASSERT_EQ(committed_version, 2);
 

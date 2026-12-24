@@ -127,14 +127,25 @@ struct codec_traits<milvus_storage::api::DeltaLog> {
     auto type_int = static_cast<int32_t>(delta_log.type);
     avro::encode(e, type_int);
     avro::encode(e, delta_log.num_entries);
+    avro::encode(e, delta_log.properties);
+    avro::encode(e, delta_log.file_size);
+    avro::encode(e, delta_log.memory_size);
   }
 
-  static void decode(Decoder& d, milvus_storage::api::DeltaLog& delta_log) {
+  static void decodeLegacyFields(Decoder& d, milvus_storage::api::DeltaLog& delta_log) {
     avro::decode(d, delta_log.path);
     int32_t type_int;
     avro::decode(d, type_int);
     delta_log.type = static_cast<milvus_storage::api::DeltaLogType>(type_int);
     avro::decode(d, delta_log.num_entries);
+  }
+
+  static void decode(Decoder& d, milvus_storage::api::DeltaLog& delta_log) {
+    decodeLegacyFields(d, delta_log);
+    // Avro resolves fields present in the writer schema before supplying defaults for missing sizes.
+    avro::decode(d, delta_log.properties);
+    avro::decode(d, delta_log.file_size);
+    avro::decode(d, delta_log.memory_size);
   }
 };
 
@@ -289,7 +300,10 @@ static const char* const MANIFEST_SCHEMA_JSON = R"({
       "type": "record", "name": "DeltaLog", "fields": [
         {"name": "path", "type": "string"},
         {"name": "type", "type": "int"},
-        {"name": "num_entries", "type": "long"}
+        {"name": "num_entries", "type": "long"},
+        {"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}},
+        {"name": "file_size", "type": "long", "default": 0},
+        {"name": "memory_size", "type": "long", "default": 0}
       ]
     }}},
     {"name": "stats", "type": {"type": "map", "values": {
@@ -416,8 +430,23 @@ Manifest& Manifest::operator=(const Manifest& other) {
   return *this;
 }
 
-// The raw backup codec also reads and writes these names without path conversion.
-static arrow::Status CheckVoeLayout(const std::vector<VoeGroup>& groups) {
+arrow::Status DeltaLog::ValidateSizes() const {
+  if (file_size < 0 || memory_size < 0) {
+    return arrow::Status::Invalid("Delta log sizes must be nonnegative for ", path, ", file_size=", file_size,
+                                  ", memory_size=", memory_size);
+  }
+  return arrow::Status::OK();
+}
+
+static arrow::Status CheckManifestMetadata(const Manifest& manifest) {
+  // Reject negative delta log sizes on both read and write, since backup and restore bypass the transaction API.
+  // Zero means unknown and is the default for older manifests that omit these fields.
+  for (const auto& delta : manifest.deltaLogs()) {
+    ARROW_RETURN_NOT_OK(delta.ValidateSizes());
+  }
+
+  // The raw backup codec also reads and writes these names without path conversion.
+  const auto& groups = manifest.voeGroups();
   for (size_t i = 0; i < groups.size(); ++i) {
     const auto& group = groups[i];
     if (group.group_id != static_cast<int64_t>(i) || group.fields.empty() != group.files.empty()) {
@@ -435,7 +464,7 @@ static arrow::Status CheckVoeLayout(const std::vector<VoeGroup>& groups) {
 
 arrow::Status Manifest::serialize(std::ostream& output_stream) const {
   try {
-    ARROW_RETURN_NOT_OK(CheckVoeLayout(voe_groups_));
+    ARROW_RETURN_NOT_OK(CheckManifestMetadata(*this));
     auto avro_output = avro::ostreamOutputStream(output_stream);
     avro::DataFileWriter<Manifest> writer(std::move(avro_output), getManifestSchema());
     writer.write(*this);
@@ -480,7 +509,7 @@ arrow::Status Manifest::deserialize(std::istream& input_stream) {
       if (!reader.read(*this)) {
         return error("Failed to deserialize Manifest: no record in Avro file");
       }
-      const auto status = CheckVoeLayout(voe_groups_);
+      const auto status = CheckManifestMetadata(*this);
       if (!status.ok()) {
         return error(status.message());
       }
@@ -540,7 +569,13 @@ void Manifest::deserializeLegacy(std::istream& input_stream) {
       column_groups_.push_back(std::move(cg));
     }
   }
-  avro::decode(*decoder, delta_logs_);
+  // The raw MILV format predates delta file sizes and has no writer schema.
+  delta_logs_.clear();
+  for (size_t n = decoder->arrayStart(); n != 0; n = decoder->arrayNext()) {
+    for (size_t i = 0; i < n; ++i) {
+      avro::codec_traits<DeltaLog>::decodeLegacyFields(*decoder, delta_logs_.emplace_back());
+    }
+  }
 
   if (version >= 3) {
     avro::decode(*decoder, stats_);

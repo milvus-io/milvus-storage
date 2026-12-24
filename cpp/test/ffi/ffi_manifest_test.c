@@ -433,12 +433,23 @@ static void test_add_delta_log(void) {
                              1 /* retry_limit */, &tranhandle);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
-  // Add delta log
-  rc = loon_transaction_add_delta_log(tranhandle, "delta_log_path_1.log", 100);
+  // Invalid sizes must not add entries to the transaction.
+  rc = loon_transaction_add_delta_log(tranhandle, "bad-file.log", 1, -1, 0, NULL);
+  ck_assert_int_eq(rc.err_code, LOON_INVALID_ARGS);
+  loon_ffi_free_result(&rc);
+  rc = loon_transaction_add_delta_log(tranhandle, "bad-memory.log", 1, 0, -1, NULL);
+  ck_assert_int_eq(rc.err_code, LOON_INVALID_ARGS);
+  loon_ffi_free_result(&rc);
+
+  // Sizes are 64-bit byte counts, independent of optional metadata.
+  LoonProperty metadata[] = {{"codec", "zstd"}};
+  LoonProperties delta_properties = {metadata, 1};
+  rc = loon_transaction_add_delta_log(tranhandle, "delta_log_path_1.log", 100, INT64_C(5000000000), INT64_C(6000000000),
+                                      &delta_properties);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
   // Add another delta log
-  rc = loon_transaction_add_delta_log(tranhandle, "delta_log_path_2.log", 200);
+  rc = loon_transaction_add_delta_log(tranhandle, "delta_log_path_2.log", 200, 0, 0, NULL);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
   // Commit
@@ -466,6 +477,16 @@ static void test_add_delta_log(void) {
                 "Expected path %s to contain delta_log_path_2.log", cmanifest->delta_logs.delta_log_paths[1]);
   ck_assert_int_eq(cmanifest->delta_logs.delta_log_num_entries[0], 100);
   ck_assert_int_eq(cmanifest->delta_logs.delta_log_num_entries[1], 200);
+  ck_assert(cmanifest->delta_logs.file_sizes != NULL);
+  ck_assert(cmanifest->delta_logs.memory_sizes != NULL);
+  ck_assert_int_eq(cmanifest->delta_logs.file_sizes[0], INT64_C(5000000000));
+  ck_assert_int_eq(cmanifest->delta_logs.memory_sizes[0], INT64_C(6000000000));
+  ck_assert_int_eq(cmanifest->delta_logs.file_sizes[1], 0);
+  ck_assert_int_eq(cmanifest->delta_logs.memory_sizes[1], 0);
+  ck_assert(cmanifest->delta_logs.properties != NULL);
+  ck_assert_int_eq(cmanifest->delta_logs.properties[0].count, 1);
+  ck_assert_str_eq(loon_properties_get(&cmanifest->delta_logs.properties[0], "codec"), "zstd");
+  ck_assert_int_eq(cmanifest->delta_logs.properties[1].count, 0);
 
   // Clean up - this will also test the delta_logs cleanup path in loon_manifest_destroy
   loon_manifest_destroy(cmanifest);
@@ -690,11 +711,11 @@ static void test_transaction_error_handling(void) {
   loon_ffi_free_result(&rc);
 
   // Test null arguments for loon_transaction_add_delta_log
-  rc = loon_transaction_add_delta_log(0, "path", 100);
+  rc = loon_transaction_add_delta_log(0, "path", 100, 0, 0, NULL);
   ck_assert(!loon_ffi_is_success(&rc));
   loon_ffi_free_result(&rc);
 
-  rc = loon_transaction_add_delta_log((LoonTransactionHandle)1, NULL, 100);
+  rc = loon_transaction_add_delta_log((LoonTransactionHandle)1, NULL, 100, 0, 0, NULL);
   ck_assert(!loon_ffi_is_success(&rc));
   loon_ffi_free_result(&rc);
 
@@ -894,6 +915,10 @@ static void test_manifest_serialization_round_trip(void) {
       .columns = columns, .num_of_columns = 2, .format = "parquet", .files = &file, .num_of_files = 1};
   const char* delta_paths[] = {"_delta/delete.log"};
   uint32_t delta_entries[] = {42};
+  int64_t delta_file_sizes[] = {8192};
+  int64_t delta_memory_sizes[] = {16384};
+  LoonProperty delta_entries_properties[] = {{"codec", "zstd"}};
+  LoonProperties delta_properties[] = {{delta_entries_properties, 1}};
   const char* stat_keys[] = {"bloom_filter.100"};
   const char* stat_paths[] = {"source/_stats/bloom.bin"};
   const char** stat_files[] = {stat_paths};
@@ -938,7 +963,7 @@ static void test_manifest_serialization_round_trip(void) {
   LoonVoeGroup voe[] = {{0, NULL, 0, NULL, 0}, {1, voe_fields, 2, voe_files, 2}};
   const LoonManifest manifest = {
       .column_groups = {&group, 1},
-      .delta_logs = {delta_paths, delta_entries, 1},
+      .delta_logs = {delta_paths, delta_entries, 1, delta_file_sizes, delta_memory_sizes, delta_properties},
       .stats = {stat_keys, stat_files, stat_counts, stat_metadata_keys, stat_metadata_values, stat_counts, 1},
       .lob_files = {&lob, 1},
       .indexes = {&index, 1},
@@ -974,6 +999,11 @@ static void test_manifest_serialization_round_trip(void) {
   ck_assert_int_eq(restored->delta_logs.num_delta_logs, 1);
   ck_assert_str_eq(restored->delta_logs.delta_log_paths[0], "_delta/delete.log");
   ck_assert_int_eq(restored->delta_logs.delta_log_num_entries[0], 42);
+  ck_assert_int_eq(restored->delta_logs.file_sizes[0], 8192);
+  ck_assert_int_eq(restored->delta_logs.memory_sizes[0], 16384);
+  ck_assert(restored->delta_logs.properties != NULL);
+  ck_assert_int_eq(restored->delta_logs.properties[0].count, 1);
+  ck_assert_str_eq(loon_properties_get(&restored->delta_logs.properties[0], "codec"), "zstd");
   ck_assert_int_eq(restored->stats.num_stats, 1);
   ck_assert_str_eq(restored->stats.stat_keys[0], "bloom_filter.100");
   ck_assert_int_eq(restored->stats.stat_file_counts[0], 1);
@@ -1025,6 +1055,21 @@ static void test_manifest_serialization_round_trip(void) {
   ck_assert_str_eq(restored_index->property_keys[0], "storage_version");
   ck_assert_str_eq(restored_index->property_values[0], "3");
   loon_manifest_destroy(restored);
+
+  LoonManifest missing_sizes = manifest;
+  missing_sizes.delta_logs.file_sizes = NULL;
+  rc = loon_manifest_serialize(&missing_sizes, &data, &size);
+  ck_assert(!loon_ffi_is_success(&rc));
+  ck_assert(data == NULL);
+  ck_assert_int_eq(size, 0);
+  loon_ffi_free_result(&rc);
+
+  delta_entries_properties[0].value = NULL;
+  rc = loon_manifest_serialize(&manifest, &data, &size);
+  ck_assert(!loon_ffi_is_success(&rc));
+  ck_assert(data == NULL);
+  ck_assert_int_eq(size, 0);
+  loon_ffi_free_result(&rc);
 }
 
 static void test_empty_manifest_serialization(void) {

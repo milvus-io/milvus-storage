@@ -214,12 +214,21 @@ class MilvusStorageTransaction extends AutoCloseable {
     transactionUpdateStat(transactionHandle, name, paths, entries.map(_._1), entries.map(_._2))
   }
 
-  /** Register a primary-key delta log. */
-  def addDeltaLog(path: String, entries: Long): Unit = {
+  /** Register a primary-key delta log. Pass 0 for an unknown size. */
+  def addDeltaLog(path: String, entries: Long, fileSize: Long, memorySize: Long): Unit =
+    addDeltaLog(path, entries, fileSize, memorySize, Map.empty)
+
+  /** Register a delta log with file and uncompressed sizes in bytes and optional metadata. */
+  def addDeltaLog(path: String, entries: Long, fileSize: Long, memorySize: Long,
+                  properties: Map[String, String]): Unit = {
     requireActive()
     require(path != null && path.nonEmpty, "Delta log path must not be empty")
     require(entries >= 0L, "Delta entry count must be nonnegative")
-    transactionAddDeltaLog(transactionHandle, path, entries)
+    require(fileSize >= 0L, "Delta log file size must be nonnegative")
+    require(memorySize >= 0L, "Delta log memory size must be nonnegative")
+    require(properties != null, "Delta log properties must not be null")
+    val pairs = properties.toArray
+    transactionAddDeltaLog(transactionHandle, path, entries, fileSize, memorySize, pairs.map(_._1), pairs.map(_._2))
   }
 
   private def requireActive(): Unit = {
@@ -235,7 +244,9 @@ class MilvusStorageTransaction extends AutoCloseable {
   // Native method declarations
   @native private def transactionUpdateStat(handle: Long, name: String, paths: Array[String],
                                             metadataKeys: Array[String], metadataValues: Array[String]): Unit
-  @native private def transactionAddDeltaLog(handle: Long, path: String, entries: Long): Unit
+  @native private def transactionAddDeltaLog(handle: Long, path: String, entries: Long,
+                                             fileSize: Long, memorySize: Long,
+                                             propertyKeys: Array[String], propertyValues: Array[String]): Unit
   @native private def transactionBegin(basePath: String, propertiesPtr: Long,
                                        readVersion: Long, resolveId: Int, retryLimit: Int): Long
   @native private def transactionGetColumnGroups(transactionHandle: Long): Long

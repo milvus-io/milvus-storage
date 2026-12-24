@@ -19,6 +19,7 @@
 #include <limits>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 #include <random>
 
 #include "milvus-storage/column_groups.h"
@@ -243,8 +244,8 @@ TEST_F(BridgeTest, ExportImportManifestWithDeltaLogsAndStats) {
 
   // Create delta logs
   std::vector<DeltaLog> delta_logs;
-  delta_logs.push_back(DeltaLog{.path = "delta_log_1.log", .type = DeltaLogType::PRIMARY_KEY, .num_entries = 100});
-  delta_logs.push_back(DeltaLog{.path = "delta_log_2.log", .type = DeltaLogType::PRIMARY_KEY, .num_entries = 200});
+  delta_logs.emplace_back("delta_log_1.log", DeltaLogType::PRIMARY_KEY, 100, 1024, 2048);
+  delta_logs.emplace_back("delta_log_2.log", DeltaLogType::PRIMARY_KEY, 200, 0, 0);
 
   // Create stats
   std::map<std::string, Statistics> stats;
@@ -273,6 +274,11 @@ TEST_F(BridgeTest, ExportImportManifestWithDeltaLogsAndStats) {
   ASSERT_STREQ(cmanifest->delta_logs.delta_log_paths[1], "delta_log_2.log");
   ASSERT_EQ(cmanifest->delta_logs.delta_log_num_entries[0], 100);
   ASSERT_EQ(cmanifest->delta_logs.delta_log_num_entries[1], 200);
+  ASSERT_NE(cmanifest->delta_logs.file_sizes, nullptr);
+  ASSERT_NE(cmanifest->delta_logs.memory_sizes, nullptr);
+  EXPECT_EQ(cmanifest->delta_logs.file_sizes[0], 1024);
+  EXPECT_EQ(cmanifest->delta_logs.memory_sizes[0], 2048);
+  EXPECT_EQ(cmanifest->delta_logs.properties, nullptr);
 
   // Verify stats
   ASSERT_EQ(cmanifest->stats.num_stats, 2);
@@ -294,8 +300,12 @@ TEST_F(BridgeTest, ExportImportManifestWithDeltaLogsAndStats) {
   ASSERT_EQ(imported_manifest->deltaLogs().size(), 2);
   ASSERT_EQ(imported_manifest->deltaLogs()[0].path, "delta_log_1.log");
   ASSERT_EQ(imported_manifest->deltaLogs()[0].num_entries, 100);
+  EXPECT_EQ(imported_manifest->deltaLogs()[0].file_size, 1024);
+  EXPECT_EQ(imported_manifest->deltaLogs()[0].memory_size, 2048);
   ASSERT_EQ(imported_manifest->deltaLogs()[1].path, "delta_log_2.log");
   ASSERT_EQ(imported_manifest->deltaLogs()[1].num_entries, 200);
+  EXPECT_EQ(imported_manifest->deltaLogs()[1].file_size, 0);
+  EXPECT_EQ(imported_manifest->deltaLogs()[1].memory_size, 0);
 
   // Verify imported stats
   const auto& imported_stats = imported_manifest->stats();
@@ -307,6 +317,17 @@ TEST_F(BridgeTest, ExportImportManifestWithDeltaLogsAndStats) {
 
   // Clean up
   loon_manifest_destroy(cmanifest);
+
+  // Transaction and external table reads use the bridge directly, without the backup decoder.
+  const std::string embedded_nul("a\0b", 3);
+  const std::pair<std::string, std::string> invalid[] = {{embedded_nul, "value"}, {"key", embedded_nul}};
+  for (const auto& [key, value] : invalid) {
+    manifest->deltaLogs().back().properties = {{key, value}};
+    LoonManifest* exported = nullptr;
+    EXPECT_TRUE(manifest_export(manifest, &exported).IsNotImplemented());
+    EXPECT_EQ(exported, nullptr);
+    loon_manifest_destroy(exported);
+  }
 }
 
 // Test export manifest with empty delta logs and stats
@@ -478,7 +499,8 @@ TEST_F(BridgeTest, ManifestDebugStringValid) {
   cgs.push_back(std::make_shared<ColumnGroup>(cg));
 
   std::vector<DeltaLog> delta_logs;
-  delta_logs.push_back(DeltaLog{.path = "delta.log", .type = DeltaLogType::PRIMARY_KEY, .num_entries = 10});
+  delta_logs.emplace_back("delta.log", DeltaLogType::PRIMARY_KEY, 10, 512, 2048);
+  delta_logs.back().properties.emplace("codec", "zstd");
 
   std::map<std::string, Statistics> stats;
   stats["stat_key"] = Statistics{{"stat_file.parquet"}, {}};
@@ -493,20 +515,31 @@ TEST_F(BridgeTest, ManifestDebugStringValid) {
   ASSERT_TRUE(result.find("LoonManifest:") != std::string::npos);
   ASSERT_TRUE(result.find("DeltaLogs") != std::string::npos);
   ASSERT_TRUE(result.find("delta.log") != std::string::npos);
+  EXPECT_NE(result.find("file_size=512, memory_size=2048"), std::string::npos);
+  EXPECT_NE(result.find("codec=zstd"), std::string::npos);
   ASSERT_TRUE(result.find("Stats") != std::string::npos);
   ASSERT_TRUE(result.find("LobFiles(num_files=1)") != std::string::npos);
   ASSERT_TRUE(result.find("field_id=100") != std::string::npos);
   ASSERT_TRUE(result.find("file_size_bytes=1024") != std::string::npos);
 
+  LoonManifest partial{};
+  partial.delta_logs.num_delta_logs = 1;
+  const auto partial_result = manifest_debug_string(&partial);
+  EXPECT_NE(partial_result.find("path=(null), num_entries=(null), file_size=(null), memory_size=(null)"),
+            std::string::npos);
+
   loon_manifest_destroy(cmanifest);
 }
 
 TEST_F(BridgeTest, DeserializeManifestRejectsUnrepresentableDeltaLogs) {
-  const std::vector<DeltaLog> unsupported = {
-      {"delete.log", DeltaLogType::POSITIONAL, 1},
-      {"delete.log", DeltaLogType::EQUALITY, 1},
-      {"delete.log", DeltaLogType::PRIMARY_KEY, -1},
-      {"delete.log", DeltaLogType::PRIMARY_KEY, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) + 1}};
+  std::vector<DeltaLog> unsupported = {
+      {"delete.log", DeltaLogType::POSITIONAL, 1, 0, 0},
+      {"delete.log", DeltaLogType::EQUALITY, 1, 0, 0},
+      {"delete.log", DeltaLogType::PRIMARY_KEY, -1, 0, 0},
+      {"delete.log", DeltaLogType::PRIMARY_KEY, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) + 1, 0, 0}};
+  const std::string embedded_nul("a\0b", 3);
+  unsupported.emplace_back("key.log", DeltaLogType::PRIMARY_KEY, 1, 0, 0).properties.emplace(embedded_nul, "value");
+  unsupported.emplace_back("value.log", DeltaLogType::PRIMARY_KEY, 1, 0, 0).properties.emplace("key", embedded_nul);
   for (const auto& delta : unsupported) {
     const Manifest manifest({}, {delta});
     std::ostringstream stream;
@@ -522,7 +555,7 @@ TEST_F(BridgeTest, DeserializeManifestRejectsUnrepresentableDeltaLogs) {
 }
 
 TEST_F(BridgeTest, DeserializeManifestAcceptsMaximumDeltaEntryCount) {
-  const Manifest manifest({}, {{"delete.log", DeltaLogType::PRIMARY_KEY, std::numeric_limits<uint32_t>::max()}});
+  const Manifest manifest({}, {{"delete.log", DeltaLogType::PRIMARY_KEY, std::numeric_limits<uint32_t>::max(), 0, 0}});
   std::ostringstream stream;
   ASSERT_STATUS_OK(manifest.serialize(stream));
   const auto bytes = stream.str();
