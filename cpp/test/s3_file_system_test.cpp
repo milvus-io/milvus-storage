@@ -14,8 +14,13 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <iterator>
 #include <memory>
+#include <string>
 #include <type_traits>
+
+#include <aws/core/utils/stream/ResponseStream.h>
 
 #include "milvus-storage/filesystem/s3/multi_part_upload_s3_fs.h"
 #include "milvus-storage/filesystem/s3/s3_fs.h"
@@ -192,6 +197,67 @@ TEST(S3ErrorRequestIdTest, ClientErrorWithoutResponse) {
   const auto status = fs::internal::ErrorToStatus("GetObject", error);
   EXPECT_NE(status.ToString().find("Connection timed out"), std::string::npos);
   EXPECT_EQ(status.ToString().find("request_id:"), std::string::npos);
+}
+
+// Defined in multi_part_upload_s3_fs.cpp: the response stream factory used by
+// range reads.
+Aws::IOStreamFactory AwsWriteableStreamFactory(void* data, int64_t nbytes);
+
+TEST(S3ReadStreamTest, WritesDirectlyIntoCallerBuffer) {
+  std::array<char, 10> guarded;
+  guarded.fill('?');
+  Aws::Utils::Stream::ResponseStream response(AwsWriteableStreamFactory(guarded.data() + 1, 8));
+  auto& stream = response.GetUnderlyingStream();
+  stream.write("ab", 2);
+  ASSERT_TRUE(stream.good());
+  EXPECT_EQ(std::string(guarded.data() + 1, 2), "ab");
+  EXPECT_EQ(stream.tellp(), std::streampos(2));
+  stream.write("cdefgh", 6);
+  ASSERT_TRUE(stream.good());
+  EXPECT_EQ(std::string(guarded.data() + 1, 8), "abcdefgh");
+  EXPECT_EQ(stream.tellp(), std::streampos(8));
+  stream.seekg(0);
+  EXPECT_EQ(stream.get(), 'a');
+  stream.unget();
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(stream), {}), "abcdefgh");
+  EXPECT_EQ(guarded.front(), '?');
+  EXPECT_EQ(guarded.back(), '?');
+}
+
+// A body larger than the requested range (an error response, or a server that
+// returns more than the range) must not fail the stream or write past the
+// caller's buffer; the whole body stays readable for the SDK's error parser.
+TEST(S3ReadStreamTest, GrowsWithoutOverrunningCallerBuffer) {
+  std::array<char, 6> guarded;
+  guarded.fill('?');
+  Aws::Utils::Stream::ResponseStream response(AwsWriteableStreamFactory(guarded.data() + 1, 4));
+  auto& stream = response.GetUnderlyingStream();
+  stream.write("ab", 2);
+  EXPECT_EQ(stream.get(), 'a');
+  stream.write("cdef", 4);
+  ASSERT_TRUE(stream.good());
+  EXPECT_EQ(stream.tellp(), std::streampos(6));
+  EXPECT_EQ(stream.tellg(), std::streampos(1));
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(stream), {}), "bcdef");
+  stream.seekg(0);
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(stream), {}), "abcdef");
+  stream.flush();
+  EXPECT_FALSE(stream.fail());
+  EXPECT_EQ(guarded.front(), '?');
+  EXPECT_EQ(guarded.back(), '?');
+}
+
+TEST(S3ReadStreamTest, RewindHidesPreviousResponseTail) {
+  std::array<char, 64> data;
+  data.fill('?');
+  Aws::Utils::Stream::ResponseStream response(AwsWriteableStreamFactory(data.data(), data.size()));
+  auto& stream = response.GetUnderlyingStream();
+  stream.write("previous successful object bytes", 32);
+  stream.seekg(0);
+  stream.seekp(0);
+  stream.write("<Error/>", 8);
+  EXPECT_EQ(stream.tellp(), std::streampos(8));
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(stream), {}), "<Error/>");
 }
 
 }  // namespace milvus_storage
