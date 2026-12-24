@@ -89,7 +89,8 @@ def test_local_explore_round_trip(tmp_path):
 
     source = tmp_path / "source"
     source.mkdir()
-    pq.write_table(pa.table({"id": [1, 2]}), source / "file.parquet")
+    with (source / "file.parquet").open("wb") as output:
+        pq.write_table(pa.table({"id": [1, 2]}), output)
     props = {"fs.storage_type": "local", "fs.root_path": str(tmp_path)}
     count, path = exttable.ExternalTable.explore(["id"], "parquet", "plan", "source/", props)
     assert count == 1
