@@ -33,13 +33,16 @@ impl DeltaFingerprint {
         &self,
         location: &Url,
         file_size: u64,
+        physical_rows: u64,
         partitions: &HashMap<String, String>,
         deletion: Option<&DeleteIdentity>,
         rows: u64,
     ) -> Result<String> {
-        Ok(self
-            .0
-            .file((location.as_str(), file_size, partitions), deletion, rows)?)
+        Ok(self.0.file(
+            (location.as_str(), file_size, physical_rows, partitions),
+            deletion,
+            rows,
+        )?)
     }
 }
 
@@ -127,7 +130,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let hash = |storage: &str, path: &str, offset: Option<i32>, partition: &str| {
+        let hash_rows = |storage: &str, path: &str, offset: Option<i32>, partition: &str, rows| {
             let info = serde_json::from_value::<DvInfo>(json!({"deletion_vector": {
                 "storageType": storage, "pathOrInlineDv": path, "offset": offset,
                 "sizeInBytes": 4, "cardinality": 1
@@ -138,17 +141,21 @@ mod tests {
                 .calculate(
                     &root.join("data.parquet").unwrap(),
                     480,
+                    rows,
                     &HashMap::from([("part".into(), partition.into())]),
                     deletion.as_ref(),
                     10,
                 )
                 .unwrap()
         };
+        let hash =
+            |storage, path, offset, partition| hash_rows(storage, path, offset, partition, 11);
         let path = "s3://bucket/table/deletes.bin";
         let first = hash("p", path, None, "a");
+        assert_ne!(first, hash_rows("p", path, None, "a", 12));
         assert_eq!(
             first,
-            "v1:e0b0a186fb8a3b4c5234d3ce0844a29031cc0210b5fac4543ba7d06f981a07e3"
+            "v1:a698d2e23d0e9a2043b03a80531b22f373e6c0664753d9c5107a9879b495e941"
         );
         assert_ne!(first, hash("p", path, Some(0), "a"));
         assert_ne!(first, hash("p", path, Some(1), "a"));

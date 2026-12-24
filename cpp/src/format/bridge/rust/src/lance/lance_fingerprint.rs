@@ -5,7 +5,7 @@
 
 use arrow_schema::DataType;
 use lance_core::{Error as LanceError, Result};
-use lance_table::format::{Fragment, Manifest};
+use lance_table::format::{Fragment, Manifest, RowIdMeta};
 
 use crate::fingerprint::Fingerprint;
 
@@ -94,6 +94,7 @@ impl<'a> LanceFingerprint<'a> {
             files.push((
                 base(file.base_id)?,
                 &file.path,
+                file.file_size_bytes.get(),
                 file.file_major_version,
                 file.file_minor_version,
                 file.fields.as_ref(),
@@ -112,8 +113,14 @@ impl<'a> LanceFingerprint<'a> {
             }
             None => None,
         };
-        // The bridge reads physical rows without projecting Lance stable row IDs.
-        Ok(self.prefix.file((fragment.id, files), deletes, rows)?)
+        // Opening the fragment loads external row IDs even for physical reads.
+        let row_ids = match &fragment.row_id_meta {
+            Some(RowIdMeta::External(file)) => Some((&file.path, file.offset, file.size)),
+            _ => None,
+        };
+        Ok(self
+            .prefix
+            .file((fragment.id, files, row_ids), deletes, rows)?)
     }
 }
 
@@ -204,17 +211,31 @@ mod tests {
         let original = hash(&manifest, &f).unwrap();
         assert_eq!(
             original,
-            "v1:36687d655d4316c499d54cab1bffa888ceb501f81546f1c4b628ba69c1b45562"
+            "v1:4954fc215f85ea8f2bf603f6844361c15aff91e4e1a7bb22245bcf91653353d2"
         );
-        use lance_table::format::{ExternalFile, RowIdMeta};
+        use lance_table::format::ExternalFile;
         f.row_id_meta = Some(RowIdMeta::Inline(vec![1, 2]));
         assert_eq!(hash(&manifest, &f).unwrap(), original);
-        f.row_id_meta = Some(RowIdMeta::External(ExternalFile {
-            path: "rows.bin".into(),
-            offset: 0,
-            size: 2,
-        }));
-        assert_eq!(hash(&manifest, &f).unwrap(), original);
+        let external = |path: &str, offset, size| {
+            let mut changed = f.clone();
+            changed.row_id_meta = Some(RowIdMeta::External(ExternalFile {
+                path: path.into(),
+                offset,
+                size,
+            }));
+            hash(&manifest, &changed).unwrap()
+        };
+        let reference = external("rows.bin", 0, 2);
+        assert_ne!(reference, original);
+        assert_ne!(reference, external("other.bin", 0, 2));
+        assert_ne!(reference, external("rows.bin", 1, 2));
+        assert_ne!(reference, external("rows.bin", 0, 3));
+        let mut changed = f.clone();
+        changed.files[0].file_size_bytes = std::num::NonZero::new(273).into();
+        let sized = hash(&manifest, &changed).unwrap();
+        assert_ne!(sized, original);
+        changed.files[0].file_size_bytes = std::num::NonZero::new(272).into();
+        assert_ne!(hash(&manifest, &changed).unwrap(), sized);
         manifest.version += 1;
         assert_eq!(hash(&manifest, &f).unwrap(), original);
         let mut edited = manifest.clone();

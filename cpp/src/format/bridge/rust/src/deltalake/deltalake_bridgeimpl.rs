@@ -284,6 +284,7 @@ fn open_snapshot_impl(
                 let fingerprint = calculator.calculate(
                     &location,
                     file_size,
+                    physical_rows,
                     &candidate.partition_values,
                     deletion.as_ref(),
                     rows,
