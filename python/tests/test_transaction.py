@@ -5,11 +5,19 @@ Tests basic transaction operations including begin, commit, and manifest operati
 
 import shutil
 import tempfile
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
 
-from milvus_storage import Transaction, Writer, destroy_column_groups
+from milvus_storage import (
+    ExternalTable,
+    Manifest,
+    Transaction,
+    Writer,
+    destroy_column_groups,
+)
+from milvus_storage._ffi import get_library
 from milvus_storage.exceptions import InvalidArgumentError, ResourceError
 from milvus_storage.transaction import ResolveStrategy
 
@@ -178,21 +186,61 @@ def test_transaction_add_delta_log(temp_dir, sample_schema, properties):
         writer.write(data)
         column_groups = writer.close()
 
+    delta_properties = {"codec": "zstd"}
     with Transaction(temp_dir, properties=properties) as txn:
         txn.append_files(column_groups)
-        txn.add_delta_log("delta/log_001.parquet", num_entries=10)
+        txn.add_delta_log(
+            "delta/log_001.parquet",
+            num_entries=10,
+            file_size=2**32 + 1,
+            memory_size=2**33 + 1,
+            properties=delta_properties,
+        )
+        txn.add_delta_log("delta/log_002.parquet", num_entries=20, file_size=0, memory_size=0)
         version = txn.commit()
 
         assert isinstance(version, int)
 
+    with Transaction(temp_dir, properties=properties, read_version=version) as txn:
+        first, second = txn.get_manifest().delta_logs
+        assert first.file_size == 2**32 + 1
+        assert first.memory_size == 2**33 + 1
+        assert first.properties == delta_properties
+        assert second.file_size == second.memory_size == 0
+        assert second.properties == {}
+
     destroy_column_groups(column_groups)
 
 
-def test_transaction_add_delta_log_invalid_entries(temp_dir, properties):
-    """Test adding delta log with invalid num_entries."""
+def test_external_table_read_manifest_frees_on_conversion_error(properties):
+    with Transaction("segment", properties=properties) as txn:
+        txn.add_delta_log("delete.log", 1, 32, 64)
+        version = txn.commit()
+
+    path = f"segment/_metadata/manifest-{version}.avro"
+    native = Mock(wraps=get_library().lib)
+    error = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    with patch("milvus_storage.exttable.get_library") as library:
+        library.return_value.lib = native
+        with patch.object(Manifest, "_from_c", side_effect=error) as convert:
+            with pytest.raises(UnicodeDecodeError):
+                ExternalTable.read_manifest(path, properties)
+
+    native.loon_manifest_destroy.assert_called_once_with(convert.call_args.args[0])
+
+
+def test_transaction_add_delta_log_invalid_arguments(temp_dir, properties):
+    """Reject negative counts and sizes, and properties that C strings cannot represent."""
     with Transaction(temp_dir, properties=properties) as txn:
         with pytest.raises(InvalidArgumentError):
-            txn.add_delta_log("delta/log.parquet", num_entries=-1)
+            txn.add_delta_log("delta/log.parquet", num_entries=-1, file_size=0, memory_size=0)
+        with pytest.raises(InvalidArgumentError, match="file_size"):
+            txn.add_delta_log("delta/log.parquet", num_entries=1, file_size=-1, memory_size=0)
+        with pytest.raises(InvalidArgumentError, match="memory_size"):
+            txn.add_delta_log("delta/log.parquet", num_entries=1, file_size=0, memory_size=-1)
+        for metadata in ({"a\x00b": "value"}, {"key": "a\x00b"}):
+            with pytest.raises(InvalidArgumentError, match="NUL"):
+                txn.add_delta_log("delta/log.parquet", 1, 0, 0, properties=metadata)
 
 
 def test_transaction_update_stat(temp_dir, sample_schema, properties):

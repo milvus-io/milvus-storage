@@ -41,7 +41,8 @@ namespace milvus_storage::api {
 // - Version 6: Bumped to supplement Index metadata for transaction publication
 // - Version 7: Added total_bytes and properties to Avro LOB file metadata
 // - Version 8: Added optional VOE groups
-constexpr int32_t MANIFEST_VERSION = 8;
+// - Version 9: Added file_size, memory_size and properties to delta logs
+constexpr int32_t MANIFEST_VERSION = 9;
 
 /**
  * @brief Metadata for a single LOB (Large Object) file
@@ -89,9 +90,18 @@ enum class DeltaLogType {
  * @brief Delta log entry structure
  */
 struct DeltaLog {
-  std::string path;     ///< Relative path to the delta log file
-  DeltaLogType type;    ///< Type of delta log
-  int64_t num_entries;  ///< Number of entries in the delta log
+  std::string path;                                           ///< Relative path to the delta log file
+  DeltaLogType type = DeltaLogType::PRIMARY_KEY;              ///< Type of delta log
+  int64_t num_entries = 0;                                    ///< Number of entries in the delta log
+  int64_t file_size = 0;                                      ///< File bytes, or 0 if unknown
+  int64_t memory_size = 0;                                    ///< Uncompressed bytes, or 0 if unknown
+  std::unordered_map<std::string, std::string> properties{};  ///< Optional metadata
+
+  DeltaLog() = default;
+  DeltaLog(std::string p, DeltaLogType log_type, int64_t entries, int64_t file_bytes, int64_t memory_bytes)
+      : path(std::move(p)), type(log_type), num_entries(entries), file_size(file_bytes), memory_size(memory_bytes) {}
+
+  [[nodiscard]] arrow::Status ValidateSizes() const;
 };
 
 /**

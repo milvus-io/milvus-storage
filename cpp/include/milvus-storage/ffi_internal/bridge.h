@@ -25,6 +25,7 @@ namespace milvus_storage {
 namespace api {
 class Manifest;
 struct ColumnGroup;
+struct DeltaLog;
 struct LobFileInfo;
 struct VoeGroup;
 }  // namespace api
@@ -36,6 +37,8 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
 
 arrow::Status manifest_import(const LoonManifest* cmanifest,
                               std::shared_ptr<milvus_storage::api::Manifest>* out_manifest);
+
+arrow::Status delta_log_properties_import(const LoonProperties* properties, api::DeltaLog& delta_log);
 
 arrow::Status lob_file_import(const LoonLobFileInfo& in_file, api::LobFileInfo* out_file);
 

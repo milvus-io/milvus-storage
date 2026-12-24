@@ -185,7 +185,7 @@ TEST(AsyncTransactionTest, ReturnedTransactionUsesExistingSyncCommitAndRead) {
   auto fs = std::make_shared<MemoryFileSystem>();
   auto begun = Open(fs, 0);
   ASSERT_TRUE(begun.status.ok());
-  begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "delete"), DeltaLogType::PRIMARY_KEY, 3});
+  begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "delete"), DeltaLogType::PRIMARY_KEY, 3, 0, 0});
   auto written = begun.transaction->Commit();
   ASSERT_TRUE(written.ok()) << written.status();
   EXPECT_EQ(*written, 1);
@@ -258,7 +258,7 @@ TEST(AsyncTransactionTest, CommitPreservesStorageErrorClassification) {
       auto fs = std::make_shared<MemoryFileSystem>();
       auto begun = Open(fs, 0);
       ASSERT_TRUE(begun.status.ok());
-      begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "delete"), DeltaLogType::PRIMARY_KEY, 3});
+      begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "delete"), DeltaLogType::PRIMARY_KEY, 3, 0, 0});
       fs->output_error = error;
       const auto status = async ? Commit(begun.transaction.get()).status.detail : begun.transaction->Commit().status();
       EXPECT_EQ(status.code(), fs->output_error.code());
@@ -283,7 +283,7 @@ TEST(AsyncTransactionTest, CommitFFIPreservesStorageErrorClassification) {
         auto fs = std::make_shared<MemoryFileSystem>();
         auto begun = Open(fs, 0);
         ASSERT_TRUE(begun.status.ok());
-        begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "delete"), DeltaLogType::PRIMARY_KEY, 3});
+        begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "delete"), DeltaLogType::PRIMARY_KEY, 3, 0, 0});
         auto& error = std::string(stage) == "metadata"      ? fs->info_error
                       : std::string(stage) == "open-output" ? fs->output_error
                                                             : fs->close_error;
@@ -299,7 +299,8 @@ TEST(AsyncTransactionTest, CommitFFIPreservesStorageErrorClassification) {
           fs->output_error = arrow::Status::OK();
           auto retried = Open(fs, 0, OverwriteResolver);
           ASSERT_TRUE(retried.status.ok());
-          retried.transaction->AddDeltaLog({get_delta_filepath(fs->path, "delete"), DeltaLogType::PRIMARY_KEY, 3});
+          retried.transaction->AddDeltaLog(
+              {get_delta_filepath(fs->path, "delete"), DeltaLogType::PRIMARY_KEY, 3, 0, 0});
           auto success = CommitFFI(retried.transaction.get(), async);
           EXPECT_EQ(success.status.err_code, LOON_SUCCESS);
           EXPECT_EQ(success.version, 1);
@@ -322,7 +323,7 @@ TEST(AsyncTransactionTest, RetryFromFixedVersionAfterLostCommitResponseDoesNotDu
     group->format = "parquet";
     group->files = {{.path = file, .start_index = 0, .end_index = 3}};
     begun.transaction->AppendFiles({group});
-    begun.transaction->AddDeltaLog({delta, DeltaLogType::PRIMARY_KEY, 3});
+    begun.transaction->AddDeltaLog({delta, DeltaLogType::PRIMARY_KEY, 3, 0, 0});
     const Statistics stats{{fs->path + "/_stats/bloom"}, {{"rows", "3"}}};
     begun.transaction->UpdateStat("bloom_filter.100", stats);
     fs->close_error = MakeExtendError(ExtendStatusCode::StorageTransientTimeout, "response lost", "request-id");
@@ -335,7 +336,7 @@ TEST(AsyncTransactionTest, RetryFromFixedVersionAfterLostCommitResponseDoesNotDu
     auto retried = Open(fs, 0, OverwriteResolver);
     ASSERT_TRUE(retried.status.ok());
     retried.transaction->AppendFiles({group});
-    retried.transaction->AddDeltaLog({delta, DeltaLogType::PRIMARY_KEY, 3});
+    retried.transaction->AddDeltaLog({delta, DeltaLogType::PRIMARY_KEY, 3, 0, 0});
     retried.transaction->UpdateStat("bloom_filter.100", stats);
     auto success = CommitFFI(retried.transaction.get(), async);
     EXPECT_EQ(success.status.err_code, LOON_SUCCESS);
@@ -372,7 +373,7 @@ TEST(AsyncTransactionTest, CommitFFIPreservesExceptionMessage) {
     auto fs = std::make_shared<MemoryFileSystem>();
     auto begun = Open(fs, 0);
     ASSERT_TRUE(begun.status.ok());
-    begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "delete"), DeltaLogType::PRIMARY_KEY, 3});
+    begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "delete"), DeltaLogType::PRIMARY_KEY, 3, 0, 0});
     fs->before_info = [] { throw std::runtime_error("commit metadata exception"); };
     auto result = CommitFFI(begun.transaction.get(), async);
     EXPECT_EQ(result.status.err_code, LOON_GOT_EXCEPTION);
@@ -385,7 +386,7 @@ TEST(AsyncTransactionTest, DiscardedCommitReleasesReservation) {
   auto fs = std::make_shared<MemoryFileSystem>();
   auto begun = Open(fs, 0);
   ASSERT_TRUE(begun.status.ok());
-  begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "own"), DeltaLogType::PRIMARY_KEY, 1});
+  begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "own"), DeltaLogType::PRIMARY_KEY, 1, 0, 0});
   std::shared_ptr<AsyncOperation> retained;
   {
     auto future = begun.transaction->CommitAsync(3000, retained);
@@ -404,7 +405,7 @@ TEST(AsyncTransactionTest, ManifestSizeRoundTrip) {
   auto fs = std::make_shared<MemoryFileSystem>();
   auto begun = Open(fs, 0);
   ASSERT_TRUE(begun.status.ok());
-  begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "delete"), DeltaLogType::PRIMARY_KEY, 3});
+  begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "delete"), DeltaLogType::PRIMARY_KEY, 3, 0, 0});
   const auto written = Commit(begun.transaction.get());
   ASSERT_TRUE(written.status.ok());
   ASSERT_GT(written.manifest_size, 0);
@@ -431,7 +432,7 @@ TEST(AsyncTransactionTest, QueuedCommitCancellationStartsNoIO) {
   auto fs = std::make_shared<MemoryFileSystem>();
   auto begun = Open(fs, 0);
   ASSERT_TRUE(begun.status.ok());
-  begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "own"), DeltaLogType::PRIMARY_KEY, 1});
+  begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "own"), DeltaLogType::PRIMARY_KEY, 1, 0, 0});
   std::shared_ptr<AsyncOperation> operation;
   auto future = begun.transaction->CommitAsync(3000, operation);
   operation->Cancel();
@@ -444,7 +445,7 @@ TEST(AsyncTransactionTest, CommitUsesAnotherExecutorAndPreservesSuccessAfterCanc
   auto fs = std::make_shared<MemoryFileSystem>();
   auto begun = Open(fs, 0);
   ASSERT_TRUE(begun.status.ok());
-  begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "own"), DeltaLogType::PRIMARY_KEY, 1});
+  begun.transaction->AddDeltaLog({get_delta_filepath(fs->path, "own"), DeltaLogType::PRIMARY_KEY, 1, 0, 0});
   folly::CPUThreadPoolExecutor executor(1);
   auto thread = folly::via(&executor, [] { return std::this_thread::get_id(); }).get();
   std::shared_ptr<AsyncOperation> operation;
@@ -463,9 +464,9 @@ TEST(AsyncTransactionTest, CommitErrorsConservativelyReportUnknown) {
   auto winner = Open(fs, 0);
   ASSERT_TRUE(stale.status.ok());
   ASSERT_TRUE(winner.status.ok());
-  winner.transaction->AddDeltaLog({get_delta_filepath(fs->path, "winner"), DeltaLogType::PRIMARY_KEY, 1});
+  winner.transaction->AddDeltaLog({get_delta_filepath(fs->path, "winner"), DeltaLogType::PRIMARY_KEY, 1, 0, 0});
   ASSERT_TRUE(Commit(winner.transaction.get()).status.ok());
-  stale.transaction->AddDeltaLog({get_delta_filepath(fs->path, "own"), DeltaLogType::PRIMARY_KEY, 1});
+  stale.transaction->AddDeltaLog({get_delta_filepath(fs->path, "own"), DeltaLogType::PRIMARY_KEY, 1, 0, 0});
   auto result = Commit(stale.transaction.get());
   EXPECT_FALSE(result.status.ok());
   EXPECT_EQ(result.outcome, CommitOutcome::Unknown);
@@ -490,8 +491,8 @@ TEST(AsyncTransactionTest, CustomResolverReusesSynchronousLatestManifestBehavior
   auto winner = Open(fs, 0);
   ASSERT_TRUE(stale.status.ok());
   ASSERT_TRUE(winner.status.ok());
-  stale.transaction->AddDeltaLog({get_delta_filepath(fs->path, "own"), DeltaLogType::PRIMARY_KEY, 1});
-  winner.transaction->AddDeltaLog({get_delta_filepath(fs->path, "winner"), DeltaLogType::PRIMARY_KEY, 1});
+  stale.transaction->AddDeltaLog({get_delta_filepath(fs->path, "own"), DeltaLogType::PRIMARY_KEY, 1, 0, 0});
+  winner.transaction->AddDeltaLog({get_delta_filepath(fs->path, "winner"), DeltaLogType::PRIMARY_KEY, 1, 0, 0});
   ASSERT_TRUE(Commit(winner.transaction.get()).status.ok());
   auto result = Commit(stale.transaction.get());
   ASSERT_TRUE(result.status.ok());

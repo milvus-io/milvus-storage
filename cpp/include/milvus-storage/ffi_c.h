@@ -233,6 +233,9 @@ typedef struct LoonDeltaLogs {
   const char** delta_log_paths;
   uint32_t* delta_log_num_entries;
   uint32_t num_delta_logs;
+  int64_t* file_sizes;               ///< File bytes per log, 0 if unknown
+  int64_t* memory_sizes;             ///< Uncompressed bytes per log, 0 if unknown
+  const LoonProperties* properties;  ///< Optional array with one entry per log, owned by the manifest on output
 } LoonDeltaLogs;
 
 /**
@@ -366,9 +369,9 @@ FFI_EXPORT LoonFFIResult loon_manifest_serialize(const LoonManifest* manifest, u
  * @warning This low-level interface bypasses transaction-safe reads and commits.
  * Do not use it in normal read/write paths; use the transaction APIs instead.
  * It performs no filesystem I/O or path normalization. Paths are returned as stored.
- * Supports the same Avro and legacy formats as the manifest reader. Delta logs that
- * LoonManifest cannot represent (non-PRIMARY_KEY type or entry count outside uint32_t)
- * return loon_errcode_not_support rather than silently losing data.
+ * Supports the same Avro and legacy formats as the manifest reader. Returns
+ * loon_errcode_not_support for non-PRIMARY_KEY delta logs, entry counts outside
+ * uint32_t, or delta log property keys or values containing embedded NULs.
  *
  * @param data Input binary buffer, borrowed only for this call
  * @param size Input buffer size in bytes (must be nonzero)
@@ -954,12 +957,18 @@ FFI_EXPORT LoonFFIResult loon_transaction_append_files(LoonTransactionHandle han
  * @param handle Transaction handle
  * @param path Relative path to the delta log file
  * @param num_entries Number of entries in the delta log
+ * @param file_size Nonnegative file size in bytes, or 0 if unknown
+ * @param memory_size Nonnegative uncompressed size in bytes, or 0 if unknown
+ * @param properties Optional metadata copied by this call, or NULL
  * @return result of FFI
  * @note Type is hardcoded to PRIMARY_KEY internally
  */
 FFI_EXPORT LoonFFIResult loon_transaction_add_delta_log(LoonTransactionHandle handle,
                                                         const char* path,
-                                                        int64_t num_entries);
+                                                        int64_t num_entries,
+                                                        int64_t file_size,
+                                                        int64_t memory_size,
+                                                        const LoonProperties* properties);
 
 /**
  * @brief Add a stat entry to the transaction updates

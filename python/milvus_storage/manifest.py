@@ -385,14 +385,31 @@ class DeltaLog:
     Attributes:
         path: Path to the delta log file
         num_entries: Number of entries in the log
+        file_size: File size in bytes, or 0 if unknown
+        memory_size: Uncompressed size in bytes, or 0 if unknown
+        properties: Optional metadata
     """
 
-    def __init__(self, path: str, num_entries: int):
+    def __init__(
+        self,
+        path: str,
+        num_entries: int,
+        file_size: int,
+        memory_size: int,
+        properties: Optional[Dict[str, str]] = None,
+    ):
         self.path = path
         self.num_entries = num_entries
+        self.file_size = file_size
+        self.memory_size = memory_size
+        self.properties = properties or {}
 
     def __repr__(self) -> str:
-        return f"DeltaLog(path={self.path!r}, num_entries={self.num_entries})"
+        return (
+            f"DeltaLog(path={self.path!r}, num_entries={self.num_entries}, "
+            f"file_size={self.file_size}, memory_size={self.memory_size}, "
+            f"properties={self.properties!r})"
+        )
 
 
 class StatEntry:
@@ -482,7 +499,23 @@ class Manifest:
         for i in range(dl.num_delta_logs):
             path = ffi.string(dl.delta_log_paths[i]).decode("utf-8")
             num_entries = dl.delta_log_num_entries[i]
-            delta_logs.append(DeltaLog(path, num_entries))
+            properties = {}
+            if dl.properties:
+                raw_properties = dl.properties[i]
+                for j in range(raw_properties.count):
+                    entry = raw_properties.properties[j]
+                    key = ffi.string(entry.key).decode("utf-8")
+                    value = ffi.string(entry.value).decode("utf-8")
+                    properties[key] = value
+            delta_logs.append(
+                DeltaLog(
+                    path,
+                    num_entries,
+                    dl.file_sizes[i],
+                    dl.memory_sizes[i],
+                    properties,
+                )
+            )
 
         # Parse stats
         stats = []

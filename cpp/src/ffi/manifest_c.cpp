@@ -87,8 +87,7 @@ LoonFFIResult loon_manifest_deserialize(const uint8_t* data, const size_t size, 
     const auto status = manifest->deserialize(stream);
     RETURN_ARROW_ERROR_IF(status, LOON_ARROW_ERROR, status.ToString());
 
-    // The existing FFI bridge filters delta types and narrows counts. Backup/restore
-    // must fail explicitly if exporting would lose metadata.
+    // Backup/restore must fail if the FFI representation would lose metadata.
     for (const auto& delta : manifest->deltaLogs()) {
       if (delta.type != DeltaLogType::PRIMARY_KEY || delta.num_entries < 0 ||
           delta.num_entries > std::numeric_limits<uint32_t>::max()) {
@@ -288,18 +287,23 @@ LoonFFIResult loon_transaction_append_files(LoonTransactionHandle handle, const 
   RETURN_UNREACHABLE();
 }
 
-LoonFFIResult loon_transaction_add_delta_log(LoonTransactionHandle handle, const char* path, int64_t num_entries) {
+LoonFFIResult loon_transaction_add_delta_log(LoonTransactionHandle handle,
+                                             const char* path,
+                                             int64_t num_entries,
+                                             int64_t file_size,
+                                             int64_t memory_size,
+                                             const LoonProperties* properties) {
   if (!handle || !path) {
     RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments: handle and path must not be null");
   }
   try {
     auto* cpp_transaction = reinterpret_cast<Transaction*>(handle);
 
-    // Create DeltaLog with hardcoded PRIMARY_KEY type
-    DeltaLog delta_log;
-    delta_log.path = path;
-    delta_log.type = DeltaLogType::PRIMARY_KEY;
-    delta_log.num_entries = num_entries;
+    DeltaLog delta_log(path, DeltaLogType::PRIMARY_KEY, num_entries, file_size, memory_size);
+    const auto size_status = delta_log.ValidateSizes();
+    RETURN_ARROW_ERROR_IF(size_status, LOON_INVALID_ARGS, size_status.ToString());
+    const auto import_status = milvus_storage::delta_log_properties_import(properties, delta_log);
+    RETURN_ARROW_ERROR_IF(import_status, LOON_INVALID_ARGS, import_status.ToString());
 
     cpp_transaction->AddDeltaLog(delta_log);
     RETURN_SUCCESS();
@@ -483,6 +487,19 @@ void loon_manifest_destroy(LoonManifest* cmanifest) {
   if (cmanifest->delta_logs.delta_log_num_entries) {
     delete[] cmanifest->delta_logs.delta_log_num_entries;
     cmanifest->delta_logs.delta_log_num_entries = nullptr;
+  }
+  delete[] cmanifest->delta_logs.file_sizes;
+  delete[] cmanifest->delta_logs.memory_sizes;
+  if (cmanifest->delta_logs.properties) {
+    for (uint32_t i = 0; i < cmanifest->delta_logs.num_delta_logs; ++i) {
+      const auto& properties = cmanifest->delta_logs.properties[i];
+      for (size_t j = 0; j < properties.count; ++j) {
+        delete[] properties.properties[j].key;
+        delete[] properties.properties[j].value;
+      }
+      delete[] properties.properties;
+    }
+    delete[] cmanifest->delta_logs.properties;
   }
   cmanifest->delta_logs.num_delta_logs = 0;
 
