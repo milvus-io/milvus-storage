@@ -22,6 +22,7 @@
 
 #include "cachinglayer/LoadingOverhead.h"
 #include "milvus-storage/column_accessor.h"
+#include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/manifest.h"
 #include "milvus-storage/reader.h"
 
@@ -48,9 +49,12 @@ class ColumnLoader {
   public:
   // Arrow field names must match manifest column names. PARQUET:field_id
   // (or a numeric name) identifies the result. The caller keeps the manifest immutable.
+  // The optional key retriever is shared by eager and lazy reads. It may be
+  // called concurrently and must remain usable after the loader is destroyed.
   static std::unique_ptr<ColumnLoader> create(const std::shared_ptr<const Manifest>& manifest,
                                               const std::shared_ptr<arrow::Schema>& schema,
-                                              std::shared_ptr<const Properties> properties);
+                                              std::shared_ptr<const Properties> properties,
+                                              KeyRetriever key_retriever = {});
   virtual ~ColumnLoader() = default;
 
   [[nodiscard]] virtual arrow::Result<ColumnDiff> diff(const std::shared_ptr<const Manifest>& previous) const = 0;

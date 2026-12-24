@@ -129,24 +129,6 @@ class RawColumnAccessor final : public ColumnAccessor, public std::enable_shared
     return take(shared_from_this(), std::move(offsets), std::move(cancellation)).semi();
   }
 
-  folly::SemiFuture<arrow::Status> prefetch_async(int64_t offset,
-                                                  int64_t count,
-                                                  folly::CancellationToken cancellation) const override {
-    FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
-    if (offset < 0 || offset > rows_ || count < 0 || count > rows_ - offset) {
-      return folly::makeSemiFuture(arrow::Status::Invalid("Invalid prefetch range"));
-    }
-    return folly::makeSemiFuture(arrow::Status::OK());
-  }
-
-  folly::SemiFuture<arrow::Status> prefetch_async(int64_t index, folly::CancellationToken cancellation) const override {
-    FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
-    if (index < 0) {
-      return folly::makeSemiFuture(arrow::Status::Invalid("Negative chunk index"));
-    }
-    return folly::makeSemiFuture(arrow::Status::OK());
-  }
-
   private:
   folly::coro::Task<arrow::Result<std::vector<Batch>>> read_chunks(ChunkReader& reader,
                                                                    const std::vector<int64_t>& indices,

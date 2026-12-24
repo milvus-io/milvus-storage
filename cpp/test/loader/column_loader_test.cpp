@@ -355,8 +355,6 @@ TEST_P(ColumnLoaderReadTest, ChecksBoundsAndCancellation) {
   EXPECT_TRUE(accessor->get_chunk_infos_async(token).via(pool.get()).get().status().IsCancelled());
   EXPECT_TRUE(accessor->scan_async(0, 1, "", token).via(pool.get()).get().status().IsCancelled());
   EXPECT_TRUE(accessor->take_async({0}, token).via(pool.get()).get().status().IsCancelled());
-  EXPECT_TRUE(accessor->prefetch_async(0, token).via(pool.get()).get().IsCancelled());
-  ASSERT_OK(accessor->prefetch_async(0, 1).via(pool.get()).get());
   EXPECT_TRUE(accessor->scan_async(0, 1, "id = 1").via(pool.get()).get().status().IsNotImplemented());
   EXPECT_TRUE(accessor->scan_async(-1, 1).via(pool.get()).get().status().IsInvalid());
   EXPECT_TRUE(accessor->scan_async(test_batch_->num_rows()).via(pool.get()).get().status().IsInvalid());

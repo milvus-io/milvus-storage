@@ -71,12 +71,6 @@ class ColumnAccessor {
   [[nodiscard]] virtual folly::SemiFuture<arrow::Result<TakeBatch>> take_async(
       std::vector<int64_t> offsets, folly::CancellationToken cancellation = {}) const = 0;
 
-  // Hints perform no data I/O in the uncached implementation.
-  [[nodiscard]] virtual folly::SemiFuture<arrow::Status> prefetch_async(
-      int64_t row_offset, int64_t num_rows, folly::CancellationToken cancellation = {}) const = 0;
-  [[nodiscard]] virtual folly::SemiFuture<arrow::Status> prefetch_async(
-      int64_t chunk_index, folly::CancellationToken cancellation = {}) const = 0;
-
   private:
   friend class column_loader::Loader;
 

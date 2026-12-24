@@ -56,8 +56,12 @@ class Loader final : public ColumnLoader {
   public:
   Loader(std::shared_ptr<const Manifest> manifest,
          std::shared_ptr<arrow::Schema> schema,
-         std::shared_ptr<const Properties> properties)
-      : manifest_(std::move(manifest)), schema_(std::move(schema)), properties_(std::move(properties)) {}
+         std::shared_ptr<const Properties> properties,
+         KeyRetriever key_retriever)
+      : manifest_(std::move(manifest)),
+        schema_(std::move(schema)),
+        properties_(std::move(properties)),
+        key_retriever_(std::move(key_retriever)) {}
 
   arrow::Result<ColumnDiff> diff(const std::shared_ptr<const Manifest>& previous) const override {
     if (!manifest_) {
@@ -150,6 +154,10 @@ class Loader final : public ColumnLoader {
           auto groups = std::make_shared<ColumnGroups>(loader.manifest_->columnGroups());
           const auto projection = std::make_shared<std::vector<std::string>>(std::move(names));
           std::shared_ptr<Reader> reader = Reader::create(groups, loader.schema_, projection, loader.properties_);
+          // Eager accessors can open encrypted footers during creation.
+          if (loader.key_retriever_) {
+            reader->set_keyretriever(loader.key_retriever_);
+          }
           std::vector<folly::SemiFuture<arrow::Result<std::shared_ptr<const ColumnAccessor>>>> accessors;
           accessors.reserve(selected_columns.size());
           for (size_t i = 0; i < selected_columns.size(); ++i) {
@@ -262,14 +270,16 @@ class Loader final : public ColumnLoader {
   const std::shared_ptr<const Manifest> manifest_;
   const std::shared_ptr<arrow::Schema> schema_;
   const std::shared_ptr<const Properties> properties_;
+  const KeyRetriever key_retriever_;
 };
 
 }  // namespace column_loader
 
 std::unique_ptr<ColumnLoader> ColumnLoader::create(const std::shared_ptr<const Manifest>& manifest,
                                                    const std::shared_ptr<arrow::Schema>& schema,
-                                                   std::shared_ptr<const Properties> properties) {
-  return std::make_unique<column_loader::Loader>(manifest, schema, std::move(properties));
+                                                   std::shared_ptr<const Properties> properties,
+                                                   KeyRetriever key_retriever) {
+  return std::make_unique<column_loader::Loader>(manifest, schema, std::move(properties), std::move(key_retriever));
 }
 
 }  // namespace milvus_storage::api
