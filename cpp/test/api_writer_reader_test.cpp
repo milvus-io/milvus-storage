@@ -26,6 +26,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -56,6 +57,7 @@
 #include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/column_group_writer.h"
 #include "milvus-storage/manifest.h"
+#include "milvus-storage/thread_pool.h"
 #include "milvus-storage/transaction/transaction.h"
 #include "test_env.h"
 
@@ -72,6 +74,13 @@ constexpr int64_t kPrebufferSmallHoleLimit = 1;
 constexpr int64_t kPrebufferLargeHoleLimit = 128LL * 1024;
 constexpr int64_t kPrebufferRangeSizeLimit = 64LL * 1024 * 1024;
 
+class CountingTaskObserver final : public folly::ThreadPoolExecutor::TaskObserver {
+  public:
+  void taskEnqueued(const folly::ThreadPoolExecutor::TaskInfo&) noexcept override { ++count; }
+
+  std::atomic<size_t> count{0};
+};
+
 class CountingExecutor final : public folly::Executor {
   public:
   void add(folly::Func func) override {
@@ -84,6 +93,32 @@ class CountingExecutor final : public folly::Executor {
   private:
   std::atomic<int> add_count_{0};
   folly::CPUThreadPoolExecutor executor_{1};
+};
+
+class RejectOnceExecutor final : public folly::Executor {
+  public:
+  explicit RejectOnceExecutor(folly::Executor& executor) : executor_(executor) {}
+
+  void add(folly::Func func) override {
+    if (add_count_.fetch_add(1) == reject_at_.load()) {
+      rejected_.post();
+      throw std::runtime_error("intentional executor rejection");
+    }
+    executor_.add(std::move(func));
+  }
+
+  void reject_after(int accepted) {
+    rejected_.reset();
+    reject_at_.store(add_count_.load() + accepted);
+  }
+
+  bool wait_for_rejection() { return rejected_.try_wait_for(std::chrono::seconds(5)); }
+
+  private:
+  folly::Executor& executor_;
+  std::atomic<int> add_count_{0};
+  std::atomic<int> reject_at_{-1};
+  folly::Baton<> rejected_;
 };
 
 class SyncOnlyChunkReader final : public ChunkReader {
@@ -127,7 +162,7 @@ class SyncOnlyReader final : public Reader {
   [[nodiscard]] std::shared_ptr<ColumnGroups> get_column_groups() const override { return nullptr; }
 
   [[nodiscard]] arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> get_record_batch_reader(
-      const std::string& /*predicate*/) const override {
+      const std::string& /*predicate*/, folly::Executor::KeepAlive<>, size_t) const override {
     return nullptr;
   }
 
@@ -1702,7 +1737,14 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithMultipleRowGroups) {
 
   // Read and verify row alignment across multiple row groups
   auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
-  auto batch_reader_result = reader->get_record_batch_reader();
+  auto storage_pool = ThreadPoolHolder::GetThreadPool(parallelism_);
+  auto observer = std::make_unique<CountingTaskObserver>();
+  const auto* storage_tasks = observer.get();
+  storage_pool->addTaskObserver(std::move(observer));
+  CountingExecutor executor;
+  auto batch_reader_result = reader->get_record_batch_reader("", &executor, parallelism_);
+  const auto open_count = executor.add_count();
+  EXPECT_GT(open_count, 0);
   ASSERT_TRUE(batch_reader_result.ok()) << batch_reader_result.status().ToString();
   auto batch_reader = std::move(batch_reader_result).ValueOrDie();
 
@@ -1730,6 +1772,88 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithMultipleRowGroups) {
 
   EXPECT_EQ(total_rows, batch_size);
   EXPECT_GT(batch_count, 1);
+  EXPECT_GT(executor.add_count(), open_count);
+  EXPECT_EQ(storage_tasks->count.load(), 0);
+}
+
+TEST_P(APIWriterReaderTest, PackedScanDoesNotWaitForAsyncMetadataLeader) {
+  if (format != LOON_FORMAT_PARQUET || !IsLocalFileSystem(fs_)) {
+    GTEST_SKIP() << "This test controls the executor of a cold local Parquet metadata load.";
+  }
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
+  auto properties = std::make_shared<const Properties>(properties_);
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
+  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties);
+  ASSERT_STATUS_OK(writer->write(test_batch_));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->front()->files.size(), 1);
+  auto reader = Reader::create(cgs, schema_, nullptr, properties);
+
+  folly::ManualExecutor leader_executor;
+  auto leader = reader->get_chunk_reader_async(0).via(&leader_executor);
+  // Register the in-flight metadata load, then leave its continuation pending.
+  EXPECT_EQ(leader_executor.step(), 1);
+  EXPECT_FALSE(leader.isReady());
+
+  folly::CPUThreadPoolExecutor scan_executor(2);
+  auto scan = std::async(std::launch::async, [&]() -> arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> {
+    ARROW_ASSIGN_OR_RAISE(auto batches, reader->get_record_batch_reader("", &scan_executor, parallelism_));
+    return batches->ToRecordBatches();
+  });
+  const auto completion = scan.wait_for(std::chrono::seconds(5));
+  if (completion != std::future_status::ready) {
+    // Release a blocked follower even when the regression is present.
+    leader_executor.waitFor(leader);
+  }
+  auto scan_result = scan.get();
+  leader_executor.waitFor(leader);
+  ASSERT_AND_ASSIGN(auto chunk_reader, std::move(leader).get());
+  EXPECT_GT(chunk_reader->total_number_of_chunks(), 0);
+  EXPECT_EQ(completion, std::future_status::ready);
+  ASSERT_AND_ASSIGN(auto batches, std::move(scan_result));
+  ASSERT_AND_ASSIGN(auto table, arrow::Table::FromRecordBatches(batches));
+  ASSERT_AND_ASSIGN(auto batch, table->CombineChunksToBatch());
+  EXPECT_TRUE(batch->Equals(*test_batch_));
+}
+
+TEST_P(APIWriterReaderTest, PackedScanPropagatesExecutorRejection) {
+  if (format != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "This test exercises the packed Parquet read chain.";
+  }
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto properties = std::make_shared<const Properties>(properties_);
+  ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy("id|name,value|vector", format, schema_));
+  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties);
+  ASSERT_STATUS_OK(writer->write(test_batch_));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 2);
+  auto reader = Reader::create(cgs, schema_, nullptr, properties);
+  auto check_rejection = [](const arrow::Status& status) {
+    EXPECT_EQ(status.code(), arrow::StatusCode::UnknownError) << status;
+    EXPECT_NE(status.message().find("intentional executor rejection"), std::string::npos) << status;
+  };
+
+  folly::CPUThreadPoolExecutor workers(2);
+  RejectOnceExecutor executor(workers);
+  executor.reject_after(0);
+  check_rejection(reader->get_record_batch_reader("", &executor, parallelism_).status());
+
+  ASSERT_AND_ASSIGN(auto scan, reader->get_record_batch_reader("", &executor, parallelism_));
+  executor.reject_after(0);
+  std::shared_ptr<arrow::RecordBatch> batch;
+  check_rejection(scan->ReadNext(&batch));
+
+  // Reject the second group while the first accepted open is still queued.
+  folly::ManualExecutor held_executor;
+  RejectOnceExecutor reject_second(held_executor);
+  reject_second.reject_after(1);
+  auto pending = std::async(std::launch::async,
+                            [&]() { return reader->get_record_batch_reader("", &reject_second, parallelism_); });
+  EXPECT_TRUE(reject_second.wait_for_rejection());
+  EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+  held_executor.drain();
+  check_rejection(pending.get().status());
 }
 
 TEST_P(VortexWriterBufferTest, V2BoundsRetainedInputBuffers) {
