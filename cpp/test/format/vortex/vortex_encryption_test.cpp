@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -26,6 +27,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -50,7 +52,9 @@
 #include "milvus-storage/format/vortex/vortex_translater.h"
 #include "milvus-storage/format/vortex/vortex_types.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
+#include "milvus-storage/lob_column/lob_column_writer.h"
 #include "milvus-storage/properties.h"
+#include "milvus-storage/segment/segment_writer.h"
 #include "test_env.h"
 
 namespace milvus_storage::test {
@@ -256,17 +260,21 @@ TEST_F(VortexEncryptionTest, ErrorCasesTamperingAndPlaintextFallback) {
   ASSERT_FALSE(st.ok());
   EXPECT_EQ(st.ToString().find(secret), std::string::npos);
 
-  // Typed retryable exceptions preserve their retry classification while still hiding secret text.
-  auto transient_st =
-      std::make_shared<vortex::VortexFormatReader>(
-          fs_, schema_, path, props, schema_->field_names(), 0, 0,
-          [&](const std::string&) -> std::string { throw milvus::SegcoreError(milvus::StorageTransientError, secret); })
-          ->open();
-  ASSERT_FALSE(transient_st.ok());
-  EXPECT_EQ(transient_st.ToString().find(secret), std::string::npos);
-  auto detail = ExtendStatusDetail::UnwrapStatus(transient_st);
-  ASSERT_NE(detail, nullptr);
-  EXPECT_TRUE(detail->retryable());
+  // Typed retryable exceptions preserve their retry classification on sync and async opens,
+  // even when the diagnostic suffix contains invalid UTF-8 bytes, while still hiding secret text.
+  const std::string non_utf8_secret = std::string("\xff\xfe") + secret;
+  for (const bool use_async : {false, true}) {
+    auto r = std::make_shared<vortex::VortexFormatReader>(
+        fs_, schema_, path, props, schema_->field_names(), 0, 0, [&](const std::string&) -> std::string {
+          throw milvus::SegcoreError(milvus::StorageTransientError, non_utf8_secret);
+        });
+    auto transient_st = use_async ? std::move(r->open_async()).get() : r->open();
+    ASSERT_FALSE(transient_st.ok());
+    EXPECT_EQ(transient_st.ToString().find(secret), std::string::npos);
+    auto detail = ExtendStatusDetail::UnwrapStatus(transient_st);
+    ASSERT_NE(detail, nullptr);
+    EXPECT_TRUE(detail->retryable());
+  }
 
   const std::string tampered = root_ + "/tampered.vx";
   std::filesystem::copy_file(path, tampered);
@@ -301,17 +309,47 @@ TEST_F(VortexEncryptionTest, ErrorCasesTamperingAndPlaintextFallback) {
                        ->open());
   EXPECT_EQ(calls.load(), 0);
 
-  // Synchronous Vortex reentry from inside a KMS callback must fail cleanly instead of panicking/aborting.
+  // SegmentWriter and LobColumnWriter reject encrypted writes until their readers support KeyRetriever.
+  {
+    auto enc_props = MakeEncryptedProps(raw_key, "seg-key");
+    ASSERT_EQ(api::SetValue(enc_props, PROPERTY_WRITER_POLICY, LOON_COLUMN_GROUP_POLICY_SINGLE), std::nullopt);
+    ASSERT_EQ(api::SetValue(enc_props, PROPERTY_WRITER_FORMAT, LOON_FORMAT_VORTEX), std::nullopt);
+    auto shared_enc_props = std::make_shared<const api::Properties>(enc_props);
+
+    segment::SegmentWriterConfig seg_cfg;
+    seg_cfg.segment_path = root_ + "/enc_seg";
+    seg_cfg.properties = shared_enc_props;
+    auto seg_writer = segment::SegmentWriter::Create(fs_, schema_, seg_cfg);
+    EXPECT_TRUE(seg_writer.status().IsNotImplemented());
+
+    lob_column::LobColumnConfig lob_cfg;
+    lob_cfg.field_id = 100;
+    lob_cfg.lob_base_path = root_ + "/enc_lob";
+    lob_cfg.properties = shared_enc_props;
+    auto lob_writer = lob_column::CreateLobColumnWriter(fs_, lob_cfg);
+    EXPECT_TRUE(lob_writer.status().IsNotImplemented());
+  }
+
+  // Synchronous Vortex reentry (open and stream ReadNext) from inside a KMS callback must fail cleanly.
+  auto preopened_plain =
+      std::make_shared<vortex::VortexFormatReader>(fs_, schema_, plain, props, schema_->field_names());
+  ASSERT_STATUS_OK(preopened_plain->open());
+  ASSERT_AND_ASSIGN(auto preopened_stream,
+                    preopened_plain->read_with_range(0, static_cast<uint64_t>(batch_->num_rows())));
   arrow::Status reentry_status = arrow::Status::OK();
+  arrow::Status stream_reentry_status = arrow::Status::OK();
   auto reentry_reader = std::make_shared<vortex::VortexFormatReader>(
       fs_, schema_, path, props, schema_->field_names(), cg.Get<uint64_t>(api::kPropertyFileSize),
       cg.Get<uint64_t>(api::kPropertyFooterSize), [&](const std::string&) {
         auto nested = std::make_shared<vortex::VortexFormatReader>(fs_, schema_, plain, props, schema_->field_names());
         reentry_status = nested->open();
+        std::shared_ptr<arrow::RecordBatch> batch;
+        stream_reentry_status = preopened_stream->ReadNext(&batch);
         return raw_key;
       });
   ASSERT_STATUS_OK(reentry_reader->open());
   EXPECT_FALSE(reentry_status.ok());
+  EXPECT_FALSE(stream_reentry_status.ok());
 }
 
 TEST_F(VortexEncryptionTest, AsyncOpenAndConcurrentBlockingKms) {
@@ -354,6 +392,7 @@ TEST_F(VortexEncryptionTest, AsyncOpenAndConcurrentBlockingKms) {
     EXPECT_EQ(calls.load(), 1);
 
     folly::CPUThreadPoolExecutor pool(4);
+    const bool expect_parallel_blocking = std::thread::hardware_concurrency() >= 2;
     std::mutex barrier_mu;
     std::condition_variable barrier_cv;
     int active_calls = 0;
@@ -361,13 +400,15 @@ TEST_F(VortexEncryptionTest, AsyncOpenAndConcurrentBlockingKms) {
     std::atomic<int> slow_calls{0};
     KeyRetriever slow_kr = [&](const std::string&) {
       ++slow_calls;
-      std::unique_lock<std::mutex> lock(barrier_mu);
-      ++active_calls;
-      if (active_calls >= 2) {
-        released = true;
-        barrier_cv.notify_all();
-      } else {
-        barrier_cv.wait(lock, [&] { return released; });
+      if (expect_parallel_blocking) {
+        std::unique_lock<std::mutex> lock(barrier_mu);
+        ++active_calls;
+        if (active_calls >= 2) {
+          released = true;
+          barrier_cv.notify_all();
+        } else {
+          EXPECT_TRUE(barrier_cv.wait_for(lock, std::chrono::seconds(5), [&] { return released; }));
+        }
       }
       return raw_key;
     };
@@ -604,19 +645,31 @@ TEST_F(VortexEncryptionTest, FooterReaderSparseOpenRefreshAndTranslater) {
     EXPECT_EQ(tiny_calls.load(), 1);
     EXPECT_EQ(tiny_fr.rows(), static_cast<uint64_t>(big_batch->num_rows()));
 
-    // 5. Mid-size footer_size hint (postscript fits, footer body truncated): 1-step expansion, 1 KMS call.
-    ASSERT_GT(footer_size, 512u);
+    // 5. Postscript-only footer_size hint (postscript fits, footer body truncated): exact 1-step expansion, 1 KMS call.
+    uint64_t ps_len = 0;
+    {
+      std::ifstream f(path, std::ios::binary);
+      f.seekg(static_cast<std::streamoff>(file_size - 6));
+      uint8_t ps_len_bytes[2] = {0, 0};
+      f.read(reinterpret_cast<char*>(ps_len_bytes), 2);
+      ps_len = static_cast<uint64_t>(ps_len_bytes[0]) | (static_cast<uint64_t>(ps_len_bytes[1]) << 8);
+    }
+    ASSERT_GT(ps_len, 0u);
+    ASSERT_LT(ps_len, footer_size);
     auto mid_fs = std::make_shared<TrackingSparseRangeFS>();
     std::atomic<int> mid_calls{0};
-    vortex::VortexFooterReader mid_fr(mid_fs, "mid.sparse", path, file_size, footer_size / 2,
-                                      [&](const std::string& m) {
-                                        EXPECT_EQ(m, "footer-key");
-                                        ++mid_calls;
-                                        return raw_key;
-                                      });
+    vortex::VortexFooterReader mid_fr(mid_fs, "mid.sparse", path, file_size, ps_len, [&](const std::string& m) {
+      EXPECT_EQ(m, "footer-key");
+      ++mid_calls;
+      return raw_key;
+    });
     ASSERT_STATUS_OK(mid_fr.Open(fs_, false));
     EXPECT_EQ(mid_calls.load(), 1);
-    EXPECT_LE(mid_fs->GetFile("mid.sparse")->Writes().size(), 3u);
+    const auto mid_writes = mid_fs->GetFile("mid.sparse")->Writes();
+    ASSERT_GE(mid_writes.size(), 2u);
+    EXPECT_LE(mid_writes.size(), 3u);
+    EXPECT_EQ(mid_writes[0].length, ps_len + eof_size);
+    EXPECT_EQ(mid_writes[1].offset + mid_writes[1].length, mid_writes[0].offset);
     EXPECT_EQ(mid_fr.rows(), static_cast<uint64_t>(big_batch->num_rows()));
 
     // 6. Corrupt magic bytes fails immediately with a single read and zero KMS calls.
@@ -665,6 +718,17 @@ TEST_F(VortexEncryptionTest, FooterReaderSparseOpenRefreshAndTranslater) {
     ASSERT_LT(max_id, std::numeric_limits<int64_t>::max());
     ASSERT_AND_ASSIGN(auto pruned, fr->PruneRowGroups("id > " + std::to_string(max_id), {0}));
     EXPECT_TRUE(pruned.empty());
+
+    // Synchronous PruneRowGroups reentry from inside a KMS callback must fail cleanly instead of panicking.
+    arrow::Status prune_reentry_status = arrow::Status::OK();
+    auto prune_reentry_reader = std::make_shared<vortex::VortexFormatReader>(
+        fs_, schema_, path, std::make_shared<const api::Properties>(MakeProps(/*version=*/2, /*stats=*/true)),
+        schema_->field_names(), file_size, footer_size, [&](const std::string&) {
+          prune_reentry_status = fr->PruneRowGroups("id > 0", {0}).status();
+          return raw_key;
+        });
+    ASSERT_STATUS_OK(prune_reentry_reader->open());
+    EXPECT_FALSE(prune_reentry_status.ok());
 
     ASSERT_AND_ASSIGN(auto metas, vortex::BuildVortexCellMetas(fr, "id"));
     ASSERT_AND_ASSIGN(auto planner, vortex::VortexPlanner::Make(fr, "id", metas));

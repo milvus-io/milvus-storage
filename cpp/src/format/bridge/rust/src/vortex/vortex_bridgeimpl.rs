@@ -1092,8 +1092,6 @@ pub(crate) struct VortexWriter {
     encryption: Option<FileEncryption>,
 }
 
-const MAX_FOOTER_PROBE_TAIL_BYTES: u64 = 64 * 1024 * 1024;
-
 fn ensure_not_in_tokio_runtime(op: &str) -> Result<()> {
     if tokio::runtime::Handle::try_current().is_ok() {
         bail!("Cannot synchronously invoke {op} from within an active Tokio runtime");
@@ -1424,13 +1422,7 @@ pub(crate) fn vortex_required_footer_tail_size(tail_bytes: &[u8], file_size: u64
             if offset > file_size {
                 bail!("Vortex footer offset {offset} exceeds file size {file_size}");
             }
-            let required_tail_size = file_size - offset;
-            if required_tail_size > MAX_FOOTER_PROBE_TAIL_BYTES {
-                bail!(
-                    "Vortex footer tail size {required_tail_size} exceeds maximum allowed probe size {MAX_FOOTER_PROBE_TAIL_BYTES}"
-                );
-            }
-            Ok(required_tail_size)
+            Ok(file_size - offset)
         }
         vortex::file::DeserializeStep::NeedKeys | vortex::file::DeserializeStep::Done(_) => {
             Ok(tail_bytes.len() as u64)
@@ -1522,17 +1514,6 @@ impl VortexFile {
         let mut guard = self.views_by_window.lock().unwrap();
         let file = guard.entry(key).or_insert_with(|| opened.clone()).clone();
         Ok(file)
-    }
-
-    pub(crate) fn refresh_segment_cache(&mut self) -> Result<()> {
-        let default_window = crate::vortex_ffi::CoalescingWindow {
-            distance: self.default_window.distance,
-            max_size: self.default_window.max_size,
-        };
-        let refreshed = self.open(&default_window)?;
-        self.inner = refreshed;
-        self.views_by_window.lock().unwrap().clear();
-        Ok(())
     }
 
     pub(crate) fn row_count(&self) -> u64 {
@@ -1800,6 +1781,7 @@ impl VortexFile {
             return Ok(candidate_row_group_ids.to_vec());
         };
 
+        ensure_not_in_tokio_runtime("VortexFile::prune_row_groups")?;
         crate::vortex_layout_strategy_v2::prune_row_groups(
             self.inner.footer().layout(),
             self.inner.segment_source(),
@@ -1983,15 +1965,16 @@ impl KeyRetriever for TrackingVortexKeyRetriever {
                     // keep only a pure-digit FFI error code marker for retry classification.
                     Err((KEY_NOT_FOUND, _)) => Err(vortex_err!("Vortex key not found")),
                     Err((_, err_bytes)) => {
-                        const MARKER: &str = "__LOON_FFI_ERRCODE__=";
-                        let err_str = std::str::from_utf8(err_bytes).unwrap_or("");
-                        if let Some(rest) = err_str.strip_prefix(MARKER)
-                            && let Some((code, _)) = rest.split_once(';')
-                            && !code.is_empty()
-                            && code.bytes().all(|b| b.is_ascii_digit())
+                        const MARKER: &[u8] = b"__LOON_FFI_ERRCODE__=";
+                        if let Some(rest) = err_bytes.strip_prefix(MARKER)
+                            && let Some(semi) = rest.iter().position(|&b| b == b';')
+                            && semi > 0
+                            && rest[..semi].iter().all(|b| b.is_ascii_digit())
                         {
+                            // Safe: verified all ASCII digits above.
+                            let code = std::str::from_utf8(&rest[..semi]).unwrap();
                             Err(vortex_err!(
-                                "{MARKER}{code}; Vortex KeyRetriever callback failed"
+                                "__LOON_FFI_ERRCODE__={code}; Vortex KeyRetriever callback failed"
                             ))
                         } else {
                             Err(vortex_err!("Vortex KeyRetriever callback failed"))
@@ -2327,6 +2310,9 @@ impl std::iter::Iterator for VortexRecordBatchReader {
     type Item = Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Err(err) = ensure_not_in_tokio_runtime("VortexRecordBatchReader::next") {
+            return Some(Err(ArrowError::ExternalError(err.into())));
+        }
         match self.iter.next() {
             Some(result) => Some(result.map_err(|e| ArrowError::ExternalError(Box::new(e)))),
             None => None,

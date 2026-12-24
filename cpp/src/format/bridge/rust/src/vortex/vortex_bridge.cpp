@@ -329,10 +329,6 @@ arrow::Result<bool> VortexFile::RowGroupZoneMapDataBeforeZones() const {
   return CatchRustResult<bool>([&]() { return impl_->row_group_zone_map_data_before_zones(); });
 }
 
-arrow::Status VortexFile::RefreshSegmentCache() {
-  return CatchRustStatus([&]() { impl_->refresh_segment_cache(); });
-}
-
 arrow::Result<std::vector<uint64_t>> VortexFile::ZoneMapSegmentIds() const {
   return CatchRustResult<std::vector<uint64_t>>([&]() {
     ::rust::Vec<::rust::u64> rs = impl_->zone_map_segment_ids();

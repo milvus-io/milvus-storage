@@ -271,9 +271,6 @@ class VortexFile {
   arrow::Status ReadRowGroupZoneMapsAsync(ArrowArrayStream& stream, VortexAsyncCallback callback, void* context) const;
   arrow::Result<bool> RowGroupZoneMapDataBeforeZones() const;
 
-  /// Refresh the file's segment cache while reusing the parsed footer and resolved key.
-  arrow::Status RefreshSegmentCache();
-
   /// Get flat segment IDs for all known Vortex zonemap layouts. This covers
   /// upstream V1 zoned layout and Milvus V2 row-group zonemap layout.
   arrow::Result<std::vector<uint64_t>> ZoneMapSegmentIds() const;

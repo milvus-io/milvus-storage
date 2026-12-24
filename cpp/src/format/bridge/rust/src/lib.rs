@@ -842,7 +842,6 @@ pub mod vortex_ffi {
             context: usize,
         ) -> Result<()>;
         fn row_group_zone_map_data_before_zones(self: &VortexFile) -> Result<bool>;
-        fn refresh_segment_cache(self: &mut VortexFile) -> Result<()>;
         fn zone_map_segment_ids(self: &VortexFile) -> Result<Vec<u64>>;
         fn footer_byte_range(self: &VortexFile, file_size: u64) -> Result<Vec<u64>>;
         fn segment_bytes(self: &VortexFile, flat_segment_id: u64) -> Result<Vec<u64>>;
