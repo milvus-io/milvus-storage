@@ -2840,6 +2840,35 @@ TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
   ASSERT_TRUE(cgs_result.ok()) << cgs_result.status().ToString();
   auto cgs = std::move(cgs_result).ValueOrDie();
 
+  // Use only the callback for decryption, without the writer's key properties.
+  const auto manifest = std::make_shared<Manifest>(*cgs);
+  auto pool = ThreadPoolHolder::GetThreadPool(parallelism_);
+  for (const bool lazy : {false, true}) {
+    SCOPED_TRACE(lazy);
+    auto read_properties = std::make_shared<Properties>(properties_);
+    (*read_properties)[PROPERTY_LOADER_ASYNC_READ_ENABLED] = parallelism_ > 1;
+    (*read_properties)[PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED] = lazy;
+    (*read_properties)[PROPERTY_LOADER_WARMUP_SCALAR_FIELD] = std::string("disable");
+    std::atomic<int> key_requests{0};
+    auto loader = ColumnLoader::create(manifest, schema_, read_properties, [key, &key_requests](const std::string& id) {
+      EXPECT_EQ(id, "encryption_meta_data");
+      ++key_requests;
+      return key;
+    });
+    auto pending = loader->load_async({"id", "name"});
+    loader.reset();
+    ASSERT_AND_ASSIGN(auto columns, std::move(pending).via(pool.get()).get());
+    EXPECT_EQ(key_requests.load() == 0, lazy);
+    const auto& column = columns.at(100);
+    ASSERT_AND_ASSIGN(auto scan, column.accessor->scan_async(0, 1).via(pool.get()).get());
+    ASSERT_NE(scan.batch, nullptr);
+    EXPECT_TRUE(scan.batch->column(0)->Equals(test_batch_->column(0)->Slice(0, 1)));
+    EXPECT_GT(key_requests.load(), 0);
+    ASSERT_AND_ASSIGN(auto table, column.reader->take({0}, 1));
+    ASSERT_EQ(table->num_columns(), 2);
+    EXPECT_TRUE(table->column(1)->chunk(0)->Equals(test_batch_->column(1)->Slice(0, 1)));
+  }
+
   // Test reading with encryption
   auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties));
   ASSERT_NE(reader, nullptr);
@@ -2872,35 +2901,6 @@ TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
   ASSERT_GE(called_keyretriever, 1);
   EXPECT_EQ(GetValueNoError<std::string>(std::make_shared<const api::Properties>(properties), PROPERTY_WRITER_ENC_KEY),
             encoded_key);
-
-  // Use only the callback for decryption, without the writer's key properties.
-  const auto manifest = std::make_shared<Manifest>(*cgs);
-  auto pool = ThreadPoolHolder::GetThreadPool(parallelism_);
-  for (const bool lazy : {false, true}) {
-    SCOPED_TRACE(lazy);
-    auto read_properties = std::make_shared<Properties>(properties_);
-    (*read_properties)[PROPERTY_LOADER_ASYNC_READ_ENABLED] = parallelism_ > 1;
-    (*read_properties)[PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED] = lazy;
-    (*read_properties)[PROPERTY_LOADER_WARMUP_SCALAR_FIELD] = std::string("disable");
-    std::atomic<int> key_requests{0};
-    auto loader = ColumnLoader::create(manifest, schema_, read_properties, [key, &key_requests](const std::string& id) {
-      EXPECT_EQ(id, "encryption_meta_data");
-      ++key_requests;
-      return key;
-    });
-    auto pending = loader->load_async({"id", "name"});
-    loader.reset();
-    ASSERT_AND_ASSIGN(auto columns, std::move(pending).via(pool.get()).get());
-    EXPECT_EQ(key_requests.load() == 0, lazy);
-    const auto& column = columns.at(100);
-    ASSERT_AND_ASSIGN(auto scan, column.accessor->scan_async(0, 1).via(pool.get()).get());
-    ASSERT_NE(scan.batch, nullptr);
-    EXPECT_TRUE(scan.batch->column(0)->Equals(test_batch_->column(0)->Slice(0, 1)));
-    EXPECT_GT(key_requests.load(), 0);
-    ASSERT_AND_ASSIGN(auto table, column.reader->take({0}, 1));
-    ASSERT_EQ(table->num_columns(), 2);
-    EXPECT_TRUE(table->column(1)->chunk(0)->Equals(test_batch_->column(1)->Slice(0, 1)));
-  }
 
   ASSERT_EQ(SetValue(properties, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
   ASSERT_EQ(SetValue(properties, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
