@@ -15,6 +15,7 @@
 #include "milvus-storage/ffi_jni.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/ffi_internal/v2_packed_writer_c.h"
+#include "jni_raii.h"
 
 #include <jni.h>
 #include <arrow/c/abi.h>
@@ -33,11 +34,6 @@ JNIEXPORT jlong JNICALL Java_io_milvus_storage_MilvusPackedWriter_writerNew(JNIE
                                                                             jlong schema_ptr,
                                                                             jlong properties_ptr,
                                                                             jlong buffer_size) {
-  // Owning copies of the path strings — must outlive loon_packed_writer_new.
-  std::vector<std::string> owned_paths;
-  std::vector<const char*> path_ptrs;
-  jsize num_paths = 0;
-
   try {
     if (jpaths == nullptr || jgroup_offsets == nullptr || jgroup_indices == nullptr) {
       jclass exc_class = env->FindClass("java/lang/IllegalArgumentException");
@@ -45,28 +41,11 @@ JNIEXPORT jlong JNICALL Java_io_milvus_storage_MilvusPackedWriter_writerNew(JNIE
       return -1;
     }
 
-    num_paths = env->GetArrayLength(jpaths);
-    owned_paths.reserve(static_cast<size_t>(num_paths));
-    path_ptrs.reserve(static_cast<size_t>(num_paths));
-    for (jsize i = 0; i < num_paths; ++i) {
-      auto jstr = static_cast<jstring>(env->GetObjectArrayElement(jpaths, i));
-      if (jstr == nullptr) {
-        jclass exc_class = env->FindClass("java/lang/IllegalArgumentException");
-        std::string msg = "paths[" + std::to_string(i) + "] is null";
-        env->ThrowNew(exc_class, msg.c_str());
-        return -1;
-      }
-      const char* utf = env->GetStringUTFChars(jstr, nullptr);
-      if (utf == nullptr) {
-        env->DeleteLocalRef(jstr);
-        // GetStringUTFChars raises OutOfMemoryError itself on failure; just bail.
-        return -1;
-      }
-      owned_paths.emplace_back(utf);
-      env->ReleaseStringUTFChars(jstr, utf);
-      env->DeleteLocalRef(jstr);
-      path_ptrs.push_back(owned_paths.back().c_str());
-    }
+    std::vector<std::string> owned_paths;
+    if (!milvus_storage::jni::ReadStrings(env, jpaths, &owned_paths))
+      return -1;
+    const auto path_ptrs = milvus_storage::jni::StringPointers(owned_paths);
+    const auto num_paths = static_cast<jsize>(owned_paths.size());
 
     jsize num_offsets = env->GetArrayLength(jgroup_offsets);
     jsize num_indices = env->GetArrayLength(jgroup_indices);

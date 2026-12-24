@@ -186,8 +186,8 @@ JNIEXPORT jobjectArray JNICALL Java_io_milvus_storage_MilvusStorageFileSystemNat
       return nullptr;
     for (uint32_t i = 0; i < list.value.count; ++i) {
       const auto& item = list.value.entries[i];
-      const std::string name(item.path == nullptr ? "" : item.path, item.path == nullptr ? 0 : item.path_len);
-      LocalRef<jstring> name_ref(env, env->NewStringUTF(name.c_str()));
+      const std::string_view name(item.path == nullptr ? "" : item.path, item.path == nullptr ? 0 : item.path_len);
+      LocalRef<jstring> name_ref(env, Utf8ToJavaString(env, name));
       if (name_ref.get() == nullptr)
         return nullptr;
       LocalRef<jobject> entry(env, env->NewObject(cls.get(), ctor, name_ref.get(), item.is_dir ? JNI_TRUE : JNI_FALSE,
