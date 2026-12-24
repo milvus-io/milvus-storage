@@ -26,6 +26,14 @@ namespace milvus_storage::parquet {
 arrow::Result<arrow::io::CacheOptions> ResolveParquetCacheOptions(
     const std::shared_ptr<const api::Properties>& properties);
 
+// Resolves prebuffer cache options for the Rust Parquet reader. When
+// hole_size_limit is unset (0) on a remote non-Talon-Full filesystem, raises
+// the default hole limit up to 8 MiB (capped at range_size_limit / 4) to avoid
+// excessive small GETs from page-level take() pruning while leaving local
+// filesystems, Talon Full data reads, and the C++ reader unchanged.
+arrow::Result<arrow::io::CacheOptions> ResolveRustParquetCacheOptions(
+    const std::shared_ptr<const api::Properties>& properties, const arrow::fs::FileSystem* fs);
+
 class RustWriterBridge {
   public:
   static arrow::Result<std::unique_ptr<RustWriterBridge>> Open(const std::shared_ptr<arrow::fs::FileSystem>& fs,

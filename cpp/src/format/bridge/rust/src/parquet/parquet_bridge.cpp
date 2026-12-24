@@ -3,6 +3,7 @@
 
 #include "parquet/parquet_bridge.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -43,6 +44,21 @@ arrow::Result<arrow::io::CacheOptions> ResolveParquetCacheOptions(
         "{} must be greater than {} for Arrow read-range coalescing. [range_size_limit={}, hole_size_limit={}]",
         PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT, PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT,
         cache_options.range_size_limit, cache_options.hole_size_limit));
+  }
+  return cache_options;
+}
+
+arrow::Result<arrow::io::CacheOptions> ResolveRustParquetCacheOptions(
+    const std::shared_ptr<const api::Properties>& properties, const arrow::fs::FileSystem* fs) {
+  constexpr int64_t kRemoteDefaultHoleSizeLimit = 8LL * 1024 * 1024;  // 8 MiB
+
+  ARROW_ASSIGN_OR_RAISE(auto cache_options, ResolveParquetCacheOptions(properties));
+  const auto hole_size_limit =
+      api::GetValueNoError<int64_t>(properties, PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT);
+  if (hole_size_limit == 0 && fs != nullptr && fs->type_name() != "local" &&
+      !talon::internal::IsTalonDataReadEnabled(fs)) {
+    cache_options.hole_size_limit = std::max(cache_options.hole_size_limit,
+                                             std::min(kRemoteDefaultHoleSizeLimit, cache_options.range_size_limit / 4));
   }
   return cache_options;
 }
@@ -88,7 +104,7 @@ arrow::Result<PreparedReaderConfig> prepare_reader_config(
     return arrow::Status::Invalid("Parquet file or footer size exceeds int64 range");
   }
 
-  ARROW_ASSIGN_OR_RAISE(auto cache_options, ResolveParquetCacheOptions(properties));
+  ARROW_ASSIGN_OR_RAISE(auto cache_options, ResolveRustParquetCacheOptions(properties, fs.get()));
 
   PreparedReaderConfig prepared;
   prepared.config.file_size = file_size;
@@ -97,7 +113,6 @@ arrow::Result<PreparedReaderConfig> prepare_reader_config(
   prepared.config.range_size_limit = static_cast<uint64_t>(cache_options.range_size_limit);
   prepared.config.lazy_prebuffer = cache_options.lazy;
   prepared.config.disable_talon_before_open = disable_talon_before_open;
-  prepared.config.prune_pages = talon::internal::IsTalonDataReadEnabled(fs.get());
 
   if (key_retriever) {
     prepared.key_ctx =

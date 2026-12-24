@@ -7697,6 +7697,7 @@ dependencies = [
  "arrow-data 59.3.2",
  "arrow-schema 58.3.0",
  "arrow-schema 59.3.2",
+ "arrow-select 59.3.2",
  "async-compat",
  "async-stream",
  "async-trait",

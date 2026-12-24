@@ -164,7 +164,6 @@ pub mod parquet_ffi {
         range_size_limit: u64,
         lazy_prebuffer: bool,
         disable_talon_before_open: bool,
-        prune_pages: bool,
         key_retriever_ctx: usize,
         key_retrieve_fn: usize,
         key_free_fn: usize,

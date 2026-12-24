@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright Zilliz
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::{CString, c_char, c_void};
 use std::future::Future;
@@ -25,8 +26,12 @@ use parquet::file::metadata::{
 };
 use parquet_arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema, to_ffi};
 use parquet_arrow_array::ffi_stream::FFI_ArrowArrayStream;
+use parquet_arrow_array::types::{
+    ArrowDictionaryKeyType, BinaryViewType, ByteViewType, StringViewType,
+};
 use parquet_arrow_array::{
-    Array, ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, StructArray, make_array,
+    Array, ArrayRef, DictionaryArray, GenericByteViewArray, RecordBatch, RecordBatchIterator,
+    RecordBatchOptions, StructArray, downcast_dictionary_array, make_array,
 };
 use parquet_arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
 use parquet_arrow_data::ArrayData;
@@ -229,7 +234,9 @@ impl<R: AsyncFileReader> PrebufferedReader<R> {
                 .zip(selections)
                 .and_then(|(index, selections)| {
                     let selection = &selections[pos];
-                    (selection.skipped_row_count() != 0).then(|| (&index[rg_idx], selection))
+                    (selection.skipped_row_count() != 0)
+                        .then(|| index.get(rg_idx).map(|rg_index| (rg_index, selection)))
+                        .flatten()
                 });
             let row_group = metadata.row_group(rg_idx);
             for &col_idx in leaf_indices {
@@ -243,8 +250,11 @@ impl<R: AsyncFileReader> PrebufferedReader<R> {
                     Some(d) if d > 0 && d < data_offset => d,
                     _ => data_offset,
                 };
-                if let Some((index, selection)) = pages {
-                    let locations = &index[col_idx].page_locations;
+                if let Some((index, selection)) = pages
+                    && let Some(col_index) = index.get(col_idx)
+                    && !col_index.page_locations.is_empty()
+                {
+                    let locations = &col_index.page_locations;
                     if let Some(first) = locations.first()
                         && first.offset > raw_start
                     {
@@ -486,18 +496,74 @@ fn oversized(buf: &Buffer) -> bool {
     buf.capacity() > buf.len().saturating_mul(2) && buf.capacity() > 4096
 }
 
-fn compact_data(data: &ArrayData) -> Result<Option<ArrayData>> {
-    let mut children = None;
-    for (i, child) in data.child_data().iter().enumerate() {
-        if let Some(compact) = compact_data(child)? {
-            children.get_or_insert_with(|| data.child_data().to_vec())[i] = compact;
-        }
-    }
-    let nulls = data.nulls().filter(|n| oversized(n.buffer()));
-    if children.is_none() && nulls.is_none() && !data.buffers().iter().any(oversized) {
+fn compact_byte_view<T: ByteViewType>(data: &ArrayData) -> Option<ArrayData> {
+    let array = GenericByteViewArray::<T>::from(data.clone());
+    let backing: usize = array
+        .data_buffers()
+        .iter()
+        .map(|buf| buf.capacity().max(buf.len()))
+        .sum();
+    let used = array.total_buffer_bytes_used();
+    let needs_gc = (used == 0 && !array.data_buffers().is_empty())
+        || (backing > used.saturating_mul(2) && backing > 4096);
+    needs_gc.then(|| array.gc().into_data())
+}
+
+fn compact_dictionary_typed<K: ArrowDictionaryKeyType>(
+    dict: &DictionaryArray<K>,
+) -> Result<Option<ArrayData>> {
+    let values_len = dict.values().len();
+    if values_len == 0 {
         return Ok(None);
     }
-    let buffers = data
+    let occupied = dict.occupancy().count_set_bits();
+    if occupied == values_len {
+        return Ok(None);
+    }
+    let values_bytes = dict.values().get_array_memory_size();
+    let needs_gc =
+        occupied == 0 || (values_len > occupied.saturating_mul(2) && values_bytes > 4096);
+    if !needs_gc {
+        return Ok(None);
+    }
+    Ok(Some(
+        parquet_arrow_select::dictionary::garbage_collect_dictionary(dict)?.into_data(),
+    ))
+}
+
+fn compact_dictionary(data: &ArrayData) -> Result<Option<ArrayData>> {
+    let array = make_array(data.clone());
+    let array = array.as_ref();
+    downcast_dictionary_array!(
+        array => compact_dictionary_typed(array),
+        _ => Ok(None)
+    )
+}
+
+fn compact_data(data: &ArrayData) -> Result<Option<ArrayData>> {
+    let compacted = match data.data_type() {
+        DataType::Utf8View => compact_byte_view::<StringViewType>(data),
+        DataType::BinaryView => compact_byte_view::<BinaryViewType>(data),
+        DataType::Dictionary(_, _) => compact_dictionary(data)?,
+        _ => None,
+    };
+    let changed = compacted.is_some();
+    let current = compacted.map_or(Cow::Borrowed(data), Cow::Owned);
+
+    let mut children = None;
+    for (i, child) in current.child_data().iter().enumerate() {
+        if let Some(compact) = compact_data(child)? {
+            children.get_or_insert_with(|| current.child_data().to_vec())[i] = compact;
+        }
+    }
+    let nulls = current.nulls().filter(|n| oversized(n.buffer())).map(|n| {
+        let bits = BooleanBuffer::new(Buffer::from(n.buffer().as_slice()), n.offset(), n.len());
+        NullBuffer::new(bits)
+    });
+    if children.is_none() && nulls.is_none() && !current.buffers().iter().any(oversized) {
+        return Ok(changed.then(|| current.into_owned()));
+    }
+    let buffers = current
         .buffers()
         .iter()
         .map(|buf| {
@@ -508,13 +574,12 @@ fn compact_data(data: &ArrayData) -> Result<Option<ArrayData>> {
             }
         })
         .collect();
-    let mut builder = data.clone().into_builder().buffers(buffers);
+    let mut builder = current.into_owned().into_builder().buffers(buffers);
     if let Some(children) = children {
         builder = builder.child_data(children);
     }
-    if let Some(n) = nulls {
-        let bits = BooleanBuffer::new(Buffer::from(n.buffer().as_slice()), n.offset(), n.len());
-        builder = builder.nulls(Some(NullBuffer::new(bits)));
+    if let Some(nulls) = nulls {
+        builder = builder.nulls(Some(nulls));
     }
     Ok(Some(builder.build()?))
 }
@@ -539,15 +604,13 @@ async fn read_batches(
     groups: Vec<usize>,
     selections: Option<Vec<RowSelection>>,
     projection: ResolvedProjection,
-    prune_pages: bool,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     if groups.is_empty() {
         return Ok((projection.projected_schema, Vec::new()));
     }
-    if prune_pages
-        && selections
-            .as_ref()
-            .is_some_and(|sels| sels.iter().any(|s| s.skipped_row_count() != 0))
+    if selections
+        .as_ref()
+        .is_some_and(|sels| sels.iter().any(|s| s.skipped_row_count() != 0))
     {
         cached.load_offset_index(&mut io).await;
     }
@@ -572,11 +635,7 @@ async fn read_batches(
         metadata.metadata(),
         &groups,
         &projection.leaf_indices,
-        if prune_pages {
-            selections.as_deref()
-        } else {
-            None
-        },
+        selections.as_deref(),
     )
     .await?;
 
@@ -648,7 +707,6 @@ fn prepare_open_reader(
         Ok(Box::new(RustParquetReader {
             io,
             metadata: RustParquetMetadata::new(metadata),
-            prune_pages: config.prune_pages,
         }))
     })
 }
@@ -987,7 +1045,6 @@ impl RustParquetMetadata {
 pub struct RustParquetReader {
     io: FilesystemParquetReader,
     metadata: RustParquetMetadata,
-    prune_pages: bool,
 }
 
 impl RustParquetReader {
@@ -1041,7 +1098,6 @@ impl RustParquetReader {
                     groups,
                     selections,
                     projection,
-                    reader.prune_pages,
                 )
                 .await?;
                 export_batches_to_stream(schema, batches, stream_addr as *mut u8);
@@ -1129,7 +1185,6 @@ pub fn open_parquet_reader_with_metadata(
     Ok(Box::new(RustParquetReader {
         io,
         metadata: metadata.clone(),
-        prune_pages: config.prune_pages,
     }))
 }
 
@@ -1262,15 +1317,6 @@ mod tests {
         cached: &RustParquetMetadata,
         rows: &[i64],
     ) -> Result<Vec<RecordBatch>> {
-        take_from_io_with_pruning(io, cached, rows, true).await
-    }
-
-    async fn take_from_io_with_pruning(
-        io: impl AsyncFileReader + Unpin + 'static,
-        cached: &RustParquetMetadata,
-        rows: &[i64],
-        prune_pages: bool,
-    ) -> Result<Vec<RecordBatch>> {
         let metadata = cached.snapshot();
         let projection = resolve_projection_by_root_indices(&metadata, &[0])?;
         let (groups, selections) = select_rows(metadata.metadata(), rows)?;
@@ -1281,7 +1327,6 @@ mod tests {
             groups,
             Some(selections),
             projection,
-            prune_pages,
         )
         .await?;
         Ok(batches)
@@ -1524,7 +1569,6 @@ mod tests {
             groups,
             Some(selections),
             projection,
-            true,
         )
         .await?;
         assert_eq!(
@@ -1594,6 +1638,168 @@ mod tests {
         let nulls = data.child_data()[0].nulls().unwrap();
         assert_eq!(nulls.offset(), 2);
         assert!(nulls.buffer().capacity() <= 4096);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sparse_take_compacts_byte_views_and_dictionaries() -> Result<()> {
+        use parquet::basic::Compression;
+        use parquet_arrow_array::types::Int32Type;
+        use parquet_arrow_array::{BinaryArray, BinaryViewArray, Int32Array, StringViewArray};
+
+        const ROWS: usize = 3000;
+        const PAYLOAD_LEN: usize = 256;
+        let strings: Vec<String> = (0..ROWS)
+            .map(|i| format!("v{i:06}_{}", "x".repeat(PAYLOAD_LEN - 8)))
+            .collect();
+        let str_refs: Vec<&str> = strings.iter().map(String::as_str).collect();
+        let bin_refs: Vec<&[u8]> = strings.iter().map(String::as_bytes).collect();
+        let view_bytes =
+            |bufs: &[Buffer]| -> usize { bufs.iter().map(|b| b.capacity().max(b.len())).sum() };
+
+        let str_view = Arc::new(StringViewArray::from(str_refs.clone())) as ArrayRef;
+        let keys = Int32Array::from_iter_values(0..ROWS as i32);
+        let null_keys = Int32Array::from_iter((0..ROWS as i32).map(|i| (i != 17).then_some(i)));
+        let batch = RecordBatch::try_from_iter([
+            ("str_view", str_view.clone()),
+            (
+                "bin_view",
+                Arc::new(BinaryViewArray::from(bin_refs.clone())) as ArrayRef,
+            ),
+            (
+                "dict_str",
+                Arc::new(DictionaryArray::<Int32Type>::try_new(
+                    keys.clone(),
+                    Arc::new(StringArray::from(str_refs.clone())),
+                )?) as ArrayRef,
+            ),
+            (
+                "dict_bin",
+                Arc::new(DictionaryArray::<Int32Type>::try_new(
+                    keys,
+                    Arc::new(BinaryArray::from(bin_refs)),
+                )?) as ArrayRef,
+            ),
+            (
+                "nullable_view",
+                Arc::new(StringViewArray::from_iter(
+                    str_refs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &s)| (i != 17).then_some(s)),
+                )) as ArrayRef,
+            ),
+            (
+                "nullable_dict",
+                Arc::new(DictionaryArray::<Int32Type>::try_new(
+                    null_keys,
+                    Arc::new(StringArray::from(str_refs)),
+                )?) as ArrayRef,
+            ),
+        ])?;
+
+        let props = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .set_max_row_group_row_count(Some(ROWS))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        let bytes = Bytes::from(writer.into_inner()?);
+
+        let cached = RustParquetMetadata::new(ArrowReaderMetadata::load(
+            &bytes,
+            ArrowReaderOptions::new(),
+        )?);
+        let metadata = cached.snapshot();
+        let projection = resolve_projection_by_root_indices(&metadata, &[0, 1, 2, 3, 4, 5])?;
+        let (groups, selections) = select_rows(metadata.metadata(), &[17])?;
+        let (_, taken) = read_batches(
+            std::io::Cursor::new(bytes),
+            PrebufferConfig::new(8 * 1024, 32 * 1024 * 1024, true)?,
+            &cached,
+            groups,
+            Some(selections),
+            projection,
+        )
+        .await?;
+        assert_eq!(taken.len(), 1);
+        let out = &taken[0];
+        assert_eq!(out.schema(), batch.schema());
+        assert_eq!(out.num_rows(), 1);
+
+        let sv = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        assert_eq!(sv.value(0), strings[17]);
+        assert_eq!(view_bytes(sv.data_buffers()), PAYLOAD_LEN);
+
+        let bv = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<BinaryViewArray>()
+            .unwrap();
+        assert_eq!(bv.value(0), strings[17].as_bytes());
+        assert_eq!(view_bytes(bv.data_buffers()), PAYLOAD_LEN);
+
+        let ds = out
+            .column(2)
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .unwrap();
+        assert_eq!((ds.values().len(), ds.key(0)), (1, Some(0)));
+        let ds_vals = ds.values().as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(ds_vals.value(0), strings[17]);
+        assert!(ds_vals.value_data().len() <= PAYLOAD_LEN);
+
+        let db = out
+            .column(3)
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .unwrap();
+        assert_eq!((db.values().len(), db.key(0)), (1, Some(0)));
+        let db_vals = db.values().as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(db_vals.value(0), strings[17].as_bytes());
+        assert!(db_vals.value_data().len() <= PAYLOAD_LEN);
+
+        let nv = out
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        assert!(nv.is_null(0) && nv.data_buffers().is_empty());
+
+        let nd = out
+            .column(5)
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .unwrap();
+        assert!(nd.is_null(0) && nd.values().is_empty());
+
+        // Recursive compaction of Dictionary<Int32, Utf8View> in-memory.
+        let dict_view = Arc::new(DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![17]),
+            str_view,
+        )?) as ArrayRef;
+        let mut dict_view_batch = RecordBatch::try_from_iter([("dict_view", dict_view)])?;
+        compact_take_batch(&mut dict_view_batch)?;
+        let dv = dict_view_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .unwrap();
+        let dv_vals = dv
+            .values()
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap();
+        assert_eq!(
+            (dv.values().len(), dv.key(0), dv_vals.value(0)),
+            (1, Some(0), strings[17].as_str())
+        );
+        assert_eq!(view_bytes(dv_vals.data_buffers()), PAYLOAD_LEN);
         Ok(())
     }
 
@@ -1681,7 +1887,6 @@ mod tests {
             groups,
             Some(selections),
             projection,
-            true,
         )
         .await?;
         let projected = batch.project(&[1, 0])?;
@@ -1811,16 +2016,6 @@ mod tests {
         let rows: Vec<_> = (8..16).collect();
         let taken = take_from_io(io.clone(), &cached, &rows).await?;
         assert_eq!(int64_values(&taken, 0), rows);
-        assert_eq!(io.attempts.load(Ordering::Relaxed), 0);
-        assert!(cached.snapshot().metadata().offset_index().is_none());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn take_without_page_pruning_skips_offset_index_and_reads_full_chunk() -> Result<()> {
-        let (io, cached) = indexed_take_fixture()?;
-        let taken = take_from_io_with_pruning(io.clone(), &cached, &[1, 9], false).await?;
-        assert_eq!(int64_values(&taken, 0), [1, 9]);
         assert_eq!(io.attempts.load(Ordering::Relaxed), 0);
         assert!(cached.snapshot().metadata().offset_index().is_none());
         Ok(())
@@ -1977,7 +2172,6 @@ mod tests {
             groups,
             Some(selections),
             projection,
-            true,
         )
         .await?;
         assert_eq!(int64_values(&taken, 0), [ids[2], ids[6]]);

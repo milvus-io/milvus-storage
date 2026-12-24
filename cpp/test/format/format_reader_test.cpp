@@ -82,6 +82,7 @@
 #include "milvus-storage/format/parquet/parquet_writer.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
+#include "parquet/parquet_bridge.h"
 #include "test_env.h"
 
 // Internal bridge entry point exercised with a deferred native completion.
@@ -4111,6 +4112,93 @@ TEST_P(FormatReaderTest, NestedProjectionPreservesTopLevelColumns) {
   } else {
     assert_batch_equal(extension_chunk, extension_expected_storage_batch);
   }
+}
+
+TEST_P(FormatReaderTest, RustParquetTakeCompactsByteViewsAndDictionaries) {
+  if (GetParam() != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Rust Parquet compaction regression applies to Parquet only.";
+  }
+
+  constexpr int64_t kRows = 3000;
+  constexpr int64_t kPayloadLen = 256;
+  constexpr int64_t kTargetRow = 17;
+
+  arrow::StringBuilder str_builder;
+  arrow::StringViewBuilder str_view_builder;
+  arrow::Int32Builder key_builder;
+  std::string expected_val;
+  for (int64_t i = 0; i < kRows; ++i) {
+    std::string val = "row_" + std::to_string(i) + "_";
+    val.resize(kPayloadLen, static_cast<char>('a' + (i % 26)));
+    if (i == kTargetRow) {
+      expected_val = val;
+    }
+    ASSERT_STATUS_OK(str_builder.Append(val));
+    ASSERT_STATUS_OK(str_view_builder.Append(val));
+    ASSERT_STATUS_OK(key_builder.Append(static_cast<int32_t>(i)));
+  }
+
+  ASSERT_AND_ASSIGN(auto str_arr, str_builder.Finish());
+  ASSERT_AND_ASSIGN(auto str_view_arr, str_view_builder.Finish());
+  ASSERT_AND_ASSIGN(auto key_arr, key_builder.Finish());
+  auto dict_type = arrow::dictionary(arrow::int32(), arrow::utf8());
+  ASSERT_AND_ASSIGN(auto dict_arr, arrow::DictionaryArray::FromArrays(dict_type, key_arr, str_arr));
+
+  auto field_meta = arrow::key_value_metadata({"custom_key"}, {"custom_val"});
+  auto schema = arrow::schema({
+      arrow::field("str_view", arrow::utf8_view(), true, field_meta),
+      arrow::field("dict_str", dict_type, true, field_meta),
+  });
+  auto batch = arrow::RecordBatch::Make(schema, kRows, {str_view_arr, dict_arr});
+
+  const auto file_path = base_path_ + "/sparse_view_and_dict_compaction.parquet";
+  auto writer_props = ::parquet::WriterProperties::Builder()
+                          .compression(::parquet::Compression::UNCOMPRESSED)
+                          ->disable_dictionary()
+                          ->build();
+  ASSERT_AND_ASSIGN(auto writer, parquet::RustWriterBridge::Open(fs_, *schema, file_path, *writer_props));
+  ASSERT_STATUS_OK(writer->WriteBatch(*batch));
+  ASSERT_STATUS_OK(writer->FlushRowGroup());
+  ASSERT_AND_ASSIGN(auto sizes, writer->Close(arrow::KeyValueMetadata()));
+  ASSERT_GT(sizes.file_size, 0u);
+
+  auto rust_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
+  auto reader =
+      std::make_shared<parquet::ParquetRustFormatReader>(fs_, file_path, rust_props, schema->field_names(), nullptr);
+  ASSERT_STATUS_OK(reader->open());
+
+  auto payload_bytes = [](const std::shared_ptr<arrow::Array>& array) -> int64_t {
+    int64_t total = 0;
+    for (size_t i = 2; i < array->data()->buffers.size(); ++i) {
+      if (array->data()->buffers[i]) {
+        total += array->data()->buffers[i]->size();
+      }
+    }
+    return total;
+  };
+
+  auto verify = [&](const std::shared_ptr<arrow::Table>& table, const char* mode) {
+    SCOPED_TRACE(mode);
+    ASSERT_TRUE(table->schema()->Equals(*schema, /*check_metadata=*/true));
+    ASSERT_EQ(table->num_rows(), 1);
+
+    auto out_view = std::static_pointer_cast<arrow::StringViewArray>(table->column(0)->chunk(0));
+    EXPECT_EQ(out_view->GetString(0), expected_val);
+    EXPECT_EQ(payload_bytes(out_view), kPayloadLen);
+
+    auto out_dict = std::static_pointer_cast<arrow::DictionaryArray>(table->column(1)->chunk(0));
+    ASSERT_EQ(out_dict->dictionary()->length(), 1);
+    EXPECT_EQ(
+        std::static_pointer_cast<arrow::StringArray>(out_dict->dictionary())->GetString(out_dict->GetValueIndex(0)),
+        expected_val);
+    EXPECT_EQ(payload_bytes(out_dict->dictionary()), kPayloadLen);
+  };
+
+  ASSERT_AND_ASSIGN(auto sync_table, reader->take({kTargetRow}));
+  verify(sync_table, "take");
+  ASSERT_AND_ASSIGN(auto async_table, reader->take_async({kTargetRow}).get());
+  verify(async_table, "take_async");
 }
 
 INSTANTIATE_TEST_SUITE_P(FormatReaderTestP,
