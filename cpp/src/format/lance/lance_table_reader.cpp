@@ -746,11 +746,7 @@ static arrow::Result<uint64_t> resolve_cached_fragment(const LanceTableReader::M
                                   " != ", base_uri);
   }
 
-  ARROW_ASSIGN_OR_RAISE(auto version, ResolveReadVersion(file, metadata->payload.properties));
-  if (version != 0 && version != metadata->payload.dataset->Version()) {
-    return arrow::Status::Invalid("Lance dataset version does not match cached metadata for file ", file.path, ": ",
-                                  version, " != ", metadata->payload.dataset->Version());
-  }
+  // The caller selected the dataset before lookup. A retained file can name an older version.
   return parsed_uri.second;
 }
 

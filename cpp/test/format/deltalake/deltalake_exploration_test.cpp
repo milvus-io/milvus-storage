@@ -1031,6 +1031,27 @@ TEST_F(DeltaReaderTest, ManagedReadPreservesVersionZeroAcrossAppend) {
     auto rejected = api::ColumnGroupReader::create_async(schema, groups->at(0), {"id"}, invalid, nullptr, "", cache);
     EXPECT_FALSE(std::move(rejected).get().ok());
   }
+  // A retained v0 entry pinned to v1 must reuse the metadata loaded from the v1 manifest.
+  auto current_group = std::make_shared<api::ColumnGroup>(
+      api::ColumnGroup{schema->field_names(), LOON_FORMAT_DELTALAKE_TABLE, {latest.files[0]}});
+  auto defaults = props(-1);
+  defaults->erase(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID);
+  auto selected = props(*latest.snapshot_id);
+  using Trait = deltalake::DeltaLakeFormatReader::MetaTrait;
+  ASSERT_EQ(Trait::cache_key(latest.files[0], defaults), Trait::cache_key(original, selected));
+  for (bool override_first : {false, true}) {
+    MetadataCache cache(true);
+    auto open_group = [&](bool use_override) {
+      auto group = use_override ? groups->at(0) : current_group;
+      auto request = use_override ? selected : defaults;
+      return api::ColumnGroupReader::create(schema, group, {"id"}, request, nullptr, "", cache);
+    };
+    ASSERT_AND_ASSIGN(auto warm, open_group(override_first));
+    ASSERT_AND_ASSIGN(auto hit, open_group(!override_first));
+    ASSERT_AND_ASSIGN(auto expected, warm->get_chunk(0));
+    ASSERT_AND_ASSIGN(auto actual, hit->get_chunk(0));
+    EXPECT_TRUE(expected->Equals(*actual));
+  }
   auto historical = open(*first.snapshot_id);
   auto pending = historical->take_async({0, 2, 3}, 2);
   auto current = open(*latest.snapshot_id);
@@ -1791,13 +1812,7 @@ TEST_F(DeltaReaderTest, FileMetadataFollowsItsOwnerWhileSnapshotIsShared) {
   EXPECT_EQ(first, reused);
   EXPECT_EQ(loads, 2);
   reused.reset();
-  EXPECT_TRUE(Trait::create_from_metadata(first, files[1], nullptr, {}, "").status().IsInvalid());
-  auto wrong_size = files[0];
-  wrong_size.Set(api::kPropertyFileSize, files[0].Get<uint64_t>(api::kPropertyFileSize) + 1);
-  EXPECT_TRUE(Trait::create_from_metadata(first, wrong_size, nullptr, {}, "").status().IsInvalid());
-  auto wrong_rows = files[0];
-  ++wrong_rows.end_index;
-  EXPECT_TRUE(Trait::create_from_metadata(first, wrong_rows, nullptr, {}, "").status().IsInvalid());
+  EXPECT_TRUE(Trait::create_from_metadata(nullptr, files[0], nullptr, {}, "").status().IsInvalid());
   ASSERT_AND_ASSIGN(auto clone, reader->clone_reader());
   ASSERT_AND_ASSIGN(auto range, reader->read_with_range(0, 3));
 
@@ -1932,21 +1947,33 @@ TEST_F(DeltaReaderTest, DescriptorValidationAndSnapshotIsolation) {
   ASSERT_AND_ASSIGN(auto reader1, Open(latest[0]));
   EXPECT_EQ(reader0->get_schema()->num_fields(), 1);
   EXPECT_EQ(reader1->get_schema()->num_fields(), 2);
+  MetadataCache cache(true);
+  ASSERT_STATUS_OK(OpenCached(old[0], cache).status());
+  auto expect_rejected = [&](const api::ColumnGroupFile& file) {
+    EXPECT_FALSE(Open(file).ok());
+    EXPECT_FALSE(OpenCached(file, cache).ok());
+  };
   for (auto metadata : {Json{{"version", 2}, {"table_uri", "file:///"}, {"snapshot_version", 0}},
                         Json{{"version", 1}, {"table_uri", "file:///"}, {"snapshot_version", -1}}, Json::object()}) {
     auto bad = old[0];
     bad.Set(api::kPropertyMetadata, metadata.dump());
-    EXPECT_FALSE(Open(bad).ok());
+    expect_rejected(bad);
   }
   auto bad = old[0];
   ++bad.end_index;
-  EXPECT_FALSE(Open(bad).ok());
+  expect_rejected(bad);
   bad = old[0];
   bad.Set(api::kPropertyFileSize, uint64_t{1});
-  EXPECT_FALSE(Open(bad).ok());
+  expect_rejected(bad);
   bad = old[0];
   bad.path += ".not-active";
-  EXPECT_FALSE(Open(bad).ok());
+  expect_rejected(bad);
+  bad = old[0];
+  ASSERT_AND_ASSIGN(auto descriptor, deltalake::SnapshotDescriptor::Parse(bad));
+  descriptor.table_uri += "other/";
+  bad.Set(api::kPropertyMetadata, descriptor.Serialize());
+  expect_rejected(bad);
+  ASSERT_STATUS_OK(OpenCached(old[0], cache).status());
 }
 
 TEST_F(DeltaReaderTest, RejectsOutOfBoundsDeletionPositions) {

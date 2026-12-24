@@ -267,14 +267,12 @@ arrow::Result<DeltaLakeFormatReader::MetaTrait::MetadataPtr> DeltaLakeFormatRead
 
 arrow::Result<std::shared_ptr<DeltaLakeFormatReader>> DeltaLakeFormatReader::MetaTrait::create_from_metadata(
     MetadataPtr metadata,
-    const api::ColumnGroupFile& file,
+    const api::ColumnGroupFile& /*file*/,
     const std::shared_ptr<arrow::Schema>& read_schema,
     const std::vector<std::string>& needed_columns,
     const std::string&) {
-  ARROW_ASSIGN_OR_RAISE(auto descriptor, SnapshotDescriptor::Parse(file));
-  if (!metadata || !metadata->payload.table || !metadata->payload.file ||
-      metadata->cache_key != cache_key(file, metadata->payload.properties)) {
-    return arrow::Status::Invalid("Delta metadata does not match file descriptor");
+  if (!metadata || !metadata->payload.table || !metadata->payload.table->snapshot || !metadata->payload.file) {
+    return arrow::Status::Invalid("Cannot open Delta reader from incomplete metadata");
   }
   ARROW_ASSIGN_OR_RAISE(auto names, RequestedColumns(metadata->file_schema, read_schema, needed_columns));
   ARROW_ASSIGN_OR_RAISE(auto plan, metadata->payload.file->kernel->Plan(*metadata->payload.table->snapshot, names));

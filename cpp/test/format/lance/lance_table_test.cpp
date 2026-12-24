@@ -1587,6 +1587,26 @@ TEST_F(LanceBasicTest, ManagedSnapshotIsolatedAcrossAppendAndExpiry) {
   EXPECT_EQ(file.Get<std::string>(api::kPropertyFingerprint), fingerprint);
   EXPECT_EQ(second.files[0].Get<std::string>(api::kPropertyFingerprint), fingerprint);
   EXPECT_NE(second.files[1].Get<std::string>(api::kPropertyFingerprint), fingerprint);
+  // A retained v1 entry pinned to v2 must reuse the metadata loaded from the v2 manifest.
+  auto current_group =
+      std::make_shared<api::ColumnGroup>(api::ColumnGroup{columns, LOON_FORMAT_LANCE_TABLE, {second.files[0]}});
+  auto selected = std::make_shared<api::Properties>(*properties);
+  (*selected)[pin] = *second.snapshot_id;
+  using Trait = LanceTableReader::MetaTrait;
+  ASSERT_EQ(Trait::cache_key(second.files[0], properties), Trait::cache_key(file, selected));
+  for (bool override_first : {false, true}) {
+    MetadataCache cache(true);
+    auto open_group = [&](bool use_override) {
+      auto group = use_override ? groups[0] : current_group;
+      auto request = use_override ? selected : properties;
+      return api::ColumnGroupReader::create(schema_, group, columns, request, nullptr, "", cache);
+    };
+    ASSERT_AND_ASSIGN(auto warm, open_group(override_first));
+    ASSERT_AND_ASSIGN(auto hit, open_group(!override_first));
+    ASSERT_AND_ASSIGN(auto expected, warm->get_chunk(0));
+    ASSERT_AND_ASSIGN(auto actual, hit->get_chunk(0));
+    EXPECT_TRUE(expected->Equals(*actual));
+  }
   // A warm cache must not hide an invalid selector.
   {
     MetadataCache cache(true);
@@ -2128,7 +2148,7 @@ TEST_F(LanceBasicTest, InvalidDatasetSnapshotVersionIsRejected) {
   EXPECT_EQ(latest_metadata->payload.dataset->Version(), 1);
 }
 
-TEST_F(LanceBasicTest, CachedMetadataValidatesDatasetSnapshotVersion) {
+TEST_F(LanceBasicTest, CachedMetadataUsesSelectedDataset) {
   if (IsCloudEnv()) {
     GTEST_SKIP() << "Focused snapshot-version test uses the local Lance fixture.";
   }
@@ -2143,29 +2163,18 @@ TEST_F(LanceBasicTest, CachedMetadataValidatesDatasetSnapshotVersion) {
                         file, std::make_shared<const api::Properties>(properties_), nullptr /* key_retriever */));
   EXPECT_EQ(metadata->payload.dataset->Version(), 1);
 
-  ASSERT_AND_ASSIGN(auto legacy_reader,
-                    LanceTableReader::MetaTrait::create_from_metadata(metadata, file, schema_, {}, ""));
-  ASSERT_NE(legacy_reader, nullptr);
+  // The selected dataset governs legacy, latest, matching and retained manifest entries.
+  for (const char* version : {"", "0", "1", "2"}) {
+    if (*version) {
+      file.properties[kDatasetVersionProperty] = version;
+    }
+    ASSERT_AND_ASSIGN(auto reader, LanceTableReader::MetaTrait::create_from_metadata(metadata, file, schema_, {}, ""));
+    ASSERT_AND_ASSIGN(auto batch, reader->get_chunk(0));
+    EXPECT_TRUE(batch->Equals(*test_batch_));
+  }
 
-  file.properties[kDatasetVersionProperty] = "0";
-  ASSERT_AND_ASSIGN(auto latest_reader,
-                    LanceTableReader::MetaTrait::create_from_metadata(metadata, file, schema_, {}, ""));
-  ASSERT_NE(latest_reader, nullptr);
-
-  file.properties[kDatasetVersionProperty] = "1";
-  ASSERT_AND_ASSIGN(auto matching_reader,
-                    LanceTableReader::MetaTrait::create_from_metadata(metadata, file, schema_, {}, ""));
-  ASSERT_NE(matching_reader, nullptr);
-
-  file.properties[kDatasetVersionProperty] = "invalid";
-  auto invalid_result = LanceTableReader::MetaTrait::create_from_metadata(metadata, file, schema_, {}, "");
-  ASSERT_FALSE(invalid_result.ok());
-  EXPECT_TRUE(invalid_result.status().IsInvalid()) << invalid_result.status().ToString();
-
-  file.properties[kDatasetVersionProperty] = "2";
-  auto mismatch_result = LanceTableReader::MetaTrait::create_from_metadata(metadata, file, schema_, {}, "");
-  ASSERT_FALSE(mismatch_result.ok());
-  EXPECT_TRUE(mismatch_result.status().IsInvalid()) << mismatch_result.status().ToString();
+  file.path = base_path_ + "-other?fragment_id=0";
+  EXPECT_TRUE(LanceTableReader::MetaTrait::create_from_metadata(metadata, file, schema_, {}, "").status().IsInvalid());
 }
 
 TEST_F(LanceBasicTest, DifferentFragmentsShareDatasetMetadata) {

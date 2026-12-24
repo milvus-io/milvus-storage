@@ -28,6 +28,8 @@ class DeltaLakeFormatReader final : public FormatReader, public std::enable_shar
     static arrow::Result<MetadataPtr> load_metadata(const api::ColumnGroupFile& file,
                                                     const std::shared_ptr<const api::Properties>& properties,
                                                     const KeyRetriever& key_retriever);
+    // Callers must select metadata for this file and effective snapshot via cache_key or load_metadata.
+    // The factory uses the selected file and snapshot directly.
     static arrow::Result<std::shared_ptr<DeltaLakeFormatReader>> create_from_metadata(
         MetadataPtr metadata,
         const api::ColumnGroupFile& file,
