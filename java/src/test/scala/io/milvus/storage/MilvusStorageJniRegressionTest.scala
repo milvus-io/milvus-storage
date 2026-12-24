@@ -132,27 +132,42 @@ class MilvusStorageJniRegressionTest extends AnyFunSuite with Matchers {
     val work = Files.createTempDirectory("storage-jni-delta")
     val properties = new MilvusStorageProperties()
     val transaction = new MilvusStorageTransaction()
+    var fs: MilvusStorageFileSystem = null
     try {
-      val deltaDir = Files.createDirectories(work.resolve("segment/_delta"))
-      val delta = Files.write(deltaDir.resolve("delete-🧪.log"), "42\n".getBytes(UTF_8))
+      val segment = "segment-📁"
+      val deltaDir = s"$segment/_delta"
+      val name = "delete-🧪.log"
+      val bytes = "42\n".getBytes(UTF_8)
       val deltaProperties = Map("codec" -> "zstd", "标签🗂" -> "删除🧪", "empty" -> "")
       properties.create(Map("fs.storage_type" -> "local", "fs.root_path" -> work.toString))
-      transaction.begin("segment", properties)
+      fs = new MilvusStorageFileSystem(properties, "")
+      fs.createDir(deltaDir, recursive = true)
+      val writer = fs.openWriter(s"$deltaDir/$name")
+      try writer.write(bytes)
+      finally writer.close()
+      transaction.begin(segment, properties)
       intercept[IllegalArgumentException](transaction.addDeltaLog("bad.log", 1L, -1L, 0L))
       intercept[IllegalArgumentException](transaction.addDeltaLog("bad.log", 1L, 0L, -1L))
       intercept[IllegalArgumentException](transaction.addDeltaLog("bad.log", 1L, 0L, 0L, Map("key" -> "a\u0000b")))
       intercept[IllegalArgumentException](transaction.addDeltaLog("bad.log", 1L, 0L, 0L, Map("a\u0000b" -> "value")))
-      transaction.addDeltaLog(delta.getFileName.toString, 1L, Files.size(delta), 6000000000L, deltaProperties)
+      transaction.addDeltaLog(name, 1L, bytes.length.toLong, 6000000000L, deltaProperties)
       transaction.addDeltaLog("marker", 0L, 0L, 0L)
       val version = transaction.commit()
 
-      val file = work.resolve(s"segment/_metadata/manifest-$version.avro").toFile
+      val reopened = MilvusStorageManifest.open(segment, properties, version)
+      try reopened.readVersion shouldBe version
+      finally reopened.close()
+      val file = work.resolve(s"$segment/_metadata/manifest-$version.avro").toFile
       val reader = new DataFileReader[GenericRecord](file, new GenericDatumReader[GenericRecord]())
       try {
         val logs = reader.next().get("delta_logs").asInstanceOf[java.util.List[GenericRecord]]
         logs.size() shouldBe 2
-        logs.get(0).get("path").toString shouldBe delta.getFileName.toString
-        logs.get(0).get("file_size") shouldBe Files.size(delta)
+        val storedName = logs.get(0).get("path").toString
+        storedName shouldBe name
+        val path = s"$deltaDir/$storedName"
+        fs.readFileAll(path).sameElements(bytes) shouldBe true
+        Files.readAllBytes(work.resolve(path)).sameElements(bytes) shouldBe true
+        logs.get(0).get("file_size") shouldBe bytes.length.toLong
         logs.get(0).get("memory_size") shouldBe 6000000000L
         val stored = logs.get(0).get("properties").asInstanceOf[java.util.Map[CharSequence, CharSequence]]
         stored.asScala.map { case (key, value) => key.toString -> value.toString }.toMap shouldBe deltaProperties
@@ -161,10 +176,19 @@ class MilvusStorageJniRegressionTest extends AnyFunSuite with Matchers {
         logs.get(1).get("properties").asInstanceOf[java.util.Map[_, _]].isEmpty shouldBe true
       } finally reader.close()
     } finally {
+      if (fs != null) fs.close()
       transaction.close()
       properties.free()
       removeTree(work)
     }
+  }
+
+  test("V2 column group paths round trip as UTF-8") {
+    val paths = Array("data.parquet", "数据.parquet", "数据-🧪.parquet")
+    val groups = MilvusStorageColumnGroups.createFromGroups(
+      Array(Array("100")), Array(paths), Array(Array(10L, 20L, 30L)))
+    try MilvusStorageColumnGroups.files(groups, 0).toSeq shouldBe paths.toSeq
+    finally MilvusStorageColumnGroups.destroy(groups)
   }
 
   private def withReader(body: (MilvusStorageReader, RootAllocator, MilvusStorageManifestHandle) => Unit): Unit = {

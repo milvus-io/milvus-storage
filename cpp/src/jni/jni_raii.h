@@ -15,12 +15,12 @@
 #pragma once
 
 #include "milvus-storage/ffi_jni.h"
-#include <cstring>
 #include <exception>
 #include <stdexcept>
 #include <new>
 #include <utility>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace milvus_storage::jni {
@@ -65,31 +65,22 @@ class LocalRef {
   T value_;
 };
 
+// Filesystems and Avro share standard UTF-8. JNI's *UTF* functions use modified UTF-8.
+bool JavaStringToUtf8(JNIEnv* env, jstring value, std::string& out);
+jstring Utf8ToJavaString(JNIEnv* env, std::string_view utf8);
+
 class ScopedUtf8 {
   public:
-  ScopedUtf8(JNIEnv* env, jstring value) : env_(env), value_(value), chars_(nullptr) {
-    if (env_->ExceptionCheck())
-      return;
-    if (value_ == nullptr) {
-      Throw(env_, "java/lang/IllegalArgumentException", "String argument must not be null");
-      return;
-    }
-    chars_ = env_->GetStringUTFChars(value_, nullptr);
-  }
-  ~ScopedUtf8() {
-    if (chars_ != nullptr)
-      env_->ReleaseStringUTFChars(value_, chars_);
-  }
+  ScopedUtf8(JNIEnv* env, jstring value) : valid_(JavaStringToUtf8(env, value, chars_)) {}
   ScopedUtf8(const ScopedUtf8&) = delete;
   ScopedUtf8& operator=(const ScopedUtf8&) = delete;
-  bool valid() const { return chars_ != nullptr; }
-  const char* get() const { return chars_; }
-  uint32_t size() const { return static_cast<uint32_t>(std::strlen(chars_)); }
+  bool valid() const { return valid_; }
+  const char* get() const { return chars_.c_str(); }
+  uint32_t size() const { return static_cast<uint32_t>(chars_.size()); }
 
   private:
-  JNIEnv* env_;
-  jstring value_;
-  const char* chars_;
+  std::string chars_;
+  const bool valid_;
 };
 
 inline bool ReadStrings(JNIEnv* env, jobjectArray array, std::vector<std::string>* values) {
@@ -105,10 +96,8 @@ inline bool ReadStrings(JNIEnv* env, jobjectArray array, std::vector<std::string
     LocalRef<jstring> value(env, static_cast<jstring>(env->GetObjectArrayElement(array, i)));
     if (env->ExceptionCheck())
       return false;
-    ScopedUtf8 utf8(env, value.get());
-    if (!utf8.valid())
+    if (!JavaStringToUtf8(env, value.get(), values->emplace_back()))
       return false;
-    values->emplace_back(utf8.get());
   }
   return true;
 }

@@ -47,7 +47,7 @@ jobjectArray Strings(JNIEnv* env, const char* const* values, uint32_t count) {
   if (result.get() == nullptr)
     return nullptr;
   for (uint32_t i = 0; i < count; ++i) {
-    LocalRef<jstring> value(env, env->NewStringUTF(values[i] == nullptr ? "" : values[i]));
+    LocalRef<jstring> value(env, Utf8ToJavaString(env, values[i] == nullptr ? "" : values[i]));
     if (value.get() == nullptr)
       return nullptr;
     env->SetObjectArrayElement(result.get(), static_cast<jsize>(i), value.get());
