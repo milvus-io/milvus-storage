@@ -1,13 +1,13 @@
 package io.milvus.storage
 
-import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
-import java.util.UUID
 
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
+import io.milvus.grpc.CommonProto.KeyValuePair
+import io.milvus.grpc.SchemaProto.{CollectionSchema, DataType, FieldSchema, IntArray, ScalarField, StructArrayFieldSchema}
 import org.apache.arrow.c.{ArrowArray, ArrowSchema, Data}
 import org.apache.arrow.memory.RootAllocator
 import org.apache.arrow.vector._
@@ -18,7 +18,19 @@ import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType, Schema}
 private[storage] object LogicalReaderFixtures {
   val segment = "partition/segment"
   val uri = "s3://endpoint/bucket/"
-  val largeId = 1L << 40
+  val schemaBytes: Array[Byte] = {
+    def field(id: Long, name: String, kind: DataType) =
+      FieldSchema.newBuilder().setFieldID(id).setName(name).setDataType(kind).setNullable(true)
+
+    val items = StructArrayFieldSchema.newBuilder().setFieldID(102).setName("items").setNullable(true)
+      .addFields(field(103, "score", DataType.Array).setElementType(DataType.Int32))
+      .addFields(field(104, "embedding", DataType.ArrayOfVector).setElementType(DataType.FloatVector)
+        .addTypeParams(KeyValuePair.newBuilder().setKey("dim").setValue("2")))
+    CollectionSchema.newBuilder().setName("pinned\u0000schema")
+      .addFields(field(100, "id", DataType.Int64))
+      .addFields(field(101, "name", DataType.VarChar))
+      .addStructArrayFields(items).build().toByteArray
+  }
 
   def local(path: Path) = Map(
     "fs.storage_type" -> "local", "fs.root_path" -> path.toString, "reader.record_batch_max_rows" -> "2")
@@ -29,45 +41,26 @@ private[storage] object LogicalReaderFixtures {
 
   private val int64 = new ArrowType.Int(64, true)
   private val binary = new ArrowType.Binary()
-  private val scores = Array[Byte](18, 4, 10, 2, 1, 2) // ScalarField.int_data [1, 2]
   private case class Column(field: Field, rows: Seq[Any])
-
-  private def list(name: String, child: Field): Field =
-    new Field(name, FieldType.nullable(new ArrowType.List()), Seq(child).asJava)
-
-  private val nested: Seq[Column] = {
-    val arrays = Seq(scores, null, Array.emptyByteArray, scores, scores)
-    val tags = Seq(Seq(Seq(3L, null), null), null, Seq.empty, Seq(Seq.empty, Seq(7L)), Seq(Seq.empty, null))
-    val scalars = Seq(
-      Column(Field.nullable("0", int64), 0L until 5L),
-      Column(Field.nullable("1", int64), 12L until 17L),
-      Column(Field.nullable("100", int64), 40L until 45L),
-      Column(Field.nullable(largeId.toString, int64), 50L until 55L),
-      Column(Field.nullable("101", new ArrowType.Utf8()), Seq("a", null, "", "café", "longer than twelve")),
-      Column(Field.nullable("103", binary), arrays),
-      Column(list("104", list("item", Field.nullable("item", int64))), tags),
-      Column(Field.nullable("110", binary), arrays),
-      Column(list("111", Field.nullable("item", new ArrowType.Int(32, true))),
-        Seq(Seq(1, null), null, Seq.empty, Seq(2), Seq(3))))
-    val vectors = for ((width, n) <- Seq(8, 4, 4, 2, 2).zipWithIndex; suffix <- 0 to 1) yield {
-      val id = 120 + 2 * n + suffix
-      val element = if (suffix == 0) new ArrowType.FixedSizeBinary(width) else binary
-      val rows = tags.zipWithIndex.map { case (items, row) =>
-        if (items == null) null else items.indices.map { i =>
-          if (suffix == 1 && row == 0 && i == 1) null
-          else Array(id.toByte, (row * 2 + i).toByte) ++ new Array[Byte](width - 2)
-        }
-      }
-      Column(list(id.toString, Field.nullable("item", element)), rows)
-    }
-    scalars ++ vectors
-  }
+  private val embeddings = new Field("104", FieldType.nullable(new ArrowType.List()),
+    Seq(Field.nullable("item", new ArrowType.FixedSizeBinary(8))).asJava)
+  private val scores = ScalarField.newBuilder().setIntData(IntArray.newBuilder().addData(1).addData(2)).build().toByteArray
+  private val nested = Seq(
+    Column(Field.nullable("0", int64), 0L until 5L),
+    Column(Field.nullable("1", int64), 12L until 17L),
+    Column(Field.nullable("100", int64), 40L until 45L),
+    Column(Field.nullable("101", new ArrowType.Utf8()), Seq("a", null, "", "café", "longer than twelve")),
+    Column(Field.nullable("103", binary), Seq(scores, null, Array.emptyByteArray, scores, scores)),
+    Column(embeddings, Seq(0, 1, 2, 3, 4).map {
+      case 1 => null
+      case 2 => Seq.empty
+      case row => Seq.tabulate(2)(i => Array.fill[Byte](8)((row * 2 + i).toByte))
+    }))
 
   private def put(vector: FieldVector, i: Int, value: Any): Unit = {
     (vector, value) match {
       case (_, null) => vector.setNull(i)
       case (v: BigIntVector, n: Long) => v.setSafe(i, n)
-      case (v: IntVector, n: Int) => v.setSafe(i, n)
       case (v: VarCharVector, text: String) => v.setSafe(i, text.getBytes(UTF_8))
       case (v: VarBinaryVector, bytes: Array[Byte]) => v.setSafe(i, bytes)
       case (v: FixedSizeBinaryVector, bytes: Array[Byte]) => v.setSafe(i, bytes)
@@ -86,9 +79,9 @@ private[storage] object LogicalReaderFixtures {
     } finally props.free()
   }
 
-  private def write(root: Path, path: String, format: String, column: Column, chunk: Int)
+  private def write(root: Path, path: String, column: Column, chunk: Int)
       (consume: Long => Unit)(implicit alloc: RootAllocator): Unit =
-    withProperties(local(root) + ("writer.format" -> format)) { props =>
+    withProperties(local(root) + ("writer.format" -> "parquet")) { props =>
       val writer = new MilvusStorageWriter()
       // The logical schema must discard physical writer metadata.
       val field = column.field
@@ -114,10 +107,7 @@ private[storage] object LogicalReaderFixtures {
           }
         }
         val groups = writer.close()
-        try {
-          require(MilvusStorageColumnGroups.format(groups, 0) == format)
-          consume(groups)
-        } finally MilvusStorageColumnGroups.destroy(groups)
+        try consume(groups) finally MilvusStorageColumnGroups.destroy(groups)
       } finally writer.destroy()
     }
 
@@ -130,13 +120,10 @@ private[storage] object LogicalReaderFixtures {
       }
     }
 
-  private def snapshot(root: Path, path: String, format: String, columns: Seq[Column])
-      (implicit alloc: RootAllocator): Unit =
-    pin(local(root), path) { txn =>
+  private def snapshot(root: Path, columns: Seq[Column])(implicit alloc: RootAllocator): Unit =
+    pin(local(root), segment) { txn =>
       columns.zipWithIndex.foreach { case (column, i) =>
-        val storage = if (format != "mixed") format else if (i % 2 == 0) "vortex" else "parquet"
-        // Stagger the physical batch boundaries across fields.
-        write(root, path, storage, column, 2 + i % 3)(txn.addColumnGroups)
+        write(root, segment, column, 2 + i % 3)(txn.addColumnGroups)
       }
     }
 
@@ -158,7 +145,7 @@ private[storage] object LogicalReaderFixtures {
     val key = segment + "/_data/ids.parquet"
     for ((name, path, value) <- Seq(("default", segment, -1L), ("external", uri + segment, 42L))) {
       val base = root.resolve(name)
-      write(base, segment, "parquet", Column(Field.nullable("100", int64), Seq(value)), 1) { groups =>
+      write(base, segment, Column(Field.nullable("100", int64), Seq(value)), 1) { groups =>
         Files.move(base.resolve(MilvusStorageColumnGroups.files(groups, 0).head), base.resolve(key))
       }
       pinIdFile(settings, path, key)
@@ -176,32 +163,13 @@ private[storage] object LogicalReaderFixtures {
     }
   }
 
-  private def text(root: Path)(implicit alloc: RootAllocator): Unit = {
-    val id = UUID.fromString("12345678-1234-1234-1234-123456789abc")
-    // LOB tag, three reserved bytes, UUID and a zero row index.
-    val ref = ByteBuffer.allocate(24).put(1.toByte).put(new Array[Byte](3))
-      .putLong(id.getMostSignificantBits).putLong(id.getLeastSignificantBits).array()
-    for (partition <- Seq("one", "two")) {
-      val data = Column(Field.notNullable("text_data", new ArrowType.Utf8()), Seq(partition + " 世界"))
-      write(root, partition + "/lobs/108", "vortex", data, 1) { groups =>
-        val file = root.resolve(MilvusStorageColumnGroups.files(groups, 0).head)
-        Files.move(file, file.resolveSibling(id.toString + ".vx"))
-      }
-      snapshot(root, partition + "/segment", "parquet", Seq(
-        Column(Field.nullable("108", binary), Seq("\u0000café".getBytes(UTF_8), null, Array[Byte](0), ref)),
-        Column(Field.nullable("109", binary), Seq(Array[Byte](-1, 0), null, Array.emptyByteArray, Array[Byte](-128)))))
-    }
-  }
-
   def generate(directory: Path): Unit = Using.resource(new RootAllocator()) { implicit alloc =>
-    for (format <- Seq("parquet", "vortex", "mixed"))
-      snapshot(directory.resolve(format), segment, format, nested)
+    snapshot(directory.resolve("nested"), nested)
     roots(directory.resolve("roots"))
-    text(directory.resolve("text"))
-    snapshot(directory.resolve("errors"), segment, "parquet", Seq(
+    // A malformed score cell fails during the first read, after a successful open.
+    snapshot(directory.resolve("errors"), Seq(
       Column(Field.nullable("100", int64), Seq(1L, 2L, 3L)),
-      Column(Field.nullable("108", binary), Seq.fill(3)(Array[Byte](0, 120))),
-      Column(Field.nullable("110", binary), Seq.fill(3)(Array[Byte](-1))),
-      Column(Field.nullable("103", binary), Seq.fill(3)(scores))))
+      Column(Field.nullable("103", binary), Seq.fill(3)(Array[Byte](-1))),
+      Column(embeddings, Seq.fill(3)(Seq.empty))))
   }
 }

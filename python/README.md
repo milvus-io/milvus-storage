@@ -107,7 +107,7 @@ contains a colon. For example, `p:bucket/seg/_data/ids.parquet` belongs
 to segment `s3://endpoint/bucket/p%3Abucket/seg`. To read a file from
 another bucket, use its full URI, such as `s3://endpoint/other/ids.parquet`.
 
-Select unique signed 64-bit top-level IDs, including any hidden fields you
+Select unique nonnegative signed 64-bit top-level IDs, including any hidden fields you
 need. IDs 0 and 1 select RowID and Timestamp. Select a struct by its parent
 ID. Top-level names are decimal IDs. Nested fields retain their short names
 and declaration order. TEXT becomes UTF-8. Use the pinned schema to interpret
@@ -117,8 +117,8 @@ deletes, filtering and vector decoding to the caller.
 The call consumes its inputs synchronously. PyArrow owns the returned
 `RecordBatchReader`. Close it on early exit or cancellation. Batches and the
 schema remain valid after close. A batch with zero rows is valid, and only
-iterator exhaustion signals EOF. Opening a logical reader with an older
-native library raises `ResourceError`. Existing `Reader` calls remain available.
+iterator exhaustion signals EOF. Use the Python binding and native storage
+library from the same build.
 
 ### Properties
 
@@ -141,9 +141,9 @@ Configuration properties for milvus-storage.
 
 ## Testing
 
-Run `make -C cpp python-lib` from the repository root first. It generates the
-[logical reader fixture](../tests/fixtures/logical_reader/README.md) in
-`tests/fixtures/logical_reader/`.
+Run `make -C cpp python-lib` from the repository root first. The logical
+reader tests use the protobuf modules generated in `cpp/build/Release/logical-proto`
+to build a schema in memory and write temporary Parquet data.
 
 Run tests from the Python directory:
 

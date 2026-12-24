@@ -5,6 +5,16 @@ import org.apache.arrow.memory.BufferAllocator
 import org.apache.arrow.vector.VectorSchemaRoot
 import org.apache.arrow.vector.types.pojo.Schema
 
+object MilvusLogicalReader {
+  // Logical opens borrow no state from a physical reader.
+  private lazy val bridge = new MilvusStorageReader()
+
+  /** Open a pinned projection. The caller owns the reader and all returned roots. */
+  def open(columnGroups: Long, segmentBasePath: String, collectionSchema: Array[Byte],
+      fieldIds: Array[Long], properties: MilvusStorageProperties, allocator: BufferAllocator): MilvusLogicalReader =
+    bridge.openLogicalReader(columnGroups, segmentBasePath, collectionSchema, fieldIds, properties, allocator)
+}
+
 /** An owned logical batch reader. Close each returned root independently. */
 final class MilvusLogicalReader private[storage] (
     bridge: MilvusStorageReader,

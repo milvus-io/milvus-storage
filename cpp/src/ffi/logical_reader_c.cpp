@@ -49,8 +49,11 @@ LoonFFIResult loon_logical_reader_open(const LoonColumnGroups* column_groups,
         OpenLogicalReader(groups, std::move(props), segment_base_path, std::string_view(collection_schema, schema_size),
                           std::vector<int64_t>(field_ids, field_ids + num_field_ids));
     RETURN_ARROW_ERROR_IF(reader.status(), LOON_ARROW_ERROR, reader.status().ToString());
-    status = arrow::ExportRecordBatchReader(*reader, out_stream);
+    // Publish the stream only after Arrow has initialized its private data.
+    ArrowArrayStream stream{};
+    status = arrow::ExportRecordBatchReader(*reader, &stream);
     RETURN_ARROW_ERROR_IF(status, LOON_ARROW_ERROR, status.ToString());
+    *out_stream = stream;
     RETURN_SUCCESS();
   } catch (const std::exception& e) {
     RETURN_EXCEPTION(e.what());

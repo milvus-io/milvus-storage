@@ -53,16 +53,10 @@ class MilvusStorageReader {
       fieldIds: Array[Long],
       properties: MilvusStorageProperties,
       allocator: BufferAllocator): MilvusLogicalReader = {
-    if (isDestroyed) throw new IllegalStateException("Reader has been destroyed")
     require(segmentBasePath != null && !segmentBasePath.contains('\u0000'), "Invalid segment directory")
     Using.resource(ArrowSchema.allocateNew(allocator)) { exported =>
-      val handle = try {
-        logicalReaderOpen(columnGroups, properties.getPtr, segmentBasePath, collectionSchema,
-          fieldIds, exported.memoryAddress())
-      } catch {
-        case e: UnsatisfiedLinkError =>
-          throw new UnsupportedOperationException("Native JNI library lacks logical reader support", e)
-      }
+      val handle = logicalReaderOpen(columnGroups, properties.getPtr, segmentBasePath, collectionSchema,
+        fieldIds, exported.memoryAddress())
       try {
         // Arrow releases the exported schema even if import fails.
         val schema = Data.importSchema(allocator, exported, null)
@@ -213,7 +207,7 @@ class MilvusStorageReader {
    */
   def isValid: Boolean = !isDestroyed && readerHandle != 0
 
-  @native private def logicalReaderOpen(columnGroups: Long, properties: Long, path: String,
+  @native private[storage] def logicalReaderOpen(columnGroups: Long, properties: Long, path: String,
       schema: Array[Byte], ids: Array[Long], outSchema: Long): Long
   @native private[storage] def logicalReaderReadNext(handle: Long, arrayAddr: Long): Boolean
   @native private[storage] def logicalReaderDestroy(handle: Long): Unit

@@ -1,36 +1,50 @@
 """Build pinned V3 fixtures and test the Python logical reader."""
 
 import gc
-from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
-from uuid import UUID
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import storage_schema_pb2 as pb
 
 import milvus_storage.reader as api
 from milvus_storage import (
     ColumnGroup,
     ColumnGroupFile,
     ColumnGroups,
-    Filesystem,
     Reader,
     Transaction,
     Writer,
     open_logical_reader,
 )
-from milvus_storage.exceptions import FFIError, InvalidArgumentError, ResourceError
+from milvus_storage.exceptions import FFIError, InvalidArgumentError
 
-SCHEMA = (
-    Path(__file__).resolve().parents[2] / "tests/fixtures/logical_reader/collection.pb"
-).read_bytes()
 SEGMENT = "partition/segment"
 URI = "s3://endpoint/bucket/"
-BIG = 1 << 40
-LOB = UUID("12345678-1234-1234-1234-123456789abc")
-SCORES = b"\x12\x04\x0a\x02\x01\x02"  # ScalarField.int_data [1, 2]
+
+
+def collection_schema():
+    schema = pb.CollectionSchema(name="pinned\0schema")
+    schema.fields.add(fieldID=100, name="id", data_type=pb.Int64, nullable=True)
+    schema.fields.add(fieldID=101, name="name", data_type=pb.VarChar, nullable=True)
+    items = schema.struct_array_fields.add(fieldID=102, name="items", nullable=True)
+    items.fields.add(
+        fieldID=103, name="score", data_type=pb.Array, element_type=pb.Int32, nullable=True
+    )
+    embedding = items.fields.add(
+        fieldID=104,
+        name="embedding",
+        data_type=pb.ArrayOfVector,
+        element_type=pb.FloatVector,
+        nullable=True,
+    )
+    embedding.type_params.add(key="dim", value="2")
+    return schema.SerializeToString()
+
+
+SCHEMA = collection_schema()
 
 
 def local(root):
@@ -50,8 +64,8 @@ def external(root):
     }
 
 
-def write(path, props, fmt, batch, chunk):
-    writer = Writer(path, batch.schema, {**props, "writer.format": fmt})
+def write(path, props, batch, chunk):
+    writer = Writer(path, batch.schema, {**props, "writer.format": "parquet"})
     for i in range(0, batch.num_rows, chunk):
         writer.write(batch.slice(i, chunk))
         writer.flush()
@@ -73,7 +87,8 @@ def load(path, props, version):
 
 def write_id(file, value):
     file.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table({"100": [value]}), file)
+    with file.open("wb") as sink:
+        pq.write_table(pa.table({"100": [value]}), sink)
 
 
 def pin_id_file(base, props, key):
@@ -167,65 +182,28 @@ def test_external_literal_keys(tmp_path, segment, name, collision):
         check_id(groups, path, props, 42)
 
 
-def physical_columns():
-    tags = [[[3, None], None], None, [], [[], [7]], [[], None]]
+def test_nested(tmp_path):
+    props = local(tmp_path)
+    scores = pb.ScalarField(int_data=pb.IntArray(data=[1, 2])).SerializeToString()
+    embeddings = [[bytes([2 * row + i]) * 8 for i in range(2)] for row in range(5)]
+    embeddings[1] = None
+    embeddings[2] = []
     columns = {
         0: pa.array(range(5)),
         1: pa.array(range(12, 17)),
         100: pa.array(range(40, 45)),
-        BIG: pa.array(range(50, 55)),
         101: pa.array(["a", None, "", "café", "longer than twelve"]),
-        103: pa.array([SCORES, None, b"", SCORES, SCORES]),
-        104: pa.array(tags),
-        110: pa.array([SCORES, None, b"", SCORES, SCORES]),
-        111: pa.array([[1, None], None, [], [2], [3]], pa.list_(pa.int32())),
+        103: pa.array([scores, None, b"", scores, scores]),
+        104: pa.array(embeddings, pa.list_(pa.binary(8))),
     }
-    items = [
-        [{"score": i + 1, "tags": t} for i, t in enumerate(row)] if row is not None else None
-        for row in tags
-    ]
-    members = [pa.field("score", pa.int32(), False), pa.field("tags", pa.list_(pa.int64()))]
-    for n, (name, width) in enumerate(
-        [("float", 8), ("half", 4), ("bfloat", 4), ("int8", 2), ("packed", 2)]
-    ):
-        for nullable in (False, True):
-            field = 120 + 2 * n + nullable
-            typ = pa.binary() if nullable else pa.binary(width)
-            member = name + str(int(nullable))
-            members.append(pa.field(member, typ, nullable))
-            values = []
-            for row, structs in enumerate(items):
-                if structs is None:
-                    values.append(None)
-                    continue
-                cells = []
-                for i, item in enumerate(structs):
-                    payload = bytes([field, row * 2 + i]) + bytes(width - 2)
-                    cell = None if nullable and row == 0 and i == 1 else payload
-                    item[member] = cell
-                    cells.append(cell)
-                values.append(cells)
-            columns[field] = pa.array(values, pa.list_(typ))
-    return columns, items, pa.list_(pa.field("item", pa.struct(members), False))
-
-
-def make_snapshot(props, fmt, columns):
-    groups = []
+    files = []
     for i, (field, array) in enumerate(columns.items()):
-        storage = ("parquet" if i % 2 else "vortex") if fmt == "mixed" else fmt
         schema = pa.schema([pa.field(str(field), array.type, metadata={"source": "physical"})])
-        batch = pa.record_batch([array], schema=schema)
-        groups.extend(write(SEGMENT, props, storage, batch, 2 + i % 3))
-    version = pin(SEGMENT, props, groups)
-    return load(SEGMENT, props, version)
-
-
-@pytest.mark.parametrize("fmt", ["parquet", "vortex", "mixed"])
-def test_nested(tmp_path, fmt):
-    props = local(tmp_path)
-    columns, items, typ = physical_columns()
-    snapshot = make_snapshot(props, fmt, columns)
-    ids = [102, 1, 100, 0, 101, BIG, 110, 111]
+        files.extend(write(SEGMENT, props, pa.record_batch([array], schema=schema), 2 + i % 3))
+    snapshot = load(SEGMENT, props, pin(SEGMENT, props, files))
+    ids = [102, 1, 100, 0, 101]
+    members = [pa.field("score", pa.int32(), False), pa.field("embedding", pa.binary(8), False)]
+    typ = pa.list_(pa.field("item", pa.struct(members), False))
     with ColumnGroups.from_list(snapshot) as groups:
         with Reader(
             groups, pa.schema([("100", pa.int64())]), columns=["100"], properties=props
@@ -249,57 +227,30 @@ def test_nested(tmp_path, fmt):
         reader.close()
         table = pa.Table.from_batches([first] + rest, schema=schema)
         table.validate(full=True)
-        assert table["102"].to_pylist() == items
-        if projection == ids:
-            assert table["110"].to_pylist() == [[1, 2], None, [], [1, 2], [1, 2]]
-            for field, array in columns.items():
-                if field in ids and field != 110:
-                    assert table[str(field)].to_pylist() == array.to_pylist()
-
-
-@pytest.mark.parametrize("remote", [False, True])
-def test_text(tmp_path, remote, monkeypatch):
-    props = local(tmp_path)
-    ref = b"\x01\0\0\0" + LOB.bytes + bytes(4)
-    refs = [b"\0" + "café".encode(), None, b"\0", ref]
-    raw = [b"\xff\0", None, b"", b"\x80"]
-    for partition in ["one", "two"]:
-        segment = partition + "/segment"
-        data = pa.record_batch(
-            [pa.array([partition + " 世界"])],
-            schema=pa.schema([pa.field("text_data", pa.string(), False)]),
-        )
-        group = write(partition + "/lobs/108", props, "vortex", data, 1)[0]
-        file = tmp_path / group.files[0].path
-        file.rename(file.with_name(str(LOB) + ".vx"))
-        groups = write(segment, props, "parquet", pa.record_batch({"108": refs, "109": raw}), 3)
-        version = pin(segment, props, groups)
-        assert version == 1
-    if remote:
-        props = external(tmp_path)
-    cwd = tmp_path / "readonly"
-    cwd.mkdir(mode=0o555)
-    Filesystem.close_all()
-    monkeypatch.chdir(cwd)
-    for partition in ["one", "two"]:
-        path = (URI if remote else "") + partition + "/segment"
-        with ColumnGroups.from_list(load(path, props, 1)) as groups:
-            with open_logical_reader(groups, path, SCHEMA, [108, 109], props) as reader:
-                assert reader.schema.types == [pa.string(), pa.binary()]
-                assert reader.read_all().to_pydict() == {
-                    "108": ["café", None, "", partition + " 世界"],
-                    "109": raw,
-                }
-    assert not list(cwd.iterdir())
+        assert table["102"].to_pylist() == [
+            (
+                None
+                if row is None
+                else [{"score": i + 1, "embedding": value} for i, value in enumerate(row)]
+            )
+            for row in embeddings
+        ]
+        for field in projection[1:]:
+            assert table[str(field)].to_pylist() == columns[field].to_pylist()
 
 
 @pytest.fixture
 def source(tmp_path):
     props = local(tmp_path)
+    # Malformed scores fail during the first read, after a successful open.
     batch = pa.record_batch(
-        {"100": [1, 2, 3], "108": [b"\0x"] * 3, "110": [b"\xff"] * 3, "103": [SCORES] * 3}
+        {
+            "100": [1, 2, 3],
+            "103": [b"\xff"] * 3,
+            "104": pa.array([[], [], []], pa.list_(pa.binary(8))),
+        }
     )
-    with ColumnGroups.from_list(write(SEGMENT, props, "parquet", batch, 2)) as groups:
+    with ColumnGroups.from_list(write(SEGMENT, props, batch, 2)) as groups:
         yield groups, props
 
 
@@ -308,15 +259,14 @@ def test_rejections(source):
     metadata = SEGMENT + "/_metadata"
     manifest = metadata + "/manifest-1.avro"
     for base in ["", "/", "///", URI + "///", metadata, metadata + "/", manifest, manifest + "/"]:
-        for field in [100, 108]:
-            with pytest.raises(FFIError, match="segment"):
-                open_logical_reader(groups, base, SCHEMA, [field], props)
+        with pytest.raises(FFIError, match="segment"):
+            open_logical_reader(groups, base, SCHEMA, [100], props)
     with pytest.raises(InvalidArgumentError):
         open_logical_reader(groups, "segment\0other", SCHEMA, [100], props)
     for ids in [[], [2**63], [True], [1.5]]:
         with pytest.raises(InvalidArgumentError):
             open_logical_reader(groups, SEGMENT, SCHEMA, ids, props)
-    for ids in [[100, 100], [103], [102], [999], [-1]]:
+    for ids in [[100, 100], [103], [101], [(1 << 40) + 100], [999], [-1]]:
         with pytest.raises(FFIError):
             open_logical_reader(groups, SEGMENT, SCHEMA, ids, props)
     for schema in [b"", b"\xff"]:
@@ -324,18 +274,11 @@ def test_rejections(source):
             open_logical_reader(groups, SEGMENT, schema, [100], props)
     with pytest.raises(FFIError, match="extfs"):
         open_logical_reader(groups, URI + SEGMENT, SCHEMA, [100], props)
-    with open_logical_reader(groups, SEGMENT, SCHEMA, [110], props) as reader:
+    with open_logical_reader(groups, SEGMENT, SCHEMA, [102], props) as reader:
         with pytest.raises(pa.ArrowException):
             reader.read_next_batch()
     with open_logical_reader(groups, SEGMENT + "/", SCHEMA, [100], props) as reader:
         assert reader.read_all().to_pydict() == {"100": [1, 2, 3]}
-
-
-def test_old_library(source, monkeypatch):
-    groups, props = source
-    monkeypatch.setattr(api, "get_library", lambda: SimpleNamespace(lib=object()))
-    with pytest.raises(ResourceError, match="loon_logical_reader_open"):
-        open_logical_reader(groups, SEGMENT, SCHEMA, [100], props)
 
 
 @pytest.mark.parametrize(

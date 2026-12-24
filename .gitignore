@@ -56,6 +56,3 @@ python/.venv/
 python/venv/
 python/env/
 target
-
-# Generated logical reader test schema
-/tests/fixtures/logical_reader/collection.pb

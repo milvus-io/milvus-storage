@@ -14,7 +14,9 @@
 
 #include "milvus-storage/ffi_jni.h"
 #include "milvus-storage/ffi_c.h"
+#include "milvus-storage/ffi_internal/bridge.h"
 #include "milvus-storage/ffi_internal/result.h"
+#include "milvus-storage/logical_reader.h"
 #include "milvus-storage/reader.h"
 #include "jni_raii.h"
 #include <arrow/array.h>
@@ -22,19 +24,11 @@
 #include <arrow/buffer.h>
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
-#include <arrow/c/helpers.h>
 #include <arrow/record_batch.h>
 #include <cassert>
 #include <memory>
 #include <string>
 #include <vector>
-
-// Keep physical JNI calls usable with a storage library predating logical reads.
-#ifdef __APPLE__
-extern "C" decltype(loon_logical_reader_open) loon_logical_reader_open __attribute__((weak_import));
-#else
-#pragma weak loon_logical_reader_open
-#endif
 
 using namespace milvus_storage::api;
 using namespace milvus_storage;
@@ -96,10 +90,12 @@ int64_t BufferBytes(const arrow::Array& array) {
 }
 
 // Arrow Java 14 and 18.1 ignore offsets on import. Materialize only affected columns.
-arrow::Status ExportNextLogicalBatch(RecordBatchReaderHolder& holder, ArrowArray* out) {
+arrow::Status ExportNextBatch(RecordBatchReaderHolder& holder, ArrowArray* out, ArrowSchema* out_schema = nullptr) {
   ARROW_ASSIGN_OR_RAISE(auto batch, holder.reader->Next());
   if (!batch) {
     out->release = nullptr;
+    if (out_schema)
+      out_schema->release = nullptr;
     return arrow::Status::OK();
   }
 
@@ -117,7 +113,7 @@ arrow::Status ExportNextLogicalBatch(RecordBatchReaderHolder& holder, ArrowArray
   if (!columns.empty())
     batch = arrow::RecordBatch::Make(batch->schema(), batch->num_rows(), std::move(columns));
 
-  ARROW_RETURN_NOT_OK(arrow::ExportRecordBatch(*batch, out));
+  ARROW_RETURN_NOT_OK(arrow::ExportRecordBatch(*batch, out, out_schema));
   ++holder.batches;
   return arrow::Status::OK();
 }
@@ -220,61 +216,10 @@ extern "C" LoonFFIResult loon_record_batch_reader_read_next(LoonRecordBatchReade
 
   try {
     auto* holder = reinterpret_cast<RecordBatchReaderHolder*>(handle);
-    std::shared_ptr<arrow::RecordBatch> batch;
-    auto status = holder->reader->ReadNext(&batch);
+    auto status = ExportNextBatch(*holder, out_array, out_schema);
     if (!status.ok()) {
       RETURN_ERROR(LOON_ARROW_ERROR, status.ToString());
     }
-
-    // PackedRecordBatchReader::ReadNext can hand back a RecordBatch whose
-    // column arrays carry a non-zero `offset` — this happens whenever the
-    // underlying chunk is larger than min_rows and the remainder is kept
-    // in the queue via `rb->Slice(min_rows)` (see reader.cpp). The Arrow Java
-    // C Data importer used by JVM consumers ignores this offset, so exporting
-    // a slice directly would read from the buffer start and repeat earlier rows.
-    // Concatenate({col}) materializes the slice into an offset=0 array for
-    // correct Java imports. Non-sliced columns pass through unchanged. Once
-    // JVM consumers handle offsets correctly, remove this workaround together
-    // with its temporary copy statistics.
-    if (batch != nullptr) {
-      bool has_sliced_column = false;
-      for (int i = 0; i < batch->num_columns(); ++i) {
-        if (batch->column(i)->offset() != 0) {
-          has_sliced_column = true;
-          break;
-        }
-      }
-      if (has_sliced_column) {
-        std::vector<std::shared_ptr<arrow::Array>> fresh_cols;
-        fresh_cols.reserve(batch->num_columns());
-        for (int i = 0; i < batch->num_columns(); ++i) {
-          auto col = batch->column(i);
-          if (col->offset() == 0) {
-            fresh_cols.push_back(col);
-          } else {
-            auto concat_result = arrow::Concatenate({col}, arrow::default_memory_pool());
-            if (!concat_result.ok()) {
-              RETURN_ERROR(LOON_ARROW_ERROR, concat_result.status().ToString());
-            }
-            auto copied = concat_result.ValueOrDie();
-            holder->copies += 1;
-            holder->copied_bytes += BufferBytes(*copied);
-            fresh_cols.push_back(std::move(copied));
-          }
-        }
-        batch = arrow::RecordBatch::Make(batch->schema(), batch->num_rows(), fresh_cols);
-      }
-
-      auto export_status = arrow::ExportRecordBatch(*batch, out_array, out_schema);
-      if (!export_status.ok()) {
-        RETURN_ERROR(LOON_ARROW_ERROR, export_status.ToString());
-      }
-      holder->batches += 1;
-    } else {  // batch == nullptr
-      out_array->release = nullptr;
-      out_schema->release = nullptr;
-    }
-
     RETURN_SUCCESS();
   } catch (std::exception& e) {
     RETURN_EXCEPTION(e.what());
@@ -310,10 +255,6 @@ JNIEXPORT jlong JNICALL Java_io_milvus_storage_MilvusStorageReader_logicalReader
                                                                                      jlongArray ids,
                                                                                      jlong out_schema) {
   return Guard<jlong>(env, 0, [&]() -> jlong {
-    if (!loon_logical_reader_open) {
-      Throw(env, "java/lang/UnsupportedOperationException", "Native storage library lacks loon_logical_reader_open");
-      return 0;
-    }
     if (!groups || !properties || !schema || !ids || !out_schema) {
       ThrowArgument(env, "Expected column groups, properties, schema bytes, field IDs and output schema");
       return 0;
@@ -335,23 +276,29 @@ JNIEXPORT jlong JNICALL Java_io_milvus_storage_MilvusStorageReader_logicalReader
     env->GetLongArrayRegion(ids, 0, count, selection.data());
     if (env->ExceptionCheck())
       return 0;
-    std::vector<int64_t> fields(selection.begin(), selection.end());
-    ArrowArrayStream stream{};
-    // Import moves the callback. Release it here only if the move did not happen.
-    std::unique_ptr<ArrowArrayStream, decltype(&ArrowArrayStreamRelease)> cleanup(&stream, ArrowArrayStreamRelease);
-    auto result = loon_logical_reader_open(
-        reinterpret_cast<const LoonColumnGroups*>(groups), reinterpret_cast<const LoonProperties*>(properties),
-        segment.get(), reinterpret_cast<const char*>(bytes.data()), size, fields.data(), count, &stream);
-    if (!CheckResult(env, result))
+    std::shared_ptr<const Properties> props;
+    if (auto error = ConvertFFIProperties(props, reinterpret_cast<const LoonProperties*>(properties))) {
+      CheckResult(env, CreateFFIResult(LOON_INVALID_PROPERTIES, *error));
       return 0;
-    auto reader = arrow::ImportRecordBatchReader(&stream);
+    }
+    auto sources = std::make_shared<ColumnGroups>();
+    auto status = column_groups_import(reinterpret_cast<const LoonColumnGroups*>(groups), sources.get());
+    if (!status.ok()) {
+      CheckResult(env, CreateFFIResult(LOON_LOGICAL_ERROR, status.ToString()));
+      return 0;
+    }
+
+    // Keep the C++ reader so lazy reads retain Arrow StatusDetail.
+    auto reader = OpenLogicalReader(sources, std::move(props), segment.get(),
+                                    std::string_view(reinterpret_cast<const char*>(bytes.data()), size),
+                                    std::vector<int64_t>(selection.begin(), selection.end()));
     if (!reader.ok()) {
       ThrowArrowStatus(env, reader.status());
       return 0;
     }
     auto holder = std::make_unique<RecordBatchReaderHolder>();
     holder->reader = std::move(reader).ValueOrDie();
-    auto status = arrow::ExportSchema(*holder->reader->schema(), reinterpret_cast<ArrowSchema*>(out_schema));
+    status = arrow::ExportSchema(*holder->reader->schema(), reinterpret_cast<ArrowSchema*>(out_schema));
     if (!status.ok()) {
       ThrowArrowStatus(env, status);
       return 0;
@@ -371,7 +318,7 @@ JNIEXPORT jboolean JNICALL Java_io_milvus_storage_MilvusStorageReader_logicalRea
     }
     auto* holder = reinterpret_cast<RecordBatchReaderHolder*>(handle);
     auto* out_array = reinterpret_cast<ArrowArray*>(array_addr);
-    auto status = ExportNextLogicalBatch(*holder, out_array);
+    auto status = ExportNextBatch(*holder, out_array);
     if (!status.ok()) {
       ThrowArrowStatus(env, status);
       return JNI_FALSE;

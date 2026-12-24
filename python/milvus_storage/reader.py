@@ -374,15 +374,10 @@ def open_logical_reader(
     Inputs may be released after open. Use the returned reader as a context
     manager, including on cancellation. Imported batches outlive the reader.
     """
-    import pyarrow as pa
-
     ffi = get_ffi()
-    try:
-        native_open = get_library().lib.loon_logical_reader_open
-    except AttributeError as exc:
-        raise ResourceError(
-            "Logical reads require a native milvus-storage library with loon_logical_reader_open"
-        ) from exc
+    native_open = get_library().lib.loon_logical_reader_open
+
+    import pyarrow as pa
 
     if not isinstance(segment_base_path, str) or "\x00" in segment_base_path:
         raise InvalidArgumentError("Expected a segment directory without NUL bytes")
@@ -394,7 +389,7 @@ def open_logical_reader(
     try:
         selection = ffi.new("int64_t[]", ids)
     except OverflowError as exc:
-        raise InvalidArgumentError("Field IDs must fit signed int64") from exc
+        raise InvalidArgumentError("Field IDs must fit nonnegative signed int64") from exc
 
     props = Properties(properties)
     stream = ffi.new("struct ArrowArrayStream*")

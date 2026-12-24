@@ -57,6 +57,7 @@ lazy val root = (project in file("."))
     name := "milvus-storage-jni",
 
     libraryDependencies ++= Seq(
+      "com.google.protobuf" % "protobuf-javalite" % "4.27.5" % Test,
       "org.scalatest" %% "scalatest" % "3.2.17" % Test,
       "org.apache.arrow" % "arrow-vector" % "14.0.1",
       "org.apache.arrow" % "arrow-memory-netty" % "14.0.1",
@@ -66,6 +67,7 @@ lazy val root = (project in file("."))
     ),
 
     // Fork JVM for tests to properly load native library
+    Test / unmanagedSourceDirectories += baseDirectory.value / "../cpp/build/Release/logical-proto",
     Test / fork := true,
     run / fork := true,
 
