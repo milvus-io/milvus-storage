@@ -17,11 +17,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <thread>
+#include <vector>
 
 #include <arrow/util/async_generator.h>
 #include <arrow/util/logging.h>
@@ -320,8 +323,116 @@ std::string FormatRange(int64_t start, int64_t length) {
   return ss.str();
 }
 
+// Response stream for range reads. A successful range response fits in the
+// caller's buffer and is written there directly, without an intermediate copy.
+// The SDK writes an error response body to the same stream, and that body is
+// unrelated to the requested range size: with a fixed-size stream, an error
+// body larger than the range fails the stream, and the SDK then reports a
+// non-retryable INTERNAL_FAILURE ("Failed to flush response stream") in place
+// of the service error. This stream does not inspect the HTTP status: it moves
+// to stream-owned storage only when a write no longer fits, so the SDK can
+// parse the complete error and apply its retry strategy.
+class S3ReadStream final : private std::streambuf, public std::iostream {
+  using Traits = std::char_traits<char>;
+  using Position = std::streampos;
+  using Offset = std::streamoff;
+
+  public:
+  // Borrows data; the caller keeps it writable until the read completes. The
+  // stream never frees it, and a failed read may leave it partially written.
+  S3ReadStream(void* data, int64_t capacity)
+      : std::iostream(this), data_(static_cast<char*>(data)), capacity_(capacity) {}
+
+  private:
+  // Once allocated, owned storage stays active even after a rewind.
+  char* data() { return overflow_buffer_.empty() ? data_ : overflow_buffer_.data(); }
+
+  // Offsets, not pointers, are kept across vector growth, which may relocate
+  // the backing memory. A new stream has no get area and starts at offset zero.
+  std::streamsize read_position() const { return gptr() ? gptr() - eback() : 0; }
+
+  // Publish only written bytes to the read side.
+  void ResetGetArea(std::streamsize position) {
+    char* const buffer = data();
+    setg(buffer, buffer ? buffer + position : nullptr, buffer ? buffer + write_position_ : nullptr);
+  }
+
+  // On the first write beyond capacity, the bytes written so far are copied to
+  // stream-owned storage; neither the allocation nor the copy happens on a
+  // normal range read.
+  std::streamsize xsputn(const char* source, std::streamsize size) override {
+    if (size <= 0 || size > std::numeric_limits<std::streamsize>::max() - write_position_) {
+      return 0;
+    }
+    const auto position = read_position();
+    const auto end = write_position_ + size;
+    if (overflow_buffer_.empty() && end > capacity_) {
+      overflow_buffer_.resize(end);
+      if (write_position_ > 0) {
+        std::memcpy(overflow_buffer_.data(), data_, write_position_);
+      }
+    } else if (!overflow_buffer_.empty() && static_cast<size_t>(end) > overflow_buffer_.size()) {
+      overflow_buffer_.resize(end);
+    }
+    std::memcpy(data() + write_position_, source, size);
+    write_position_ = end;
+    ResetGetArea(position);
+    return size;
+  }
+
+  Traits::int_type overflow(Traits::int_type value) override {
+    if (Traits::eq_int_type(value, Traits::eof())) {
+      return Traits::not_eof(value);
+    }
+    const char byte = Traits::to_char_type(value);
+    return xsputn(&byte, 1) == 1 ? value : Traits::eof();
+  }
+
+  // Relative seeks are resolved within the written response, excluding unused
+  // capacity.
+  Position seekoff(Offset offset, std::ios_base::seekdir direction, std::ios_base::openmode which) override {
+    Offset base = 0;
+    if (direction == std::ios_base::end) {
+      base = write_position_;
+    } else if (direction == std::ios_base::cur) {
+      if ((which & std::ios_base::in) && (which & std::ios_base::out)) {
+        return Position(Offset(-1));
+      }
+      base = (which & std::ios_base::out) ? write_position_ : read_position();
+    } else if (direction != std::ios_base::beg) {
+      return Position(Offset(-1));
+    }
+    if (offset < -base || offset > write_position_ - base) {
+      return Position(Offset(-1));
+    }
+    return seekpos(Position(base + offset), which);
+  }
+
+  // An output seek truncates the readable response, so a shorter body written
+  // after a rewind does not expose bytes of an earlier one.
+  Position seekpos(Position position, std::ios_base::openmode which) override {
+    const auto offset = static_cast<Offset>(position);
+    if (offset < 0 || offset > write_position_ || !(which & (std::ios_base::in | std::ios_base::out))) {
+      return Position(Offset(-1));
+    }
+    const auto position_in = (which & std::ios_base::in) ? offset : read_position();
+    if (which & std::ios_base::out) {
+      write_position_ = offset;
+    }
+    ResetGetArea(std::min<std::streamsize>(position_in, write_position_));
+    return position;
+  }
+
+  char* const data_;
+  const std::streamsize capacity_;
+  std::streamsize write_position_ = 0;
+  std::vector<char> overflow_buffer_;
+};
+
+// Each call creates an independent stream owned by the SDK's ResponseStream.
+// Not static: the unit tests declare and call it.
 Aws::IOStreamFactory AwsWriteableStreamFactory(void* data, int64_t nbytes) {
-  return [=]() { return Aws::New<StringViewStream>("", data, nbytes); };
+  return [data, nbytes] { return Aws::New<S3ReadStream>("", data, nbytes); };
 }
 
 arrow::Result<S3Model::GetObjectResult> GetObjectRange(
@@ -466,6 +577,14 @@ class ObjectInputFile final : public arrow::io::RandomAccessFile {
                           GetObjectRange(client_lock.get(), path_, position, nbytes, out));
 
     auto& stream = result.GetBody();
+    // A successful response longer than the requested range is not in the
+    // caller's buffer (S3ReadStream moved it to its own storage), so `out`
+    // holds only a prefix of it. Report it instead of returning partial data.
+    const auto bytes_received = static_cast<int64_t>(stream.tellp());
+    if (bytes_received > nbytes) {
+      return arrow::Status::IOError("Unexpected GetObject response for key '", path_.key, "' in bucket '", path_.bucket,
+                                    "': received ", bytes_received, " bytes for a range read of ", nbytes, " bytes");
+    }
     stream.ignore(nbytes);
     // NOTE: the stream is a stringstream by default, there is no actual error
     // to check for.  However, stream.fail() may return true if EOF is reached.
