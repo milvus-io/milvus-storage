@@ -1,5 +1,21 @@
 find_package(benchmark REQUIRED)
 
+# Apply the address-sanitizer flags here: the main CMakeLists.txt WITH_ASAN
+# block runs after add_subdirectory(benchmark), so this subdirectory would
+# otherwise snapshot CMAKE_CXX_FLAGS without -fsanitize=address. The benchmark
+# executable links ASan-instrumented objects (storage_logical_proto is an
+# OBJECT library folded into libmilvus-storage.so), so without the flag the
+# link fails with undefined references to __asan_* under clang, which links
+# the ASan runtime statically (gcc masks it via DT_NEEDED libasan.so.8).
+if (WITH_ASAN)
+  set(CMAKE_CXX_FLAGS
+    "-fno-stack-protector -fno-omit-frame-pointer -fno-var-tracking -g -fsanitize=address ${CMAKE_CXX_FLAGS}"
+  )
+  set(CMAKE_C_FLAGS
+    "-fno-stack-protector -fno-omit-frame-pointer -fno-var-tracking -g -fsanitize=address ${CMAKE_C_FLAGS}"
+  )
+endif()
+
 # Core benchmark sources (always included)
 set(BENCHMARK_SOURCES
   ${PROJECT_SOURCE_DIR}/benchmark/benchmark_main.cpp
