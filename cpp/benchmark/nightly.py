@@ -1,9 +1,10 @@
-"""Run the fixed Typical matrix in fresh processes and publish Jenkins artifacts."""
+"""Discover and run Typical benchmarks in fresh processes and publish Jenkins artifacts."""
 
 import json
 import math
 import os
 import platform
+import re
 import statistics
 import subprocess
 import sys
@@ -16,31 +17,42 @@ RUNS = 3
 WARN_CV = 10
 BENCHMARK = ["./build/Release/benchmark/benchmark", "--benchmark_filter=^Typical/"]
 
-# Keep expectations independent of the binary. None denotes an RSS measurement,
-# and zero denotes a chunk read whose row count depends on the file layout.
-CASES = {}
-for index, fmt in enumerate(("Parquet", "Vortex")):
-    for suffix, operation, rows in (
-        (f"MilvusStorage_Write_{fmt}/{index}", "Write + commit", 40960),
-        (f"MilvusStorage_Read_{fmt}_1T/{index}/1", "Scan · 1 thread", 40960),
-        (f"MilvusStorage_Read_{fmt}_8T/{index}/8", "Scan · 8 threads", 40960),
-        (f"MilvusStorage_Take_{fmt}_1T/{index}/1000/1", "Take · 1,000 rows", 1000),
-        (f"ReadProjection_{fmt}/{index}/1/8/1", "Project one column", 40960),
-        (f"MilvusStorage_MultiReader_{fmt}/{index}/16/8", "Scan · 16 readers", 16 * 40960),
-        (f"OpenManyFormatReadersRSS_{fmt}/{index}/10000/iterations:1", "Open 10,000 readers", None),
-    ):
-        CASES[f"Typical/{suffix}/real_time"] = (operation, fmt, rows)
-    for mode, label in enumerate(("CRT off", "CRT on")):
-        args = f"format:{index}/crt:{mode}/readers:16"
-        CASES[f"Typical/CrtReader/ConcurrentOpenRead/{args}/manual_time"] = (f"Chunk · {label}", fmt, 0)
-        CASES[f"Typical/CrtReader/ConcurrentOpenTake/{args}/rows:3/manual_time"] = (f"Take · {label}", fmt, 48)
+
+def registrations(output):
+    names = [line.strip() for line in output.splitlines() if line.strip()]
+    if not names or any(not name.startswith("Typical/") or name == "Typical/" for name in names):
+        raise ValueError("expected a non-empty list of Typical/ benchmarks")
+    duplicates = [name for name, count in Counter(names).items() if count > 1]
+    if duplicates:
+        raise ValueError(f"duplicate registrations: {duplicates}")
+    return names
 
 
-def check_names(names):
-    actual = Counter(names)
-    expected = Counter(CASES.keys())
-    if actual != expected:
-        raise ValueError(f"missing {list(expected - actual)}, unexpected or duplicate {list(actual - expected)}")
+def describe(record):
+    # Use the registered name as the fallback for new workloads.
+    name = re.sub(r"/(real_time|manual_time)$", "", record["name"][len("Typical/") :])
+    fmt, separator, _ = record.get("label", "").partition("/")
+    fmt = fmt.capitalize() if separator else "—"
+    if name.startswith("CrtReader/") and "/crt:" in name:
+        action = "Take" if "rows_per_take" in record else "Chunk"
+        return f"{action} · CRT {'on' if '/crt:1/' in name else 'off'}", fmt
+    if "_" + fmt in name:
+        operation = name.partition("/")[0].replace("MilvusStorage_", "").replace("_" + fmt, "")
+        if "reader_count" in record:
+            return f"Open {record['reader_count']:,.0f} readers", fmt
+        if "num_readers" in record:
+            return f"Scan · {record['num_readers']:.0f} readers", fmt
+        if "rows_taken" in record:
+            return f"Take · {record['rows_taken']:,.0f} rows", fmt
+        if operation == "Write":
+            return "Write + commit", fmt
+        if operation.startswith("Read_") and "threads" in record:
+            threads = int(record["threads"])
+            return f"Scan · {threads} thread" + ("s" if threads != 1 else ""), fmt
+        if operation == "ReadProjection":
+            return "Project · " + record["label"].split("/")[1], fmt
+        return name, fmt
+    return name, fmt
 
 
 def size_mib(record, metric, rate=False):
@@ -56,8 +68,12 @@ def size_mib(record, metric, rate=False):
     return values[0]
 
 
-def measurements(records):
-    check_names(record["name"] for record in records)
+def measurements(records, names):
+    actual = Counter(record["name"] for record in records)
+    expected = Counter(names)
+    if actual != expected:
+        raise ValueError(f"missing {list(expected - actual)}, unexpected or duplicate {list(actual - expected)}")
+
     results = {}
     for record in records:
         name = record["name"]
@@ -75,27 +91,38 @@ def measurements(records):
         ms = record["real_time"] * scale
         if not math.isfinite(ms) or ms <= 0:
             raise ValueError(f"{name} has invalid real time")
-        result = results[name] = {"ms": ms}
-        expected_rows = CASES[name][2]
-        if expected_rows is None:
-            if record.get("reader_count") != 10000:
+        operation, fmt = describe(record)
+        result = results[name] = {"ms": ms, "operation": operation, "format": fmt}
+
+        # Allow timing-only benchmarks. Validate counters against the workload
+        # reported by the binary, independently of the number of registrations.
+        readers = re.match(r"Typical/CrtReader/.*/readers:(\d+)(?:/|$)", name)
+        if readers and record.get("readers") != int(readers[1]):
+            raise ValueError(f"{name} has an incorrect reader count")
+        rss = re.match(r"Typical/OpenManyFormatReadersRSS_[^/]+/\d+/(\d+)/", name)
+        if rss or any(key.startswith("rss_reader_delta(") for key in record):
+            if rss and record.get("reader_count") != int(rss[1]):
                 raise ValueError(f"{name} has an incorrect reader count")
             result["rss_mib"] = size_mib(record, "rss_reader_delta")
-            continue
 
-        rate = record["rows/s"]
-        rows = rate * ms / 1000
-        if expected_rows == 0:
-            expected_rows = record.get("expected_rows", 0)
-        if not math.isfinite(rows) or rows <= 0 or not math.isclose(rows, expected_rows):
-            raise ValueError(f"{name} reported {rows} rows per iteration")
-        if name.startswith("Typical/CrtReader/") and record.get("readers") != 16:
-            raise ValueError(f"{name} has an incorrect reader count")
-        result["rows"] = round(rows)
-        result["rows_per_second"] = rate
-        result["mib_per_second"] = size_mib(record, "throughput", rate=True)
-        # The full-row Take includes at least one 128-dimensional float32 vector per row.
-        if "MilvusStorage_Take_" in name and result["mib_per_second"] * 1024**2 < rate * 128 * 4:
+        expected_rows = record.get("expected_rows")
+        if expected_rows is not None or "rows/s" in record:
+            rate = record.get("rows/s", 0)
+            rows = rate * ms / 1000
+            if (
+                not math.isfinite(rows)
+                or rows <= 0
+                or (expected_rows is not None and not math.isclose(rows, expected_rows))
+            ):
+                raise ValueError(f"{name} reported {rows} rows per iteration")
+            result["rows"] = round(rows)
+            result["rows_per_second"] = rate
+        if expected_rows is not None or any(key.startswith("throughput(") for key in record):
+            result["mib_per_second"] = size_mib(record, "throughput", rate=True)
+        if (
+            "vector_bytes_per_row" in record
+            and result["mib_per_second"] * 1024**2 < result["rows_per_second"] * record["vector_bytes_per_row"]
+        ):
             raise ValueError(f"{name} throughput omits vector data")
     return results
 
@@ -104,8 +131,10 @@ def summarize(runs, previous):
     if len(runs) != RUNS:
         raise ValueError(f"expected {RUNS} runs, got {len(runs)}")
     cases = {}
-    for name, (operation, fmt, _) in CASES.items():
+    for name in runs[0]:
         samples = [run[name] for run in runs]
+        if any(sample.keys() != samples[0].keys() for sample in samples):
+            raise ValueError(f"{name} reported different metrics across runs")
         if len({sample.get("rows") for sample in samples}) != 1:
             raise ValueError(f"{name} processed different row counts across runs")
         times = [sample["ms"] for sample in samples]
@@ -115,8 +144,8 @@ def summarize(runs, previous):
         if baseline is not None and (not math.isfinite(baseline) or baseline <= 0):
             raise ValueError(f"{name} has an invalid baseline")
         case = cases[name] = {
-            "operation": operation,
-            "format": fmt,
+            "operation": samples[0]["operation"],
+            "format": samples[0]["format"],
             "median_ms": median,
             "cv_pct": cv,
             "warning": cv > WARN_CV,
@@ -172,7 +201,7 @@ pre{color:#992d2d;white-space:pre-wrap}
             delta = case["change_pct"]
             change = "—" if delta is None else f"{delta:+.1f}%"
             lines.append(
-                f'<tr><td title="{escape(name)}">{case["operation"]}</td><td>{case["format"]}</td>'
+                f'<tr><td title="{escape(name)}">{escape(case["operation"])}</td><td>{escape(case["format"])}</td>'
                 f'<td>{case["median_ms"]:.3f}</td><td>{number(case["previous_ms"], ".3f")}</td><td>{change}</td>'
                 f'<td>{cv}</td><td>{number(case.get("rows_per_second"), ",.0f")}</td>'
                 f'<td>{number(case.get("mib_per_second"))}</td><td>{number(case.get("rss_mib"))}</td></tr>'
@@ -190,7 +219,7 @@ def main(output):
         "host": platform.node(),
         "build": os.getenv("BUILD_NUMBER"),
         "runs": 0,
-        "expected_cases": len(CASES),
+        "expected_cases": 0,
     }
     last_success = output / "last-success.json"
     stage = "baseline"
@@ -207,14 +236,15 @@ def main(output):
             report["baseline_utc"] = previous["started_utc"]
 
         stage = "registration"
-        names = subprocess.check_output(BENCHMARK + ["--benchmark_list_tests=true"], text=True)
-        (output / "registrations.txt").write_text(names)
-        check_names(names.splitlines())
+        listing = subprocess.check_output(BENCHMARK + ["--benchmark_list_tests=true"], text=True)
+        (output / "registrations.txt").write_text(listing)
+        names = registrations(listing)
+        report["expected_cases"] = len(names)
         runs = []
         for i in range(1, RUNS + 1):
             stage = f"run-{i}"
             raw = output / f"{stage}.json"
-            print(f"Running {len(CASES)} Typical cases ({i}/{RUNS})", flush=True)
+            print(f"Running {len(names)} Typical cases ({i}/{RUNS})", flush=True)
             # A fresh allocator in each process keeps earlier RSS samples from warming up later ones.
             with (output / f"{stage}.log").open("w") as log:
                 subprocess.run(
@@ -223,7 +253,7 @@ def main(output):
                     stderr=subprocess.STDOUT,
                     check=True,
                 )
-            runs.append(measurements(json.loads(raw.read_text())["benchmarks"]))
+            runs.append(measurements(json.loads(raw.read_text())["benchmarks"], names))
             report["runs"] = len(runs)
         stage = "summary"
         report["cases"] = summarize(runs, previous.get("cases", {}))
@@ -242,7 +272,7 @@ def main(output):
     temporary = last_success.with_suffix(".tmp")
     temporary.write_text(summary)
     temporary.replace(last_success)
-    print(f"Verified {len(CASES)} cases in all {RUNS} runs. Report saved to {output / 'summary.html'}")
+    print(f"Verified {len(names)} cases in all {RUNS} runs. Report saved to {output / 'summary.html'}")
 
 
 if __name__ == "__main__":

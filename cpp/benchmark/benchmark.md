@@ -155,9 +155,12 @@ own directory under `format_benchmark/`.
 The script builds Release with tests and ASAN disabled. It requests FIU, JNI
 and Python bindings off and records the actual values in `system-info.txt`
 because a reused CMake cache can retain earlier settings.
-It checks the exact `^Typical/` registrations and runs all 22 cases in three
-separate processes. Each round checks names, row counts, timing, throughput
-and RSS as applicable. A missing, duplicate, skipped or failed case fails the job.
+The script discovers `^Typical/` cases once with `--benchmark_list_tests`
+and saves the list in `registrations.txt`. Add or remove cases in C++ only.
+An empty or duplicate registration list fails the job. Three separate
+processes must each return exactly the discovered names once, with valid
+timings and no errors or skips. For workloads that emit `expected_rows`,
+the script also validates rows per iteration and throughput.
 The script ignores `CUSTOM_SEGMENT_PATH` and uses repeatable synthetic inputs.
 
 ### Jenkins artifacts
@@ -177,7 +180,7 @@ slowdown. Failed runs leave the last successful baseline intact.
 
 ### Daily cases
 
-The matrix has 11 cases each for Parquet and Vortex.
+The following workloads currently run for both Parquet and Vortex.
 
 | Case under `Typical/` | Workload per format | Cases per format |
 |---|---|---:|
@@ -198,7 +201,7 @@ observed RSS increase. `peak_memory` is the process-wide high-water mark.
 The CRT cases require remote storage. Their names encode `format` (0 for
 Parquet, 1 for Vortex) and `crt` (0 for off, 1 for on). Both modes use the
 same synchronous Reader calls and time the read after opening and warming
-up the readers. For local files, run the other 14 cases from `cpp/`.
+up the readers. For local files, run the following subset from `cpp/`.
 
 ```bash
 TEST_ENV_STORAGE_TYPE=local ./build/Release/benchmark/benchmark \

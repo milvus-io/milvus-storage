@@ -1103,6 +1103,7 @@ BENCHMARK_DEFINE_F(CrtReaderBenchmark, ConcurrentOpenTake)(::benchmark::State& s
 
   st.counters["rows_per_take"] =
       ::benchmark::Counter(static_cast<double>(rows_per_take), ::benchmark::Counter::kDefaults);
+  st.counters["expected_rows"] = static_cast<double>(reader_count) * rows_per_take;
   st.counters["take_row_stride"] =
       ::benchmark::Counter(static_cast<double>(kTakeRowStride), ::benchmark::Counter::kDefaults);
   ReportSize(st, "take_payload", total_bytes_read);

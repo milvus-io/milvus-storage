@@ -613,6 +613,7 @@ BENCHMARK_DEFINE_F(FormatReadBenchmark, ReadProjection)(::benchmark::State& st) 
   }
 
   ReportThroughput(st, total_bytes_read, total_rows_read);
+  st.counters["expected_rows"] = static_cast<double>(expected_rows);
   if (origin_metrics) {
     st.counters["read_ops"] =
         ::benchmark::Counter(static_cast<double>(origin_metrics->GetReadCount()), ::benchmark::Counter::kAvgIterations);

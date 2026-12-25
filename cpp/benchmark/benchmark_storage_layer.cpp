@@ -365,6 +365,7 @@ BENCHMARK_DEFINE_F(StorageLayerFixture, MilvusStorage_WriteCommit)(::benchmark::
   int64_t total_bytes = total_bytes_ * static_cast<int64_t>(st.iterations());
   int64_t total_rows = total_rows_ * static_cast<int64_t>(st.iterations());
   ReportThroughput(st, total_bytes, total_rows);
+  st.counters["expected_rows"] = static_cast<double>(GetLoaderNumRows());
   st.SetLabel(std::string(StorageFormatTypeName(format_type)) + "/" + GetDataDescription());
 }
 
@@ -443,6 +444,7 @@ BENCHMARK_DEFINE_F(StorageLayerFixture, MilvusStorage_OpenRead)(::benchmark::Sta
   int64_t total_rows = rows_per_iter * static_cast<int64_t>(st.iterations());
   int64_t total_bytes = bytes_per_iter * static_cast<int64_t>(st.iterations());
   ReportThroughput(st, total_bytes, total_rows);
+  st.counters["expected_rows"] = static_cast<double>(GetLoaderNumRows());
   st.counters["threads"] = ::benchmark::Counter(static_cast<double>(num_threads), ::benchmark::Counter::kDefaults);
   st.SetLabel(std::string(StorageFormatTypeName(format_type)) + "/" + GetDataDescription() + "/" +
               std::to_string(num_threads) + "T");
@@ -492,6 +494,11 @@ BENCHMARK_DEFINE_F(StorageLayerFixture, MilvusStorage_Take)(::benchmark::State& 
   int64_t total_bytes = bytes_per_iter * static_cast<int64_t>(st.iterations());
 
   ReportThroughput(st, total_bytes, total_rows);
+  st.counters["expected_rows"] = static_cast<double>(take_count);
+  if (const auto field = schema_->GetFieldByName("vector");
+      field && field->type()->id() == arrow::Type::FIXED_SIZE_BINARY) {
+    st.counters["vector_bytes_per_row"] = field->type()->byte_width();
+  }
   st.counters["rows_taken"] = ::benchmark::Counter(static_cast<double>(take_count), ::benchmark::Counter::kDefaults);
   st.counters["threads"] = ::benchmark::Counter(static_cast<double>(num_threads), ::benchmark::Counter::kDefaults);
   st.SetLabel(std::string(StorageFormatTypeName(format_type)) + "/" + std::to_string(take_count) + "rows/" +
@@ -865,6 +872,7 @@ BENCHMARK_DEFINE_F(StorageLayerFixture, MilvusStorage_MultiReader)(::benchmark::
 
   ReportThroughput(st, total_bytes, total_rows);
   thread_tracker.ReportToState(st);
+  st.counters["expected_rows"] = static_cast<double>(GetLoaderNumRows()) * num_readers;
   st.counters["num_readers"] = ::benchmark::Counter(static_cast<double>(num_readers), ::benchmark::Counter::kDefaults);
   st.counters["pool_size"] =
       ::benchmark::Counter(static_cast<double>(thread_pool_size), ::benchmark::Counter::kDefaults);
