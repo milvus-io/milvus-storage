@@ -369,15 +369,17 @@ def test_vortex_schema_based_mixed_format_encryption(temp_case_path, default_pro
             ("id",): "parquet",
             ("val",): "vortex",
         }
-        with Reader(groups, schema, columns=["val"], properties=default_properties) as reader:
-            with pytest.raises(FFIError, match="(?i)encrypt"):
-                list(reader.scan())
+        for col in ("id", "val"):
+            with Reader(groups, schema, columns=[col], properties=default_properties) as reader:
+                with pytest.raises(FFIError, match="(?i)encrypt"):
+                    list(reader.scan())
         with Reader(groups, schema, properties=default_properties) as reader:
             reader.set_key_retriever(lambda m: key if m == "mixed-key" else None)
             batches = list(reader.scan())
             assert [r for b in batches for r in b.column("id").to_pylist()] == expected_ids
             assert [r for b in batches for r in b.column("val").to_pylist()] == expected_vals
             take = reader.take([0, 3, 5])
+            assert [r for b in take for r in b.column("id").to_pylist()] == [0, 3, 5]
             assert [r for b in take for r in b.column("val").to_pylist()] == ["v-0", "v-3", "v-5"]
 
 
@@ -397,9 +399,12 @@ def test_vortex_format_versions_and_predicate_encryption(
         meta=meta,
         extra={"writer.vortex.format_version": format_version},
     ) as groups:
+        _assert_vortex_groups(groups)
+        seen = []
         with Reader(groups, schema, properties=default_properties) as reader:
-            reader.set_key_retriever(lambda m: key if m == meta else None)
+            reader.set_key_retriever(lambda m: (seen.append(m), key if m == meta else None)[1])
             filtered = [
                 r for b in reader.scan(predicate="id > 2") for r in b.column("id").to_pylist()
             ]
+        assert seen == [meta]
         assert filtered == [3, 4, 5]
