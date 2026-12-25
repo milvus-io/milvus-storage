@@ -86,6 +86,10 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
                                                                   const api::ColumnGroupFile& file);
   };
 
+  // Synchronous data reads use reference mode when the input file reports
+  // supports_zero_copy(). The filesystem must return an owning ReadAt buffer
+  // whose bytes stay immutable after Close until the last slice is released
+  // on any thread. Files without this guarantee must use copy mode.
   VortexFormatReader(const std::shared_ptr<arrow::fs::FileSystem>& fs,
                      const std::shared_ptr<arrow::Schema>& schema,
                      const std::string& path,

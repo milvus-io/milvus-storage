@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_compat::Compat;
+use bytes::Bytes;
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
@@ -326,6 +327,15 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
+    fn loon_filesystem_reader_supports_buffer_reference(reader: *mut c_void) -> bool;
+    fn loon_filesystem_reader_read_buffer(
+        reader: *mut c_void,
+        offset: u64,
+        nbytes: u64,
+        data: *mut *const u8,
+        owner: *mut *mut c_void,
+    ) -> LoonFFIResult;
+    fn loon_filesystem_release_buffer(owner: *mut c_void);
     pub(crate) fn loon_filesystem_reader_control_talon(reader: *mut c_void, enable: bool) -> bool;
     unsafe fn loon_filesystem_reader_supports_async(
         reader: *mut std::ffi::c_void,
@@ -936,9 +946,39 @@ impl Drop for ReaderHandle {
     }
 }
 
+// The filesystem owns the bytes. Each Bytes slice shares the Arrow buffer owner.
+struct ArrowBufferRef {
+    data: *const u8,
+    len: usize,
+    owner: *mut c_void,
+}
+
+// SAFETY: reference mode requires immutable bytes and thread-safe owner release.
+unsafe impl Send for ArrowBufferRef {}
+
+impl AsRef<[u8]> for ArrowBufferRef {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: the bridge validates the exact length and keeps data live until Drop.
+        unsafe { std::slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+impl Drop for ArrowBufferRef {
+    fn drop(&mut self) {
+        unsafe { loon_filesystem_release_buffer(self.owner) };
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DataReadMode {
+    Copy,
+    Reference,
+    Async,
+}
+
 #[derive(Clone)]
 pub struct ObjectStoreReadSourceCpp {
-    data_read_supports_async: OnceLock<bool>,
+    data_read_mode: OnceLock<DataReadMode>,
     inner: ThreadSafePtr<std::ffi::c_void>,
     reader: Arc<ReaderHandle>,
     path: String,
@@ -986,7 +1026,7 @@ impl ObjectStoreReadSourceCpp {
         };
 
         Ok(Self {
-            data_read_supports_async: OnceLock::new(),
+            data_read_mode: OnceLock::new(),
             inner: ThreadSafePtr::new(fs_rawptr),
             reader: Arc::new(ReaderHandle {
                 ptr: reader_raw,
@@ -1000,14 +1040,21 @@ impl ObjectStoreReadSourceCpp {
     }
 
     pub(crate) fn start_data_reads(&self) {
-        self.data_read_supports_async.get_or_init(|| unsafe {
-            loon_filesystem_reader_control_talon(self.reader.as_ptr(), false)
+        self.data_read_mode.get_or_init(|| unsafe {
+            let reader = self.reader.as_ptr();
+            if loon_filesystem_reader_control_talon(reader, false) {
+                DataReadMode::Async
+            } else if loon_filesystem_reader_supports_buffer_reference(reader) {
+                DataReadMode::Reference
+            } else {
+                DataReadMode::Copy
+            }
         });
     }
 
     /// Window views share the reader and copy its finalized data-read policy.
     pub(crate) fn with_coalesce_config(&self, config: CoalesceConfig) -> Self {
-        debug_assert!(self.data_read_supports_async.get().is_some());
+        debug_assert!(self.data_read_mode.get().is_some());
         Self {
             coalesce_config: Some(config),
             ..self.clone()
@@ -1071,15 +1118,19 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
         let handle = self.handle.clone();
         // Vortex reads only the footer during open. The segment source retains
         // this reader and starts issuing data reads after open returns.
-        let data_read_supports_async = self.data_read_supports_async.get().copied();
-        let is_footer_read = data_read_supports_async.is_none();
-        let supports_async = data_read_supports_async.unwrap_or(reader.supports_async);
+        let mode = self.data_read_mode.get().copied();
+        let is_footer_read = mode.is_none();
+        let mode = mode.unwrap_or(if reader.supports_async {
+            DataReadMode::Async
+        } else {
+            DataReadMode::Copy
+        });
 
         crate::storage_tracing::instrument(async move {
             let len = u64::try_from(length)
                 .map_err(|_| vortex_err!("read length does not fit in u64"))?;
 
-            if supports_async {
+            if matches!(mode, DataReadMode::Async) {
                 let buffer =
                     read_async_via_ffi(reader, offset, len, alignment, is_footer_read).await?;
                 return Ok(BufferHandle::new_host(buffer));
@@ -1089,6 +1140,28 @@ impl VortexReadAt for ObjectStoreReadSourceCpp {
             let blocking = handle.spawn_blocking(crate::storage_tracing::bind(
                 move || -> VortexResult<ByteBuffer> {
                     let trace_start = record_io_start();
+                    if matches!(mode, DataReadMode::Reference) && length != 0 {
+                        let mut data = std::ptr::null();
+                        let mut owner = std::ptr::null_mut();
+                        let mut result = unsafe {
+                            loon_filesystem_reader_read_buffer(
+                                reader.as_ptr(),
+                                offset,
+                                len,
+                                &mut data,
+                                &mut owner,
+                            )
+                        };
+                        check_loon_ffi_result(&mut result, "Failed to read buffer by reference")
+                            .map_err(into_vortex_error)?;
+                        let buffer = ArrowBufferRef {
+                            data,
+                            len: length,
+                            owner,
+                        };
+                        record_io_end(trace_start, offset, len);
+                        return Ok(ByteBuffer::from(Bytes::from_owner(buffer)).aligned(alignment));
+                    }
                     let mut buffer = ByteBufferMut::with_capacity_aligned(length, alignment);
                     let out_data = buffer.spare_capacity_mut().as_mut_ptr().cast::<u8>();
 

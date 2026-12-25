@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 
 #include <cerrno>
@@ -442,6 +443,40 @@ LoonFFIResult loon_filesystem_reader_readat(FileSystemReaderHandle handle,
   }
 
   RETURN_UNREACHABLE();
+}
+
+// Reference mode requires the file to keep each ReadAt buffer immutable and
+// valid after Close until its last reference is released on any thread.
+extern "C" bool loon_filesystem_reader_supports_buffer_reference(FileSystemReaderHandle reader) noexcept {
+  return reader && reinterpret_cast<RandomAccessFileWrapper*>(reader)->get()->supports_zero_copy();
+}
+
+extern "C" LoonFFIResult loon_filesystem_reader_read_buffer(
+    FileSystemReaderHandle reader, uint64_t offset, uint64_t nbytes, const uint8_t** data, void** owner) {
+  try {
+    if (!reader || !data || !owner || nbytes == 0 || offset > INT64_MAX || nbytes > INT64_MAX - offset) {
+      RETURN_ERROR(LOON_INVALID_ARGS, "Invalid buffer read arguments");
+    }
+    const auto file = reinterpret_cast<RandomAccessFileWrapper*>(reader)->get();
+    auto result = file->ReadAt(offset, nbytes);
+    RETURN_ARROW_ERROR_IF(result.status(), LOON_ARROW_ERROR, "Failed to read buffer at ", offset, " length ", nbytes,
+                          ": ", result.status().ToString());
+    auto buffer = std::move(result).ValueOrDie();
+    if (!buffer || !buffer->is_cpu() || !buffer->data() || buffer->size() != static_cast<int64_t>(nbytes)) {
+      RETURN_ERROR(LOON_LOGICAL_ERROR, "Invalid read buffer at ", offset, " expected ", nbytes, " bytes");
+    }
+    auto* retained = new std::shared_ptr<arrow::Buffer>(std::move(buffer));
+    *data = (*retained)->data();
+    *owner = retained;
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
+  RETURN_UNREACHABLE();
+}
+
+extern "C" void loon_filesystem_release_buffer(void* owner) noexcept {
+  delete static_cast<std::shared_ptr<arrow::Buffer>*>(owner);
 }
 
 // Internal read policy hook. The Rust owner keeps the handle alive during the transition.

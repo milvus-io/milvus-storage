@@ -954,6 +954,9 @@ arrow::Result<std::shared_ptr<arrow::ChunkedArray>> VortexFormatReader::blocking
 arrow::Result<std::shared_ptr<arrow::Table>> VortexFormatReader::take(const std::vector<int64_t>& row_indices) {
   assert(vxfile_);
   ARROW_ASSIGN_OR_RAISE(auto scan_builder, vxfile_->CreateScanBuilder(kSmallCoalescingWindow));
+  if (split_row_indices_.has_value()) {
+    scan_builder.WithSplitRowIndices(*split_row_indices_);
+  }
   if (!proj_cols_.empty()) {
     scan_builder.WithProjection(build_projection(proj_cols_));
   }
@@ -1147,6 +1150,9 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatRead
   // Configure one native scan from the already-open Vortex file. Actual scan
   // execution is handed to the shared Rust Tokio runtime below.
   FOLLY_ARROW_ASSIGN_OR_RAISE(auto scan_builder, vxfile_->CreateScanBuilder(kSmallCoalescingWindow));
+  if (split_row_indices_.has_value()) {
+    scan_builder.WithSplitRowIndices(*split_row_indices_);
+  }
   // Projection is pushed into Vortex so unneeded columns are not materialized.
   if (!proj_cols_.empty()) {
     scan_builder.WithProjection(build_projection(proj_cols_));
