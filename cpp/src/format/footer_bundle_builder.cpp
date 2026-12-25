@@ -15,6 +15,7 @@
 #include "footer_bundle_internal.h"
 
 #include <algorithm>
+#include <deque>
 #include <filesystem>
 #include <optional>
 #include <vector>
@@ -23,6 +24,7 @@
 #include <arrow/io/interfaces.h>
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
+#include <folly/ScopeGuard.h>
 #include <folly/futures/Future.h>
 #include <parquet/arrow/writer.h>
 
@@ -41,8 +43,14 @@ struct BundleRowGroup {
   arrow::UInt64Builder sizes;
   arrow::BinaryBuilder tails;
   uint64_t byte_count = 0;
+  uint64_t first_path_size = 0;
+  uint64_t last_path_size = 0;
 
   arrow::Status append(const std::string& path, const FooterBytes& footer) {
+    if (paths.length() == 0) {
+      first_path_size = path.size();
+    }
+    last_path_size = path.size();
     ARROW_RETURN_NOT_OK(paths.Append(path));
     ARROW_RETURN_NOT_OK(sizes.Append(footer.file_size));
     ARROW_RETURN_NOT_OK(tails.Append(footer.bytes));
@@ -56,6 +64,8 @@ struct BundleRowGroup {
     ARROW_ASSIGN_OR_RAISE(auto size, sizes.Finish());
     ARROW_ASSIGN_OR_RAISE(auto tail, tails.Finish());
     byte_count = 0;
+    first_path_size = 0;
+    last_path_size = 0;
     return writer.WriteTable(*arrow::Table::Make(footer_bundle::schema(), {path, size, tail}), count);
   }
 };
@@ -64,6 +74,51 @@ struct BundleWriter {
   std::shared_ptr<arrow::io::OutputStream> sink;
   std::unique_ptr<::parquet::arrow::FileWriter> writer;
   api::FooterBundleInfo info;
+  int64_t last_tell = 0;
+  uint64_t max_rg_bytes = 0;
+  uint64_t num_row_groups = 0;
+  uint64_t path_stats_bytes = 0;
+  bool finalized = false;
+
+  void abort() noexcept {
+    if (sink && !finalized && !sink->closed()) {
+      (void)sink->Abort();
+    }
+    writer.reset();
+    sink.reset();
+  }
+
+  ~BundleWriter() { abort(); }
+
+  BundleWriter() = default;
+  BundleWriter(BundleWriter&& other) noexcept
+      : sink(std::move(other.sink)),
+        writer(std::move(other.writer)),
+        info(std::move(other.info)),
+        last_tell(other.last_tell),
+        max_rg_bytes(other.max_rg_bytes),
+        num_row_groups(other.num_row_groups),
+        path_stats_bytes(other.path_stats_bytes),
+        finalized(other.finalized) {
+    other.finalized = true;
+  }
+  BundleWriter& operator=(BundleWriter&& other) noexcept {
+    if (this != &other) {
+      abort();
+      sink = std::move(other.sink);
+      writer = std::move(other.writer);
+      info = std::move(other.info);
+      last_tell = other.last_tell;
+      max_rg_bytes = other.max_rg_bytes;
+      num_row_groups = other.num_row_groups;
+      path_stats_bytes = other.path_stats_bytes;
+      finalized = other.finalized;
+      other.finalized = true;
+    }
+    return *this;
+  }
+  BundleWriter(const BundleWriter&) = delete;
+  BundleWriter& operator=(const BundleWriter&) = delete;
 };
 
 arrow::Result<BundleWriter> open_bundle_writer(const std::string& base_path,
@@ -102,6 +157,7 @@ arrow::Result<BundleWriter> open_bundle_writer(const std::string& base_path,
                                                                        arrow::default_memory_pool(), out.sink, props));
   ARROW_RETURN_NOT_OK(out.writer->AddKeyValueMetadata(arrow::key_value_metadata(
       {footer_bundle::kVersionKey, footer_bundle::kEncodingKey}, {"1", footer_bundle::kEncoding})));
+  ARROW_ASSIGN_OR_RAISE(out.last_tell, out.sink->Tell());
   return out;
 }
 
@@ -138,31 +194,31 @@ arrow::Status build_group(const std::string& base_path,
   entries.resize(unique_count);
 
   const auto parallelism = std::min<size_t>(std::max<size_t>(options.parallelism, 1), entries.size());
-  std::vector<arrow::Result<FooterBytes>> results;
-  results.reserve(entries.size());
-  if (parallelism <= 1) {
-    for (const auto& entry : entries) {
-      results.push_back(parquet::ParquetFormatReader::MetaTrait::extract_footer_async(
-                            entry.path, properties, options.max_single_footer_bytes, entry.file_size)
-                            .get());
-    }
-  } else {
-    auto pool = ThreadPoolHolder::GetThreadPool(parallelism);
-    std::vector<folly::Future<arrow::Result<FooterBytes>>> futures;
-    futures.reserve(entries.size());
-    for (const auto& entry : entries) {
-      futures.push_back(parquet::ParquetFormatReader::MetaTrait::extract_footer_async(
-                            entry.path, properties, options.max_single_footer_bytes, entry.file_size)
-                            .via(pool.get()));
-    }
-    auto outcomes = folly::collectAll(std::move(futures)).get();
-    for (auto& outcome : outcomes) {
-      results.push_back(outcome.hasException()
-                            ? arrow::Result<FooterBytes>(arrow::Status::UnknownError(
-                                  "Exception extracting parquet footer: ", outcome.exception().what().toStdString()))
-                            : std::move(outcome).value());
+  std::shared_ptr<folly::Executor> pool;
+  std::deque<folly::Future<arrow::Result<FooterBytes>>> window;
+  size_t next_launch = 0;
+
+  auto launch = [&](size_t idx) {
+    const auto& entry = entries[idx];
+    return parquet::ParquetFormatReader::MetaTrait::extract_footer_async(
+               entry.path, properties, options.max_single_footer_bytes, entry.file_size)
+        .via(pool.get());
+  };
+
+  if (parallelism > 1) {
+    pool = ThreadPoolHolder::GetThreadPool(parallelism);
+    for (; next_launch < parallelism; ++next_launch) {
+      window.push_back(launch(next_launch));
     }
   }
+
+  auto drain_window = folly::makeGuard([&]() noexcept {
+    while (!window.empty()) {
+      auto future = std::move(window.front());
+      window.pop_front();
+      (void)std::move(future).getTry();
+    }
+  });
 
   BundleRowGroup rows;
   std::optional<BundleWriter> bundle;
@@ -174,11 +230,28 @@ arrow::Status build_group(const std::string& base_path,
     ARROW_RETURN_NOT_OK(current.writer->Close());
     ARROW_ASSIGN_OR_RAISE(current.info.file_size, current.sink->Tell());
     ARROW_RETURN_NOT_OK(current.sink->Close());
+    current.finalized = true;
     return std::move(current.info);
   };
   for (size_t i = 0; i < entries.size(); ++i) {
     auto& entry = entries[i];
-    auto& result = results[i];
+    arrow::Result<FooterBytes> result = arrow::Status::UnknownError("Unpopulated footer result");
+    if (parallelism <= 1) {
+      result = parquet::ParquetFormatReader::MetaTrait::extract_footer_async(
+                   entry.path, properties, options.max_single_footer_bytes, entry.file_size)
+                   .get();
+    } else {
+      auto future = std::move(window.front());
+      window.pop_front();
+      auto outcome = std::move(future).getTry();
+      if (next_launch < entries.size()) {
+        window.push_back(launch(next_launch++));
+      }
+      result = outcome.hasException()
+                   ? arrow::Result<FooterBytes>(arrow::Status::UnknownError("Exception extracting parquet footer: ",
+                                                                            outcome.exception().what().toStdString()))
+                   : std::move(outcome).value();
+    }
     if (!result.ok()) {
       LOG_STORAGE_WARNING_ << "Skipping footer for " << entry.path << ": " << result.status();
       continue;
@@ -191,10 +264,20 @@ arrow::Status build_group(const std::string& base_path,
     entry.footer_size = result->bytes.size();
     bundle->info.max_path = entry.path;
     if (rows.byte_count >= options.row_group_bytes) {
+      const uint64_t rg_path_stats = rows.first_path_size + rows.last_path_size;
       ARROW_RETURN_NOT_OK(rows.flush(*bundle->writer));
       if (options.max_shard_bytes > 0) {
         ARROW_ASSIGN_OR_RAISE(auto written, bundle->sink->Tell());
-        if (static_cast<uint64_t>(written) >= options.max_shard_bytes) {
+        const uint64_t rg_bytes = written > bundle->last_tell ? static_cast<uint64_t>(written - bundle->last_tell) : 0;
+        bundle->last_tell = written;
+        bundle->max_rg_bytes = std::max(bundle->max_rg_bytes, rg_bytes);
+        ++bundle->num_row_groups;
+        bundle->path_stats_bytes += rg_path_stats;
+        // Reserve headroom for the outer Parquet footer and the next compressed row group
+        // so rolled shards stay within max_shard_bytes (e.g. Talon's 512 KiB SmallReads threshold).
+        const uint64_t est_footer_bytes = 4096 + bundle->num_row_groups * 512 + bundle->path_stats_bytes * 2;
+        const uint64_t next_rg_budget = bundle->max_rg_bytes + 512 + rg_path_stats * 2;
+        if (static_cast<uint64_t>(written) + next_rg_budget + est_footer_bytes >= options.max_shard_bytes) {
           ARROW_ASSIGN_OR_RAISE(auto info, close_bundle(*bundle));
           built_bundles.push_back(std::move(info));
           bundle.reset();
@@ -229,14 +312,16 @@ arrow::Status FooterBundleBuilder::BuildForColumnGroups(const std::string& base_
   if (!properties || base_path.empty()) {
     return arrow::Status::Invalid("Footer bundle requires properties and a non-empty base path");
   }
+  for (const auto& group : groups) {
+    if (!group) {
+      return arrow::Status::Invalid("Missing column group");
+    }
+  }
   ARROW_ASSIGN_OR_RAISE(auto enabled, api::GetValue<bool>(properties, PROPERTY_SEGMENT_FOOTER_BUNDLE_ENABLE));
   if (!enabled) {
     return arrow::Status::OK();
   }
   for (auto& group : groups) {
-    if (!group) {
-      return arrow::Status::Invalid("Missing column group");
-    }
     if (group->format != LOON_FORMAT_PARQUET) {
       continue;
     }

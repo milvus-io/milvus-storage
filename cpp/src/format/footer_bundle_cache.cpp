@@ -29,10 +29,14 @@
 namespace milvus_storage {
 
 struct FooterBundleShard {
+  arrow::Status permanent_error = arrow::Status::OK();
   std::mutex mutex;
   std::unordered_map<std::string, FooterBytes> entries;
 
   arrow::Result<FooterBytes> take(const std::string& path) {
+    if (!permanent_error.ok()) {
+      return permanent_error;
+    }
     std::lock_guard lock(mutex);
     auto entry = entries.extract(path);
     if (entry.empty()) {
@@ -62,7 +66,7 @@ arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> open_shard_file(
   return fs->OpenInputFile(info);
 }
 
-ShardResult parse_shard(const std::shared_ptr<arrow::Buffer>& bytes, int64_t expected_size) {
+ShardResult parse_shard_impl(const std::shared_ptr<arrow::Buffer>& bytes, int64_t expected_size) {
   if (!bytes || bytes->size() != expected_size) {
     return arrow::Status::IOError("Short footer bundle read");
   }
@@ -99,6 +103,18 @@ ShardResult parse_shard(const std::shared_ptr<arrow::Buffer>& bytes, int64_t exp
     }
   }
   return shard;
+}
+
+ShardResult parse_shard(const std::shared_ptr<arrow::Buffer>& bytes, int64_t expected_size) {
+  auto result = parse_shard_impl(bytes, expected_size);
+  if (!result.ok() && result.status().IsInvalid()) {
+    // Memoize permanent format/schema/corruption errors so subsequent lookups skip
+    // this shard in O(1) without re-downloading it, while transient IO errors remain retryable.
+    auto invalid_shard = std::make_shared<FooterBundleShard>();
+    invalid_shard->permanent_error = result.status();
+    return invalid_shard;
+  }
+  return result;
 }
 
 ShardResult read_shard(const api::FooterBundleInfo& bundle, const std::shared_ptr<const api::Properties>& properties) {

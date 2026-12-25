@@ -151,8 +151,8 @@ struct FooterBundleInfo {
 2. 遍历每个 `ColumnGroup`，清空其 `footer_bundles`，按组独立构建：
    - 按 `file.path` 原文去重升序排序（保留完整 URI，不剥离 scheme/bucket）；
    - 0 文件组跳过不写文件；合法 0 行文件正常入包；
-   - 按 `options.parallelism`（默认 8，走 `ThreadPoolHolder::GetThreadPool(parallelism)`；`<= 1` 时串行）通过 `folly::collectAll` 并发调用格式对应的非阻塞异步尾字节提取器（Parquet `extract_footer_async` 尾读 `min(size, 64 KiB)` -> 检查末尾 4B 为 `"PAR1"` 且 `0 < len <= size - 12`、`len + 8 <= options.max_single_footer_bytes` -> 切片或精确补读 `len + 8` 字节，**写端可选校验明文无加密元数据**或跳过加密文件；任一单文件失败记 Warning 跳过，不影响同组其它文件）；
-   - 专用 `::parquet::arrow::FileWriter` 写主存储 `fs.*`：`ZSTD` level 3、`disable_dictionary()`、`data_pagesize(max(options.row_group_bytes, 1 MiB))`、仅 `path` 开统计并设 `max_statistics_size(SIZE_MAX)`，累计未压缩 `footer_bytes` 每达 `options.row_group_bytes` 切 RG（每 RG 至少 1 行）；当 `options.max_shard_bytes > 0` 且每次 flush 后已写入压缩字节 `sink->Tell() >= options.max_shard_bytes` 时关闭当前 shard 并滚动开启新 shard（按 `path` 严格有序互不重叠）；写本地 FS 前确保 `_metadata/` 目录存在；
+   - 按 `options.parallelism`（默认 8，走 `ThreadPoolHolder::GetThreadPool(parallelism)`；`<= 1` 时串行）通过大小为 `parallelism` 的滑动窗口有界并发调用格式对应的非阻塞异步尾字节提取器并按排序顺序流式写入（Parquet `extract_footer_async` 尾读 `min(size, 64 KiB)` -> 检查末尾 4B 为 `"PAR1"` 且 `0 < len <= size - 12`、`len + 8 <= options.max_single_footer_bytes` -> 切片或精确补读 `len + 8` 字节，**写端可选校验明文无加密元数据**或跳过加密文件；任一单文件失败记 Warning 跳过，不影响同组其它文件）；
+   - 专用 `::parquet::arrow::FileWriter` 写主存储 `fs.*`：`ZSTD` level 3、`disable_dictionary()`、`data_pagesize(max(options.row_group_bytes, 1 MiB))`、仅 `path` 开统计并设 `max_statistics_size(SIZE_MAX)`，累计未压缩 `footer_bytes` 每达 `options.row_group_bytes` 切 RG（每 RG 至少 1 行）；当 `options.max_shard_bytes > 0` 且每次 flush 后已写入压缩字节加上外层 footer 及下一个 RG 预算达到 `options.max_shard_bytes` 时关闭当前 shard 并滚动开启新 shard（按 `path` 严格有序互不重叠，保证滚动分片落盘不超过 `max_shard_bytes`）；写入失败时调用 `sink->Abort()` 避免 multipart 泄漏；写本地 FS 前确保 `_metadata/` 目录存在；
    - 仅当组内全部 shard 的 `writer->Close()` 与 `sink->Close()` 成功时，将所有 `{path, size, min_path, max_path}` 写入 `group.footer_bundles`，并回填 `kPropertyFileSize` 与 `kPropertyFooterSize`。
 
 ---
@@ -166,7 +166,7 @@ struct FooterBundleInfo {
 namespace milvus_storage {
 
 inline constexpr size_t kDefaultFooterBundleParallelism = 8;
-inline constexpr uint64_t kDefaultFooterBundleRowGroupBytes = 512 * 1024;
+inline constexpr uint64_t kDefaultFooterBundleRowGroupBytes = 256 * 1024;
 inline constexpr uint64_t kDefaultFooterBundleMaxShardBytes = 512 * 1024;
 inline constexpr uint64_t kMaxSingleFooterBytes = 32 * 1024 * 1024;
 
