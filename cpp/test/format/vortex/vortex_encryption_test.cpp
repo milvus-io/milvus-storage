@@ -52,9 +52,7 @@
 #include "milvus-storage/format/vortex/vortex_translater.h"
 #include "milvus-storage/format/vortex/vortex_types.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
-#include "milvus-storage/lob_column/lob_column_writer.h"
 #include "milvus-storage/properties.h"
-#include "milvus-storage/segment/segment_writer.h"
 #include "test_env.h"
 
 namespace milvus_storage::test {
@@ -308,27 +306,6 @@ TEST_F(VortexEncryptionTest, ErrorCasesTamperingAndPlaintextFallback) {
                                                                 })
                        ->open());
   EXPECT_EQ(calls.load(), 0);
-
-  // SegmentWriter and LobColumnWriter reject encrypted writes until their readers support KeyRetriever.
-  {
-    auto enc_props = MakeEncryptedProps(raw_key, "seg-key");
-    ASSERT_EQ(api::SetValue(enc_props, PROPERTY_WRITER_POLICY, LOON_COLUMN_GROUP_POLICY_SINGLE), std::nullopt);
-    ASSERT_EQ(api::SetValue(enc_props, PROPERTY_WRITER_FORMAT, LOON_FORMAT_VORTEX), std::nullopt);
-    auto shared_enc_props = std::make_shared<const api::Properties>(enc_props);
-
-    segment::SegmentWriterConfig seg_cfg;
-    seg_cfg.segment_path = root_ + "/enc_seg";
-    seg_cfg.properties = shared_enc_props;
-    auto seg_writer = segment::SegmentWriter::Create(fs_, schema_, seg_cfg);
-    EXPECT_TRUE(seg_writer.status().IsNotImplemented());
-
-    lob_column::LobColumnConfig lob_cfg;
-    lob_cfg.field_id = 100;
-    lob_cfg.lob_base_path = root_ + "/enc_lob";
-    lob_cfg.properties = shared_enc_props;
-    auto lob_writer = lob_column::CreateLobColumnWriter(fs_, lob_cfg);
-    EXPECT_TRUE(lob_writer.status().IsNotImplemented());
-  }
 
   // Synchronous Vortex reentry (open and stream ReadNext) from inside a KMS callback must fail cleanly.
   auto preopened_plain =

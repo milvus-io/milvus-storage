@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "milvus-storage/column_groups.h"
+#include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/manifest.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/reader.h"
@@ -45,6 +46,9 @@ struct SegmentReaderConfig {
 
   // storage properties
   std::shared_ptr<const api::Properties> properties = std::make_shared<const api::Properties>();
+
+  // key retriever for the main table and LOB columns without an explicit override
+  KeyRetriever key_retriever = nullptr;
 };
 
 // SegmentReader reads row data from storage with optional column selection

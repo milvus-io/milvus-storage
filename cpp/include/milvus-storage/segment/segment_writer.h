@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "milvus-storage/column_groups.h"
+#include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/lob_column/lob_column_manager.h"
@@ -54,6 +55,9 @@ struct SegmentWriterConfig {
   //   - LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED: group by column name patterns
   //   - LOON_COLUMN_GROUP_POLICY_SIZE_BASED: group by column sizes
   std::shared_ptr<const api::Properties> properties = std::make_shared<const api::Properties>();
+
+  // default key retriever for historical LOB files in rewrite mode
+  KeyRetriever key_retriever = nullptr;
 };
 
 // output returned by SegmentWriter::Close()

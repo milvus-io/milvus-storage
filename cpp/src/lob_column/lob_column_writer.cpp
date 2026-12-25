@@ -18,9 +18,11 @@
 #include <arrow/type.h>
 #include <arrow/util/key_value_metadata.h>
 
+#include <limits>
 #include <numeric>
 
 #include "milvus-storage/common/arrow_util.h"
+#include "milvus-storage/common/encryption_util.h"
 #include "milvus-storage/lob_column/lob_reference.h"
 #include "milvus-storage/filesystem/fs.h"
 
@@ -346,13 +348,28 @@ class LobColumnWriterImpl : public LobColumnWriter {
 // factory function to create LobColumnWriter
 arrow::Result<std::unique_ptr<LobColumnWriter>> CreateLobColumnWriter(std::shared_ptr<arrow::fs::FileSystem> fs,
                                                                       const LobColumnConfig& config) {
-  if (config.properties) {
-    ARROW_ASSIGN_OR_RAISE(bool enc_enable, api::GetValue<bool>(config.properties, PROPERTY_WRITER_ENC_ENABLE));
-    if (enc_enable) {
-      return arrow::Status::NotImplemented("LobColumnWriter does not yet support encrypted writes");
+  auto normalized = config;
+  if (!normalized.properties) {
+    normalized.properties = std::make_shared<const api::Properties>();
+  }
+  ARROW_ASSIGN_OR_RAISE(bool enc_enable, api::GetValue<bool>(normalized.properties, PROPERTY_WRITER_ENC_ENABLE));
+  if (enc_enable) {
+    ARROW_ASSIGN_OR_RAISE(auto enc_algorithm,
+                          api::GetValue<std::string>(normalized.properties, PROPERTY_WRITER_ENC_ALGORITHM));
+    if (enc_algorithm != ENCRYPTION_ALGORITHM_AES_GCM_V1 && enc_algorithm != ENCRYPTION_ALGORITHM_AES_GCM_CTR_V1) {
+      return arrow::Status::Invalid("Unsupported Vortex encryption algorithm: ", enc_algorithm);
+    }
+    ARROW_ASSIGN_OR_RAISE(auto encoded_key, api::GetValue<std::string>(normalized.properties, PROPERTY_WRITER_ENC_KEY));
+    auto key_result = DecodeBase64EncryptionKey(encoded_key);
+    if (!key_result.ok()) {
+      return arrow::Status::Invalid(PROPERTY_WRITER_ENC_KEY, ": ", key_result.status().message());
+    }
+    ARROW_ASSIGN_OR_RAISE(auto enc_meta, api::GetValue<std::string>(normalized.properties, PROPERTY_WRITER_ENC_META));
+    if (enc_meta.size() > std::numeric_limits<uint16_t>::max()) {
+      return arrow::Status::Invalid(PROPERTY_WRITER_ENC_META, ": encryption metadata exceeds Vortex postscript limit");
     }
   }
-  return std::make_unique<LobColumnWriterImpl>(std::move(fs), config);
+  return std::make_unique<LobColumnWriterImpl>(std::move(fs), normalized);
 }
 
 }  // namespace milvus_storage::lob_column

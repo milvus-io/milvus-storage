@@ -57,8 +57,12 @@ class SegmentWriterImpl : public SegmentWriter {
 
   arrow::Status Init() {
     ARROW_ASSIGN_OR_RAISE(bool enc_enable, api::GetValue<bool>(config_.properties, PROPERTY_WRITER_ENC_ENABLE));
+    std::string enc_key, enc_meta, enc_algorithm;
     if (enc_enable) {
-      return arrow::Status::NotImplemented("SegmentWriter does not yet support encrypted writes");
+      ARROW_ASSIGN_OR_RAISE(enc_key, api::GetValue<std::string>(config_.properties, PROPERTY_WRITER_ENC_KEY));
+      ARROW_ASSIGN_OR_RAISE(enc_meta, api::GetValue<std::string>(config_.properties, PROPERTY_WRITER_ENC_META));
+      ARROW_ASSIGN_OR_RAISE(enc_algorithm,
+                            api::GetValue<std::string>(config_.properties, PROPERTY_WRITER_ENC_ALGORITHM));
     }
 
     // create LobColumnWriters for each LOB column (TEXT or BINARY)
@@ -74,12 +78,50 @@ class SegmentWriterImpl : public SegmentWriter {
         return arrow::Status::Invalid("LOB column config not found for field_id: " + std::to_string(field_id));
       }
 
-      ARROW_ASSIGN_OR_RAISE(auto writer, lob_column::CreateLobColumnWriter(fs_, it->second));
+      auto writer_lob_config = it->second;
+      if (!writer_lob_config.properties) {
+        writer_lob_config.properties = std::make_shared<const api::Properties>();
+      }
+      const bool has_explicit_enc = writer_lob_config.properties->contains(PROPERTY_WRITER_ENC_ENABLE) ||
+                                    writer_lob_config.properties->contains(PROPERTY_WRITER_ENC_KEY) ||
+                                    writer_lob_config.properties->contains(PROPERTY_WRITER_ENC_META) ||
+                                    writer_lob_config.properties->contains(PROPERTY_WRITER_ENC_ALGORITHM);
+      if (enc_enable && !has_explicit_enc) {
+        auto inherited = std::make_shared<api::Properties>(*writer_lob_config.properties);
+        (*inherited)[PROPERTY_WRITER_ENC_ENABLE] = true;
+        (*inherited)[PROPERTY_WRITER_ENC_KEY] = enc_key;
+        (*inherited)[PROPERTY_WRITER_ENC_META] = enc_meta;
+        (*inherited)[PROPERTY_WRITER_ENC_ALGORITHM] = enc_algorithm;
+        writer_lob_config.properties = std::move(inherited);
+      } else {
+        ARROW_ASSIGN_OR_RAISE(bool lob_enc_enable,
+                              api::GetValue<bool>(writer_lob_config.properties, PROPERTY_WRITER_ENC_ENABLE));
+        if (enc_enable != lob_enc_enable) {
+          return arrow::Status::Invalid("inconsistent LOB encryption settings for field_id: ", field_id);
+        }
+        if (enc_enable) {
+          ARROW_ASSIGN_OR_RAISE(auto lob_enc_key,
+                                api::GetValue<std::string>(writer_lob_config.properties, PROPERTY_WRITER_ENC_KEY));
+          ARROW_ASSIGN_OR_RAISE(auto lob_enc_meta,
+                                api::GetValue<std::string>(writer_lob_config.properties, PROPERTY_WRITER_ENC_META));
+          ARROW_ASSIGN_OR_RAISE(auto lob_enc_algorithm, api::GetValue<std::string>(writer_lob_config.properties,
+                                                                                   PROPERTY_WRITER_ENC_ALGORITHM));
+          if (lob_enc_key != enc_key || lob_enc_meta != enc_meta || lob_enc_algorithm != enc_algorithm) {
+            return arrow::Status::Invalid("inconsistent LOB encryption settings for field_id: ", field_id);
+          }
+        }
+      }
+
+      ARROW_ASSIGN_OR_RAISE(auto writer, lob_column::CreateLobColumnWriter(fs_, writer_lob_config));
       lob_writers_[col_idx] = std::move(writer);
 
       // if rewrite_mode, also create a reader to decode old LOB references
       if (it->second.rewrite_mode) {
-        ARROW_ASSIGN_OR_RAISE(auto reader, lob_column::CreateLobColumnReader(fs_, it->second));
+        auto reader_lob_config = it->second;
+        if (!reader_lob_config.key_retriever) {
+          reader_lob_config.key_retriever = config_.key_retriever;
+        }
+        ARROW_ASSIGN_OR_RAISE(auto reader, lob_column::CreateLobColumnReader(fs_, reader_lob_config));
         lob_readers_[col_idx] = std::move(reader);
         rewrite_columns_.insert(col_idx);
       }
