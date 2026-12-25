@@ -124,8 +124,8 @@ jobs:
         if: ${{ github.event.inputs.skip_tests != 'true' }}
         working-directory: ./python
         run: |
-          pip install dist/*.whl
-          pip install pytest pytest-cov
+          wheels=(dist/*.whl)
+          pip install "${wheels[0]}[test]"
           pytest tests/ -v --tb=short
 
   publish-python:

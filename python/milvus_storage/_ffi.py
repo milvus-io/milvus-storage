@@ -322,6 +322,15 @@ _ffi.cdef(
     // ==================== Reader C Interface ====================
     typedef uintptr_t LoonReaderHandle;
 
+    LoonFFIResult loon_logical_reader_open(const LoonColumnGroups* column_groups,
+                                            const LoonProperties* properties,
+                                            const char* segment_base_path,
+                                            const char* collection_schema,
+                                            size_t schema_size,
+                                            const int64_t* field_ids,
+                                            size_t num_field_ids,
+                                            struct ArrowArrayStream* out_stream);
+
     LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
                                   struct ArrowSchema* schema,
                                   const char* const* needed_columns,

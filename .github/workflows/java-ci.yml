@@ -172,7 +172,8 @@ jobs:
           java/verify_native_dependencies.sh \
             java/native/linux-x86_64/libmilvus-storage-jni.so
 
-      - name: Compile Scala code
+      - name: Run logical reader tests
         working-directory: ./java
         run: |
-          sbt compile
+          export LD_LIBRARY_PATH="$PWD/native/linux-x86_64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          sbt "testOnly io.milvus.storage.MilvusLogicalReaderTest"

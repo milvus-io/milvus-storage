@@ -133,6 +133,7 @@
     loon_filesystem_free_metrics_sources;
 
     # Reader interface
+    loon_logical_reader_open;
     loon_reader_new;
     loon_reader_set_keyretriever;
     loon_get_record_batch_reader;
