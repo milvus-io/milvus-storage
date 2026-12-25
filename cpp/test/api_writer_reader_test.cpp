@@ -2809,8 +2809,8 @@ TEST_P(APIWriterReaderTest, AsyncReadersConvertBackendExceptionsToStatus) {
 }
 
 TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
-  if (format != LOON_FORMAT_PARQUET) {
-    GTEST_SKIP() << "CMEK test is only applicable for Parquet format currently.";
+  if (format != LOON_FORMAT_PARQUET && format != LOON_FORMAT_VORTEX) {
+    GTEST_SKIP() << "CMEK test is only applicable for Parquet and Vortex formats.";
   }
 
   // Test CMEK integrationfile_reader.cc:304
@@ -2872,34 +2872,36 @@ TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
   EXPECT_EQ(GetValueNoError<std::string>(std::make_shared<const api::Properties>(properties), PROPERTY_WRITER_ENC_KEY),
             encoded_key);
 
-  ASSERT_EQ(SetValue(properties, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
+  if (format == LOON_FORMAT_PARQUET) {
+    ASSERT_EQ(SetValue(properties, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
+  }
   ASSERT_EQ(SetValue(properties, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
-  auto rust_reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties));
+  auto cached_reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties));
   std::atomic<int> lookups{0};
-  rust_reader->set_keyretriever([&](const std::string&) {
+  cached_reader->set_keyretriever([&](const std::string&) {
     ++lookups;
     return key;
   });
   folly::CPUThreadPoolExecutor executor(2);
-  auto open = rust_reader->get_chunk_reader_async(0).via(&executor);
-  auto take = rust_reader->take_async({0}, 1).via(&executor);
+  auto open = cached_reader->get_chunk_reader_async(0).via(&executor);
+  auto take = cached_reader->take_async({0}, 1).via(&executor);
   ASSERT_AND_ASSIGN(auto original, std::move(open).get());
   ASSERT_AND_ASSIGN(auto row, std::move(take).get());
   EXPECT_EQ(row->num_rows(), 1);
   EXPECT_EQ(lookups, 1);
 
   // A new registration gets a fresh cache. Existing readers keep the original metadata.
-  rust_reader->set_keyretriever([](const std::string&) { return std::string(32, 'x'); });
-  EXPECT_FALSE(rust_reader->get_chunk_reader_async(0).via(&executor).get().ok());
-  rust_reader->set_keyretriever(nullptr);
-  EXPECT_FALSE(rust_reader->get_chunk_reader(0).ok());
+  cached_reader->set_keyretriever([](const std::string&) { return std::string(32, 'x'); });
+  EXPECT_FALSE(cached_reader->get_chunk_reader_async(0).via(&executor).get().ok());
+  cached_reader->set_keyretriever(nullptr);
+  EXPECT_FALSE(cached_reader->get_chunk_reader(0).ok());
   ASSERT_AND_ASSIGN(auto original_chunk, original->get_chunk(0));
   EXPECT_TRUE(original_chunk->Equals(*test_batch_));
 }
 
 TEST_P(APIWriterReaderTest, DisabledMetadataCacheReopensEncryptedParquetMetadata) {
-  if (format != LOON_FORMAT_PARQUET) {
-    GTEST_SKIP() << "CMEK metadata cache test is only applicable for Parquet format currently.";
+  if (format != LOON_FORMAT_PARQUET && format != LOON_FORMAT_VORTEX) {
+    GTEST_SKIP() << "CMEK metadata cache test is only applicable for Parquet and Vortex formats.";
   }
 
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));

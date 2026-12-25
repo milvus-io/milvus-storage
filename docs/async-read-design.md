@@ -642,7 +642,7 @@ have an unconditional Tokio-thread guarantee.
 The range-read builder uses the same 8 MiB maximum coalescing window as the
 synchronous path. The first range read can synchronously create and cache an
 alternate Vortex view because the file was initially opened with the default
-1 MiB window. This opens another filesystem reader handle but reuses the loaded
+1 MiB window. This reuses the opened filesystem reader handle and the loaded
 footer without issuing footer or data reads while the view is created. Scan
 orchestration and collection then run on Tokio.
 

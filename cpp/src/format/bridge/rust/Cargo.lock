@@ -9,14 +9,51 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aead"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
+dependencies = [
+ "crypto-common 0.2.2",
+ "inout 0.2.6",
+]
+
+[[package]]
 name = "aes"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
 dependencies = [
  "cfg-if",
- "cipher",
+ "cipher 0.4.4",
  "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "aes"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1fc76eaeac4c9164506c466d4ffdd8ec9d0c5bf57ee97177c4d8eceb3a0e138"
+dependencies = [
+ "cipher 0.5.2",
+ "cpubits",
+ "cpufeatures 0.3.0",
+ "zeroize",
+]
+
+[[package]]
+name = "aes-gcm"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
+dependencies = [
+ "aead",
+ "aes 0.9.1",
+ "cipher 0.5.2",
+ "ctr",
+ "ctutils",
+ "ghash",
+ "zeroize",
 ]
 
 [[package]]
@@ -1543,6 +1580,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -1675,7 +1713,7 @@ version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
 dependencies = [
- "cipher",
+ "cipher 0.4.4",
 ]
 
 [[package]]
@@ -1753,7 +1791,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common 0.1.7",
- "inout",
+ "inout 0.1.4",
+]
+
+[[package]]
+name = "cipher"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
+dependencies = [
+ "block-buffer 0.12.1",
+ "crypto-common 0.2.2",
+ "inout 0.2.6",
+ "zeroize",
 ]
 
 [[package]]
@@ -1924,6 +1974,12 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeatures"
@@ -2100,6 +2156,15 @@ name = "ctor-proc-macro"
 version = "0.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52560adf09603e58c9a7ee1fe1dcb95a16927b17c127f0ac02d6e768a0e25bc1"
+
+[[package]]
+name = "ctr"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
+dependencies = [
+ "cipher 0.5.2",
+]
 
 [[package]]
 name = "ctutils"
@@ -3117,6 +3182,7 @@ dependencies = [
  "const-oid 0.10.2",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -3672,9 +3738,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
  "rand_core 0.10.1",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "ghash"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
+dependencies = [
+ "polyval",
+ "zeroize",
 ]
 
 [[package]]
@@ -3868,6 +3946,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hkdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+dependencies = [
+ "hmac 0.13.0",
+]
+
+[[package]]
 name = "hmac"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3955,6 +4042,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "818356c5132c1fede50f837ca96afbe78ff42413047f4abb886217845e1b6c8c"
 dependencies = [
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -4284,6 +4372,15 @@ checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "block-padding",
  "generic-array",
+]
+
+[[package]]
+name = "inout"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+dependencies = [
+ "hybrid-array",
 ]
 
 [[package]]
@@ -6813,7 +6910,7 @@ version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e847e2c91a18bfa887dd028ec33f2fe6f25db77db3619024764914affe8b69a6"
 dependencies = [
- "aes",
+ "aes 0.8.4",
  "cbc",
  "der",
  "pbkdf2",
@@ -6859,6 +6956,18 @@ name = "polonius-the-crab"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a69ee997a6282f8462abf1e0d8c38c965e968799e912b3bed8c9e8a28c2f9f"
+
+[[package]]
+name = "polyval"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd"
+dependencies = [
+ "cpubits",
+ "cpufeatures 0.3.0",
+ "universal-hash",
+ "zeroize",
+]
 
 [[package]]
 name = "portable-atomic"
@@ -7899,7 +8008,7 @@ version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97a22f5af31f73a954c10289c93e8a50cc23d971e80ee446f1f6f7137a088213"
 dependencies = [
- "cipher",
+ "cipher 0.4.4",
 ]
 
 [[package]]
@@ -9316,6 +9425,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4ac048d71ede7ee76d585517add45da530660ef4390e49b098733c6e897f254"
 
 [[package]]
+name = "universal-hash"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+]
+
+[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9386,7 +9505,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vortex"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "vortex-alp",
  "vortex-array",
@@ -9420,7 +9539,7 @@ dependencies = [
 [[package]]
 name = "vortex-alp"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -9438,7 +9557,7 @@ dependencies = [
 [[package]]
 name = "vortex-array"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "arc-swap",
  "arcref",
@@ -9489,7 +9608,7 @@ dependencies = [
 [[package]]
 name = "vortex-array-macros"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9499,7 +9618,7 @@ dependencies = [
 [[package]]
 name = "vortex-btrblocks"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -9526,7 +9645,7 @@ dependencies = [
 [[package]]
 name = "vortex-buffer"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "arrow-buffer 58.3.0",
  "bitvec",
@@ -9539,7 +9658,7 @@ dependencies = [
 [[package]]
 name = "vortex-bytebool"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "num-traits",
  "vortex-array",
@@ -9552,7 +9671,7 @@ dependencies = [
 [[package]]
 name = "vortex-compressor"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -9570,7 +9689,7 @@ dependencies = [
 [[package]]
 name = "vortex-datetime-parts"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "num-traits",
  "prost 0.14.1",
@@ -9584,7 +9703,7 @@ dependencies = [
 [[package]]
 name = "vortex-decimal-byte-parts"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "num-traits",
  "prost 0.14.1",
@@ -9598,7 +9717,7 @@ dependencies = [
 [[package]]
 name = "vortex-error"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "arrow-schema 58.3.0",
  "flatbuffers",
@@ -9610,7 +9729,7 @@ dependencies = [
 [[package]]
 name = "vortex-fastlanes"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "fastlanes",
  "itertools 0.14.0",
@@ -9627,18 +9746,25 @@ dependencies = [
 [[package]]
 name = "vortex-file"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "bytes",
+ "ctr",
+ "ctutils",
  "flatbuffers",
  "futures",
+ "getrandom 0.4.3",
+ "hkdf",
  "itertools 0.14.0",
  "kanal",
  "moka",
  "oneshot",
  "parking_lot",
  "pin-project-lite",
+ "prost 0.14.1",
+ "sha2 0.11.0",
  "tokio",
  "tracing",
  "vortex-alp",
@@ -9665,12 +9791,13 @@ dependencies = [
  "vortex-utils",
  "vortex-zigzag",
  "vortex-zstd",
+ "zeroize",
 ]
 
 [[package]]
 name = "vortex-flatbuffers"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "flatbuffers",
  "vortex-buffer",
@@ -9680,7 +9807,7 @@ dependencies = [
 [[package]]
 name = "vortex-fsst"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "fsst-rs",
  "prost 0.14.1",
@@ -9694,7 +9821,7 @@ dependencies = [
 [[package]]
 name = "vortex-io"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "async-fs",
  "async-stream",
@@ -9722,7 +9849,7 @@ dependencies = [
 [[package]]
 name = "vortex-ipc"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "bytes",
  "flatbuffers",
@@ -9739,7 +9866,7 @@ dependencies = [
 [[package]]
 name = "vortex-layout"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "arcref",
  "arrow-array 58.3.0",
@@ -9781,7 +9908,7 @@ dependencies = [
 [[package]]
 name = "vortex-mask"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "itertools 0.14.0",
  "vortex-buffer",
@@ -9791,7 +9918,7 @@ dependencies = [
 [[package]]
 name = "vortex-metrics"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "parking_lot",
  "sketches-ddsketch",
@@ -9800,7 +9927,7 @@ dependencies = [
 [[package]]
 name = "vortex-pco"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "pco",
  "prost 0.14.1",
@@ -9814,7 +9941,7 @@ dependencies = [
 [[package]]
 name = "vortex-proto"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "prost 0.14.1",
  "prost-types",
@@ -9823,7 +9950,7 @@ dependencies = [
 [[package]]
 name = "vortex-runend"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "arrow-array 58.3.0",
  "itertools 0.14.0",
@@ -9839,7 +9966,7 @@ dependencies = [
 [[package]]
 name = "vortex-scan"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "async-trait",
  "futures",
@@ -9855,7 +9982,7 @@ dependencies = [
 [[package]]
 name = "vortex-sequence"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "num-traits",
  "prost 0.14.1",
@@ -9871,7 +9998,7 @@ dependencies = [
 [[package]]
 name = "vortex-session"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "lasso",
  "parking_lot",
@@ -9882,7 +10009,7 @@ dependencies = [
 [[package]]
 name = "vortex-sparse"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -9897,7 +10024,7 @@ dependencies = [
 [[package]]
 name = "vortex-utils"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "dashmap",
  "hashbrown 0.17.1",
@@ -9907,7 +10034,7 @@ dependencies = [
 [[package]]
 name = "vortex-zigzag"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "vortex-array",
  "vortex-buffer",
@@ -9920,7 +10047,7 @@ dependencies = [
 [[package]]
 name = "vortex-zstd"
 version = "0.75.0"
-source = "git+https://github.com/zilliztech/vortex?rev=059feb02ddb7463370f25a1f2416ba4def37b61a#059feb02ddb7463370f25a1f2416ba4def37b61a"
+source = "git+https://github.com/zilliztech/vortex?rev=074b7abf0dec71993d1a388df40e14e83c741a89#074b7abf0dec71993d1a388df40e14e83c741a89"
 dependencies = [
  "itertools 0.14.0",
  "prost 0.14.1",

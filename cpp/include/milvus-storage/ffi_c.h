@@ -488,11 +488,12 @@ typedef uintptr_t LoonWriterHandle;
  * @brief Creates a new Writer for a milvus storage dataset
  *
  * When writer.enc.enable is true, writer.enc.key must contain the standard
- * padded Base64 encoding of the binary AES key (C++ backend: 16, 24 or 32 bytes; Rust: 16 or 32 bytes), for both
- * C and native C++ writers. Properties retain this text; the Parquet writer
- * decodes the key when creating encryption properties. Invalid keys fail the
- * write/close operation that creates the Parquet writer. writer.enc.meta is
- * passed through unchanged.
+ * padded Base64 encoding of the binary AES key (Vortex and C++ Parquet: 16, 24 or 32 bytes;
+ * Rust Parquet: 16 or 32 bytes), for both C and native C++ writers. Properties retain this text;
+ * the writer decodes the key when creating encryption properties. Invalid keys fail the
+ * write/close operation that creates the format writer. writer.enc.meta is
+ * passed through as a NUL-terminated string in the C API (embedded NUL bytes
+ * are not supported through C properties or C key-retriever callbacks).
  *
  * @param base_path Base path in the filesystem to write data
  * @param schema Arrow schema handle
@@ -739,8 +740,9 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
 /**
  * @brief Registers a callback to retrieve decryption keys by metadata.
  *
- * The callback receives NUL-terminated metadata and returns a borrowed
- * standard padded Base64 AES key (16, 24 or 32 raw bytes for
+ * The callback receives NUL-terminated metadata (binary metadata with embedded
+ * NUL bytes is truncated in the C API) and returns a borrowed
+ * standard padded Base64 AES key (16, 24 or 32 raw bytes for Vortex and
  * C++ Parquet, 16 or 32 for Rust Parquet). Return NULL for an unavailable
  * key or callback error. Never throw across the C boundary. NULL, empty or
  * invalid keys fail decryption.
