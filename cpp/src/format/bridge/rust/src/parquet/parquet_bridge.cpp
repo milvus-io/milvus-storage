@@ -3,6 +3,7 @@
 
 #include "parquet/parquet_bridge.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -19,6 +20,7 @@
 
 #include "common/key_retriever_c.h"
 #include "milvus-storage/common/config.h"
+#include "milvus-storage/filesystem/talon/talon_file_system.h"
 #include "runtime/bridge_util.h"
 
 namespace milvus_storage::parquet {
@@ -42,6 +44,21 @@ arrow::Result<arrow::io::CacheOptions> ResolveParquetCacheOptions(
         "{} must be greater than {} for Arrow read-range coalescing. [range_size_limit={}, hole_size_limit={}]",
         PROPERTY_READER_PARQUET_PREBUFFER_RANGE_SIZE_LIMIT, PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT,
         cache_options.range_size_limit, cache_options.hole_size_limit));
+  }
+  return cache_options;
+}
+
+arrow::Result<arrow::io::CacheOptions> ResolveRustParquetCacheOptions(
+    const std::shared_ptr<const api::Properties>& properties, const arrow::fs::FileSystem* fs) {
+  constexpr int64_t kRemoteDefaultHoleSizeLimit = 8LL * 1024 * 1024;  // 8 MiB
+
+  ARROW_ASSIGN_OR_RAISE(auto cache_options, ResolveParquetCacheOptions(properties));
+  const auto hole_size_limit =
+      api::GetValueNoError<int64_t>(properties, PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT);
+  if (hole_size_limit == 0 && fs != nullptr && fs->type_name() != "local" &&
+      !talon::internal::IsTalonDataReadEnabled(fs)) {
+    cache_options.hole_size_limit = std::max(cache_options.hole_size_limit,
+                                             std::min(kRemoteDefaultHoleSizeLimit, cache_options.range_size_limit / 4));
   }
   return cache_options;
 }
@@ -76,6 +93,7 @@ arrow::Result<rust::Str> ValidateUtf8Str(const std::string& value, std::string_v
 }
 
 arrow::Result<PreparedReaderConfig> prepare_reader_config(
+    const std::shared_ptr<arrow::fs::FileSystem>& fs,
     const std::shared_ptr<const api::Properties>& properties,
     const std::function<std::string(const std::string&)>& key_retriever,
     uint64_t file_size,
@@ -86,7 +104,7 @@ arrow::Result<PreparedReaderConfig> prepare_reader_config(
     return arrow::Status::Invalid("Parquet file or footer size exceeds int64 range");
   }
 
-  ARROW_ASSIGN_OR_RAISE(auto cache_options, ResolveParquetCacheOptions(properties));
+  ARROW_ASSIGN_OR_RAISE(auto cache_options, ResolveRustParquetCacheOptions(properties, fs.get()));
 
   PreparedReaderConfig prepared;
   prepared.config.file_size = file_size;
@@ -107,7 +125,18 @@ struct OpenReaderAsyncContext {
   folly::Promise<arrow::Result<std::shared_ptr<RustReaderBridge>>> promise;
 };
 
-struct ReadRowGroupsAsyncContext {
+template <typename Read>
+arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> read_batches(std::string_view operation, Read read) {
+  ArrowArrayStream stream{};
+  ArrowCDataReleaseGuard guard(&stream);
+  ARROW_RETURN_NOT_OK(CatchRustStatus(operation, [&] { read(reinterpret_cast<uint8_t*>(&stream)); }));
+  ARROW_ASSIGN_OR_RAISE(auto rb_reader, arrow::ImportRecordBatchReader(&stream));
+  guard.Disarm();
+  return rb_reader;
+}
+
+struct ReadBatchesAsyncContext {
+  const char* operation = "read Rust Parquet row groups";
   folly::Promise<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> promise;
   ArrowArrayStream stream{};
 
@@ -150,23 +179,23 @@ void open_reader_async_callback(void* ctx_raw, uint64_t handle, const char* erro
   }
 }
 
-void read_row_groups_async_callback(void* ctx_raw, uint64_t /*unused*/, const char* error_msg) noexcept {
-  std::unique_ptr<ReadRowGroupsAsyncContext> ctx(static_cast<ReadRowGroupsAsyncContext*>(ctx_raw));
+void read_batches_async_callback(void* ctx_raw, uint64_t /*unused*/, const char* error_msg) noexcept {
+  std::unique_ptr<ReadBatchesAsyncContext> ctx(static_cast<ReadBatchesAsyncContext*>(ctx_raw));
   try {
     if (error_msg != nullptr) {
-      ctx->promise.setValue(MakeBridgeErrorStatus("read Rust Parquet row groups", error_msg));
+      ctx->promise.setValue(MakeBridgeErrorStatus(ctx->operation, error_msg));
       return;
     }
     auto reader_result = arrow::ImportRecordBatchReader(&ctx->stream);
     if (!reader_result.ok()) {
-      ctx->promise.setValue(MakeBridgeErrorStatus("import Rust Parquet record batches", reader_result.status()));
+      ctx->promise.setValue(MakeBridgeErrorStatus(ctx->operation, reader_result.status()));
       return;
     }
     ctx->promise.setValue(std::move(reader_result).ValueOrDie());
   } catch (const std::exception& e) {
-    ctx->promise.setValue(MakeBridgeErrorStatus("read Rust Parquet row groups", e.what()));
+    ctx->promise.setValue(MakeBridgeErrorStatus(ctx->operation, e.what()));
   } catch (...) {
-    ctx->promise.setValue(arrow::Status::IOError("read Rust Parquet row groups: unknown exception"));
+    ctx->promise.setValue(arrow::Status::IOError(ctx->operation, ": unknown exception"));
   }
 }
 
@@ -326,7 +355,7 @@ arrow::Result<std::shared_ptr<RustReaderBridge>> RustReaderBridge::Open(
     uint64_t footer_size,
     bool disable_talon_before_open) {
   ARROW_ASSIGN_OR_RAISE(auto rust_path, ValidateUtf8Str(path, "Parquet reader path"));
-  ARROW_ASSIGN_OR_RAISE(auto prepared, prepare_reader_config(properties, key_retriever, file_size, footer_size,
+  ARROW_ASSIGN_OR_RAISE(auto prepared, prepare_reader_config(fs, properties, key_retriever, file_size, footer_size,
                                                              disable_talon_before_open));
   return CatchRustResult<std::shared_ptr<RustReaderBridge>>("open Rust Parquet reader", [&] {
     // Allocate the wrapper while `prepared.key_ctx` is still RAII-owned.
@@ -347,7 +376,7 @@ arrow::Result<std::shared_ptr<RustReaderBridge>> RustReaderBridge::OpenWithMetad
     return arrow::Status::Invalid("Cannot open Rust Parquet reader with null cached metadata");
   }
   ARROW_ASSIGN_OR_RAISE(auto rust_path, ValidateUtf8Str(path, "Parquet reader path"));
-  ARROW_ASSIGN_OR_RAISE(auto prepared, prepare_reader_config(properties, nullptr, file_size, footer_size,
+  ARROW_ASSIGN_OR_RAISE(auto prepared, prepare_reader_config(fs, properties, nullptr, file_size, footer_size,
                                                              /*disable_talon_before_open=*/true));
   return CatchRustResult<std::shared_ptr<RustReaderBridge>>("open Rust Parquet reader from metadata", [&] {
     auto fs_wrapper = std::make_shared<FileSystemWrapper>(fs);
@@ -372,7 +401,7 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<RustReaderBridge>>> RustReaderBr
   const auto rust_path = rust_path_result.ValueUnsafe();
 
   auto prepared_result =
-      prepare_reader_config(properties, key_retriever, file_size, footer_size, disable_talon_before_open);
+      prepare_reader_config(fs, properties, key_retriever, file_size, footer_size, disable_talon_before_open);
   if (!prepared_result.ok()) {
     return folly::makeSemiFuture(arrow::Result<std::shared_ptr<RustReaderBridge>>(prepared_result.status()));
   }
@@ -411,24 +440,36 @@ std::shared_ptr<RustParquetMetadataHandle> RustReaderBridge::Metadata() const {
 
 arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> RustReaderBridge::ReadRowGroups(
     const std::vector<int>& rg_indices, const std::vector<int>& root_col_indices) const {
-  ArrowArrayStream c_stream{};
-  ArrowCDataReleaseGuard guard(&c_stream);
-  ARROW_RETURN_NOT_OK(CatchRustStatus("read Rust Parquet row groups", [&] {
+  return read_batches("read Rust Parquet row groups", [&](uint8_t* stream) {
     reader_->read_row_groups(rust::Slice<const int32_t>(rg_indices), rust::Slice<const int32_t>(root_col_indices),
-                             reinterpret_cast<uint8_t*>(&c_stream));
-  }));
-  ARROW_ASSIGN_OR_RAISE(auto rb_reader, arrow::ImportRecordBatchReader(&c_stream));
-  guard.Disarm();
-  return rb_reader;
+                             stream);
+  });
 }
 
 folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> RustReaderBridge::ReadRowGroupsAsync(
     const std::vector<int>& rg_indices, const std::vector<int>& root_col_indices) const {
-  return submit_async<ReadRowGroupsAsyncContext>("read Rust Parquet row groups async", [&](auto* ctx) {
+  return submit_async<ReadBatchesAsyncContext>("read Rust Parquet row groups async", [&](auto* ctx) {
     reader_->read_row_groups_async(rust::Slice<const int32_t>(rg_indices), rust::Slice<const int32_t>(root_col_indices),
                                    reinterpret_cast<uint8_t*>(&ctx->stream),
-                                   reinterpret_cast<size_t>(&read_row_groups_async_callback),
+                                   reinterpret_cast<size_t>(&read_batches_async_callback),
                                    reinterpret_cast<size_t>(ctx));
+  });
+}
+
+arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> RustReaderBridge::TakeRows(
+    const std::vector<int64_t>& row_indices, const std::vector<int>& root_col_indices) const {
+  return read_batches("take Rust Parquet rows", [&](uint8_t* stream) {
+    reader_->take_rows(rust::Slice<const int64_t>(row_indices), rust::Slice<const int32_t>(root_col_indices), stream);
+  });
+}
+
+folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::RecordBatchReader>>> RustReaderBridge::TakeRowsAsync(
+    const std::vector<int64_t>& row_indices, const std::vector<int>& root_col_indices) const {
+  return submit_async<ReadBatchesAsyncContext>("take Rust Parquet rows async", [&](auto* ctx) {
+    ctx->operation = "take Rust Parquet rows";
+    reader_->take_rows_async(rust::Slice<const int64_t>(row_indices), rust::Slice<const int32_t>(root_col_indices),
+                             reinterpret_cast<uint8_t*>(&ctx->stream),
+                             reinterpret_cast<size_t>(&read_batches_async_callback), reinterpret_cast<size_t>(ctx));
   });
 }
 

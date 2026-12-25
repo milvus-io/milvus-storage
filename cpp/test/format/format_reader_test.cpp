@@ -82,6 +82,7 @@
 #include "milvus-storage/format/parquet/parquet_writer.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
+#include "parquet/parquet_bridge.h"
 #include "test_env.h"
 
 // Internal bridge entry point exercised with a deferred native completion.
@@ -1251,6 +1252,16 @@ TEST_P(FormatReaderTest, RustParquetReaderSyncAsyncRangeTakeProjectionAndClone) 
     ASSERT_AND_ASSIGN(auto async_take_t, async_reader->take_async(take_ids).via(&counting_exec).get());
     EXPECT_TRUE(async_take_t->Equals(*cpp_take));
 
+    for (const std::vector<int64_t>& invalid : std::vector<std::vector<int64_t>>{{1, 1}, {7, 2}, {-1}, {kRows}}) {
+      EXPECT_TRUE(rust_reader->take(invalid).status().IsInvalid());
+      EXPECT_TRUE(rust_reader->take_async(invalid).via(inline_exec).get().status().IsInvalid());
+    }
+    ASSERT_AND_ASSIGN(auto empty, rust_reader->take({}));
+    ASSERT_AND_ASSIGN(auto empty_async, rust_reader->take_async({}).via(inline_exec).get());
+    EXPECT_EQ(empty->num_rows(), 0);
+    EXPECT_TRUE(empty->schema()->Equals(*rust_take->schema(), true));
+    EXPECT_TRUE(empty_async->Equals(*empty, true));
+
     // clone_reader() works and shares metadata without breaking reads.
     ASSERT_AND_ASSIGN(auto cpp_c1, cpp_reader->get_chunk(1));
     ASSERT_AND_ASSIGN(auto cloned, rust_reader->clone_reader());
@@ -1554,7 +1565,13 @@ TEST_P(FormatReaderTest, RustParquetReaderEncryptionCompatibilityAndRejections) 
     if (plaintext_footer) {
       enc_builder.set_plaintext_footer();
     }
-    auto writer_props = ::parquet::WriterProperties::Builder().encryption(enc_builder.build())->build();
+    auto writer_props = ::parquet::WriterProperties::Builder()
+                            .encryption(enc_builder.build())
+                            ->enable_write_page_index()
+                            ->disable_dictionary()
+                            ->write_batch_size(4)
+                            ->data_pagesize(16)
+                            ->build();
     ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(path));
     ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink,
                                                                       std::move(writer_props)));
@@ -1599,6 +1616,9 @@ TEST_P(FormatReaderTest, RustParquetReaderEncryptionCompatibilityAndRejections) 
       ASSERT_STATUS_OK(async_rust->open_async().via(&exec).get());
       ASSERT_AND_ASSIGN(auto async_chunk, async_rust->get_chunk(0));
       EXPECT_TRUE(async_chunk->Equals(*batch));
+      ASSERT_AND_ASSIGN(auto taken, async_rust->take_async({7, 28}).via(&exec).get());
+      ASSERT_AND_ASSIGN(auto expected_take, arrow::Table::FromRecordBatches({batch->Slice(7, 1), batch->Slice(28, 1)}));
+      EXPECT_TRUE(taken->Equals(*expected_take));
 
       // A signed plaintext footer lets Arrow request the same key again
       // during page decoding, after open has already completed.
@@ -4071,12 +4091,118 @@ TEST_P(FormatReaderTest, NestedProjectionPreservesTopLevelColumns) {
                                                metadata, extension_file, extension_expected_storage_batch->schema(),
                                                extension_needed_columns, ""));
 
+  const auto indexed_path = base_path_ + "/indexed_extension.parquet";
+  ASSERT_AND_ASSIGN(auto sink, fs_->OpenOutputStream(indexed_path));
+  ASSERT_AND_ASSIGN(
+      auto writer_with_schema,
+      ::parquet::arrow::FileWriter::Open(*extension_schema, arrow::default_memory_pool(), sink,
+                                         ::parquet::WriterProperties::Builder().enable_write_page_index()->build(),
+                                         ::parquet::ArrowWriterProperties::Builder().store_schema()->build()));
+  ASSERT_STATUS_OK(writer_with_schema->WriteRecordBatch(*extension_batch));
+  ASSERT_STATUS_OK(writer_with_schema->Close());
+  ASSERT_STATUS_OK(sink->Close());
+  auto rust_reader = std::make_shared<parquet::ParquetRustFormatReader>(
+      fs_, indexed_path, std::make_shared<const api::Properties>(properties_), extension_needed_columns, nullptr);
+  ASSERT_STATUS_OK(rust_reader->open());
+  ASSERT_AND_ASSIGN(auto taken, rust_reader->take({1, 3}));
+  ASSERT_AND_ASSIGN(auto expected_take,
+                    arrow::Table::FromRecordBatches({extension_expected_logical_batch->Slice(1, 1),
+                                                     extension_expected_logical_batch->Slice(3, 1)}));
+  EXPECT_TRUE(taken->Equals(*expected_take));
+
   ASSERT_AND_ASSIGN(auto extension_chunk, extension_reader->get_chunk(0));
   if (extension_chunk->schema()->field(1)->type()->id() == arrow::Type::EXTENSION) {
     assert_batch_equal(extension_chunk, extension_expected_logical_batch);
   } else {
     assert_batch_equal(extension_chunk, extension_expected_storage_batch);
   }
+}
+
+TEST_P(FormatReaderTest, RustParquetTakeCompactsByteViewsAndDictionaries) {
+  if (GetParam() != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "Rust Parquet compaction regression applies to Parquet only.";
+  }
+
+  constexpr int64_t kRows = 3000;
+  constexpr int64_t kPayloadLen = 256;
+  constexpr int64_t kTargetRow = 17;
+
+  arrow::StringBuilder str_builder;
+  arrow::StringViewBuilder str_view_builder;
+  arrow::Int32Builder key_builder;
+  std::string expected_val;
+  for (int64_t i = 0; i < kRows; ++i) {
+    std::string val = "row_" + std::to_string(i) + "_";
+    val.resize(kPayloadLen, static_cast<char>('a' + (i % 26)));
+    if (i == kTargetRow) {
+      expected_val = val;
+    }
+    ASSERT_STATUS_OK(str_builder.Append(val));
+    ASSERT_STATUS_OK(str_view_builder.Append(val));
+    ASSERT_STATUS_OK(key_builder.Append(static_cast<int32_t>(i)));
+  }
+
+  ASSERT_AND_ASSIGN(auto str_arr, str_builder.Finish());
+  ASSERT_AND_ASSIGN(auto str_view_arr, str_view_builder.Finish());
+  ASSERT_AND_ASSIGN(auto key_arr, key_builder.Finish());
+  auto dict_type = arrow::dictionary(arrow::int32(), arrow::utf8());
+  ASSERT_AND_ASSIGN(auto dict_arr, arrow::DictionaryArray::FromArrays(dict_type, key_arr, str_arr));
+
+  auto field_meta = arrow::key_value_metadata({"custom_key"}, {"custom_val"});
+  auto schema = arrow::schema({
+      arrow::field("str_view", arrow::utf8_view(), true, field_meta),
+      arrow::field("dict_str", dict_type, true, field_meta),
+  });
+  auto batch = arrow::RecordBatch::Make(schema, kRows, {str_view_arr, dict_arr});
+
+  const auto file_path = base_path_ + "/sparse_view_and_dict_compaction.parquet";
+  auto writer_props = ::parquet::WriterProperties::Builder()
+                          .compression(::parquet::Compression::UNCOMPRESSED)
+                          ->disable_dictionary()
+                          ->build();
+  ASSERT_AND_ASSIGN(auto writer, parquet::RustWriterBridge::Open(fs_, *schema, file_path, *writer_props));
+  ASSERT_STATUS_OK(writer->WriteBatch(*batch));
+  ASSERT_STATUS_OK(writer->FlushRowGroup());
+  ASSERT_AND_ASSIGN(auto sizes, writer->Close(arrow::KeyValueMetadata()));
+  ASSERT_GT(sizes.file_size, 0u);
+
+  auto rust_props = std::make_shared<api::Properties>(properties_);
+  ASSERT_EQ(api::SetValue(*rust_props, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
+  auto reader =
+      std::make_shared<parquet::ParquetRustFormatReader>(fs_, file_path, rust_props, schema->field_names(), nullptr);
+  ASSERT_STATUS_OK(reader->open());
+
+  auto payload_bytes = [](const std::shared_ptr<arrow::Array>& array) -> int64_t {
+    int64_t total = 0;
+    for (size_t i = 2; i < array->data()->buffers.size(); ++i) {
+      if (array->data()->buffers[i]) {
+        total += array->data()->buffers[i]->size();
+      }
+    }
+    return total;
+  };
+
+  auto verify = [&](const std::shared_ptr<arrow::Table>& table, const char* mode) {
+    SCOPED_TRACE(mode);
+    ASSERT_TRUE(table->schema()->Equals(*schema, /*check_metadata=*/true));
+    ASSERT_EQ(table->num_rows(), 1);
+
+    auto out_view = std::static_pointer_cast<arrow::StringViewArray>(table->column(0)->chunk(0));
+    EXPECT_EQ(out_view->GetString(0), expected_val);
+    EXPECT_EQ(payload_bytes(out_view), kPayloadLen);
+
+    auto out_dict = std::static_pointer_cast<arrow::DictionaryArray>(table->column(1)->chunk(0));
+    ASSERT_EQ(out_dict->dictionary()->length(), 1);
+    EXPECT_EQ(
+        std::static_pointer_cast<arrow::StringArray>(out_dict->dictionary())->GetString(out_dict->GetValueIndex(0)),
+        expected_val);
+    EXPECT_EQ(payload_bytes(out_dict->dictionary()), kPayloadLen);
+  };
+
+  ASSERT_AND_ASSIGN(auto sync_table, reader->take({kTargetRow}));
+  verify(sync_table, "take");
+  ASSERT_AND_ASSIGN(auto async_table, reader->take_async({kTargetRow}).get());
+  verify(async_table, "take_async");
 }
 
 INSTANTIATE_TEST_SUITE_P(FormatReaderTestP,
