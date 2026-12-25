@@ -21,6 +21,7 @@
 #include <future>
 #include <numeric>
 #include <sstream>
+#include <thread>
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
@@ -150,6 +151,11 @@ class CountingFs : public arrow::fs::SubTreeFileSystem {
   arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenOutputStream(
       const std::string& path, const std::shared_ptr<const arrow::KeyValueMetadata>& kv) override {
     ARROW_ASSIGN_OR_RAISE(auto sink, base_fs()->OpenOutputStream(path, kv));
+    if (wrap_output) {
+      if (auto wrapped = wrap_output(path, sink)) {
+        return wrapped;
+      }
+    }
     if (fail_close && is_bundle(path))
       return std::make_shared<CloseFailure>(sink);
     return sink;
@@ -162,6 +168,9 @@ class CountingFs : public arrow::fs::SubTreeFileSystem {
   std::function<std::shared_ptr<arrow::io::RandomAccessFile>(const arrow::fs::FileInfo&,
                                                              const std::shared_ptr<arrow::io::RandomAccessFile>&)>
       wrap_input;
+  std::function<std::shared_ptr<arrow::io::OutputStream>(const std::string&,
+                                                         const std::shared_ptr<arrow::io::OutputStream>&)>
+      wrap_output;
 };
 
 class FooterBundleTest : public ::testing::Test {
@@ -756,6 +765,192 @@ TEST_F(FooterBundleTest, AbandonedAsyncReadKeepsFileAliveUntilIoCompletes) {
         return CountingFs::is_bundle(info.path()) ? std::make_shared<PausedInput>(in, s) : nullptr;
       },
       load_bundle, [](PauseState& s) { s.pending_buf.MarkFinished(arrow::Status::IOError("simulated read failure")); });
+}
+
+TEST_F(FooterBundleTest, BoundedConcurrencyDuringBuild) {
+  constexpr int kFiles = 20;
+  constexpr size_t kParallelism = 3;
+  for (int i = 0; i < kFiles; ++i) {
+    add(fmt::format("segment/_data/f-{:02}.parquet", i), i);
+  }
+
+  struct ConcurrencyTracker {
+    std::atomic<int> in_flight{0};
+    std::atomic<int> max_in_flight{0};
+  };
+  auto tracker = std::make_shared<ConcurrencyTracker>();
+
+  class TrackedInput final : public arrow::io::RandomAccessFile {
+ public:
+    TrackedInput(std::shared_ptr<arrow::io::RandomAccessFile> in, std::shared_ptr<ConcurrencyTracker> t)
+        : in_(std::move(in)), t_(std::move(t)) {}
+    arrow::Status Close() override { return in_->Close(); }
+    bool closed() const override { return in_->closed(); }
+    arrow::Result<int64_t> Tell() const override { return in_->Tell(); }
+    arrow::Status Seek(int64_t pos) override { return in_->Seek(pos); }
+    arrow::Result<int64_t> GetSize() override { return in_->GetSize(); }
+    arrow::Result<int64_t> Read(int64_t n, void* out) override { return in_->Read(n, out); }
+    arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t n) override { return in_->Read(n); }
+    arrow::Result<int64_t> ReadAt(int64_t pos, int64_t n, void* out) override { return in_->ReadAt(pos, n, out); }
+    arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t pos, int64_t n) override {
+      const int cur = t_->in_flight.fetch_add(1) + 1;
+      int prev = t_->max_in_flight.load();
+      while (cur > prev && !t_->max_in_flight.compare_exchange_weak(prev, cur)) {
+      }
+      std::this_thread::sleep_for(10ms);
+      auto res = in_->ReadAt(pos, n);
+      t_->in_flight.fetch_sub(1);
+      return res;
+    }
+
+ private:
+    std::shared_ptr<arrow::io::RandomAccessFile> in_;
+    std::shared_ptr<ConcurrencyTracker> t_;
+  };
+
+  struct ClearWrap {
+    std::shared_ptr<CountingFs> fs;
+    ~ClearWrap() { fs->wrap_input = nullptr; }
+  } clear_wrap{counting};
+
+  counting->wrap_input =
+      [tracker](
+          const arrow::fs::FileInfo& info,
+          const std::shared_ptr<arrow::io::RandomAccessFile>& in) -> std::shared_ptr<arrow::io::RandomAccessFile> {
+    return CountingFs::is_bundle(info.path()) ? nullptr : std::make_shared<TrackedInput>(in, tracker);
+  };
+
+  ASSERT_STATUS_OK(build({.parallelism = kParallelism}));
+  EXPECT_LE(tracker->max_in_flight.load(), static_cast<int>(kParallelism));
+  EXPECT_GE(tracker->max_in_flight.load(), 2);
+  ASSERT_EQ(group->footer_bundles.size(), 1);
+  EXPECT_EQ(group->footer_bundles[0].min_path, "segment/_data/f-00.parquet");
+  EXPECT_EQ(group->footer_bundles[0].max_path, fmt::format("segment/_data/f-{:02}.parquet", kFiles - 1));
+}
+
+TEST_F(FooterBundleTest, ShardRollingStaysWithinBudgetAndAbortsOnWriteError) {
+  constexpr uint64_t kBudget = 64 * 1024;
+  constexpr uint64_t kRowGroupBytes = 12 * 1024;
+  uint64_t state = 0x9e3779b97f4a7c15ULL;
+  auto random_ascii = [&](size_t n) {
+    std::string s(n, '\0');
+    for (char& c : s) {
+      state ^= state >> 12;
+      state ^= state << 25;
+      state ^= state >> 27;
+      c = static_cast<char>('!' + ((state * 0x2545F4914F6CDD1DULL) % 90));
+    }
+    return s;
+  };
+  for (int i = 0; i < 20; ++i) {
+    schema = arrow::schema({arrow::field("id", arrow::int32())},
+                           arrow::key_value_metadata({"pad"}, {random_ascii(10 * 1024)}));
+    add(fmt::format("segment/_data/p-{:02}.parquet", i), i);
+  }
+  schema = arrow::schema({arrow::field("id", arrow::int32())});
+
+  ASSERT_STATUS_OK(build({.row_group_bytes = kRowGroupBytes, .max_shard_bytes = kBudget}));
+  ASSERT_GT(group->footer_bundles.size(), 1);
+  for (size_t i = 0; i < group->footer_bundles.size(); ++i) {
+    const auto& shard = group->footer_bundles[i];
+    const auto actual_size = std::filesystem::file_size(root / shard.path);
+    EXPECT_EQ(static_cast<uint64_t>(shard.file_size), actual_size);
+    EXPECT_LE(actual_size, kBudget) << "Shard " << i << " exceeded budget";
+    if (i > 0) {
+      EXPECT_LT(group->footer_bundles[i - 1].max_path, shard.min_path);
+    }
+  }
+
+  // Verify sink->Abort() is called when a write fails mid-bundle.
+  class WriteFailureStream final : public arrow::io::OutputStream {
+ public:
+    WriteFailureStream(std::shared_ptr<arrow::io::OutputStream> sink, std::shared_ptr<std::atomic<bool>> aborted)
+        : sink_(std::move(sink)), aborted_(std::move(aborted)) {}
+    arrow::Status Close() override { return sink_->Close(); }
+    arrow::Status Abort() override {
+      aborted_->store(true);
+      return sink_->Abort();
+    }
+    bool closed() const override { return sink_->closed(); }
+    arrow::Result<int64_t> Tell() const override { return sink_->Tell(); }
+    arrow::Status Write(const void* data, int64_t n) override {
+      written_ += n;
+      if (written_ > 64) {
+        return arrow::Status::IOError("injected write failure");
+      }
+      return sink_->Write(data, n);
+    }
+
+ private:
+    std::shared_ptr<arrow::io::OutputStream> sink_;
+    std::shared_ptr<std::atomic<bool>> aborted_;
+    int64_t written_ = 0;
+  };
+
+  auto aborted = std::make_shared<std::atomic<bool>>(false);
+  struct ClearOut {
+    std::shared_ptr<CountingFs> fs;
+    ~ClearOut() { fs->wrap_output = nullptr; }
+  } clear_out{counting};
+  counting->wrap_output =
+      [aborted](const std::string& path,
+                const std::shared_ptr<arrow::io::OutputStream>& sink) -> std::shared_ptr<arrow::io::OutputStream> {
+    return CountingFs::is_bundle(path) ? std::make_shared<WriteFailureStream>(sink, aborted) : nullptr;
+  };
+
+  ASSERT_STATUS_OK(build({.row_group_bytes = 1}));
+  EXPECT_TRUE(aborted->load());
+  EXPECT_TRUE(group->footer_bundles.empty());
+}
+
+TEST_F(FooterBundleTest, PermanentInvalidShardIsNegativeCached) {
+  for (int i = 0; i < 4; ++i) {
+    add(fmt::format("segment/_data/n-{:02}.parquet", i), i + 10);
+  }
+  ASSERT_STATUS_OK(build());
+  ASSERT_EQ(group->footer_bundles.size(), 1);
+
+  // Overwrite the bundle with permanently corrupt bytes and update size so read succeeds and parse returns Invalid.
+  const auto bundle_disk = root / group->footer_bundles[0].path;
+  {
+    std::ofstream out(bundle_disk, std::ios::binary | std::ios::trunc);
+    out << "corrupt-parquet-bundle";
+  }
+  group->footer_bundles[0].file_size = static_cast<int64_t>(std::filesystem::file_size(bundle_disk));
+
+  // Sequential sync open across 4 files downloads the corrupt shard only once (O(1)), not 4 times.
+  {
+    auto before = counting->counts.gets.load();
+    auto r = reader();
+    ASSERT_AND_ASSIGN(auto chunks, r->get_chunk_reader(0));
+    EXPECT_EQ(chunks->total_number_of_chunks(), 4);
+    EXPECT_EQ(counting->counts.gets.load(), before + 1);
+    ASSERT_AND_ASSIGN(auto table, r->take({0, 1, 2, 3}));
+    EXPECT_EQ(table->num_rows(), 4);
+    EXPECT_EQ(counting->counts.gets.load(), before + 1);
+  }
+
+  // Fresh async open across 4 files also downloads the corrupt shard only once.
+  {
+    folly::CPUThreadPoolExecutor exec(2);
+    auto before = counting->counts.gets.load();
+    auto r = reader();
+    ASSERT_AND_ASSIGN(auto chunks, r->get_chunk_reader_async(0).via(&exec).get());
+    EXPECT_EQ(chunks->total_number_of_chunks(), 4);
+    EXPECT_EQ(counting->counts.gets.load(), before + 1);
+  }
+}
+
+TEST_F(FooterBundleTest, PreValidatesNullColumnGroupBeforeWriting) {
+  add("a.parquet", 1);
+  group->footer_bundles.push_back({"keep", 1, "a.parquet", "a.parquet"});
+  ColumnGroups mixed = {group, nullptr};
+
+  auto status = FooterBundleBuilder::BuildForColumnGroups("segment", mixed, props);
+  EXPECT_TRUE(status.IsInvalid()) << status;
+  ASSERT_EQ(group->footer_bundles.size(), 1);
+  EXPECT_EQ(group->footer_bundles[0].path, "keep");
+  EXPECT_FALSE(std::filesystem::exists(root / "segment"));
 }
 }  // namespace
 }  // namespace milvus_storage::test

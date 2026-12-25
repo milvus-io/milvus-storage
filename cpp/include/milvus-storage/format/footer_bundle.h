@@ -27,7 +27,7 @@
 namespace milvus_storage {
 
 inline constexpr size_t kDefaultFooterBundleParallelism = 8;
-inline constexpr uint64_t kDefaultFooterBundleRowGroupBytes = 512 * 1024;
+inline constexpr uint64_t kDefaultFooterBundleRowGroupBytes = 256 * 1024;
 inline constexpr uint64_t kDefaultFooterBundleMaxShardBytes = 512 * 1024;
 inline constexpr uint64_t kMaxSingleFooterBytes = 32 * 1024 * 1024;
 
