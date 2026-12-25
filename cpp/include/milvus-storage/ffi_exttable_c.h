@@ -32,6 +32,17 @@ typedef struct LoonExploreResult {
 } LoonExploreResult;
 
 /**
+ * @brief Build optional Parquet footer bundles for a persistent segment.
+ *
+ * On success, `*out_cgs` receives a standalone copy of the column groups that
+ * the caller releases with `loon_column_groups_destroy`.
+ */
+FFI_EXPORT LoonFFIResult loon_exttable_build_footer_bundle(const char* base_path,
+                                                           const LoonColumnGroups* in_cgs,
+                                                           const LoonProperties* properties,
+                                                           LoonColumnGroups** out_cgs);
+
+/**
  * @brief Explore external files and commit the resulting manifest
  *
  * @param columns Array of column names

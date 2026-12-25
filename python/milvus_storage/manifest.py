@@ -2,6 +2,7 @@
 Manifest and column group structures for milvus-storage.
 """
 
+from dataclasses import dataclass
 from enum import IntFlag
 from typing import Dict, List, NamedTuple, Optional
 
@@ -48,6 +49,31 @@ class ColumnGroupFile:
         )
 
 
+@dataclass
+class FooterBundleInfo:
+    path: str
+    file_size: int
+    min_path: str
+    max_path: str
+
+
+def _read_footer_bundles(ffi, cg):
+    if cg.footer_bundles == ffi.NULL:
+        return []
+    bundles = []
+    for i in range(cg.num_of_footer_bundles):
+        b = cg.footer_bundles[i]
+        bundles.append(
+            FooterBundleInfo(
+                ffi.string(b.path).decode() if b.path != ffi.NULL else "",
+                b.file_size,
+                ffi.string(b.min_path).decode() if b.min_path != ffi.NULL else "",
+                ffi.string(b.max_path).decode() if b.max_path != ffi.NULL else "",
+            )
+        )
+    return bundles
+
+
 class ColumnGroup:
     """
     Represents a column group in the manifest.
@@ -65,10 +91,12 @@ class ColumnGroup:
         columns: List[str],
         format: str,
         files: Optional[List[ColumnGroupFile]] = None,
+        footer_bundles: Optional[List[FooterBundleInfo]] = None,
     ):
         self.columns = columns
         self.format = format
         self.files = files or []
+        self.footer_bundles = footer_bundles or []
 
     def __repr__(self) -> str:
         return (
@@ -192,6 +220,18 @@ class ColumnGroups:
                 buffers.append(format_buf)
                 c_cg.format = format_buf
 
+                if cg.footer_bundles:
+                    bundles = ffi.new("LoonFooterBundleInfo[]", len(cg.footer_bundles))
+                    buffers.append(bundles)
+                    c_cg.footer_bundles = bundles
+                    c_cg.num_of_footer_bundles = len(cg.footer_bundles)
+                    for bundle, src in zip(bundles, cg.footer_bundles):
+                        bundle.file_size = src.file_size
+                        for field in ("path", "min_path", "max_path"):
+                            buf = ffi.new("char[]", getattr(src, field).encode())
+                            buffers.append(buf)
+                            setattr(bundle, field, buf)
+
                 # Files
                 num_files = len(cg.files)
                 c_cg.num_of_files = num_files
@@ -290,7 +330,9 @@ class ColumnGroups:
                     ColumnGroupFile(path, f.start_index, f.end_index, properties=properties)
                 )
 
-            result.append(ColumnGroup(columns, format_str, files))
+            result.append(
+                ColumnGroup(columns, format_str, files, _read_footer_bundles(self._ffi, cg))
+            )
 
         return result
 
@@ -536,7 +578,9 @@ class Manifest:
                     ColumnGroupFile(path, f.start_index, f.end_index, properties=properties)
                 )
 
-            column_groups.append(ColumnGroup(columns, format_str, files))
+            column_groups.append(
+                ColumnGroup(columns, format_str, files, _read_footer_bundles(ffi, cg))
+            )
 
         # Parse delta logs
         delta_logs = []
