@@ -1124,8 +1124,9 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_new(struct ArrowSchema* schema,
 /**
  * @brief Creates a new SegmentWriter with a key retriever for historical LOBs in rewrite mode.
  *
- * Follows loon_reader_set_keyretriever callback rules. Keep key_retriever valid
- * until the writer is closed or destroyed.
+ * Follows loon_reader_set_keyretriever callback rules. key_retriever may be
+ * NULL. Keep a non-NULL key_retriever valid until the writer is closed or
+ * destroyed.
  */
 FFI_EXPORT LoonFFIResult loon_segment_writer_new_with_keyretriever(struct ArrowSchema* schema,
                                                                    const LoonSegmentWriterConfig* config,
@@ -1223,10 +1224,11 @@ FFI_EXPORT LoonFFIResult loon_segment_reader_open(const char* segment_path,
 /**
  * @brief Opens a SegmentReader with a shared key retriever for the main table and LOBs.
  *
- * Follows loon_reader_set_keyretriever callback rules. Derived ArrowArrayStream
- * instances must be released before loon_segment_reader_destroy. Keep
- * key_retriever valid until the reader and all derived ArrowArrayStream and
- * LoonChunkReaderHandle instances are released.
+ * Follows loon_reader_set_keyretriever callback rules. key_retriever may be
+ * NULL. Derived ArrowArrayStream instances must be released before
+ * loon_segment_reader_destroy. Keep a non-NULL key_retriever valid until the
+ * reader and all derived ArrowArrayStream and LoonChunkReaderHandle instances
+ * are released.
  */
 FFI_EXPORT LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* segment_path,
                                                                     int64_t version,

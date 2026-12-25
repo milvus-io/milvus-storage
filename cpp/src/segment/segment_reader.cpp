@@ -144,7 +144,7 @@ class SegmentReaderImpl : public SegmentReader {
       }
 
       auto lob_config = it->second;
-      if (!lob_config.properties) {
+      if (!lob_config.properties || lob_config.properties->empty()) {
         lob_config.properties = config_.properties;
       }
       if (!lob_config.key_retriever) {

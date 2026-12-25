@@ -291,7 +291,7 @@ TEST_F(SegmentLobEncryptionTest, LobColumnEncryptionRoundtripSyncAndAsync) {
   EXPECT_FALSE(bad_writer.ok());
   EXPECT_EQ(bad_writer.status().message().find("not-valid-base64!"), std::string::npos);
 
-  auto oversized_meta_props = MakeEncryptedProps(MakeBinaryKey(32, 0x12), std::string(65536, 'm'));
+  auto oversized_meta_props = MakeEncryptedProps(MakeBinaryKey(32, 0x12), std::string(65526, 'm'));
   bad_cfg.properties = std::make_shared<const api::Properties>(oversized_meta_props);
   EXPECT_FALSE(lob_column::CreateLobColumnWriter(fs_, bad_cfg).ok());
 }
@@ -337,7 +337,7 @@ TEST_F(SegmentLobEncryptionTest, SegmentEncryptionInheritanceFormatsAndValidatio
     writer_props[PROPERTY_WRITER_FORMAT] = tc.format;
     writer_props[PROPERTY_WRITER_PARQUET_BACKEND] = tc.parquet_backend;
     if (tc.policy == LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED) {
-      ASSERT_EQ(api::SetValue(writer_props, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "id,content;payload"), std::nullopt);
+      ASSERT_EQ(api::SetValue(writer_props, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "id|content,payload"), std::nullopt);
       ASSERT_EQ(api::SetValue(writer_props, PROPERTY_WRITER_SCHEMA_BASE_FORMATS, "parquet,vortex"), std::nullopt);
     }
 
@@ -366,6 +366,17 @@ TEST_F(SegmentLobEncryptionTest, SegmentEncryptionInheritanceFormatsAndValidatio
     ASSERT_STATUS_OK(writer->Write(batch));
     ASSERT_AND_ASSIGN(auto output, writer->Close());
     ASSERT_GE(output.lob_files.size(), 2u);
+    if (tc.policy == LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED) {
+      ASSERT_NE(output.column_groups, nullptr);
+      bool has_parquet = false;
+      bool has_vortex = false;
+      for (const auto& cg : *output.column_groups) {
+        has_parquet = has_parquet || cg->format == LOON_FORMAT_PARQUET;
+        has_vortex = has_vortex || cg->format == LOON_FORMAT_VORTEX;
+      }
+      EXPECT_TRUE(has_parquet);
+      EXPECT_TRUE(has_vortex);
+    }
 
     // Ensure LOB files inherited encryption and contain no plaintext secrets.
     for (const auto& lf : output.lob_files) {
@@ -439,15 +450,17 @@ TEST_F(SegmentLobEncryptionTest, SegmentEncryptionInheritanceFormatsAndValidatio
 
       // GetStream
       ASSERT_AND_ASSIGN(auto stream, reader->GetStream());
-      std::shared_ptr<arrow::RecordBatch> srb;
-      int64_t stream_rows = 0;
+      std::vector<std::shared_ptr<arrow::RecordBatch>> stream_batches;
       while (true) {
+        std::shared_ptr<arrow::RecordBatch> srb;
         ASSERT_STATUS_OK(stream->ReadNext(&srb));
         if (!srb)
           break;
-        stream_rows += srb->num_rows();
+        stream_batches.push_back(srb);
       }
-      EXPECT_EQ(stream_rows, batch->num_rows());
+      ASSERT_AND_ASSIGN(auto stream_table, arrow::Table::FromRecordBatches(stream_batches));
+      ASSERT_AND_ASSIGN(auto stream_combined, stream_table->CombineChunksToBatch());
+      EXPECT_TRUE(stream_combined->Equals(*batch));
 
       // GetChunkReader (raw encrypted main table chunks)
       ASSERT_AND_ASSIGN(auto chunk_reader, reader->GetChunkReader(0));
@@ -603,6 +616,41 @@ TEST_F(SegmentLobEncryptionTest, CompactionRewriteKeyRotationAndPlaintextMigrati
     wcfg2.lob_columns[102] = {lob_column::LobDataType::kBinary, lob102_path, 102, 16};
     wcfg2.lob_columns[102].rewrite_mode = true;
     if (!rc.start_plaintext) {
+      // Negative: missing or wrong key_retriever fails cleanly in rewrite_mode.
+      {
+        auto no_key_cfg = wcfg2;
+        no_key_cfg.segment_path = seg2_path + "_no_key";
+        ASSERT_AND_ASSIGN(auto w_fail, SegmentWriter::Create(fs_, schema_, no_key_cfg));
+        EXPECT_FALSE(w_fail->Write(raw_chunk).ok());
+        ASSERT_STATUS_OK(w_fail->Abort());
+      }
+      {
+        auto wrong_key_cfg = wcfg2;
+        wrong_key_cfg.segment_path = seg2_path + "_wrong_key";
+        wrong_key_cfg.key_retriever = [&](const std::string&) { return MakeBinaryKey(32, 0xee); };
+        ASSERT_AND_ASSIGN(auto w_fail, SegmentWriter::Create(fs_, schema_, wrong_key_cfg));
+        EXPECT_FALSE(w_fail->Write(raw_chunk).ok());
+        ASSERT_STATUS_OK(w_fail->Abort());
+      }
+      // Per-LOB key_retriever override takes precedence over SegmentWriterConfig::key_retriever.
+      if (rc.tag == "rotate") {
+        std::atomic<int> lob_override_calls{0};
+        auto override_cfg = wcfg2;
+        override_cfg.segment_path = seg2_path + "_override";
+        override_cfg.key_retriever = [&](const std::string&) { return MakeBinaryKey(32, 0xee); };
+        auto lob_retriever = [&](const std::string& m) {
+          ++lob_override_calls;
+          return m == meta1 ? key1 : std::string{};
+        };
+        override_cfg.lob_columns[101].key_retriever = lob_retriever;
+        override_cfg.lob_columns[102].key_retriever = lob_retriever;
+        ASSERT_AND_ASSIGN(auto w_override, SegmentWriter::Create(fs_, schema_, override_cfg));
+        ASSERT_STATUS_OK(w_override->Write(raw_chunk));
+        ASSERT_AND_ASSIGN(auto out_override, w_override->Close());
+        EXPECT_GE(out_override.lob_files.size(), 2u);
+        EXPECT_GT(lob_override_calls.load(), 0);
+      }
+
       wcfg2.key_retriever = [&](const std::string& m) { return m == meta1 ? key1 : std::string{}; };
     }
 

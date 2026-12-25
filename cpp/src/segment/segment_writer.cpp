@@ -118,6 +118,14 @@ class SegmentWriterImpl : public SegmentWriter {
       // if rewrite_mode, also create a reader to decode old LOB references
       if (it->second.rewrite_mode) {
         auto reader_lob_config = it->second;
+        if (config_.properties && (!reader_lob_config.properties || reader_lob_config.properties->empty())) {
+          auto reader_props = std::make_shared<api::Properties>(*config_.properties);
+          reader_props->erase(PROPERTY_WRITER_ENC_ENABLE);
+          reader_props->erase(PROPERTY_WRITER_ENC_KEY);
+          reader_props->erase(PROPERTY_WRITER_ENC_META);
+          reader_props->erase(PROPERTY_WRITER_ENC_ALGORITHM);
+          reader_lob_config.properties = std::move(reader_props);
+        }
         if (!reader_lob_config.key_retriever) {
           reader_lob_config.key_retriever = config_.key_retriever;
         }
