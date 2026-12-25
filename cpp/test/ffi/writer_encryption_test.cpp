@@ -15,9 +15,13 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <atomic>
-#include <barrier>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <vector>
 #include <arrow/c/bridge.h>
@@ -72,10 +76,28 @@ struct ReaderResources {
 std::optional<std::string> callback_key;
 std::atomic<int> callback_calls{0};
 
-const char* RetrieveEncodedKey(const char* metadata) {
-  EXPECT_STREQ(metadata, "key-id");
+int RetrieveRawKey(void* /*ctx*/, const uint8_t* meta, size_t meta_len, uint8_t** out_key, size_t* out_len) {
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(meta), meta_len), "key-id");
   ++callback_calls;
-  return callback_key ? callback_key->c_str() : nullptr;
+  if (!callback_key) {
+    return 1;
+  }
+  auto* buf = new uint8_t[callback_key->size()];
+  if (!callback_key->empty()) {
+    std::memcpy(buf, callback_key->data(), callback_key->size());
+  }
+  *out_key = buf;
+  *out_len = callback_key->size();
+  return 0;
+}
+
+void FreeRawKey(void* /*ctx*/, uint8_t* key, size_t /*len*/) { delete[] key; }
+
+LoonKeyRetriever MakeTestKeyRetriever() {
+  LoonKeyRetriever desc{};
+  desc.retrieve = RetrieveRawKey;
+  desc.free_key = FreeRawKey;
+  return desc;
 }
 
 void AssertSuccess(LoonFFIResult result) {
@@ -85,75 +107,6 @@ void AssertSuccess(LoonFFIResult result) {
   ASSERT_TRUE(success) << message;
 }
 }  // namespace
-
-TEST(FFIKeyRetriever, CopiesBorrowedKeyBeforeUnlock) {
-  static constexpr auto original = std::to_array("QUFBQUFBQUFBQUFBQUFBQQ==");     // 16 x 'A'
-  static constexpr auto replacement = std::to_array("QkJCQkJCQkJCQkJCQkJCQg==");  // 16 x 'B'
-  static auto borrowed = original;
-  static bool unlocked;
-  unlocked = false;
-
-  // Model immediate reuse by the next caller without racing or invalidating the pointer.
-  struct ReusingMutex {
-    void lock() {}
-    void unlock() noexcept {
-      borrowed = replacement;
-      unlocked = true;
-    }
-  };
-  auto registration = milvus_storage::WrapCKeyRetriever<ReusingMutex>([](const char*) -> const char* {
-    borrowed = original;
-    return borrowed.data();
-  });
-
-  const auto key = registration("key-id");
-  EXPECT_TRUE(unlocked);
-  EXPECT_NE(borrowed, original);
-  EXPECT_EQ(borrowed, replacement);
-  EXPECT_EQ(key, std::string(16, 'A'));
-}
-
-TEST(FFIKeyRetriever, CopiesSerializeBorrowedResults) {
-  static std::atomic_flag active;
-  static std::atomic<int> calls;
-  static std::string borrowed;
-  calls = 0;
-  auto registration = milvus_storage::WrapCKeyRetriever([](const char* metadata) -> const char* {
-    ++calls;
-    if (active.test_and_set()) {
-      ADD_FAILURE() << "callbacks overlapped across copies of one registration";
-      return nullptr;
-    }
-    // All callers request the same key per round. Only the first updates the
-    // buffer, so even a missing wrapper lock cannot race a borrowed read.
-    const auto encoded = arrow::util::base64_encode(std::string(16, *metadata));
-    if (borrowed != encoded) {
-      borrowed = encoded;
-    }
-    std::this_thread::yield();
-    const char* result = borrowed.c_str();
-    active.clear();
-    return result;
-  });
-
-  constexpr int kReaders = 4;
-  constexpr int kRounds = 64;
-  std::barrier start(kReaders);
-  std::vector<std::thread> readers;
-  for (int i = 0; i < kReaders; ++i) {
-    readers.emplace_back([registration, &start] {
-      for (int round = 0; round < kRounds; ++round) {
-        const char id = 'A' + round % 26;
-        start.arrive_and_wait();
-        EXPECT_EQ(registration(std::string(1, id)), std::string(16, id));
-      }
-    });
-  }
-  for (auto& reader : readers) {
-    reader.join();
-  }
-  EXPECT_EQ(calls.load(), kReaders * kRounds);
-}
 
 class FFIParquetWriterBackend : public ::testing::TestWithParam<const char*> {};
 INSTANTIATE_TEST_SUITE_P(Backend, FFIParquetWriterBackend, ::testing::Values("", "cpp", "rust"));
@@ -223,15 +176,16 @@ TEST_P(FFIParquetWriterBackend, Base64KeyWritesParquetReadableWithOriginalBinary
       ASSERT_EQ(count, 3);
       EXPECT_EQ(std::vector<int64_t>(actual, actual + 3), (std::vector<int64_t>{0, 17, 511}));
 
-      // Exercise the public C reader too: its callback returns Base64 text,
-      // while the independent Parquet reader above receives raw key bytes.
+      // Exercise the public C reader too: its callback returns raw key bytes
+      // directly (no Base64), matching the independent Parquet reader above.
       ReaderResources rr;
       ASSERT_TRUE(arrow::ExportSchema(*schema, &rr.schema).ok());
       ASSERT_NO_FATAL_FAILURE(
           AssertSuccess(loon_reader_new(r.groups, &rr.schema, nullptr, 0, &r.read_props, &rr.reader)));
-      callback_key = encoded;
+      callback_key = key;
       callback_calls = 0;
-      loon_reader_set_keyretriever(rr.reader, RetrieveEncodedKey);
+      const auto desc = MakeTestKeyRetriever();
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_reader_set_keyretriever(rr.reader, &desc)));
       ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_get_record_batch_reader(rr.reader, nullptr, &rr.stream)));
       auto stream_result = arrow::ImportRecordBatchReader(&rr.stream);
       ASSERT_TRUE(stream_result.ok()) << stream_result.status();
@@ -246,7 +200,8 @@ TEST_P(FFIParquetWriterBackend, Base64KeyWritesParquetReadableWithOriginalBinary
 
       if (key_size == 32 && offset == 24) {
         const std::vector<std::optional<std::string>> invalid_keys{
-            std::nullopt, "", "not-base64!", "YQ==", encoded + "trailing", encoded.substr(0, encoded.size() - 1)};
+            std::nullopt,           "", "invalid-aes-key!", std::string(15, '\x01'), std::string(33, '\x01'),
+            std::string(32, '\x42')};
         for (size_t i = 0; i < invalid_keys.size(); ++i) {
           SCOPED_TRACE(i);
           ReaderResources invalid_reader;
@@ -255,7 +210,7 @@ TEST_P(FFIParquetWriterBackend, Base64KeyWritesParquetReadableWithOriginalBinary
               loon_reader_new(r.groups, &invalid_reader.schema, nullptr, 0, &r.read_props, &invalid_reader.reader)));
           callback_key = invalid_keys[i];
           callback_calls = 0;
-          loon_reader_set_keyretriever(invalid_reader.reader, RetrieveEncodedKey);
+          ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_reader_set_keyretriever(invalid_reader.reader, &desc)));
           auto result = loon_get_record_batch_reader(invalid_reader.reader, nullptr, &invalid_reader.stream);
           EXPECT_FALSE(loon_ffi_is_success(&result));
           EXPECT_GT(callback_calls.load(), 0);
@@ -362,9 +317,10 @@ TEST(FFIVortexEncryption, Base64KeyRoundtripAndRejections) {
       ASSERT_TRUE(arrow::ExportSchema(*schema, &rr.schema).ok());
       ASSERT_NO_FATAL_FAILURE(
           AssertSuccess(loon_reader_new(r.groups, &rr.schema, nullptr, 0, &r.read_props, &rr.reader)));
-      callback_key = encoded;
+      callback_key = key;
       callback_calls = 0;
-      loon_reader_set_keyretriever(rr.reader, RetrieveEncodedKey);
+      const auto desc = MakeTestKeyRetriever();
+      ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_reader_set_keyretriever(rr.reader, &desc)));
       ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_get_record_batch_reader(rr.reader, nullptr, &rr.stream)));
       auto reader = arrow::ImportRecordBatchReader(&rr.stream).ValueOrDie();
       std::shared_ptr<arrow::RecordBatch> actual;
@@ -400,5 +356,198 @@ TEST(FFIVortexEncryption, Base64KeyRoundtripAndRejections) {
     EXPECT_FALSE(loon_ffi_is_success(&res));
     EXPECT_EQ(std::string(loon_ffi_get_errmsg(&res)).find(bad_key), std::string::npos);
     loon_ffi_free_result(&res);
+  }
+}
+
+TEST(FFIKeyRetriever, ConcurrentLockFreeBinaryMetaAndOwnership) {
+  constexpr int kThreads = 4;
+  struct State {
+    std::mutex mu;
+    std::condition_variable cv;
+    int in_flight = 0, max_in_flight = 0;
+    bool all_overlapped = false;
+    std::atomic<bool> timed_out{false}, meta_mismatch{false};
+    std::atomic<int> retrieve_ok{0}, retrieve_miss{0}, free_calls{0}, release_calls{0};
+  } state;
+
+  LoonKeyRetriever desc{
+      &state,
+      [](void* raw_ctx, const uint8_t* meta, size_t meta_len, uint8_t** out_key, size_t* out_len) -> int {
+        auto* s = static_cast<State*>(raw_ctx);
+        if (meta_len == 4 && meta[0] == 'm' && meta[1] == '\0' && meta[2] == 'k') {
+          {
+            std::unique_lock<std::mutex> lock(s->mu);
+            s->max_in_flight = std::max(s->max_in_flight, ++s->in_flight);
+            if (s->in_flight == kThreads) {
+              s->all_overlapped = true;
+              s->cv.notify_all();
+            } else if (!s->cv.wait_for(lock, std::chrono::seconds(5), [&] { return s->all_overlapped; })) {
+              s->timed_out = true;
+            }
+            --s->in_flight;
+          }
+          auto* buf = new uint8_t[32];
+          std::fill(buf, buf + 32, meta[3]);
+          buf[0] = buf[16] = 0;
+          *out_key = buf;
+          *out_len = 32;
+          ++s->retrieve_ok;
+          return 0;
+        }
+        if (std::string_view(reinterpret_cast<const char*>(meta), meta_len) == "none") {
+          ++s->retrieve_miss;
+          return 1;
+        }
+        s->meta_mismatch = true;
+        return 1;
+      },
+      [](void* raw_ctx, uint8_t* key, size_t len) {
+        EXPECT_EQ(len, 32U);
+        delete[] key;
+        ++static_cast<State*>(raw_ctx)->free_calls;
+      },
+      [](void* raw_ctx) { ++static_cast<State*>(raw_ctx)->release_calls; },
+  };
+
+  {
+    auto reg = milvus_storage::WrapCKeyRetriever(desc);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kThreads; ++i) {
+      threads.emplace_back([reg, i] {
+        std::string meta("m\0k", 3);
+        meta.push_back(static_cast<char>('A' + i));
+        std::string expected(32, static_cast<char>('A' + i));
+        expected[0] = expected[16] = '\0';
+        EXPECT_EQ(reg(meta), expected);
+      });
+    }
+    for (auto& t : threads) t.join();
+    EXPECT_FALSE(state.timed_out.load());
+    EXPECT_EQ(state.max_in_flight, kThreads);
+    EXPECT_EQ(reg("none"), "");
+    EXPECT_EQ(state.release_calls.load(), 0);
+  }
+  EXPECT_FALSE(state.meta_mismatch.load());
+  EXPECT_EQ(state.retrieve_ok.load(), kThreads);
+  EXPECT_EQ(state.retrieve_miss.load(), 1);
+  EXPECT_EQ(state.free_calls.load(), kThreads);
+  EXPECT_EQ(state.release_calls.load(), 1);
+}
+
+TEST(FFIKeyRetriever, ReaderRoundtripSurvivesParentDestroyAndValidation) {
+  const auto schema = arrow::schema({arrow::field("id", arrow::int64(), false)});
+  arrow::Int64Builder builder;
+  ASSERT_TRUE(builder.AppendValues({100, 200, 300}).ok());
+  auto batch = arrow::RecordBatch::Make(schema, 3, {builder.Finish().ValueOrDie()});
+
+  std::string raw_key(32, '\xab');
+  raw_key[0] = raw_key[15] = '\0';
+  const auto encoded = arrow::util::base64_encode(raw_key);
+  auto dir = arrow::internal::TemporaryDir::Make("loon-kr-").ValueOrDie();
+  const auto root = dir->path().ToString();
+
+  WriterResources wr;
+  const char* names[] = {"fs.storage_type",   "fs.root_path",   "writer.policy",   "writer.format",
+                         "writer.enc.enable", "writer.enc.key", "writer.enc.meta", "writer.enc.algorithm"};
+  const char* values[] = {"local", root.c_str(), "single", "vortex", "true", encoded.c_str(), "kr-meta", "AES_GCM_V1"};
+  ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(names, values, 8, &wr.props)));
+  const char* rnames[] = {"fs.storage_type", "fs.root_path", "reader.metadata_cache.enable"};
+  const char* rvalues[] = {"local", root.c_str(), "false"};
+  ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_properties_create(rnames, rvalues, 3, &wr.read_props)));
+  ASSERT_TRUE(arrow::ExportSchema(*schema, &wr.schema).ok());
+  ASSERT_TRUE(arrow::ExportRecordBatch(*batch, &wr.array).ok());
+  ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_writer_new("data", &wr.schema, &wr.props, &wr.writer)));
+  ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_writer_write(wr.writer, &wr.array)));
+  ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_writer_close(wr.writer, nullptr, nullptr, 0, &wr.groups)));
+
+  struct Ctx {
+    std::string key;
+    std::atomic<int> retrieve_calls{0}, free_calls{0}, release_calls{0};
+    LoonKeyRetriever Desc() {
+      return {
+          this,
+          [](void* p, const uint8_t* m, size_t n, uint8_t** k, size_t* l) -> int {
+            auto* c = static_cast<Ctx*>(p);
+            ++c->retrieve_calls;
+            if (std::string_view(reinterpret_cast<const char*>(m), n) != "kr-meta")
+              return 1;
+            auto* buf = new uint8_t[c->key.size()];
+            std::memcpy(buf, c->key.data(), c->key.size());
+            *k = buf;
+            *l = c->key.size();
+            return 0;
+          },
+          [](void* p, uint8_t* k, size_t) {
+            delete[] k;
+            ++static_cast<Ctx*>(p)->free_calls;
+          },
+          [](void* p) { ++static_cast<Ctx*>(p)->release_calls; },
+      };
+    }
+  };
+
+  // Invalid args fail without calling release_ctx; NULL clears & releases ctx.
+  {
+    Ctx ctx{raw_key};
+    auto desc = ctx.Desc();
+    auto res = loon_reader_set_keyretriever(0, &desc);
+    EXPECT_EQ(res.err_code, LOON_INVALID_ARGS);
+    loon_ffi_free_result(&res);
+
+    ReaderResources rr;
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &rr.schema).ok());
+    ASSERT_NO_FATAL_FAILURE(
+        AssertSuccess(loon_reader_new(wr.groups, &rr.schema, nullptr, 0, &wr.read_props, &rr.reader)));
+    LoonKeyRetriever null_retrieve = desc;
+    null_retrieve.retrieve = nullptr;
+    res = loon_reader_set_keyretriever(rr.reader, &null_retrieve);
+    EXPECT_EQ(res.err_code, LOON_INVALID_ARGS);
+    loon_ffi_free_result(&res);
+    EXPECT_EQ(ctx.release_calls.load(), 0);
+
+    ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_reader_set_keyretriever(rr.reader, &desc)));
+    ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_reader_set_keyretriever(rr.reader, nullptr)));
+    EXPECT_EQ(ctx.release_calls.load(), 1);
+    res = loon_get_record_batch_reader(rr.reader, nullptr, &rr.stream);
+    EXPECT_FALSE(loon_ffi_is_success(&res));
+    loon_ffi_free_result(&res);
+  }
+
+  // Derived stream and chunk reader keep ctx alive after parent destroy.
+  {
+    Ctx ctx{raw_key};
+    auto desc = ctx.Desc();
+    ArrowSchema read_schema{};
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &read_schema).ok());
+    LoonReaderHandle reader_handle = 0;
+    ASSERT_NO_FATAL_FAILURE(
+        AssertSuccess(loon_reader_new(wr.groups, &read_schema, nullptr, 0, &wr.read_props, &reader_handle)));
+    if (read_schema.release)
+      read_schema.release(&read_schema);
+    ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_reader_set_keyretriever(reader_handle, &desc)));
+
+    ArrowArrayStream stream{};
+    LoonChunkReaderHandle chunk_reader = 0;
+    ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_get_record_batch_reader(reader_handle, nullptr, &stream)));
+    ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_get_chunk_reader(reader_handle, 0, nullptr, 0, &chunk_reader)));
+    loon_reader_destroy(reader_handle);
+    EXPECT_EQ(ctx.release_calls.load(), 0);
+
+    {
+      auto rb_reader = arrow::ImportRecordBatchReader(&stream).ValueOrDie();
+      std::shared_ptr<arrow::RecordBatch> actual;
+      ASSERT_TRUE(rb_reader->ReadNext(&actual).ok());
+      ASSERT_TRUE(actual && actual->Equals(*batch));
+    }
+    EXPECT_EQ(ctx.release_calls.load(), 0);
+
+    ArrowArray chunk_array{};
+    ArrowSchema chunk_schema{};
+    ASSERT_NO_FATAL_FAILURE(AssertSuccess(loon_get_chunk(chunk_reader, 0, &chunk_array, &chunk_schema)));
+    EXPECT_TRUE(arrow::ImportRecordBatch(&chunk_array, &chunk_schema).ValueOrDie()->Equals(*batch));
+    loon_chunk_reader_destroy(chunk_reader);
+    EXPECT_EQ(ctx.release_calls.load(), 1);
+    EXPECT_GT(ctx.retrieve_calls.load(), 0);
+    EXPECT_EQ(ctx.free_calls.load(), ctx.retrieve_calls.load());
   }
 }

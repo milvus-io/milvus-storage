@@ -415,10 +415,31 @@ LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
   RETURN_UNREACHABLE();
 }
 
-void loon_reader_set_keyretriever(LoonReaderHandle reader, const char* (*key_retriever)(const char* metadata)) {
-  assert(reader);
-  auto* cpp_reader = reinterpret_cast<Reader*>(reader);
-  cpp_reader->set_keyretriever(WrapCKeyRetriever(key_retriever));
+LoonFFIResult loon_reader_set_keyretriever(LoonReaderHandle reader, const LoonKeyRetriever* retriever) {
+  if (!reader) {
+    RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments: reader must not be null");
+  }
+  if (retriever && !retriever->retrieve) {
+    RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments: retriever->retrieve must not be null");
+  }
+
+  try {
+    auto* cpp_reader = reinterpret_cast<Reader*>(reader);
+    if (!retriever) {
+      cpp_reader->set_keyretriever({});
+      RETURN_SUCCESS();
+    }
+
+    CKeyRetrieverGuard kr_guard;
+    auto wrapped = WrapCKeyRetriever(*retriever, &kr_guard.holder);
+    cpp_reader->set_keyretriever(std::move(wrapped));
+    kr_guard.committed = true;
+    RETURN_SUCCESS();
+  } catch (std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
+
+  RETURN_UNREACHABLE();
 }
 
 LoonFFIResult loon_get_record_batch_reader(LoonReaderHandle reader,

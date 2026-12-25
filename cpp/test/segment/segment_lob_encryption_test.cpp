@@ -29,6 +29,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -684,17 +685,34 @@ TEST_F(SegmentLobEncryptionTest, CompactionRewriteKeyRotationAndPlaintextMigrati
 }
 
 namespace {
-std::unordered_map<std::string, std::string> g_ffi_keys;
-std::atomic<int> g_ffi_key_calls{0};
+struct FFITestKeyRetrieverCtx {
+  std::unordered_map<std::string, std::string> keys;
+  std::atomic<int> retrieve_calls{0}, free_calls{0}, release_calls{0};
 
-const char* FFITestKeyRetriever(const char* metadata) {
-  ++g_ffi_key_calls;
-  if (!metadata) {
-    return nullptr;
+  LoonKeyRetriever Desc() {
+    return {
+        this,
+        [](void* p, const uint8_t* m, size_t n, uint8_t** k, size_t* l) -> int {
+          auto* c = static_cast<FFITestKeyRetrieverCtx*>(p);
+          ++c->retrieve_calls;
+          auto it = m ? c->keys.find(std::string(reinterpret_cast<const char*>(m), n)) : c->keys.end();
+          if (it == c->keys.end())
+            return 1;
+          auto* buf = new uint8_t[it->second.size()];
+          if (!it->second.empty())
+            std::memcpy(buf, it->second.data(), it->second.size());
+          *k = buf;
+          *l = it->second.size();
+          return 0;
+        },
+        [](void* p, uint8_t* k, size_t) {
+          delete[] k;
+          ++static_cast<FFITestKeyRetrieverCtx*>(p)->free_calls;
+        },
+        [](void* p) { ++static_cast<FFITestKeyRetrieverCtx*>(p)->release_calls; },
+    };
   }
-  auto it = g_ffi_keys.find(metadata);
-  return it != g_ffi_keys.end() ? it->second.c_str() : nullptr;
-}
+};
 }  // namespace
 
 TEST_F(SegmentLobEncryptionTest, FFISegmentEncryptionAndRewriteKeyRotation) {
@@ -712,8 +730,10 @@ TEST_F(SegmentLobEncryptionTest, FFISegmentEncryptionAndRewriteKeyRotation) {
   ASSERT_STATUS_OK(txt_b.AppendNull());
   auto batch = arrow::RecordBatch::Make(text_schema, 3, {id_b.Finish().ValueOrDie(), txt_b.Finish().ValueOrDie()});
 
-  const std::string enc_key1 = arrow::util::base64_encode(MakeBinaryKey(32, 0x31));
-  const std::string enc_key2 = arrow::util::base64_encode(MakeBinaryKey(32, 0x82));
+  const std::string raw_key1 = MakeBinaryKey(32, 0x31);
+  const std::string raw_key2 = MakeBinaryKey(32, 0x82);
+  const std::string enc_key1 = arrow::util::base64_encode(raw_key1);
+  const std::string enc_key2 = arrow::util::base64_encode(raw_key2);
   const std::string seg1_rel = "ffi_seg1";
   const std::string seg2_rel = "ffi_seg2";
   const std::string lob_dir = "ffi_lobs/101";
@@ -797,14 +817,14 @@ TEST_F(SegmentLobEncryptionTest, FFISegmentEncryptionAndRewriteKeyRotation) {
   }
 
   // 3. Open segment 1 with key retriever, verify stream + take + filtered stream + chunk reader.
-  g_ffi_keys = {{"ffi-k1", enc_key1}};
-  g_ffi_key_calls = 0;
+  FFITestKeyRetrieverCtx ctx1{{{"ffi-k1", raw_key1}}};
+  const auto kr1 = ctx1.Desc();
 
   ArrowSchema rs1{};
   ASSERT_STATUS_OK(arrow::ExportSchema(*text_schema, &rs1));
   LoonSegmentReaderHandle reader1 = 0;
   ASSERT_NO_FATAL_FAILURE(AssertFFISuccess(loon_segment_reader_open_with_keyretriever(
-      seg1_rel.c_str(), ver1, -1, &rs1, nullptr, 0, &rcfg, &rpp, FFITestKeyRetriever, &reader1)));
+      seg1_rel.c_str(), ver1, -1, &rs1, nullptr, 0, &rcfg, &rpp, &kr1, &reader1)));
 
   {
     ArrowArrayStream stream{};
@@ -843,11 +863,14 @@ TEST_F(SegmentLobEncryptionTest, FFISegmentEncryptionAndRewriteKeyRotation) {
   wcfg2.lob_columns = &rewrite_lob_cfg;
   wcfg2.num_lob_columns = 1;
 
+  FFITestKeyRetrieverCtx write_ctx2{{{"ffi-k1", raw_key1}}};
+  const auto write_kr2 = write_ctx2.Desc();
+
   ArrowSchema ws2{};
   ASSERT_STATUS_OK(arrow::ExportSchema(*text_schema, &ws2));
   LoonSegmentWriterHandle writer2 = 0;
   ASSERT_NO_FATAL_FAILURE(
-      AssertFFISuccess(loon_segment_writer_new_with_keyretriever(&ws2, &wcfg2, &wpp2, FFITestKeyRetriever, &writer2)));
+      AssertFFISuccess(loon_segment_writer_new_with_keyretriever(&ws2, &wcfg2, &wpp2, &write_kr2, &writer2)));
   ASSERT_NO_FATAL_FAILURE(AssertFFISuccess(loon_segment_writer_write(writer2, &raw_chunk)));
   LoonSegmentWriteOutput out2{};
   ASSERT_NO_FATAL_FAILURE(AssertFFISuccess(loon_segment_writer_close(writer2, &out2)));
@@ -858,16 +881,21 @@ TEST_F(SegmentLobEncryptionTest, FFISegmentEncryptionAndRewriteKeyRotation) {
   loon_column_groups_destroy(out2.column_groups);
   loon_segment_write_output_free(&out2);
   loon_segment_writer_destroy(writer2);
+  EXPECT_EQ(write_ctx2.release_calls.load(), 1);
+  EXPECT_EQ(write_ctx2.free_calls.load(), write_ctx2.retrieve_calls.load());
   loon_chunk_reader_destroy(chunk_reader);
   loon_segment_reader_destroy(reader1);
+  EXPECT_EQ(ctx1.release_calls.load(), 1);
+  EXPECT_EQ(ctx1.free_calls.load(), ctx1.retrieve_calls.load());
 
   // 5. Read compacted segment 2 with ONLY key2 available (key1 retired).
-  g_ffi_keys = {{"ffi-k2", enc_key2}};
+  FFITestKeyRetrieverCtx ctx2{{{"ffi-k2", raw_key2}}};
+  const auto kr2 = ctx2.Desc();
   ArrowSchema rs2{};
   ASSERT_STATUS_OK(arrow::ExportSchema(*text_schema, &rs2));
   LoonSegmentReaderHandle reader2 = 0;
   ASSERT_NO_FATAL_FAILURE(AssertFFISuccess(loon_segment_reader_open_with_keyretriever(
-      seg2_rel.c_str(), ver2, -1, &rs2, nullptr, 0, &rcfg, &rpp, FFITestKeyRetriever, &reader2)));
+      seg2_rel.c_str(), ver2, -1, &rs2, nullptr, 0, &rcfg, &rpp, &kr2, &reader2)));
   {
     ArrowArrayStream stream{};
     ASSERT_NO_FATAL_FAILURE(AssertFFISuccess(loon_segment_reader_get_filtered_stream(reader2, nullptr, &stream)));
@@ -877,19 +905,67 @@ TEST_F(SegmentLobEncryptionTest, FFISegmentEncryptionAndRewriteKeyRotation) {
     ASSERT_NE(got, nullptr);
     EXPECT_TRUE(got->Equals(*batch));
   }
-  EXPECT_GT(g_ffi_key_calls.load(), 0);
+  EXPECT_GT(ctx2.retrieve_calls.load(), 0);
   loon_segment_reader_destroy(reader2);
+  EXPECT_EQ(ctx2.release_calls.load(), 1);
+  EXPECT_EQ(ctx2.free_calls.load(), ctx2.retrieve_calls.load());
 
-  // Invalid argument checks on the new C FFI entry points.
+  // Invalid argument and failure ownership checks on the C FFI entry points.
   {
     auto res = loon_segment_writer_new_with_keyretriever(nullptr, nullptr, nullptr, nullptr, nullptr);
     EXPECT_FALSE(loon_ffi_is_success(&res));
     loon_ffi_free_result(&res);
-
     res = loon_segment_reader_open_with_keyretriever(nullptr, -1, -1, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
                                                      nullptr);
     EXPECT_FALSE(loon_ffi_is_success(&res));
     loon_ffi_free_result(&res);
+
+    // Pre-guard validation (retrieve == nullptr) leaves schema unconsumed and skips release_ctx.
+    FFITestKeyRetrieverCtx fail_ctx;
+    LoonKeyRetriever null_retrieve = fail_ctx.Desc();
+    null_retrieve.retrieve = nullptr;
+    ArrowSchema ws_bad{};
+    ASSERT_STATUS_OK(arrow::ExportSchema(*text_schema, &ws_bad));
+    LoonSegmentWriterHandle bad_writer = 0;
+    res = loon_segment_writer_new_with_keyretriever(&ws_bad, &wcfg2, &wpp2, &null_retrieve, &bad_writer);
+    EXPECT_FALSE(loon_ffi_is_success(&res));
+    loon_ffi_free_result(&res);
+    EXPECT_NE(ws_bad.release, nullptr);
+    if (ws_bad.release)
+      ws_bad.release(&ws_bad);
+    EXPECT_EQ(fail_ctx.release_calls.load(), 0);
+
+    // Post-guard SegmentWriter::Create failure (missing writer.policy) disarms release_ctx.
+    const char* bad_keys[] = {"fs.storage_type", "fs.root_path"};
+    const char* bad_vals[] = {"local", root_.c_str()};
+    LoonProperties bad_wpp{};
+    ASSERT_NO_FATAL_FAILURE(AssertFFISuccess(loon_properties_create(bad_keys, bad_vals, 2, &bad_wpp)));
+    const auto fail_kr = fail_ctx.Desc();
+    ASSERT_STATUS_OK(arrow::ExportSchema(*text_schema, &ws_bad));
+    res = loon_segment_writer_new_with_keyretriever(&ws_bad, &wcfg2, &bad_wpp, &fail_kr, &bad_writer);
+    EXPECT_FALSE(loon_ffi_is_success(&res));
+    loon_ffi_free_result(&res);
+    EXPECT_EQ(ws_bad.release, nullptr);
+    if (bad_writer != 0)
+      loon_segment_writer_destroy(bad_writer);
+    EXPECT_EQ(fail_ctx.release_calls.load(), 0);
+    loon_properties_free(&bad_wpp);
+
+    // Post-guard SegmentReader::Open failure (wrong key) disarms release_ctx.
+    FFITestKeyRetrieverCtx wrong_ctx{{{"ffi-k2", raw_key1}}};
+    const auto wrong_kr = wrong_ctx.Desc();
+    ArrowSchema rs_bad{};
+    ASSERT_STATUS_OK(arrow::ExportSchema(*text_schema, &rs_bad));
+    LoonSegmentReaderHandle bad_reader = 0;
+    res = loon_segment_reader_open_with_keyretriever(seg2_rel.c_str(), ver2, -1, &rs_bad, nullptr, 0, &rcfg, &rpp,
+                                                     &wrong_kr, &bad_reader);
+    EXPECT_FALSE(loon_ffi_is_success(&res));
+    loon_ffi_free_result(&res);
+    if (bad_reader != 0)
+      loon_segment_reader_destroy(bad_reader);
+    EXPECT_GT(wrong_ctx.retrieve_calls.load(), 0);
+    EXPECT_EQ(wrong_ctx.free_calls.load(), wrong_ctx.retrieve_calls.load());
+    EXPECT_EQ(wrong_ctx.release_calls.load(), 0);
   }
 
   loon_properties_free(&wpp1);

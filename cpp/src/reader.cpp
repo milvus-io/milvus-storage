@@ -1437,9 +1437,15 @@ class ReaderImpl : public Reader {
   }
 
   void set_keyretriever(const std::function<std::string(const std::string&)>& callback) override {
-    std::lock_guard<std::mutex> lock(metadata_cache_mutex_);
-    metadata_cache_ = MetadataCache(metadata_cache_enabled(properties_));
-    key_retriever_callback_ = callback;
+    auto new_cache = MetadataCache(metadata_cache_enabled(properties_));
+    auto new_callback = callback;
+    {
+      std::lock_guard<std::mutex> lock(metadata_cache_mutex_);
+      std::swap(metadata_cache_, new_cache);
+      std::swap(key_retriever_callback_, new_callback);
+    }
+    // Destroy replaced cache and callback outside metadata_cache_mutex_ so
+    // release_ctx cannot deadlock if it acquires locks or runs finalizers.
   }
 };
 

@@ -70,11 +70,14 @@ LoonFFIResult loon_segment_writer_new(ArrowSchema* schema_raw,
 LoonFFIResult loon_segment_writer_new_with_keyretriever(ArrowSchema* schema_raw,
                                                         const LoonSegmentWriterConfig* config,
                                                         const LoonProperties* properties,
-                                                        const char* (*key_retriever)(const char* metadata),
+                                                        const LoonKeyRetriever* key_retriever,
                                                         LoonSegmentWriterHandle* out_handle) {
   if (!schema_raw || !config || !properties || !out_handle) {
     RETURN_ERROR(LOON_INVALID_ARGS,
                  "Invalid arguments: schema_raw, config, properties, and out_handle must not be null");
+  }
+  if (key_retriever && !key_retriever->retrieve) {
+    RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments: key_retriever->retrieve must not be null");
   }
 
   try {
@@ -94,18 +97,24 @@ LoonFFIResult loon_segment_writer_new_with_keyretriever(ArrowSchema* schema_raw,
     auto config_result = ConvertWriterConfig(config, props_map);
     RETURN_ARROW_ERROR_IF(config_result.status(), LOON_ARROW_ERROR, config_result.status().ToString());
     auto cpp_config = config_result.ValueOrDie();
-    cpp_config.key_retriever = WrapCKeyRetriever(key_retriever);
 
     // resolve filesystem from properties via the fs cache
     auto fs_result = FilesystemCache::getInstance().get(props_map, cpp_config.segment_path);
     RETURN_ARROW_ERROR_IF(fs_result.status(), LOON_ARROW_ERROR, fs_result.status().ToString());
     auto fs = std::move(fs_result).ValueOrDie();
 
+    // Arm ctx ownership only for SegmentWriter::Create and disarm on failure.
+    CKeyRetrieverGuard kr_guard;
+    if (key_retriever) {
+      cpp_config.key_retriever = WrapCKeyRetriever(*key_retriever, &kr_guard.holder);
+    }
+
     // create segment writer
     auto writer_result = SegmentWriter::Create(fs, schema, cpp_config);
     RETURN_ARROW_ERROR_IF(writer_result.status(), LOON_ARROW_ERROR, writer_result.status().ToString());
 
     auto writer = std::move(writer_result).ValueOrDie();
+    kr_guard.committed = true;
     *out_handle = reinterpret_cast<LoonSegmentWriterHandle>(writer.release());
 
     RETURN_SUCCESS();
