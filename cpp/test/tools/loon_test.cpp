@@ -70,8 +70,7 @@ class LoonTest : public ::testing::Test {
     FilesystemCache::getInstance().clean();
   }
 
-  arrow::Result<std::vector<iceberg::IcebergFileInfo>> PlanIcebergTable(
-      const iceberg::IcebergTestTableInfo& table_info) {
+  arrow::Result<iceberg::IcebergPlan> PlanIcebergTable(const iceberg::IcebergTestTableInfo& table_info) {
     ARROW_ASSIGN_OR_RAISE(auto config,
                           FilesystemCache::resolve_config(std::make_shared<const api::Properties>(properties_),
                                                           table_info.metadata_location));
@@ -96,7 +95,8 @@ void VerifyPaimonManifestRoundTrip(const std::string& source,
                                    uint32_t dimension = 0) {
   ASSERT_STATUS_OK(paimon::CreateTestTable(source, rows, mode, deletions, file_format, dimension).status());
   ASSERT_AND_ASSIGN(auto* format, Format::get(LOON_FORMAT_PAIMON_TABLE));
-  ASSERT_AND_ASSIGN(auto files, format->explore(source, properties));
+  ASSERT_AND_ASSIGN(auto exploration, format->explore(source, properties));
+  auto& files = exploration.files;
   ASSERT_FALSE(files.empty());
 
   const std::vector<std::string> columns =
@@ -172,7 +172,8 @@ TEST_F(LoonTest, CreateAndReadIceberg) {
   ASSERT_AND_ASSIGN(auto table_info, CreateTestTable(table_dir_, num_rows, false, {}));
 
   // 2. Explore via PlanFiles
-  ASSERT_AND_ASSIGN(auto file_infos, PlanIcebergTable(table_info));
+  ASSERT_AND_ASSIGN(auto table_plan, PlanIcebergTable(table_info));
+  auto& file_infos = table_plan.files;
   ASSERT_EQ(file_infos.size(), 1);
 
   // 3. Build ColumnGroup and commit manifest via Transaction
@@ -238,7 +239,8 @@ TEST_F(LoonTest, CreateAndTakeWithDeletes) {
 
   ASSERT_AND_ASSIGN(auto table_info, CreateTestTable(table_dir_, num_rows, true, deleted_positions));
 
-  ASSERT_AND_ASSIGN(auto file_infos, PlanIcebergTable(table_info));
+  ASSERT_AND_ASSIGN(auto table_plan, PlanIcebergTable(table_info));
+  auto& file_infos = table_plan.files;
   ASSERT_EQ(file_infos.size(), 1);
   ASSERT_FALSE(file_infos[0].delete_metadata_json.empty());
 
@@ -292,7 +294,8 @@ TEST_F(LoonTest, SequentialReadFiltersDeletes) {
 
   ASSERT_AND_ASSIGN(auto table_info, CreateTestTable(table_dir_, num_rows, true, deleted_positions));
 
-  ASSERT_AND_ASSIGN(auto file_infos, PlanIcebergTable(table_info));
+  ASSERT_AND_ASSIGN(auto table_plan, PlanIcebergTable(table_info));
+  auto& file_infos = table_plan.files;
 
   std::vector<ColumnGroupFile> files;
   {
@@ -354,7 +357,8 @@ TEST_F(LoonTest, ManifestPreservesDeleteMetadata) {
 
   ASSERT_AND_ASSIGN(auto table_info, CreateTestTable(table_dir_, num_rows, true, deleted_positions));
 
-  ASSERT_AND_ASSIGN(auto file_infos, PlanIcebergTable(table_info));
+  ASSERT_AND_ASSIGN(auto table_plan, PlanIcebergTable(table_info));
+  auto& file_infos = table_plan.files;
 
   // Commit manifest with delete metadata
   std::vector<ColumnGroupFile> files;

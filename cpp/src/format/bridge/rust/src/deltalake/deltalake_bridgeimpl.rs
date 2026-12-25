@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use cxx::SharedPtr;
+use delta_kernel::actions::deletion_vector::DeletionVectorDescriptor;
 use delta_kernel::arrow::datatypes::Schema as ArrowSchema;
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
@@ -33,6 +34,7 @@ use url::Url;
 use crate::TOKIO_RT;
 use crate::deltalake_engine::DeltaEngine;
 use crate::deltalake_ffi::{DeltaFileInfo, DeltaFilesystemBinding};
+use crate::deltalake_fingerprint::{DeleteIdentity, DeltaFingerprint};
 use crate::deltalake_object_store::{DeltaObjectStore, DeltaPathBinding};
 use crate::deltalake_reader::ProjectionCache;
 use crate::lance_ffi::FileSystemWrapper;
@@ -182,6 +184,8 @@ fn open_snapshot_impl(
         .with_stats(StatsOptions::json_only())
         .without_row_transforms()
         .build()?;
+    // Build once, only when Explore emits its first live file.
+    let mut fingerprints = None;
     let mut context = DeltaSnapshotContext {
         engine: engine.clone(),
         snapshot,
@@ -217,13 +221,14 @@ fn open_snapshot_impl(
                 .validate_url(&location)
                 .map_err(|error| unsupported(error))?;
             validate_partitions(&candidate, &partition_fields, mapping)?;
-            let dv_string_bytes =
+            let (dv_string_bytes, deletion) =
                 validate_deletion_location(&candidate.dv_info, &table_url, &binding)?;
             ensure!(
                 candidate.size >= 0,
                 "{INVALID} negative Delta file size: {location}"
             );
 
+            let file_size = candidate.size as u64;
             let deleted = candidate
                 .dv_info
                 .cardinality()
@@ -235,11 +240,7 @@ fn open_snapshot_impl(
             let physical_rows = match &candidate.stats {
                 Some(stats) => stats.num_records,
                 None if explore => TOKIO_RT
-                    .block_on(load_footer_row_count(
-                        store.clone(),
-                        &location,
-                        candidate.size as u64,
-                    ))
+                    .block_on(load_footer_row_count(store.clone(), &location, file_size))
                     .with_context(|| format!("Cannot count Delta file {location}"))?,
                 None => 0,
             };
@@ -258,7 +259,7 @@ fn open_snapshot_impl(
                     .insert(
                         key,
                         CachedScanFile {
-                            size: candidate.size as u64,
+                            size: file_size,
                             num_records: candidate.stats.map(|stats| stats.num_records),
                             dv_info: candidate.dv_info,
                             batch_index,
@@ -272,9 +273,26 @@ fn open_snapshot_impl(
                 "{INVALID} duplicate active Delta data path: {location}"
             );
             if rows != 0 {
+                let calculator = match &fingerprints {
+                    Some(value) => value,
+                    None => fingerprints.insert(DeltaFingerprint::new(
+                        &context.snapshot,
+                        &table_url,
+                        &context.physical_schema,
+                    )?),
+                };
+                let fingerprint = calculator.calculate(
+                    &location,
+                    file_size,
+                    physical_rows,
+                    &candidate.partition_values,
+                    deletion.as_ref(),
+                    rows,
+                )?;
                 context.files.push(DeltaFileInfo {
+                    fingerprint,
                     path: location.to_string(),
-                    file_size: candidate.size as u64,
+                    file_size,
                     row_count: rows,
                 });
             }
@@ -423,28 +441,28 @@ fn validate_partitions(
 // never make Kernel's serde representation part of our persisted descriptor.
 #[derive(Deserialize)]
 struct DvEnvelope {
-    deletion_vector: Option<delta_kernel::actions::deletion_vector::DeletionVectorDescriptor>,
+    deletion_vector: Option<DeletionVectorDescriptor>,
 }
 
-fn validate_deletion_location(
+pub(crate) fn validate_deletion_location(
     info: &DvInfo,
     root: &Url,
     binding: &DeltaPathBinding,
-) -> Result<usize> {
+) -> Result<(usize, Option<DeleteIdentity>)> {
     if !info.has_vector() {
-        return Ok(0);
+        return Ok((0, None));
     }
     let envelope: DvEnvelope =
         serde_json::from_value(serde_json::to_value(info)?).map_err(invalid)?;
-    if let Some(descriptor) = envelope.deletion_vector {
-        if let Some(location) = descriptor.absolute_path(root)? {
-            binding.validate_url(&location).map_err(unsupported)?;
-        }
-        // Account for the descriptor's retained path/inline bytes during this
-        // existing inspection pass instead of re-serializing it for estimates.
-        return Ok(descriptor.path_or_inline_dv.len());
+    let descriptor = envelope
+        .deletion_vector
+        .ok_or_else(|| invalid("missing deletion descriptor"))?;
+    let bytes = descriptor.path_or_inline_dv.len();
+    let location = descriptor.absolute_path(root)?;
+    if let Some(location) = &location {
+        binding.validate_url(location).map_err(unsupported)?;
     }
-    Ok(0)
+    Ok((bytes, Some(DeleteIdentity::new(descriptor, location))))
 }
 
 #[derive(Deserialize)]

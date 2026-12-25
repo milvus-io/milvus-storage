@@ -7837,6 +7837,7 @@ dependencies = [
  "roaring",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "snafu 0.9.1",
  "sqlparser 0.55.0",
  "take_mut",

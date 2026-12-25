@@ -25,6 +25,7 @@
 
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/ffi_exttable_c.h"
+#include "milvus-storage/ffi_fiu_c.h"
 
 #define TEST_ROOT_PATH FFI_TEST_ROOT_PATH
 #define TEST_BASE_PATH "external-test-dir"
@@ -226,18 +227,18 @@ static void test_exttable_explore_and_read(void) {
   }
   char* columns_cstrs[3] = {"int64_field", "int32_field", "string_field"};
 
-  uint64_t num_of_files = 0;
-  char* out_column_groups_file_path = NULL;
+  LoonExploreResult result = {0};
   char data_path_with_prefix[1024];
   snprintf(data_path_with_prefix, sizeof(data_path_with_prefix), "%s/_data/", data_path);
 
-  rc = loon_exttable_explore((const char**)(columns_cstrs), 3, "parquet", base_dir, data_path_with_prefix, &rp,
-                             &num_of_files, &out_column_groups_file_path);
+  rc =
+      loon_exttable_explore((const char**)(columns_cstrs), 3, "parquet", base_dir, data_path_with_prefix, &rp, &result);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
-  ck_assert_int_eq(num_of_files, 10);
+  ck_assert(!result.has_snapshot_id);
+  ck_assert_int_eq(result.num_of_files, 10);
 
   LoonManifest* out_cmanifest = NULL;
-  rc = loon_exttable_read_manifest(out_column_groups_file_path, &rp, &out_cmanifest);
+  rc = loon_exttable_read_manifest(result.column_groups_file_path, &rp, &out_cmanifest);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
   // Check column groups (embedded in manifest)
@@ -262,7 +263,24 @@ static void test_exttable_explore_and_read(void) {
     ck_assert_int_eq(ccg0->files[i].num_properties, 0);
   }
 
-  loon_free_cstr(out_column_groups_file_path);
+  loon_free_cstr(result.column_groups_file_path);
+  if (loon_fiu_is_enabled()) {
+    const char* fault = loon_fiukey_manifest_commit_fail;
+    rc = loon_fiu_enable(fault, (uint32_t)strlen(fault), 1);
+    ck_assert(loon_ffi_is_success(&rc));
+    loon_ffi_free_result(&rc);
+    char failure_dir[1024];
+    snprintf(failure_dir, sizeof(failure_dir), "%s/fail", base_dir);
+    LoonExploreResult failed = {0};
+    rc = loon_exttable_explore((const char**)columns_cstrs, 3, "parquet", failure_dir, data_path_with_prefix, &rp,
+                               &failed);
+    loon_fiu_disable_all();
+    ck_assert(!loon_ffi_is_success(&rc));
+    ck_assert_int_eq(rc.err_code, loon_errcode_logical);
+    ck_assert(!failed.num_of_files && !failed.column_groups_file_path && !failed.snapshot_id &&
+              !failed.has_snapshot_id);
+    loon_ffi_free_result(&rc);
+  }
   loon_manifest_destroy(out_cmanifest);
   clean_test_dir(fs, base_dir);
   clean_test_dir(fs, data_path);
@@ -672,18 +690,18 @@ static void test_exttable_explore_file_paths_valid(void) {
   }
 
   char* columns_cstrs[3] = {"int64_field", "int32_field", "string_field"};
-  uint64_t num_of_files = 0;
-  char* out_column_groups_file_path = NULL;
+  LoonExploreResult result = {0};
   char data_path_with_prefix[1024];
   snprintf(data_path_with_prefix, sizeof(data_path_with_prefix), "%s/_data/", data_path);
 
-  rc = loon_exttable_explore((const char**)(columns_cstrs), 3, "parquet", base_dir, data_path_with_prefix, &rp,
-                             &num_of_files, &out_column_groups_file_path);
+  rc =
+      loon_exttable_explore((const char**)(columns_cstrs), 3, "parquet", base_dir, data_path_with_prefix, &rp, &result);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
-  ck_assert_int_eq(num_of_files, 3);
+  ck_assert(!result.has_snapshot_id);
+  ck_assert_int_eq(result.num_of_files, 3);
 
   LoonManifest* out_cmanifest = NULL;
-  rc = loon_exttable_read_manifest(out_column_groups_file_path, &rp, &out_cmanifest);
+  rc = loon_exttable_read_manifest(result.column_groups_file_path, &rp, &out_cmanifest);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
   LoonColumnGroup* ccg0 = &(out_cmanifest->column_groups.column_group_array[0]);
@@ -708,7 +726,7 @@ static void test_exttable_explore_file_paths_valid(void) {
     printf("Verified file path[%d]: %s\n", i, file_path);
   }
 
-  loon_free_cstr(out_column_groups_file_path);
+  loon_free_cstr(result.column_groups_file_path);
   loon_manifest_destroy(out_cmanifest);
   clean_test_dir(fs, base_dir);
   clean_test_dir(fs, data_path);
@@ -716,7 +734,80 @@ static void test_exttable_explore_file_paths_valid(void) {
   loon_properties_free(&rp);
 }
 
+// An empty Delta table still has a snapshot. Zero must not be mistaken for absence.
+static void test_explore_delta_zero(void) {
+  const char* keys[] = {"fs.storage_type", "fs.root_path"};
+  const char* values[] = {"local", TEST_ROOT_PATH};
+  LoonProperties props = {0};
+  LoonFFIResult rc = loon_properties_create(keys, values, 2, &props);
+  ck_assert(loon_ffi_is_success(&rc));
+  FileSystemHandle fs = get_fs(&props);
+  const char* root = TEST_BASE_PATH "-delta-zero";
+  const char* path = TEST_BASE_PATH "-delta-zero/_delta_log/00000000000000000000.json";
+  const char* commit =
+      "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n"
+      "{\"metaData\":{\"id\":\"bf692c52-1384-41b8-a8d0-99413a3400bc\","
+      "\"format\":{\"provider\":\"parquet\",\"options\":{}},"
+      "\"schemaString\":\"{\\\"type\\\":\\\"struct\\\",\\\"fields\\\":["
+      "{\\\"name\\\":\\\"id\\\",\\\"type\\\":\\\"long\\\","
+      "\\\"nullable\\\":true,\\\"metadata\\\":{}}]}\","
+      "\"partitionColumns\":[],\"configuration\":{}}}\n";
+  clean_test_dir(fs, root);
+  ensure_test_dir(fs, TEST_BASE_PATH "-delta-zero/_delta_log");
+  rc = loon_filesystem_write_file(fs, path, strlen(path), (const uint8_t*)commit, strlen(commit), NULL, 0);
+  ck_assert(loon_ffi_is_success(&rc));
+
+  const char* columns[] = {"id"};
+  LoonExploreResult result = {0};
+  rc = loon_exttable_explore(columns, 1, "deltalake-table", TEST_BASE_PATH "-delta-zero/plan", root, &props, &result);
+  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
+  ck_assert(result.has_snapshot_id && result.snapshot_id == 0);
+  ck_assert(result.num_of_files == 0 && result.column_groups_file_path != NULL);
+  loon_free_cstr(result.column_groups_file_path);
+
+  // A stats-only Add exercises the property through Explore, Avro and the C manifest.
+  const char* append_path = TEST_BASE_PATH "-delta-zero/_delta_log/00000000000000000001.json";
+  const char* add =
+      "{\"add\":{\"path\":\"a.parquet\",\"partitionValues\":{},\"size\":64,"
+      "\"modificationTime\":0,\"dataChange\":true,\"stats\":\"{\\\"numRecords\\\":4}\"}}\n";
+  rc = loon_filesystem_write_file(fs, append_path, strlen(append_path), (const uint8_t*)add, strlen(add), NULL, 0);
+  ck_assert(loon_ffi_is_success(&rc));
+  rc = loon_exttable_explore(columns, 1, "deltalake-table", TEST_BASE_PATH "-delta-zero/next", root, &props, &result);
+  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
+  ck_assert(result.has_snapshot_id && result.snapshot_id == 1 && result.num_of_files == 1);
+  LoonManifest* manifest = NULL;
+  rc = loon_exttable_read_manifest(result.column_groups_file_path, &props, &manifest);
+  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
+  const LoonColumnGroupFile* file = manifest->column_groups.column_group_array[0].files;
+  const char* fingerprint = NULL;
+  for (size_t i = 0; i < file->num_properties; ++i) {
+    if (strcmp(file->property_keys[i], "fingerprint") == 0) {
+      fingerprint = file->property_values[i];
+    }
+  }
+  ck_assert(fingerprint && strncmp(fingerprint, "v1:", 3) == 0);
+  ck_assert(strlen(fingerprint) == 67 && strspn(fingerprint + 3, "0123456789abcdef") == 64);
+  loon_manifest_destroy(manifest);
+  loon_free_cstr(result.column_groups_file_path);
+  clean_test_dir(fs, root);
+  loon_filesystem_destroy(fs);
+  loon_properties_free(&props);
+}
+
+static void test_explore_invalid_output(void) {
+  LoonFFIResult rc = loon_exttable_explore(NULL, 0, NULL, NULL, NULL, NULL, NULL);
+  ck_assert_int_eq(rc.err_code, LOON_INVALID_ARGS);
+  loon_ffi_free_result(&rc);
+  LoonExploreResult result = {7, "stale", 42, true};
+  rc = loon_exttable_explore(NULL, 0, NULL, NULL, NULL, NULL, &result);
+  ck_assert_int_eq(rc.err_code, LOON_INVALID_ARGS);
+  loon_ffi_free_result(&rc);
+  ck_assert(!result.num_of_files && !result.column_groups_file_path && !result.snapshot_id && !result.has_snapshot_id);
+}
+
 void run_external_suite(void) {
+  RUN_TEST(test_explore_invalid_output);
+  RUN_TEST(test_explore_delta_zero);
   RUN_TEST(test_exttable_explore_and_read);
   RUN_TEST(test_exttable_explore_file_paths_valid);
   RUN_TEST(test_exttable_get_file_info_single_file_parquet);

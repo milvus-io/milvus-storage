@@ -10,8 +10,8 @@
 #include "milvus-storage/format/deltalake/deltalake_format_reader.h"
 
 namespace milvus_storage {
-arrow::Result<std::vector<api::ColumnGroupFile>> DeltaLakeFormat::explore(
-    const std::string& explore_dir, const std::shared_ptr<const api::Properties>& properties) {
+arrow::Result<ExploreResult> DeltaLakeFormat::explore(const std::string& explore_dir,
+                                                      const std::shared_ptr<const api::Properties>& properties) {
   ARROW_ASSIGN_OR_RAISE(auto location, deltalake::ResolveLocation(explore_dir, properties));
   ARROW_ASSIGN_OR_RAISE(auto version, api::GetValue<int64_t>(properties, PROPERTY_READER_EXTTABLE_SNAPSHOT_ID));
   ARROW_ASSIGN_OR_RAISE(auto snapshot, deltalake::BlockingDeltaSnapshot::Open(location.url, version,
@@ -20,6 +20,9 @@ arrow::Result<std::vector<api::ColumnGroupFile>> DeltaLakeFormat::explore(
   const auto snapshot_version = snapshot->Version();
   if (snapshot_version > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
     return arrow::Status::Invalid("Delta snapshot version exceeds the supported int64 range");
+  }
+  if (version >= 0 && snapshot_version != static_cast<uint64_t>(version)) {
+    return arrow::Status::Invalid("Delta snapshot differs from requested version");
   }
   const auto descriptor = deltalake::SnapshotDescriptor{.table_uri = std::move(table_uri),
                                                         .snapshot_version = static_cast<int64_t>(snapshot_version)}
@@ -30,9 +33,10 @@ arrow::Result<std::vector<api::ColumnGroupFile>> DeltaLakeFormat::explore(
     api::ColumnGroupFile file{std::move(path), 0, static_cast<int64_t>(info.row_count), {}};
     file.Set(api::kPropertyFileSize, info.file_size);
     file.Set(api::kPropertyMetadata, descriptor);
+    file.Set(api::kPropertyFingerprint, info.fingerprint);
     files.push_back(std::move(file));
   }
-  return files;
+  return ExploreResult{std::move(files), static_cast<int64_t>(snapshot_version)};
 }
 
 arrow::Result<std::shared_ptr<FormatReader>> DeltaLakeFormat::create_reader(

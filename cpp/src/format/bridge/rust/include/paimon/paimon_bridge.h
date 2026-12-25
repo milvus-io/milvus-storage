@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include <arrow/c/abi.h>
 
 #include <cstdint>
@@ -52,11 +54,16 @@ std::shared_ptr<arrow::RecordBatchReader> WrapPaimonRecordBatchReader(std::share
                                                                       std::shared_ptr<arrow::Schema> output_schema);
 }  // namespace internal
 
-arrow::Result<std::vector<PaimonFileInfo>> PlanFiles(const std::string& table_location,
-                                                     int64_t snapshot_id,
-                                                     const std::string& scan_mode,
-                                                     const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
-                                                     const StorageOptions& read_options);
+struct PaimonPlan {
+  std::vector<PaimonFileInfo> files;
+  std::optional<int64_t> snapshot_id;
+};
+
+arrow::Result<PaimonPlan> PlanFiles(const std::string& table_location,
+                                    int64_t snapshot_id,
+                                    const std::string& scan_mode,
+                                    const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
+                                    const StorageOptions& read_options);
 
 arrow::Result<std::vector<uint64_t>> ReadDeletionVector(const std::string& path,
                                                         const std::string& data_file_path,

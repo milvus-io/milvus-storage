@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from milvus_storage import ColumnGroup, ExternalTable, Reader, Transaction
+from milvus_storage.exceptions import FFIError
 from milvus_storage.manifest import ColumnGroups
 
 
@@ -198,7 +200,8 @@ def _expected_data(table: _DeltaTable, groups: List[ColumnGroup], version: int) 
             expected = files[file.path]
             assert file.start_index == 0
             assert file.end_index == expected.num_rows
-            assert set(file.properties) == {"metadata", "file_size"}
+            assert set(file.properties) == {"metadata", "file_size", "fingerprint"}
+            assert re.fullmatch(r"v1:[0-9a-f]{64}", file.properties["fingerprint"])
             assert int(file.properties["file_size"]) == table.sizes[file.path]
             assert file.metadata.decode("utf-8") == file.properties["metadata"]
             assert json.loads(file.properties["metadata"]) == {
@@ -263,6 +266,53 @@ def test_deltalake_import_preserves_metadata_and_reads(
     _assert_reads(target, delta_table.schema, properties, expected)
 
 
+def test_deltalake_fingerprint_tracks_corrected_add_size(
+    delta_table, tmp_path, default_properties
+):
+    properties = {**default_properties, "fs.root_path": "/"}
+    log = delta_table.path / "_delta_log"
+    actions = map(json.loads, (log / f"{0:020d}.json").read_text().splitlines())
+    add = next(a["add"] for a in actions if a.get("add", {}).get("path") == "part-b.parquet")
+    path = delta_table.file_uri(add["path"])
+
+    def fingerprint(version):
+        groups = _import_snapshot(delta_table, tmp_path / str(version), properties, version)
+        return next(f.properties["fingerprint"] for f in groups[0].files if f.path == path)
+
+    original = fingerprint(0)
+    # Re-log the same immutable file with a different declared size, then correct it.
+    for version, delta in [(1, 1), (2, 0)]:
+        updated = {"add": {**add, "size": add["size"] + delta}}
+        delta_table.write_file(
+            f"_delta_log/{version:020d}.json",
+            (json.dumps(updated) + "\n").encode(),
+        )
+    assert fingerprint(2) == original
+    assert fingerprint(1) != original
+
+
+def test_deltalake_fingerprint_tracks_partial_replacement(
+    delta_table, tmp_path, default_properties
+):
+    properties = {**default_properties, "fs.root_path": "/"}
+
+    def fingerprints(name):
+        groups = _import_snapshot(delta_table, tmp_path / name, properties)
+        return {f.path: f.properties["fingerprint"] for f in groups[0].files}
+
+    before = fingerprints("before")
+    retained = delta_table.file_uri("part a.parquet")
+    removed = delta_table.file_uri("part-b.parquet")
+    delta_table.commit(
+        1,
+        {"replacement.parquet": delta_table.snapshots[0][removed]},
+        removed=("part-b.parquet",),
+    )
+    after = fingerprints("after")
+    assert after[retained] == before[retained]
+    assert after[delta_table.file_uri("replacement.parquet")] not in before.values()
+
+
 @pytest.mark.parametrize("snapshot_id", [-1, 0])
 def test_deltalake_import_stays_pinned_after_source_replacement(
     delta_table, tmp_path, default_properties, batch_generator, snapshot_id
@@ -279,9 +329,13 @@ def test_deltalake_import_stays_pinned_after_source_replacement(
     new_expected = _expected_data(delta_table, new_groups, 1)
     assert new_expected.num_rows == 10
 
-    # Reader configuration must not override a persisted descriptor's exact version.
+    # Latest is only resolved by Explore. The reader keeps the persisted version for -1.
+    fallback = {**properties, "reader.exttable.snapshot_id": "-1"}
+    _assert_reads(old_target, delta_table.schema, fallback, old_expected)
+    # The replacement removed the old files, so an exact override must reject them.
     read_properties = {**properties, "reader.exttable.snapshot_id": "1"}
-    _assert_reads(old_target, delta_table.schema, read_properties, old_expected)
+    with pytest.raises((FFIError, pa.ArrowException), match="not active"):
+        _assert_reads(old_target, delta_table.schema, read_properties, old_expected)
     _assert_reads(new_target, delta_table.schema, read_properties, new_expected)
     pinned_groups = _import_snapshot(delta_table, tmp_path / "explicit_zero", properties, 0)
     assert sorted(_file_descriptors(pinned_groups)) == sorted(_file_descriptors(old_groups))
@@ -340,7 +394,7 @@ assert actual.to_pydict() == expected['data']
         expected = _expected_data(delta_table, groups, version)
         payload = {
             "target": str(target),
-            "properties": {**properties, "reader.exttable.snapshot_id": "1"},
+            "properties": {**properties, "reader.exttable.snapshot_id": "-1"},
             "schema": [
                 (field.name, str(field.type), field.nullable) for field in delta_table.schema
             ],

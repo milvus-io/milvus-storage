@@ -419,12 +419,12 @@ static arrow::Result<std::vector<ColumnGroupFile>> ExploreIceberg(const std::str
     ARROW_ASSIGN_OR_RAISE(iceberg_uri, StorageUri::Make(parsed_uri, false));
   }
 
-  ARROW_ASSIGN_OR_RAISE(auto file_infos,
+  ARROW_ASSIGN_OR_RAISE(auto plan,
                         milvus_storage::iceberg::PlanFiles(iceberg_uri, snapshot_id, filesystem, read_options));
 
   std::vector<ColumnGroupFile> files;
-  files.reserve(file_infos.size());
-  for (const auto& info : file_infos) {
+  files.reserve(plan.files.size());
+  for (const auto& info : plan.files) {
     auto milvus_path = milvus_storage::iceberg::ToMilvusUri(info.data_file_path, fs_config.address);
 
     std::unordered_map<std::string, std::string> file_props;

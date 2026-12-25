@@ -360,8 +360,10 @@ TEST_F(IcebergBridgeTest, PlanFilesUsesSuppliedFilesystem) {
   auto counters = std::make_shared<FilesystemCallCounters>();
   auto filesystem = std::make_shared<CountingFileSystem>(counters);
 
-  ASSERT_AND_ASSIGN(auto files, PlanFiles(table_info.metadata_location, table_info.snapshot_id, filesystem,
-                                          ToReaderOptions(LocalReaderConfig())));
+  ASSERT_AND_ASSIGN(auto plan, PlanFiles(table_info.metadata_location, table_info.snapshot_id, filesystem,
+                                         ToReaderOptions(LocalReaderConfig())));
+  EXPECT_EQ(plan.snapshot_id, table_info.snapshot_id);
+  auto& files = plan.files;
 
   ASSERT_FALSE(files.empty());
   EXPECT_GT(counters->get_file_info.load(std::memory_order_relaxed), 0);
@@ -438,8 +440,10 @@ TEST_F(IcebergBridgeTest, PlanFilesReleasesFilesystemLease) {
   {
     auto filesystem = std::make_shared<FileSystemProxy>("/", std::make_shared<arrow::fs::LocalFileSystem>());
     weak = filesystem;
-    ASSERT_AND_ASSIGN(auto files, PlanFiles(table_info.metadata_location, table_info.snapshot_id, filesystem,
-                                            ToReaderOptions(LocalReaderConfig())));
+    ASSERT_AND_ASSIGN(auto plan, PlanFiles(table_info.metadata_location, table_info.snapshot_id, filesystem,
+                                           ToReaderOptions(LocalReaderConfig())));
+    EXPECT_EQ(plan.snapshot_id, table_info.snapshot_id);
+    auto& files = plan.files;
     ASSERT_FALSE(files.empty());
     filesystem.reset();
   }
@@ -505,10 +509,12 @@ TEST_F(IcebergBridgeTest, PlanFilesSurvivesFilesystemCacheClearDuringInflightRea
                                       snapshot_id = table_info.snapshot_id, filesystem = std::move(lease),
                                       keys = std::move(keys), values = std::move(values)]() mutable {
         return CatchRustResult<size_t>("Failed to plan Iceberg files", [&]() {
-          auto files = ffi::iceberg_plan_files(std::move(filesystem),
-                                               rust::Str(metadata_location.data(), metadata_location.length()),
-                                               snapshot_id, std::move(keys), std::move(values));
-          return files.size();
+          auto plan = ffi::iceberg_plan_files(std::move(filesystem),
+                                              rust::Str(metadata_location.data(), metadata_location.length()),
+                                              snapshot_id, std::move(keys), std::move(values));
+          EXPECT_TRUE(plan.has_snapshot_id);
+          EXPECT_EQ(plan.snapshot_id, snapshot_id);
+          return plan.files.size();
         });
       });
 

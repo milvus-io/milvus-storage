@@ -22,9 +22,11 @@
 #include <chrono>
 
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <numeric>
 #include <sstream>
+#include <string_view>
 #include <type_traits>
 #include <unordered_set>
 #include <variant>
@@ -39,6 +41,7 @@
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/column_group_reader.h"
+#include "milvus-storage/format/deltalake/deltalake_format_reader.h"
 #include "milvus-storage/format/format.h"
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/format/lance/lance_common.h"
@@ -266,7 +269,8 @@ class ExternalTableTest : public ::testing::TestWithParam<std::string> {
     ARROW_ASSIGN_OR_RAISE(auto schema, deltalake::test::WriteTable(fs_, path, num_rows, 1, deleted_ids));
     ARROW_ASSIGN_OR_RAISE(auto uri, deltalake::test::ExploreUri(fs_config_, path));
     ARROW_ASSIGN_OR_RAISE(auto* format, Format::get(LOON_FORMAT_DELTALAKE_TABLE));
-    ARROW_ASSIGN_OR_RAISE(auto files, format->explore(uri, std::make_shared<const api::Properties>(properties_)));
+    ARROW_ASSIGN_OR_RAISE(auto exploration, format->explore(uri, std::make_shared<const api::Properties>(properties_)));
+    auto& files = exploration.files;
     if (files.size() != 1) {
       return arrow::Status::Invalid("Expected exactly one Delta data file, got ", files.size());
     }
@@ -321,8 +325,9 @@ class ExternalTableTest : public ::testing::TestWithParam<std::string> {
     ARROW_ASSIGN_OR_RAISE(auto storage_options, iceberg::ToWriterOptions(fs_config_));
 
     ARROW_ASSIGN_OR_RAISE(auto table_info, iceberg::CreateTestTable(table_uri, num_rows, false, {}, storage_options));
-    ARROW_ASSIGN_OR_RAISE(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
-                                                              iceberg::ToReaderOptions(fs_config_)));
+    ARROW_ASSIGN_OR_RAISE(auto plan, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
+                                                        iceberg::ToReaderOptions(fs_config_)));
+    auto& file_infos = plan.files;
     if (file_infos.empty()) {
       return arrow::Status::Invalid("PlanFiles returned no files");
     }
@@ -343,8 +348,9 @@ class ExternalTableTest : public ::testing::TestWithParam<std::string> {
 
     ARROW_ASSIGN_OR_RAISE(auto table_info,
                           iceberg::CreateTestTable(table_uri, num_rows, true, deleted_ids, storage_options));
-    ARROW_ASSIGN_OR_RAISE(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
-                                                              iceberg::ToReaderOptions(fs_config_)));
+    ARROW_ASSIGN_OR_RAISE(auto plan, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
+                                                        iceberg::ToReaderOptions(fs_config_)));
+    auto& file_infos = plan.files;
     if (file_infos.empty()) {
       return arrow::Status::Invalid("PlanFiles returned no files");
     }
@@ -551,7 +557,8 @@ class ExternalSplitColumnGroupTest : public ::testing::TestWithParam<std::string
     ARROW_RETURN_NOT_OK(deltalake::test::WriteTable(fs_, path, kSplitExternalRowsPerFile, 2).status());
     ARROW_ASSIGN_OR_RAISE(auto uri, deltalake::test::ExploreUri(fs_config_, path));
     ARROW_ASSIGN_OR_RAISE(auto* format, Format::get(LOON_FORMAT_DELTALAKE_TABLE));
-    return format->explore(uri, std::make_shared<const api::Properties>(properties_));
+    ARROW_ASSIGN_OR_RAISE(auto exploration, format->explore(uri, std::make_shared<const api::Properties>(properties_)));
+    return std::move(exploration.files);
   }
 
   arrow::Result<api::ColumnGroupFile> WriteIcebergFile() {
@@ -560,8 +567,9 @@ class ExternalSplitColumnGroupTest : public ::testing::TestWithParam<std::string
 
     ARROW_ASSIGN_OR_RAISE(auto table_info,
                           iceberg::CreateTestTable(table_uri, kSplitExternalTotalRows, false, {}, storage_options));
-    ARROW_ASSIGN_OR_RAISE(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
-                                                              iceberg::ToReaderOptions(fs_config_)));
+    ARROW_ASSIGN_OR_RAISE(auto plan, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
+                                                        iceberg::ToReaderOptions(fs_config_)));
+    auto& file_infos = plan.files;
     if (file_infos.size() != 1) {
       return arrow::Status::Invalid("Expected exactly one Iceberg data file, got ", file_infos.size());
     }
@@ -805,6 +813,48 @@ TEST_P(ExternalTableTest, WriteAndRead) {
   if (first_batch->num_rows() > 1) {
     ASSERT_EQ(id_array->Value(1), 1);
     ASSERT_DOUBLE_EQ(value_array->Value(1), 1.5);
+  }
+}
+
+TEST_P(ExternalTableTest, SnapshotCacheIsolatesExternalAliases) {
+  if (GetParam() == LOON_FORMAT_ICEBERG_TABLE) {
+    GTEST_SKIP() << "Only Lance and Delta cache table snapshots.";
+  }
+  ASSERT_AND_ASSIGN(auto result, CreateTestTable(GetParam(), 100));
+  const auto& file = result.cgfile;
+  auto first = std::make_shared<const api::Properties>(properties_);
+  auto other = std::make_shared<api::Properties>();
+  constexpr std::string_view prefix = "extfs.iam.";
+  for (const auto& [key, value] : properties_) {
+    (*other)[key.starts_with(prefix) ? "extfs.other." + key.substr(prefix.size()) : key] = value;
+  }
+  auto& filesystems = FilesystemCache::getInstance();
+  ASSERT_AND_ASSIGN(auto first_fs, filesystems.get(first, file.path));
+  ASSERT_AND_ASSIGN(auto other_fs, filesystems.get(other, file.path));
+  ASSERT_EQ(first_fs, other_fs);
+
+  auto load = [&](const std::shared_ptr<const api::Properties>& props) -> arrow::Result<std::shared_ptr<void>> {
+    if (GetParam() == LOON_FORMAT_LANCE_TABLE) {
+      ARROW_ASSIGN_OR_RAISE(auto meta, lance::LanceTableReader::MetaTrait::load_metadata(file, props, nullptr));
+      return meta->payload.dataset;
+    }
+    ARROW_ASSIGN_OR_RAISE(auto meta, deltalake::DeltaLakeFormatReader::MetaTrait::load_metadata(file, props, nullptr));
+    return meta->payload.table;
+  };
+  auto pending = std::async(std::launch::async, load, first);
+  ASSERT_AND_ASSIGN(auto b, load(other));
+  ASSERT_AND_ASSIGN(auto a, pending.get());
+  EXPECT_NE(a, b);
+  ASSERT_AND_ASSIGN(auto warm_a, load(first));
+  ASSERT_AND_ASSIGN(auto warm_b, load(other));
+  EXPECT_EQ(a, warm_a);
+  EXPECT_EQ(b, warm_b);
+  if (GetParam() == LOON_FORMAT_LANCE_TABLE) {
+    using Trait = lance::LanceTableReader::MetaTrait;
+    ASSERT_AND_ASSIGN(auto async_first, Trait::load_metadata_async(file, first, nullptr).get());
+    ASSERT_AND_ASSIGN(auto async_other, Trait::load_metadata_async(file, other, nullptr).get());
+    EXPECT_EQ(a, async_first->payload.dataset);
+    EXPECT_EQ(b, async_other->payload.dataset);
   }
 }
 
@@ -1451,8 +1501,9 @@ TEST_F(GcpS3CompatWriteTest, IcebergWriteAndPlanFiles) {
 
   ASSERT_AND_ASSIGN(auto table_info, iceberg::CreateTestTable(table_uri, num_rows, false, {}, storage_options));
 
-  ASSERT_AND_ASSIGN(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
-                                                        iceberg::ToReaderOptions(config)));
+  ASSERT_AND_ASSIGN(auto plan, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
+                                                  iceberg::ToReaderOptions(config)));
+  auto& file_infos = plan.files;
   ASSERT_FALSE(file_infos.empty()) << "PlanFiles returned no files";
   ASSERT_EQ(file_infos[0].record_count, num_rows);
   std::cout << "[GCP S3-compat] iceberg-table write+PlanFiles OK: " << file_infos[0].data_file_path << " ("

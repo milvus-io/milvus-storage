@@ -16,6 +16,8 @@
 mod deltalake_bridgeimpl;
 #[path = "deltalake/deltalake_engine.rs"]
 mod deltalake_engine;
+#[path = "deltalake/deltalake_fingerprint.rs"]
+mod deltalake_fingerprint;
 #[path = "deltalake/deltalake_object_store.rs"]
 mod deltalake_object_store;
 #[path = "deltalake/deltalake_projection.rs"]
@@ -26,6 +28,7 @@ mod deltalake_reader;
 mod deltalake_testutil;
 #[path = "filesystem/filesystem_opendal.rs"]
 mod filesystem_opendal;
+mod fingerprint;
 #[path = "iceberg/iceberg_bridgeimpl.rs"]
 mod iceberg_bridgeimpl;
 #[path = "iceberg/iceberg_opendal.rs"]
@@ -36,6 +39,8 @@ mod iceberg_testutil;
 mod key_retriever_ffi;
 #[path = "lance/lance_bridgeimpl.rs"]
 mod lance_bridgeimpl;
+#[path = "lance/lance_fingerprint.rs"]
+mod lance_fingerprint;
 #[path = "lance/lance_memory_estimator.rs"]
 mod lance_memory_estimator;
 #[path = "lance/lance_object_store.rs"]
@@ -305,6 +310,12 @@ pub mod lance_ffi {
         read_bytes: u64,
     }
 
+    struct LanceFragmentInfo {
+        id: u64,
+        row_count: u64,
+        fingerprint: String,
+    }
+
     struct LanceColumnMemoryEstimate {
         field_id: i32,
         memory_size: u64,
@@ -382,6 +393,7 @@ pub mod lance_ffi {
 
         pub fn version(self: &BlockingDataset) -> u64;
         pub fn get_all_fragment_ids(self: &BlockingDataset) -> Vec<u64>;
+        fn explore_fragments(self: &BlockingDataset) -> Result<Vec<LanceFragmentInfo>>;
         pub fn get_fragment_deletion_positions(
             dataset: &BlockingDataset,
             fragment_id: u64,
@@ -537,6 +549,7 @@ pub mod deltalake_ffi {
     }
 
     struct DeltaFileInfo {
+        fingerprint: String,
         path: String,
         file_size: u64,
         row_count: u64,
@@ -650,6 +663,12 @@ pub mod paimon_ffi {
         type PaimonFileSystemWrapper = crate::lance_ffi::FileSystemWrapper;
     }
 
+    struct PaimonPlan {
+        files: Vec<PaimonFileInfo>,
+        snapshot_id: i64,
+        has_snapshot_id: bool,
+    }
+
     /// A single physical file or atomic DataSplit returned by Paimon planning.
     struct PaimonFileInfo {
         path: String,
@@ -667,7 +686,7 @@ pub mod paimon_ffi {
             scan_mode: &str,
             storage_options_keys: Vec<String>,
             storage_options_values: Vec<String>,
-        ) -> Result<Vec<PaimonFileInfo>>;
+        ) -> Result<PaimonPlan>;
 
         fn paimon_read_deletion_vector(
             filesystem: SharedPtr<PaimonFileSystemWrapper>,
@@ -922,6 +941,12 @@ pub mod iceberg_ffi {
         type IcebergFileSystemWrapper = crate::lance_ffi::FileSystemWrapper;
     }
 
+    struct IcebergPlan {
+        files: Vec<IcebergFileInfo>,
+        snapshot_id: i64,
+        has_snapshot_id: bool,
+    }
+
     /// Per-file info returned from plan_files.
     struct IcebergFileInfo {
         /// Absolute data file URI from Iceberg metadata
@@ -948,7 +973,7 @@ pub mod iceberg_ffi {
             snapshot_id: i64,
             read_option_keys: Vec<String>,
             read_option_values: Vec<String>,
-        ) -> Result<Vec<IcebergFileInfo>>;
+        ) -> Result<IcebergPlan>;
     }
 }
 

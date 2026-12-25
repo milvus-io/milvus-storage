@@ -31,6 +31,7 @@ constexpr const char* kPropertyFooterSize = "footer_size";
 // JSON object mapping physical column names to the sum of their input Arrow buffer bytes per batch.
 constexpr const char* kPropertyColumnUncompressedSizes = "column_uncompressed_sizes";
 constexpr const char* kPropertyMetadata = "metadata";
+constexpr const char* kPropertyFingerprint = "fingerprint";
 
 /**
  * @brief File metadata for a column group

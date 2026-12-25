@@ -134,25 +134,31 @@ std::shared_ptr<arrow::RecordBatchReader> WrapPaimonRecordBatchReader(std::share
 }
 }  // namespace internal
 
-arrow::Result<std::vector<PaimonFileInfo>> PlanFiles(const std::string& table_location,
-                                                     int64_t snapshot_id,
-                                                     const std::string& scan_mode,
-                                                     const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
-                                                     const StorageOptions& read_options) {
+arrow::Result<PaimonPlan> PlanFiles(const std::string& table_location,
+                                    int64_t snapshot_id,
+                                    const std::string& scan_mode,
+                                    const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
+                                    const StorageOptions& read_options) {
+  if (snapshot_id < -1) {
+    return arrow::Status::Invalid("Invalid Paimon snapshot selector: ", snapshot_id);
+  }
   if (!filesystem) {
     return arrow::Status::Invalid("PlanFiles requires a non-null filesystem");
   }
-  return CatchRustResult<std::vector<PaimonFileInfo>>(MakePaimonBridgeErrorStatus, [&]() {
+  return CatchRustResult<PaimonPlan>(MakePaimonBridgeErrorStatus, [&]() {
     rust::Vec<rust::String> keys;
     rust::Vec<rust::String> values;
     ConvertStorageOptions(read_options, keys, values);
     auto lease = std::make_shared<FileSystemWrapper>(filesystem);
-    auto planned = ffi::paimon_plan_files(std::move(lease), rust::Str(table_location), snapshot_id,
-                                          rust::Str(scan_mode), std::move(keys), std::move(values));
-    std::vector<PaimonFileInfo> result;
-    result.reserve(planned.size());
-    for (const auto& info : planned) {
-      result.push_back(PaimonFileInfo{std::string(info.path), info.file_size, std::string(info.metadata_json)});
+    auto plan = ffi::paimon_plan_files(std::move(lease), rust::Str(table_location), snapshot_id, rust::Str(scan_mode),
+                                       std::move(keys), std::move(values));
+    PaimonPlan result;
+    if (plan.has_snapshot_id) {
+      result.snapshot_id = plan.snapshot_id;
+    }
+    result.files.reserve(plan.files.size());
+    for (const auto& info : plan.files) {
+      result.files.push_back(PaimonFileInfo{std::string(info.path), info.file_size, std::string(info.metadata_json)});
     }
     return result;
   });
