@@ -70,7 +70,7 @@
 #include "test_env.h"
 
 namespace milvus_storage {
-// Internal factory shared by ordinary S3 and CRT reads, defined in s3_filesystem.cpp.
+// Internal factory for CRT reads, defined in s3_filesystem.cpp.
 Aws::IOStreamFactory AwsWriteableStreamFactory(void* data, int64_t nbytes);
 
 // ============================================================================
@@ -272,8 +272,8 @@ class S3ResponseServer {
       const auto index = requests_.fetch_add(1);
       auto& response = responses_[std::min(index, responses_.size() - 1)];
       response.keep_alive(false);
-      // An explicit length allows tests to send a deliberately truncated response.
-      if (!response.has_content_length()) {
+      // Preserve explicit framing for truncated and chunked responses.
+      if (!response.has_content_length() && !response.chunked()) {
         response.prepare_payload();
       }
       boost::beast::http::async_write(*socket_, response, [this](const boost::system::error_code&, size_t) {
@@ -370,6 +370,63 @@ TEST_F(S3UnitTest, ResponseStreamRewindHidesPreviousResponseTail) {
   stream.seekp(0);
   stream.unget();
   EXPECT_TRUE(stream.fail());
+}
+
+TEST_F(S3UnitTest, SdkBoundsRangeReadsIncludingRedirects) {
+  namespace http = boost::beast::http;
+  using Response = http::response<http::string_body>;
+  constexpr size_t read_size = 16;
+  Response full{http::status::ok, 11};
+  full.body().assign(32, 'x');
+  Response chunked = full;
+  chunked.chunked(true);
+  Response partial{http::status::partial_content, 11};
+  partial.set(http::field::content_range, "bytes 0-16/32");
+  partial.body().assign(read_size + 1, 'x');
+  Response redirect{http::status::temporary_redirect, 11};
+  redirect.set(http::field::location, "/bucket/redirected");
+  Response short_read{http::status::partial_content, 11};
+  short_read.set(http::field::content_range, "bytes 0-7/8");
+  short_read.body() = "abcdefgh";
+  Response chunked_read = short_read;
+  chunked_read.chunked(true);
+
+  const std::vector<std::vector<Response>> cases = {
+      {full}, {partial}, {chunked}, {redirect, full}, {short_read}, {redirect, short_read}, {chunked_read}};
+  for (const auto& responses : cases) {
+    SCOPED_TRACE(responses.front().result_int());
+    SCOPED_TRACE(responses.back().body().size());
+    SCOPED_TRACE(responses.back().chunked());
+    S3ResponseServer server(responses);
+    auto options = S3Options::FromAccessKey("ak", "sk");
+    options.region = "us-east-1";
+    options.scheme = "http";
+    options.endpoint_override = server.endpoint();
+    options.use_crt_async_reads = false;
+    options.connect_timeout = 2;
+    options.request_timeout = 5;
+    ASSERT_AND_ASSIGN(auto fs, S3FileSystem::Make(options));
+    ASSERT_AND_ASSIGN(auto input, fs->OpenInputFile("bucket/object"));
+    std::array<char, read_size + 2> guarded;
+    guarded.fill('?');
+    const auto result = input->ReadAt(0, read_size, guarded.data() + 1);
+    const auto& body = responses.back().body();
+    if (body.size() > read_size) {
+      EXPECT_TRUE(result.status().IsIOError()) << result.status();
+      // A late length check in ReadAt would already have counted the whole response as a successful GET.
+      ASSERT_AND_ASSIGN(auto metrics, fs->GetMetrics(kOriginMetricsSource));
+      EXPECT_EQ(metrics->GetFailedCount(), 1);
+      EXPECT_EQ(metrics->GetReadBytes(), 0);
+    } else {
+      ASSERT_TRUE(result.ok()) << result.status();
+      EXPECT_EQ(*result, body.size());
+      EXPECT_EQ(std::string(guarded.data() + 1, body.size()), body);
+    }
+    EXPECT_EQ(guarded.front(), '?');
+    EXPECT_EQ(guarded.back(), '?');
+    EXPECT_EQ(server.requests(), responses.size());
+    ASSERT_STATUS_OK(input->Close());
+  }
 }
 
 TEST_P(S3ReadResponseTest, PreservesErrorsLargerThanReadBuffer) {
