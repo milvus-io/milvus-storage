@@ -11,6 +11,7 @@ on:
       - '.github/workflows/cpp-ci.yml'
       - '.github/workflows/cpp-mac-ci.yml'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'cpp/conanfile.py'
       - '.github/workflows/cpp-ci.yml'
@@ -22,6 +23,7 @@ concurrency:
 
 jobs:
   mac-build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: macos-26
     # Building the full dependency graph now includes compiling the
     # FetchContent-ed milvus-common, which pushes the mac run past 3 hours.
