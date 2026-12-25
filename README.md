@@ -182,8 +182,22 @@ See [docs/integration-test-design.md](docs/integration-test-design.md) for test 
 | `RUSTUP_TOOLCHAIN` | Rust toolchain for the C++ build, defaults to `1.95.0` |
 | `USE_JNI=True` | Java JNI bindings |
 | `USE_PYTHON_BINDING=True` | Python bindings |
+| `WITH_COMPILER=<c>` | Compiler toolchain override for the whole build, e.g. `gcc-15` or `clang-19` |
 
 `make build` enables ASan by default. Set `USE_ASAN=False` when building Python or Java bindings. The `python-lib` and `java-lib` targets disable ASan automatically.
+
+##### Building with a different compiler
+
+`make build` builds with whatever compiler `conan profile detect` finds by default. To build the whole project with a specific compiler, install it and select it once with `WITH_COMPILER`:
+
+```bash
+make WITH_COMPILER=gcc-15
+make WITH_COMPILER=clang-19
+```
+
+When switching between compilers, run `make clean` first so the existing `build/` object files (built by the previous toolchain) do not mix with the new one.
+
+`WITH_COMPILER` accepts `gcc-<major>` on Linux and `clang-<major>` on Linux (`llvm@<major>` via Homebrew on macOS). `cpp/scripts/select_compiler.sh` resolves it into the Conan compiler settings and CMake compiler executables, so both the dependency graph and the C++ core compile with the requested toolchain. It is a no-op when unset, preserving the default toolchain. The compiler matrix exercised by the manual C++ compatibility build workflow covers gcc 11-16 and clang 15, 16, 17, 19, 21, 22, 23, plus clang 18 on macOS (the CI default); that workflow selects compilers through its own profile mechanism rather than `WITH_COMPILER`.
 
 ## Quick Start
 
