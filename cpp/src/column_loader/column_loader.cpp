@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -23,11 +24,13 @@
 
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/constants.h"
+#include "milvus-storage/common/extend_status.h"
 
 namespace milvus_storage::api {
 
 namespace column_loader {
 
+using SelectedColumnGroups = std::vector<std::vector<ColumnLoadInfo>>;
 using GroupMap = std::unordered_map<std::string_view, size_t>;
 
 static arrow::Result<GroupMap> index_groups(const ColumnGroups& groups) {
@@ -44,13 +47,6 @@ static arrow::Result<GroupMap> index_groups(const ColumnGroups& groups) {
   }
   return index;
 }
-
-struct SelectedColumn {
-  int64_t field_id;
-  int64_t column_group_index;
-  int64_t num_rows;
-  bool lazy_load;
-};
 
 class Loader final : public ColumnLoader {
   public:
@@ -73,6 +69,8 @@ class Loader final : public ColumnLoader {
     ARROW_ASSIGN_OR_RAISE(auto old, index_groups(before));
     ARROW_ASSIGN_OR_RAISE(auto current, index_groups(after));
     ColumnDiff changes;
+    // A group can split or merge across manifests. Compare each old/new pair once.
+    std::vector<std::pair<const ColumnGroup*, bool>> comparisons(before.size());
     for (const auto& group : after) {
       for (const auto& name : group->columns) {
         const auto it = old.find(name);
@@ -80,11 +78,17 @@ class Loader final : public ColumnLoader {
           changes.added.emplace_back(name);
           continue;
         }
-        const auto& files = before[it->second]->files;
-        if (!std::equal(files.begin(), files.end(), group->files.begin(), group->files.end(),
-                        [](const ColumnGroupFile& a, const ColumnGroupFile& b) {
-                          return a.path == b.path && a.start_index == b.start_index && a.end_index == b.end_index;
-                        })) {
+        auto& [compared_with, replaced] = comparisons[it->second];
+        if (compared_with != group.get()) {
+          compared_with = group.get();
+          const auto& files = before[it->second]->files;
+          replaced =
+              !std::equal(files.begin(), files.end(), group->files.begin(), group->files.end(),
+                          [](const ColumnGroupFile& a, const ColumnGroupFile& b) {
+                            return a.path == b.path && a.start_index == b.start_index && a.end_index == b.end_index;
+                          });
+        }
+        if (replaced) {
           changes.replaced.emplace_back(name);
         }
       }
@@ -101,16 +105,19 @@ class Loader final : public ColumnLoader {
 
   arrow::Result<milvus::cachinglayer::LoadingResourceUsage> estimate(
       const std::vector<std::string>& needed_columns) const override {
-    ARROW_ASSIGN_OR_RAISE(auto selected_columns, select_columns(needed_columns));
+    ARROW_ASSIGN_OR_RAISE(auto selected_groups, select_columns(needed_columns));
     milvus::cachinglayer::LoadingResourceUsage usage{};
+    // This estimate currently supports only internal tables, where each path identifies one immutable file.
+    // FIXME: For external tables, distinguish splits that share a path and read file footers
+    // when the manifest lacks sufficient size hints.
     std::unordered_set<std::string_view> counted;
-    for (const auto& selected_column : selected_columns) {
-      if (selected_column.lazy_load) {
+    for (const auto& group : selected_groups) {
+      if (std::all_of(group.begin(), group.end(), [](const auto& column) { return column.lazy_load; })) {
         continue;
       }
       // Only opened metadata is resident. Query payloads, including vector
       // buffers, belong to their individual reads in the uncached path.
-      for (const auto& file : manifest_->columnGroups()[selected_column.column_group_index]->files) {
+      for (const auto& file : manifest_->columnGroups()[group.front().column_group_index]->files) {
         if (!counted.emplace(file.path).second) {
           continue;
         }
@@ -140,16 +147,9 @@ class Loader final : public ColumnLoader {
         [loader = *this, names = std::move(needed_columns),
          cancellation](folly::Unit) mutable -> folly::SemiFuture<arrow::Result<LoadedColumns>> {
           FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
-          FOLLY_ARROW_ASSIGN_OR_RAISE(auto selected_columns, loader.select_columns(names));
-          if (selected_columns.empty()) {
+          FOLLY_ARROW_ASSIGN_OR_RAISE(auto selected_groups, loader.select_columns(names));
+          if (selected_groups.empty()) {
             return folly::makeSemiFuture(arrow::Result<LoadedColumns>(LoadedColumns{}));
-          }
-          FOLLY_ARROW_ASSIGN_OR_RAISE(auto async_read,
-                                      GetValue<bool>(loader.properties_, PROPERTY_LOADER_ASYNC_READ_ENABLED));
-          FOLLY_ARROW_ASSIGN_OR_RAISE(auto window,
-                                      GetValue<uint64_t>(loader.properties_, PROPERTY_LOADER_READ_WINDOW_SIZE));
-          if (window == 0) {
-            return folly::makeSemiFuture(arrow::Result<LoadedColumns>(arrow::Status::Invalid("Empty read window")));
           }
           auto groups = std::make_shared<ColumnGroups>(loader.manifest_->columnGroups());
           const auto projection = std::make_shared<std::vector<std::string>>(std::move(names));
@@ -158,43 +158,36 @@ class Loader final : public ColumnLoader {
           if (loader.key_retriever_) {
             reader->set_keyretriever(loader.key_retriever_);
           }
-          std::vector<folly::SemiFuture<arrow::Result<std::shared_ptr<const ColumnAccessor>>>> accessors;
-          accessors.reserve(selected_columns.size());
-          for (size_t i = 0; i < selected_columns.size(); ++i) {
-            const auto& selected_column = selected_columns[i];
-            accessors.emplace_back(ColumnAccessor::create_async(reader, selected_column.column_group_index,
-                                                                (*projection)[i], selected_column.num_rows, async_read,
-                                                                window, selected_column.lazy_load, cancellation));
+          std::vector<folly::SemiFuture<arrow::Result<ColumnAccessor::GroupAccessors>>> opens;
+          opens.reserve(selected_groups.size());
+          for (const auto& group : selected_groups) {
+            opens.emplace_back(ColumnAccessor::create_async(reader, group, loader.properties_, cancellation));
           }
-          return folly::collectAll(std::move(accessors))
-              .deferValue([reader = std::move(reader), projection, selected_columns = std::move(selected_columns),
-                           cancellation](auto&& results) -> arrow::Result<LoadedColumns> {
-                LoadedColumns columns;
-                auto canceled = arrow::Status::OK();
-                for (size_t i = 0; i < results.size(); ++i) {
-                  auto& result = results[i].value();
-                  if (result.status().IsCancelled()) {
-                    canceled = result.status();
-                    continue;
-                  }
-                  ARROW_ASSIGN_OR_RAISE(auto accessor, std::move(result));
-                  const auto& selected_column = selected_columns[i];
-                  columns.emplace(
-                      selected_column.field_id,
-                      LoadedColumn{reader, (*projection)[i], selected_column.num_rows, false, std::move(accessor)});
-                }
-                ARROW_RETURN_NOT_OK(canceled);
+          return folly::collectAll(std::move(opens))
+              .deferValue([reader = std::move(reader), selected_groups = std::move(selected_groups),
+                           cancellation](auto&& results) mutable -> arrow::Result<LoadedColumns> {
+                ARROW_RETURN_NOT_OK(CheckAsyncResults(results));
                 ARROW_RETURN_IF_CANCELLED(cancellation);
+                LoadedColumns columns;
+                for (size_t i = 0; i < results.size(); ++i) {
+                  auto& group = selected_groups[i];
+                  auto& accessors = *results[i].value();
+                  for (size_t j = 0; j < group.size(); ++j) {
+                    auto& column = group[j];
+                    columns.emplace(column.field_id, LoadedColumn{reader, std::move(column.column_name),
+                                                                  column.num_rows, false, std::move(accessors[j])});
+                  }
+                }
                 return columns;
               });
         });
   }
 
   private:
-  arrow::Result<std::vector<SelectedColumn>> select_columns(const std::vector<std::string>& names) const {
-    std::vector<SelectedColumn> selected_columns;
+  arrow::Result<SelectedColumnGroups> select_columns(const std::vector<std::string>& names) const {
+    SelectedColumnGroups selected_groups;
     if (names.empty()) {
-      return selected_columns;
+      return selected_groups;
     }
     if (!manifest_ || !schema_ || !properties_) {
       return arrow::Status::Invalid("Column load requires manifest, schema and properties");
@@ -204,7 +197,8 @@ class Loader final : public ColumnLoader {
     ARROW_ASSIGN_OR_RAISE(auto lazy_column_group_enabled,
                           GetValue<bool>(properties_, PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED));
     std::unordered_set<int64_t> field_ids;
-    selected_columns.reserve(names.size());
+    // Preserve first-request order when reporting errors from multiple groups.
+    std::unordered_map<size_t, size_t> group_positions;
     for (const auto& name : names) {
       const auto field = schema_->GetFieldByName(name);
       if (!field) {
@@ -234,25 +228,28 @@ class Loader final : public ColumnLoader {
       if (it == index.end()) {
         return arrow::Status::Invalid("Missing physical column ", name);
       }
+      const auto [position, inserted] = group_positions.try_emplace(it->second, selected_groups.size());
       int64_t num_rows = 0;
-      for (const auto& file : groups[it->second]->files) {
-        if (file.start_index < 0 || file.end_index <= file.start_index ||
-            file.end_index - file.start_index > std::numeric_limits<int64_t>::max() - num_rows) {
-          return arrow::Status::Invalid("Invalid row range in ", file.path);
+      if (inserted) {
+        for (const auto& file : groups[it->second]->files) {
+          if (file.start_index < 0 || file.end_index <= file.start_index ||
+              file.end_index - file.start_index > std::numeric_limits<int64_t>::max() - num_rows) {
+            return arrow::Status::Invalid("Invalid row range in ", file.path);
+          }
+          num_rows += file.end_index - file.start_index;
         }
-        num_rows += file.end_index - file.start_index;
+        selected_groups.emplace_back();
+      } else {
+        num_rows = selected_groups[position->second].front().num_rows;
       }
 
       ARROW_ASSIGN_OR_RAISE(auto vector, flag("is_vector", false));
       ARROW_ASSIGN_OR_RAISE(auto has_index, flag("has_index", false));
       ARROW_ASSIGN_OR_RAISE(auto preload, flag("preload", true));
       ARROW_ASSIGN_OR_RAISE(auto allow_lazy, flag("allow_lazy", true));
-      const char* warmup_key = !vector     ? PROPERTY_LOADER_WARMUP_SCALAR_FIELD
-                               : has_index ? PROPERTY_LOADER_WARMUP_VECTOR_FIELD
-                                           : PROPERTY_LOADER_WARMUP_VECTOR_INDEX;
-      if (properties_->contains(PROPERTY_LOADER_WARMUP) && !properties_->contains(warmup_key)) {
-        warmup_key = PROPERTY_LOADER_WARMUP;
-      }
+      const char* const warmup_key = !vector     ? PROPERTY_LOADER_WARMUP_SCALAR_FIELD
+                                     : has_index ? PROPERTY_LOADER_WARMUP_VECTOR_FIELD
+                                                 : PROPERTY_LOADER_WARMUP_VECTOR_INDEX;
       ARROW_ASSIGN_OR_RAISE(auto default_warmup, GetValue<std::string>(properties_, warmup_key));
       ARROW_ASSIGN_OR_RAISE(auto warmup, value("warmup", default_warmup));
       if (warmup != "disable" && warmup != "sync" && warmup != "async") {
@@ -262,9 +259,10 @@ class Loader final : public ColumnLoader {
       // is enabled. The uncached reader never advertises an mmap allocation.
       ARROW_RETURN_NOT_OK(flag("mmap", false).status());
       const bool lazy_load = lazy_column_group_enabled && allow_lazy && (!preload || warmup == "disable");
-      selected_columns.push_back({field_id, static_cast<int64_t>(it->second), num_rows, lazy_load});
+      selected_groups[position->second].push_back(
+          {field_id, name, static_cast<int64_t>(it->second), num_rows, lazy_load});
     }
-    return selected_columns;
+    return selected_groups;
   }
 
   const std::shared_ptr<const Manifest> manifest_;

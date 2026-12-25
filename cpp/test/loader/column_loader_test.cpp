@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,6 +27,7 @@
 #include <folly/coro/BlockingWait.h>
 #include <gtest/gtest.h>
 
+#include "milvus-storage/column_accessor.h"
 #include "milvus-storage/column_loader.h"
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/common/fiu_local.h"
@@ -42,12 +44,10 @@ TEST(ColumnLoaderTest, PropertyDefaultsAndValidation) {
   const auto defaults = std::make_shared<const Properties>();
   EXPECT_TRUE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_ASYNC_READ_ENABLED));
   EXPECT_FALSE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED));
-  EXPECT_FALSE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_MMAP_ENABLED));
   EXPECT_TRUE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_MMAP_POPULATE));
   EXPECT_FALSE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_MMAP_WRITEBACK));
   EXPECT_FALSE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_MMAP_SCALAR_FIELD));
   EXPECT_TRUE(GetValueNoError<bool>(defaults, PROPERTY_LOADER_MMAP_VECTOR_FIELD));
-  EXPECT_EQ(GetValueNoError<std::string>(defaults, PROPERTY_LOADER_WARMUP), "sync");
   EXPECT_EQ(GetValueNoError<std::string>(defaults, PROPERTY_LOADER_WARMUP_SCALAR_FIELD), "sync");
   EXPECT_EQ(GetValueNoError<std::string>(defaults, PROPERTY_LOADER_WARMUP_VECTOR_FIELD), "disable");
   EXPECT_EQ(GetValueNoError<std::string>(defaults, PROPERTY_LOADER_WARMUP_VECTOR_INDEX), "sync");
@@ -55,10 +55,11 @@ TEST(ColumnLoaderTest, PropertyDefaultsAndValidation) {
   EXPECT_EQ(GetValueNoError<uint64_t>(defaults, PROPERTY_LOADER_READ_WINDOW_SIZE), 16ULL << 20);
 
   Properties values;
-  EXPECT_EQ(SetValue(values, PROPERTY_LOADER_WARMUP, "async"), std::nullopt);
+  EXPECT_EQ(SetValue(values, PROPERTY_LOADER_WARMUP_SCALAR_FIELD, "async"), std::nullopt);
   EXPECT_NE(SetValue(values, PROPERTY_LOADER_WARMUP_VECTOR_FIELD, "later"), std::nullopt);
   EXPECT_NE(SetValue(values, PROPERTY_LOADER_MMAP_POPULATE, "later"), std::nullopt);
   EXPECT_NE(SetValue(values, PROPERTY_LOADER_READ_WINDOW_SIZE, "bad-size"), std::nullopt);
+  EXPECT_NE(SetValue(values, PROPERTY_LOADER_READ_WINDOW_SIZE, "0"), std::nullopt);
 }
 
 TEST(ColumnLoaderTest, DiffUsesPhysicalFilesInOrderAndRowRanges) {
@@ -87,6 +88,19 @@ TEST(ColumnLoaderTest, DiffUsesPhysicalFilesInOrderAndRowRanges) {
   EXPECT_EQ(diff.added, std::vector<std::string>{"vector"});
   EXPECT_EQ(diff.replaced, (std::vector<std::string>{"id", "value"}));
   EXPECT_EQ(diff.removed, std::vector<std::string>{"old"});
+
+  // Two columns stay together, one splits off, and another joins from a different group.
+  auto together = group("id", {a, b});
+  together->columns = {"id", "name", "value"};
+  auto merged = group("id", {b, a});
+  merged->columns = {"id", "vector", "name"};
+  const auto split = std::make_shared<Manifest>(ColumnGroups{merged, group("value", {a, b})});
+  const auto old = std::make_shared<Manifest>(ColumnGroups{together, group("vector", {b, a})});
+  ASSERT_AND_ASSIGN(auto regrouped,
+                    ColumnLoader::create(split, schema, std::make_shared<const Properties>())->diff(old));
+  EXPECT_TRUE(regrouped.added.empty());
+  EXPECT_TRUE(regrouped.removed.empty());
+  EXPECT_EQ(regrouped.replaced, (std::vector<std::string>{"id", "name"}));
 }
 
 TEST(ColumnLoaderTest, EstimatesOnlySelectedPhysicalFootersWithoutOpeningFiles) {
@@ -94,14 +108,20 @@ TEST(ColumnLoaderTest, EstimatesOnlySelectedPhysicalFootersWithoutOpeningFiles) 
   auto shared = std::make_shared<ColumnGroup>(ColumnGroup{{"100", "101"}, LOON_FORMAT_PARQUET, {file}});
   auto unknown =
       std::make_shared<ColumnGroup>(ColumnGroup{{"102"}, LOON_FORMAT_PARQUET, {{"other.parquet", 0, 3, {}}}});
-  const auto manifest = std::make_shared<Manifest>(ColumnGroups{shared, unknown});
-  const auto schema = arrow::schema(
-      {arrow::field("100", arrow::int64()), arrow::field("101", arrow::int64()), arrow::field("102", arrow::int64())});
+  const auto max_size = std::numeric_limits<int64_t>::max();
+  auto file_only = std::make_shared<ColumnGroup>(ColumnGroup{
+      {"103"}, LOON_FORMAT_PARQUET, {{"large.parquet", 0, 3, {{kPropertyFileSize, std::to_string(max_size)}}}}});
+  const auto manifest = std::make_shared<Manifest>(ColumnGroups{shared, unknown, file_only});
+  const auto schema = arrow::schema({arrow::field("100", arrow::int64()), arrow::field("101", arrow::int64()),
+                                     arrow::field("102", arrow::int64()), arrow::field("103", arrow::int64())});
   const auto loader = ColumnLoader::create(manifest, schema, std::make_shared<const Properties>());
   ASSERT_AND_ASSIGN(auto usage, loader->estimate({"100", "101"}));
   EXPECT_EQ(usage.resident.memory_bytes, 23);
   EXPECT_EQ(usage.resident.file_bytes, 0);
-  ASSERT_STATUS_NOT_OK(loader->estimate({"102"}));
+  EXPECT_TRUE(loader->estimate({"102"}).status().IsInvalid());
+  ASSERT_AND_ASSIGN(auto fallback, loader->estimate({"103"}));
+  EXPECT_EQ(fallback.resident.memory_bytes, max_size);
+  EXPECT_TRUE(loader->estimate({"100", "103"}).status().IsCapacityError());
   ASSERT_AND_ASSIGN(auto empty, loader->estimate({}));
   EXPECT_EQ(empty.resident.memory_bytes, 0);
   ASSERT_AND_ASSIGN(auto columns, loader->load({}));
@@ -110,7 +130,7 @@ TEST(ColumnLoaderTest, EstimatesOnlySelectedPhysicalFootersWithoutOpeningFiles) 
 
 TEST(ColumnLoaderTest, FieldPoliciesControlLazyMetadata) {
   const auto group =
-      std::make_shared<ColumnGroup>(ColumnGroup{{"100", "101", "102", "103", "104"},
+      std::make_shared<ColumnGroup>(ColumnGroup{{"100", "101", "102", "103", "104", "105"},
                                                 LOON_FORMAT_PARQUET,
                                                 {{"missing.parquet", 0, 3, {{kPropertyFooterSize, "23"}}}}});
   const auto manifest = std::make_shared<Manifest>(ColumnGroups{group});
@@ -123,8 +143,16 @@ TEST(ColumnLoaderTest, FieldPoliciesControlLazyMetadata) {
                    arrow::key_value_metadata({"is_vector", "has_index"}, {"true", "true"})),
       arrow::field("104", arrow::binary(), false,
                    arrow::key_value_metadata({"is_vector", "has_index"}, {"true", "false"})),
+      arrow::field("105", arrow::binary(), false,
+                   arrow::key_value_metadata({"is_vector", "has_index", "warmup"}, {"true", "true", "sync"})),
   });
   Properties properties;
+  ASSERT_EQ(SetValue(properties, PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED, "false"), std::nullopt);
+  const auto no_lazy = ColumnLoader::create(manifest, schema, std::make_shared<const Properties>(properties));
+  ASSERT_AND_ASSIGN(auto forced, no_lazy->estimate({"100"}));
+  EXPECT_EQ(forced.resident.memory_bytes, 23);
+  ASSERT_STATUS_NOT_OK(no_lazy->load({"100"}));
+
   ASSERT_EQ(SetValue(properties, PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED, "true"), std::nullopt);
   ASSERT_EQ(SetValue(properties, PROPERTY_LOADER_WARMUP_SCALAR_FIELD, "sync"), std::nullopt);
   const auto loader = ColumnLoader::create(manifest, schema, std::make_shared<const Properties>(properties));
@@ -137,24 +165,39 @@ TEST(ColumnLoaderTest, FieldPoliciesControlLazyMetadata) {
   EXPECT_EQ(columns.at(100).num_rows, 3);
   EXPECT_FALSE(columns.at(100).use_mmap);
 
-  // An explicit lazy veto and the unindexed vector's search policy force an open.
-  for (const auto* field : {"102", "104"}) {
+  ASSERT_AND_ASSIGN(auto mixed, loader->estimate({"100", "102", "101", "104"}));
+  EXPECT_EQ(mixed.resident.memory_bytes, 23);
+
+  // Field 105 explicitly overrides the indexed vector policy of "disable".
+  for (const auto* field : {"102", "104", "105"}) {
     SCOPED_TRACE(field);
     ASSERT_AND_ASSIGN(auto eager, loader->estimate({field}));
     EXPECT_EQ(eager.resident.memory_bytes, 23);
     ASSERT_STATUS_NOT_OK(loader->load({field}));
   }
+
+  // Reverse the two vector policies. The scalar field override still takes precedence.
+  ASSERT_EQ(SetValue(properties, PROPERTY_LOADER_WARMUP_VECTOR_FIELD, "sync"), std::nullopt);
+  ASSERT_EQ(SetValue(properties, PROPERTY_LOADER_WARMUP_VECTOR_INDEX, "disable"), std::nullopt);
+  const auto overridden = ColumnLoader::create(manifest, schema, std::make_shared<const Properties>(properties));
+  ASSERT_AND_ASSIGN(auto indexed, overridden->estimate({"103"}));
+  EXPECT_EQ(indexed.resident.memory_bytes, 23);
+  ASSERT_AND_ASSIGN(auto deferred_columns, overridden->load({"100", "104"}));
+  EXPECT_EQ(deferred_columns.size(), 2);
 }
 
-class ColumnLoaderReadTest : public ::testing::TestWithParam<std::tuple<std::string, size_t>> {
+class ColumnLoaderReadTest : public ::testing::TestWithParam<std::tuple<std::string, bool, size_t>> {
   protected:
   void SetUp() override {
-    std::tie(format_, parallelism_) = GetParam();
+    const auto& [backend, async_read, parallelism] = GetParam();
+    parallelism_ = parallelism;
+    format_ = backend == LOON_FORMAT_VORTEX ? LOON_FORMAT_VORTEX : LOON_FORMAT_PARQUET;
     Properties properties;
     ASSERT_STATUS_OK(InitTestProperties(properties));
-    // Exercise both native I/O paths with the same scan/take assertions.
-    ASSERT_EQ(SetValue(properties, PROPERTY_LOADER_ASYNC_READ_ENABLED, parallelism_ == 1 ? "false" : "true"),
-              std::nullopt);
+    if (format_ == LOON_FORMAT_PARQUET) {
+      ASSERT_EQ(SetValue(properties, PROPERTY_READER_PARQUET_BACKEND, backend.c_str()), std::nullopt);
+    }
+    ASSERT_EQ(SetValue(properties, PROPERTY_LOADER_ASYNC_READ_ENABLED, async_read ? "true" : "false"), std::nullopt);
     properties_ = std::make_shared<const Properties>(std::move(properties));
     ASSERT_AND_ASSIGN(fs_, GetFileSystem(properties_));
     ASSERT_STATUS_OK(DeleteTestDir(fs_, base_path_));
@@ -179,6 +222,43 @@ class ColumnLoaderReadTest : public ::testing::TestWithParam<std::tuple<std::str
   std::shared_ptr<arrow::Schema> schema_;
   std::shared_ptr<arrow::RecordBatch> test_batch_;
 };
+
+TEST_P(ColumnLoaderReadTest, CreatesAccessorsFromReader) {
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format_, schema_));
+  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  ASSERT_OK(writer->write(test_batch_));
+  ASSERT_AND_ASSIGN(auto groups, writer->close());
+  std::shared_ptr<Reader> reader = Reader::create(groups, schema_, nullptr, properties_);
+  const auto rows = test_batch_->num_rows();
+  const ColumnLoadInfo name{101, "name", 0, rows, true};
+  const ColumnLoadInfo id{100, "id", 0, rows, false};
+
+  folly::CancellationSource source;
+  source.requestCancellation();
+  EXPECT_TRUE(
+      ColumnAccessor::create_async(reader, {name}, properties_, source.getToken()).get().status().IsCancelled());
+  EXPECT_TRUE(ColumnAccessor::create_async(nullptr, {id}, properties_).get().status().IsInvalid());
+  EXPECT_TRUE(ColumnAccessor::create_async(reader, {name, {100, "id", 1, rows, false}}, properties_)
+                  .get()
+                  .status()
+                  .IsInvalid());
+  EXPECT_TRUE(ColumnAccessor::create_async(reader, {name, {100, "id", 0, rows + 1, false}}, properties_)
+                  .get()
+                  .status()
+                  .IsInvalid());
+
+  // The caller can release the reader before scheduling the open.
+  auto pending = ColumnAccessor::create_async(reader, {name, id}, properties_);
+  reader.reset();
+  const auto pool = ThreadPoolHolder::GetThreadPool(parallelism_);
+  ASSERT_AND_ASSIGN(auto accessors, std::move(pending).via(pool.get()).get());
+  ASSERT_EQ(accessors.size(), 2);
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_AND_ASSIGN(auto scan, accessors[i]->scan_async(0, 1).via(pool.get()).get());
+    ASSERT_NE(scan.batch, nullptr);
+    EXPECT_TRUE(scan.batch->column(0)->Equals(test_batch_->column(1 - i)->Slice(0, 1)));
+  }
+}
 
 TEST_P(ColumnLoaderReadTest, ScansAndTakesIndependentBatches) {
   const auto schema = arrow::schema(
@@ -275,13 +355,42 @@ TEST_P(ColumnLoaderReadTest, ScansAndTakesIndependentBatches) {
   ASSERT_AND_ASSIGN(auto empty, accessor->take_async({}).via(pool.get()).get());
   EXPECT_TRUE(empty.batches.empty());
   EXPECT_TRUE(empty.rows.empty());
+#ifdef BUILD_WITH_FIU
+  {
+    ScopedFiuFault fault(FIUKEY_TAKE_ROWS_FAIL);
+    ASSERT_EQ(fault.enable_result(), 0);
+    const auto failed = accessor->take_async({0}).via(pool.get()).get();
+    EXPECT_TRUE(failed.status().IsIOError()) << failed.status();
+    EXPECT_NE(failed.status().message().find(FIUKEY_TAKE_ROWS_FAIL), std::string::npos);
+  }
+#endif
   const std::vector<int64_t> offsets{6, 0, 6, 2, 4, 1};
-  ASSERT_AND_ASSIGN(auto take, accessor->take_async(offsets).via(pool.get()).get());
+  // Submit all three operations on the same accessor before waiting for any of them.
+  auto scanning = accessor->scan_async(1).via(pool.get());
+  auto taking = accessor->take_async(offsets, parallelism_).via(pool.get());
+  auto opening = accessor->get_chunk_infos_async().via(pool.get());
   accessor.reset();
+  ASSERT_AND_ASSIGN(auto concurrent_scan, std::move(scanning).get());
+  ASSERT_AND_ASSIGN(auto take, std::move(taking).get());
+  ASSERT_AND_ASSIGN(auto concurrent_infos, std::move(opening).get());
+  ASSERT_NE(concurrent_scan.batch, nullptr);
+  EXPECT_TRUE(concurrent_scan.batch->Equals(*chunk.batch));
+  ASSERT_NE(concurrent_infos, nullptr);
+  ASSERT_EQ(concurrent_infos->size(), infos->size());
+  EXPECT_EQ(concurrent_infos->at(0).global_row_end, 3);
+  EXPECT_EQ(concurrent_infos->at(1).global_row_end, 7);
   // Keeping the metadata snapshot and Arrow results must not retain a ChunkReader.
   EXPECT_TRUE(source.expired());
   ASSERT_EQ(infos->back().global_row_end, 7);
   ASSERT_EQ(take.rows.size(), offsets.size());
+  // Only the five distinct rows should be retained, even across file boundaries.
+  int64_t retained_rows = 0;
+  for (const auto& batch : take.batches) {
+    retained_rows += batch->num_rows();
+  }
+  EXPECT_EQ(retained_rows, 5);
+  EXPECT_EQ(take.rows[0].batch_index, take.rows[2].batch_index);
+  EXPECT_EQ(take.rows[0].row_index, take.rows[2].row_index);
   for (size_t i = 0; i < offsets.size(); ++i) {
     const auto& ref = take.rows[i];
     ASSERT_LT(static_cast<size_t>(ref.batch_index), take.batches.size());
@@ -307,11 +416,20 @@ TEST_P(ColumnLoaderReadTest, ReopensChunkReadersWithTheReadersMetadataCache) {
   if (!IsLocalFileSystem(fs_)) {
     GTEST_SKIP() << "Exact footer I/O assertions use local files";
   }
-  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format_, schema_));
-  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
-  ASSERT_OK(writer->write(test_batch_));
-  ASSERT_AND_ASSIGN(auto groups, writer->close());
-  const auto manifest = std::make_shared<Manifest>(*groups);
+  auto group = std::make_shared<ColumnGroup>();
+  group->columns = schema_->field_names();
+  group->format = format_;
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format_, schema_));
+    auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+    ASSERT_OK(writer->write(test_batch_));
+    ASSERT_AND_ASSIGN(auto groups, writer->close());
+    ASSERT_EQ(groups->size(), 1);
+    ASSERT_EQ(groups->front()->files.size(), 1);
+    group->files.push_back(groups->front()->files.front());
+  }
+  ASSERT_NE(group->files.front().path, group->files.back().path);
+  const auto manifest = std::make_shared<Manifest>(ColumnGroups{group});
   const auto observable = std::dynamic_pointer_cast<Observable>(fs_);
   ASSERT_NE(observable, nullptr);
   ASSERT_AND_ASSIGN(auto metrics, observable->GetMetrics(kOriginMetricsSource));
@@ -323,48 +441,145 @@ TEST_P(ColumnLoaderReadTest, ReopensChunkReadersWithTheReadersMetadataCache) {
     (*properties)[PROPERTY_READER_METADATA_CACHE_ENABLE] = cache;
     const auto loader = ColumnLoader::create(manifest, schema_, properties);
     metrics->Reset();
-    ASSERT_AND_ASSIGN(auto columns, loader->load({"id"}));
-    EXPECT_GT(metrics->GetReadCount(), 0);
+    ASSERT_AND_ASSIGN(auto single, loader->load({"id"}));
+    ASSERT_EQ(single.size(), 1);
+    const auto single_reads = metrics->GetReadCount();
+    ASSERT_GT(single_reads, 0);
+
+    // With the cache off, an extra open per eager sibling would read the footer again.
+    metrics->Reset();
+    ASSERT_AND_ASSIGN(auto columns, loader->load({"name", "id", "value"}));
+    EXPECT_EQ(metrics->GetReadCount(), single_reads);
+    EXPECT_EQ(columns.at(101).reader, columns.at(100).reader);
+    EXPECT_NE(columns.at(101).accessor, columns.at(100).accessor);
+    ASSERT_AND_ASSIGN(auto name, columns.at(101).accessor->scan_async(0, 1).get());
+    ASSERT_NE(name.batch, nullptr);
+    EXPECT_TRUE(name.batch->column(0)->Equals(test_batch_->column(1)->Slice(0, 1)));
 
     // A fresh ChunkReader only needs to re-read the footer when the top-level cache is disabled.
     metrics->Reset();
     ASSERT_AND_ASSIGN(auto infos, columns.at(100).accessor->get_chunk_infos_async().get());
-    ASSERT_FALSE(infos->empty());
+    ASSERT_EQ(infos->size(), group->files.size());
+    const auto metadata_reads = metrics->GetReadCount();
+    const auto metadata_bytes = metrics->GetReadBytes();
     if (cache) {
-      EXPECT_EQ(metrics->GetReadCount(), 0);
+      EXPECT_EQ(metadata_reads, 0);
+      EXPECT_EQ(metadata_bytes, 0);
     } else {
-      EXPECT_GT(metrics->GetReadCount(), 0);
+      EXPECT_GT(metadata_reads, 0);
+      EXPECT_GT(metadata_bytes, 0);
+    }
+
+    // Bound each scan by a data read on an open ChunkReader plus one metadata open.
+    // With a warm Reader cache the metadata budget above is zero.
+    const auto& column = columns.at(100);
+    auto projection = std::make_shared<std::vector<std::string>>(1, "id");
+    ASSERT_AND_ASSIGN(auto reader, column.reader->get_chunk_reader(0, projection));
+    const auto async_read = GetValueNoError<bool>(properties_, PROPERTY_LOADER_ASYNC_READ_ENABLED);
+    for (int64_t i = 0; i < static_cast<int64_t>(infos->size()); ++i) {
+      metrics->Reset();
+      ASSERT_AND_ASSIGN(auto baseline, async_read ? reader->get_chunks_async({i}, 1).get() : reader->get_chunks({i}));
+      ASSERT_EQ(baseline.size(), 1);
+      const auto reads = metrics->GetReadCount();
+      const auto bytes = metrics->GetReadBytes();
+      metrics->Reset();
+      ASSERT_AND_ASSIGN(auto scanned, column.accessor->scan_async(i).get());
+      EXPECT_LE(metrics->GetReadCount(), reads + metadata_reads);
+      EXPECT_LE(metrics->GetReadBytes(), bytes + metadata_bytes);
+      ASSERT_NE(scanned.batch, nullptr);
+      EXPECT_TRUE(scanned.batch->Equals(*baseline.front()));
+      EXPECT_EQ(scanned.row_offset, i * test_batch_->num_rows());
     }
   }
 }
 
 TEST_P(ColumnLoaderReadTest, ChecksBoundsAndCancellation) {
-  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format_, schema_));
+  ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy("id|name,value|vector", format_, schema_));
   auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
   ASSERT_OK(writer->write(test_batch_));
   ASSERT_AND_ASSIGN(auto groups, writer->close());
+  ASSERT_EQ(groups->size(), 2);
   auto loader = ColumnLoader::create(std::make_shared<Manifest>(*groups), schema_, properties_);
   const auto pool = ThreadPoolHolder::GetThreadPool(parallelism_);
   folly::CancellationSource source;
   source.requestCancellation();
   const auto token = source.getToken();
-  EXPECT_TRUE(loader->load_async({"id"}, token).via(pool.get()).get().status().IsCancelled());
-  ASSERT_AND_ASSIGN(auto columns, loader->load({"id"}));
+  const std::vector<std::string> names{"name", "value", "id"};
+  EXPECT_TRUE(loader->load_async(names, token).via(pool.get()).get().status().IsCancelled());
+
+  // Retry the interleaved request. Grouping must preserve the field ID and each single-column projection.
+  ASSERT_AND_ASSIGN(auto columns, loader->load(names));
+  ASSERT_EQ(columns.size(), names.size());
+  for (int i = 0; i < 3; ++i) {
+    const auto& column = columns.at(100 + i);
+    EXPECT_EQ(column.column_name, schema_->field(i)->name());
+    ASSERT_AND_ASSIGN(auto scan, column.accessor->scan_async(0, 1).via(pool.get()).get());
+    ASSERT_NE(scan.batch, nullptr);
+    ASSERT_EQ(scan.batch->num_columns(), 1);
+    EXPECT_TRUE(scan.batch->column(0)->Equals(test_batch_->column(i)->Slice(0, 1)));
+    ASSERT_AND_ASSIGN(auto take, folly::coro::blockingWait(column.accessor->take_async({0, 1})));
+    ASSERT_EQ(take.batches.size(), 1);
+    ASSERT_EQ(take.batches.front()->num_columns(), 1);
+    EXPECT_TRUE(take.batches.front()->column(0)->Equals(test_batch_->column(i)->Slice(0, 2)));
+  }
   const auto& accessor = columns.at(100).accessor;
   ASSERT_NE(accessor, nullptr);
   EXPECT_TRUE(accessor->get_chunk_infos_async(token).via(pool.get()).get().status().IsCancelled());
   EXPECT_TRUE(accessor->scan_async(0, 1, "", token).via(pool.get()).get().status().IsCancelled());
-  EXPECT_TRUE(accessor->take_async({0}, token).via(pool.get()).get().status().IsCancelled());
+  EXPECT_TRUE(accessor->take_async({0}, parallelism_, token).via(pool.get()).get().status().IsCancelled());
   EXPECT_TRUE(accessor->scan_async(0, 1, "id = 1").via(pool.get()).get().status().IsNotImplemented());
   EXPECT_TRUE(accessor->scan_async(-1, 1).via(pool.get()).get().status().IsInvalid());
+  EXPECT_TRUE(accessor->scan_async(-1).via(pool.get()).get().status().IsInvalid());
+  EXPECT_TRUE(accessor->scan_async(0, 0).via(pool.get()).get().status().IsInvalid());
+  EXPECT_TRUE(accessor->scan_async(0, -1).via(pool.get()).get().status().IsInvalid());
+  EXPECT_TRUE(accessor->scan_async(test_batch_->num_rows() + 1, 1).via(pool.get()).get().status().IsInvalid());
   EXPECT_TRUE(accessor->scan_async(test_batch_->num_rows()).via(pool.get()).get().status().IsInvalid());
   EXPECT_TRUE(accessor->take_async({-1}).via(pool.get()).get().status().IsInvalid());
   EXPECT_TRUE(accessor->take_async({test_batch_->num_rows()}).via(pool.get()).get().status().IsInvalid());
 }
 
+TEST_P(ColumnLoaderReadTest, ValidatesManifestCoverageOnFirstOpen) {
+  const auto empty_group = std::make_shared<ColumnGroup>(ColumnGroup{{"id"}, format_, {}});
+  const auto empty = ColumnLoader::create(std::make_shared<Manifest>(ColumnGroups{empty_group}), schema_, properties_);
+  ASSERT_AND_ASSIGN(auto columns, empty->load({"id"}));
+  const auto& column = columns.at(100);
+  EXPECT_EQ(column.num_rows, 0);
+  ASSERT_AND_ASSIGN(auto infos, column.accessor->get_chunk_infos_async().get());
+  ASSERT_NE(infos, nullptr);
+  EXPECT_TRUE(infos->empty());
+  ASSERT_AND_ASSIGN(auto eof, column.accessor->scan_async(0, 1).get());
+  EXPECT_EQ(eof.batch, nullptr);
+  EXPECT_EQ(eof.next_row_offset, 0);
+  EXPECT_TRUE(column.accessor->scan_async(0).get().status().IsInvalid());
+  EXPECT_TRUE(column.accessor->take_async({0}).get().status().IsInvalid());
+
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format_, schema_));
+  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties_);
+  ASSERT_OK(writer->write(test_batch_));
+  ASSERT_AND_ASSIGN(auto groups, writer->close());
+  ASSERT_EQ(groups->size(), 1);
+  ASSERT_FALSE(groups->front()->files.empty());
+  ++groups->front()->files.back().end_index;
+  const auto manifest = std::make_shared<Manifest>(*groups);
+  const auto eager = ColumnLoader::create(manifest, schema_, properties_);
+  const auto failed = eager->load({"id"});
+  ASSERT_TRUE(failed.status().IsInvalid()) << failed.status();
+  EXPECT_NE(failed.status().message().find("differs from manifest"), std::string::npos);
+
+  auto options = std::make_shared<Properties>(*properties_);
+  (*options)[PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED] = true;
+  (*options)[PROPERTY_LOADER_WARMUP_SCALAR_FIELD] = std::string("disable");
+  const auto lazy = ColumnLoader::create(manifest, schema_, options);
+  ASSERT_AND_ASSIGN(auto deferred, lazy->load({"id"}));
+  const auto& accessor = deferred.at(100).accessor;
+  EXPECT_TRUE(accessor->get_chunk_infos_async().get().status().IsInvalid());
+  EXPECT_TRUE(accessor->scan_async(0).get().status().IsInvalid());
+}
+
 INSTANTIATE_TEST_SUITE_P(Formats,
                          ColumnLoaderReadTest,
-                         ::testing::Combine(::testing::Values(LOON_FORMAT_PARQUET, LOON_FORMAT_VORTEX),
+                         ::testing::Combine(::testing::Values("cpp", "rust", LOON_FORMAT_VORTEX),
+                                            ::testing::Bool(),
                                             ::testing::Values(1, 4)));
 
 }  // namespace milvus_storage::test

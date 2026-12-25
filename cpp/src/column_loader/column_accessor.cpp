@@ -15,11 +15,10 @@
 #include "milvus-storage/column_accessor.h"
 
 #include <algorithm>
-#include <iterator>
-#include <map>
 #include <optional>
 #include <utility>
 
+#include <arrow/chunk_resolver.h>
 #include <folly/coro/Task.h>
 
 #include "milvus-storage/common/arrow_util.h"
@@ -37,60 +36,63 @@ using ChunkInfos = std::shared_ptr<const std::vector<ChunkInfo>>;
 using Batch = std::shared_ptr<arrow::RecordBatch>;
 using ChunkReaderResult = arrow::Result<std::unique_ptr<ChunkReader>>;
 
+// The Reader shares file metadata. A ChunkReader lives only for the group open or the single-column read.
+static folly::coro::Task<ChunkReaderResult> open_chunk_reader(std::shared_ptr<Reader> reader,
+                                                              int64_t group,
+                                                              std::shared_ptr<std::vector<std::string>> columns,
+                                                              int64_t expected_rows,
+                                                              bool async_read,
+                                                              folly::CancellationToken cancellation) {
+  if (cancellation.isCancellationRequested()) {
+    co_return arrow::Status::Cancelled("Column open canceled");
+  }
+  // GCC 12 can destroy the result twice when a conditional expression
+  // mixes co_await with a synchronous return. Keep the two branches separate.
+  ChunkReaderResult result;
+  if (async_read) {
+    result = co_await reader->get_chunk_reader_async(group, columns, cancellation);
+  } else {
+    result = reader->get_chunk_reader(group, columns);
+  }
+  if (!result.ok()) {
+    co_return result.status();
+  }
+  if (cancellation.isCancellationRequested()) {
+    co_return arrow::Status::Cancelled("Column open canceled");
+  }
+  const auto count = (*result)->total_number_of_chunks();
+  size_t rows = 0;
+  if (count > 0) {
+    const auto last = (*result)->get_chunk_info(count - 1);
+    if (!last.ok()) {
+      co_return last.status();
+    }
+    rows = last->global_row_end;
+  }
+  if (rows != static_cast<size_t>(expected_rows)) {
+    co_return arrow::Status::Invalid("Column row count ", rows, " differs from manifest ", expected_rows);
+  }
+  co_return std::move(result);
+}
+
 class RawColumnAccessor final : public ColumnAccessor, public std::enable_shared_from_this<RawColumnAccessor> {
   public:
-  RawColumnAccessor(std::shared_ptr<Reader> reader,
-                    int64_t group,
-                    std::string name,
-                    int64_t rows,
-                    bool async_read,
-                    uint64_t window_bytes)
+  RawColumnAccessor(std::shared_ptr<Reader> reader, const ColumnLoadInfo& column, bool async_read)
       : reader_(std::move(reader)),
-        group_(group),
-        columns_(std::make_shared<std::vector<std::string>>(1, std::move(name))),
-        rows_(rows),
-        async_read_(async_read),
-        window_bytes_(window_bytes) {}
+        group_(column.column_group_index),
+        columns_(std::make_shared<std::vector<std::string>>(1, column.column_name)),
+        rows_(column.num_rows),
+        async_read_(async_read) {}
 
-  // Reader shares file metadata across opens. Each operation owns its
-  // stateful ChunkReader only until that operation has finished.
   using Self = std::shared_ptr<const RawColumnAccessor>;
-  static folly::coro::Task<ChunkReaderResult> open(Self self, folly::CancellationToken cancellation) {
-    if (cancellation.isCancellationRequested()) {
-      co_return arrow::Status::Cancelled("Column open canceled");
-    }
-    // GCC 12 can destroy the result twice when a conditional expression
-    // mixes co_await with a synchronous return. Keep the two branches separate.
-    ChunkReaderResult result;
-    if (self->async_read_) {
-      result = co_await self->reader_->get_chunk_reader_async(self->group_, self->columns_, cancellation);
-    } else {
-      result = self->reader_->get_chunk_reader(self->group_, self->columns_);
-    }
-    if (!result.ok()) {
-      co_return result.status();
-    }
-    if (cancellation.isCancellationRequested()) {
-      co_return arrow::Status::Cancelled("Column open canceled");
-    }
-    const auto count = (*result)->total_number_of_chunks();
-    size_t rows = 0;
-    if (count > 0) {
-      const auto last = (*result)->get_chunk_info(count - 1);
-      if (!last.ok()) {
-        co_return last.status();
-      }
-      rows = last->global_row_end;
-    }
-    if (rows != static_cast<size_t>(self->rows_)) {
-      co_return arrow::Status::Invalid("Column row count ", rows, " differs from manifest ", self->rows_);
-    }
-    co_return std::move(result);
+
+  folly::coro::Task<ChunkReaderResult> open(folly::CancellationToken cancellation) const {
+    return open_chunk_reader(reader_, group_, columns_, rows_, async_read_, std::move(cancellation));
   }
 
   folly::SemiFuture<arrow::Result<ChunkInfos>> get_chunk_infos_async(
       folly::CancellationToken cancellation) const override {
-    return open(shared_from_this(), cancellation)
+    return open(cancellation)
         .semi()
         .deferValue([cancellation](ChunkReaderResult&& result) -> arrow::Result<ChunkInfos> {
           ARROW_ASSIGN_OR_RAISE(auto reader, std::move(result));
@@ -125,8 +127,9 @@ class RawColumnAccessor final : public ColumnAccessor, public std::enable_shared
   }
 
   folly::SemiFuture<arrow::Result<TakeBatch>> take_async(std::vector<int64_t> offsets,
+                                                         size_t parallelism_hint,
                                                          folly::CancellationToken cancellation) const override {
-    return take(shared_from_this(), std::move(offsets), std::move(cancellation)).semi();
+    return take(shared_from_this(), std::move(offsets), parallelism_hint, std::move(cancellation)).semi();
   }
 
   private:
@@ -181,7 +184,7 @@ class RawColumnAccessor final : public ColumnAccessor, public std::enable_shared
     if (max_rows && start == self->rows_) {
       co_return ScanBatch{start, start, nullptr};
     }
-    auto opened = co_await open(self, cancellation);
+    auto opened = co_await self->open(cancellation);
     if (!opened.ok()) {
       co_return opened.status();
     }
@@ -213,6 +216,7 @@ class RawColumnAccessor final : public ColumnAccessor, public std::enable_shared
 
   static folly::coro::Task<arrow::Result<TakeBatch>> take(Self self,
                                                           std::vector<int64_t> offsets,
+                                                          size_t parallelism_hint,
                                                           folly::CancellationToken cancellation) {
     if (cancellation.isCancellationRequested()) {
       co_return arrow::Status::Cancelled("Column take canceled");
@@ -220,56 +224,56 @@ class RawColumnAccessor final : public ColumnAccessor, public std::enable_shared
     if (offsets.empty()) {
       co_return TakeBatch{};
     }
-    for (const auto offset : offsets) {
-      if (offset < 0 || offset >= self->rows_) {
-        co_return arrow::Status::Invalid("Row offset out of range: ", offset);
+    bool sorted_unique = true;
+    for (size_t i = 0; i < offsets.size(); ++i) {
+      if (offsets[i] < 0 || offsets[i] >= self->rows_) {
+        co_return arrow::Status::Invalid("Row offset out of range: ", offsets[i]);
+      }
+      if (i > 0 && offsets[i] <= offsets[i - 1]) {
+        sorted_unique = false;
       }
     }
-    auto opened = co_await open(self, cancellation);
-    if (!opened.ok()) {
-      co_return opened.status();
+
+    // Reader requires strictly increasing offsets. Keep the original order for row references.
+    std::vector<int64_t> unique_offsets;
+    if (!sorted_unique) {
+      unique_offsets = offsets;
+      std::sort(unique_offsets.begin(), unique_offsets.end());
+      unique_offsets.erase(std::unique(unique_offsets.begin(), unique_offsets.end()), unique_offsets.end());
     }
-    auto& reader = **opened;
-    auto located = reader.get_chunk_indices(offsets);
-    if (!located.ok()) {
-      co_return located.status();
+    const auto& indices = sorted_unique ? offsets : unique_offsets;
+    arrow::Result<std::shared_ptr<arrow::Table>> result;
+    if (self->async_read_) {
+      result = co_await self->reader_->take_async(indices, parallelism_hint, self->columns_, cancellation);
+    } else {
+      // A synchronous caller may already be running on the Reader's worker pool.
+      // Keep the read serial to avoid waiting for work queued to the same pool.
+      result = self->reader_->take(indices, 1, self->columns_);
     }
-    const auto& indices = *located;
-    // Only index chunks touched by this take, in the order returned by the reader.
-    std::map<int64_t, int64_t> batch_by_end;
+    if (!result.ok()) {
+      co_return result.status();
+    }
+    if (cancellation.isCancellationRequested()) {
+      co_return arrow::Status::Cancelled("Column take canceled");
+    }
+    if ((*result)->num_columns() != 1 || (*result)->num_rows() != static_cast<int64_t>(indices.size())) {
+      co_return arrow::Status::Invalid("Unexpected table for column take");
+    }
+
+    // Keep the Reader's batch boundaries and let duplicates share the same selected row.
+    auto batches = ConvertTableToRecordBatchs(*result);
+    if (!batches.ok()) {
+      co_return batches.status();
+    }
     TakeBatch output;
-    // Bound transient work; the resulting Arrow arrays belong to the caller.
-    // Keep first-touch ordering so the row references remain valid.
-    output.batches.reserve(indices.size());
-    std::vector<int64_t> window;
-    for (size_t next = 0; next < indices.size();) {
-      uint64_t remaining = self->window_bytes_;
-      window.clear();
-      do {
-        const auto info = reader.get_chunk_info(indices[next]);
-        if (!info.ok()) {
-          co_return info.status();
-        }
-        const auto bytes =
-            info->memory_size_available && info->avg_memory_size > 0 ? info->avg_memory_size : self->window_bytes_;
-        if (!window.empty() && bytes > remaining) {
-          break;
-        }
-        batch_by_end.emplace(info->global_row_end, next);
-        window.push_back(indices[next++]);
-        remaining -= std::min(remaining, bytes);
-      } while (remaining > 0 && next < indices.size());
-      auto read = co_await self->read_chunks(reader, window, cancellation);
-      if (!read.ok()) {
-        co_return read.status();
-      }
-      std::move(read->begin(), read->end(), std::back_inserter(output.batches));
-    }
+    output.batches = std::move(batches).ValueOrDie();
+    const arrow::internal::ChunkResolver resolver(output.batches);
     output.rows.reserve(offsets.size());
-    for (const auto offset : offsets) {
-      const auto [end, batch] = *batch_by_end.upper_bound(offset);
-      const auto first = end - output.batches[batch]->num_rows();
-      output.rows.push_back({batch, offset - first});
+    for (size_t i = 0; i < offsets.size(); ++i) {
+      const auto row = sorted_unique ? static_cast<int64_t>(i)
+                                     : std::lower_bound(indices.begin(), indices.end(), offsets[i]) - indices.begin();
+      const auto location = resolver.Resolve(row);
+      output.rows.push_back({location.chunk_index, location.index_in_chunk});
     }
     co_return output;
   }
@@ -279,31 +283,46 @@ class RawColumnAccessor final : public ColumnAccessor, public std::enable_shared
   const std::shared_ptr<std::vector<std::string>> columns_;
   const int64_t rows_;
   const bool async_read_;
-  const uint64_t window_bytes_;
 };
 
 }  // namespace column_loader
 
-folly::SemiFuture<arrow::Result<std::shared_ptr<const ColumnAccessor>>> ColumnAccessor::create_async(
-    std::shared_ptr<Reader> reader,
-    int64_t group,
-    std::string name,
-    int64_t rows,
-    bool async_read,
-    uint64_t window_bytes,
-    bool lazy,
+folly::SemiFuture<arrow::Result<ColumnAccessor::GroupAccessors>> ColumnAccessor::create_async(
+    const std::shared_ptr<Reader>& reader,
+    const std::vector<ColumnLoadInfo>& columns,
+    std::shared_ptr<const Properties> properties,
     folly::CancellationToken cancellation) {
-  using Result = arrow::Result<std::shared_ptr<const ColumnAccessor>>;
-  auto accessor = std::make_shared<column_loader::RawColumnAccessor>(std::move(reader), group, std::move(name), rows,
-                                                                     async_read, window_bytes);
-  if (lazy) {
-    return folly::makeSemiFuture(Result(std::move(accessor)));
+  using Result = arrow::Result<GroupAccessors>;
+  FOLLY_ARROW_RETURN_IF_CANCELLED(cancellation);
+  if (!reader) {
+    return folly::makeSemiFuture(Result(arrow::Status::Invalid("Column accessors require a reader")));
   }
-  // Eager loads populate the shared Reader's footer cache and release the temporary ChunkReader.
-  auto opened = column_loader::RawColumnAccessor::open(accessor, std::move(cancellation));
-  return std::move(opened).semi().deferValue([accessor = std::move(accessor)](auto&& result) -> Result {
+  FOLLY_ARROW_ASSIGN_OR_RAISE(const auto async_read, GetValue<bool>(properties, PROPERTY_LOADER_ASYNC_READ_ENABLED));
+  GroupAccessors accessors;
+  accessors.reserve(columns.size());
+  std::vector<std::string> eager;
+  for (const auto& column : columns) {
+    if (column.column_group_index != columns.front().column_group_index ||
+        column.num_rows != columns.front().num_rows) {
+      return folly::makeSemiFuture(Result(arrow::Status::Invalid("Columns must share a group and row count")));
+    }
+    accessors.emplace_back(std::make_shared<column_loader::RawColumnAccessor>(reader, column, async_read));
+    if (!column.lazy_load) {
+      eager.push_back(column.column_name);
+    }
+  }
+  if (eager.empty()) {
+    return folly::makeSemiFuture(Result(std::move(accessors)));
+  }
+
+  // Validate every eager column in one projection, without opening lazy siblings.
+  const auto& group = columns.front();
+  auto projection = std::make_shared<std::vector<std::string>>(std::move(eager));
+  auto opened = column_loader::open_chunk_reader(reader, group.column_group_index, std::move(projection),
+                                                 group.num_rows, async_read, std::move(cancellation));
+  return std::move(opened).semi().deferValue([accessors = std::move(accessors)](auto&& result) mutable -> Result {
     ARROW_RETURN_NOT_OK(result.status());
-    return accessor;
+    return std::move(accessors);
   });
 }
 

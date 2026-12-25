@@ -176,11 +176,12 @@ struct PropertyInfo {
 // --- Column loader ---
 #define PROPERTY_LOADER_ASYNC_READ_ENABLED "loader.async_read_enabled"
 #define PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED "loader.lazy_column_group_enabled"
-#define PROPERTY_LOADER_WARMUP "loader.warmup"
+// The uncached loader uses warmup only to decide whether metadata can open lazily.
+// "sync" and "async" have the same effect until data warmup is supported.
 #define PROPERTY_LOADER_WARMUP_SCALAR_FIELD "loader.warmup.scalar_field"
 #define PROPERTY_LOADER_WARMUP_VECTOR_FIELD "loader.warmup.vector_field"
 #define PROPERTY_LOADER_WARMUP_VECTOR_INDEX "loader.warmup.vector_index"
-#define PROPERTY_LOADER_MMAP_ENABLED "loader.mmap_enabled"
+// Reserved for cached columns and windowed reads. The uncached loader ignores these settings.
 #define PROPERTY_LOADER_MMAP_SCALAR_FIELD "loader.mmap.scalar_field"
 #define PROPERTY_LOADER_MMAP_VECTOR_FIELD "loader.mmap.vector_field"
 #define PROPERTY_LOADER_MMAP_POPULATE "loader.mmap_populate"

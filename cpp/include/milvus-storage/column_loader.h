@@ -29,10 +29,13 @@
 namespace milvus_storage::api {
 
 struct LoadedColumn {
+  // Columns from one load() or load_async() call share this Reader. Only combine
+  // fields in Reader::take when their Reader instances match. Do not call
+  // set_keyretriever concurrently with reads through the Reader or its accessors.
   std::shared_ptr<Reader> reader;
   std::string column_name;  // Physical column for multi-field Reader::take.
   int64_t num_rows;
-  bool use_mmap;
+  bool use_mmap;  // Always false for the uncached loader.
   std::shared_ptr<const ColumnAccessor> accessor;
 };
 
@@ -47,23 +50,39 @@ struct ColumnDiff {
 
 class ColumnLoader {
   public:
-  // Arrow field names must match manifest column names. PARQUET:field_id
-  // (or a numeric name) identifies the result. The caller keeps the manifest immutable.
-  // The optional key retriever is shared by eager and lazy reads. It may be
-  // called concurrently and must remain usable after the loader is destroyed.
+  // Keep the target manifest immutable. Arrow field names must match manifest
+  // column names. LoadedColumns uses PARQUET:field_id or a numeric field name as its key.
+  //
+  // Optional Arrow field metadata controls how each column opens.
+  // - is_vector and has_index default to false. Scalars use loader.warmup.scalar_field.
+  //   Vectors with an index use loader.warmup.vector_field. Without an index the
+  //   raw vector serves searches and uses loader.warmup.vector_index.
+  // - warmup overrides that default with "sync", "async" or "disable".
+  // - preload and allow_lazy default to true. Lazy opening requires both
+  //   loader.lazy_column_group_enabled and allow_lazy. When enabled, it defers
+  //   the column until first use if preload is false or warmup is "disable".
+  // - mmap is a reserved boolean. The uncached loader validates it but never maps data.
+  //
+  // Eager and lazy reads share the optional key retriever. It may be called
+  // concurrently and must remain usable after the loader is destroyed.
   static std::unique_ptr<ColumnLoader> create(const std::shared_ptr<const Manifest>& manifest,
                                               const std::shared_ptr<arrow::Schema>& schema,
                                               std::shared_ptr<const Properties> properties,
                                               KeyRetriever key_retriever = {});
   virtual ~ColumnLoader() = default;
 
+  // A null previous manifest marks every column as added. A retained column is
+  // replaced when its ordered file paths or row ranges change.
   [[nodiscard]] virtual arrow::Result<ColumnDiff> diff(const std::shared_ptr<const Manifest>& previous) const = 0;
 
-  // Both calls use the same logical selection. Empty means no columns.
+  // estimate(), load() and load_async() use the same column names. An empty list
+  // selects no columns. The uncached estimate uses manifest size hints for eager
+  // files and returns Invalid if both footer size and file size are unavailable.
   [[nodiscard]] virtual arrow::Result<milvus::cachinglayer::LoadingResourceUsage> estimate(
       const std::vector<std::string>& needed_columns) const = 0;
 
   [[nodiscard]] virtual arrow::Result<LoadedColumns> load(const std::vector<std::string>& needed_columns) const = 0;
+  // Schedule the returned SemiFuture on the caller's executor.
   [[nodiscard]] virtual folly::SemiFuture<arrow::Result<LoadedColumns>> load_async(
       std::vector<std::string> needed_columns, folly::CancellationToken cancellation = {}) const = 0;
 };
