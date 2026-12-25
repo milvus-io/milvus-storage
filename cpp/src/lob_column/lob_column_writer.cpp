@@ -346,13 +346,16 @@ class LobColumnWriterImpl : public LobColumnWriter {
 // factory function to create LobColumnWriter
 arrow::Result<std::unique_ptr<LobColumnWriter>> CreateLobColumnWriter(std::shared_ptr<arrow::fs::FileSystem> fs,
                                                                       const LobColumnConfig& config) {
-  if (config.properties) {
-    ARROW_ASSIGN_OR_RAISE(bool enc_enable, api::GetValue<bool>(config.properties, PROPERTY_WRITER_ENC_ENABLE));
-    if (enc_enable) {
-      return arrow::Status::NotImplemented("LobColumnWriter does not yet support encrypted writes");
-    }
+  auto normalized = config;
+  if (!normalized.properties) {
+    normalized.properties = std::make_shared<const api::Properties>();
   }
-  return std::make_unique<LobColumnWriterImpl>(std::move(fs), config);
+  ARROW_ASSIGN_OR_RAISE(bool enc_enable, api::GetValue<bool>(normalized.properties, PROPERTY_WRITER_ENC_ENABLE));
+  if (enc_enable) {
+    // Validate writer.enc.* eagerly via VortexFileWriter::Open (lazy file creation; performs no I/O).
+    ARROW_RETURN_NOT_OK(vortex::VortexFileWriter::Open(fs, nullptr, "", normalized.properties).status());
+  }
+  return std::make_unique<LobColumnWriterImpl>(std::move(fs), normalized);
 }
 
 }  // namespace milvus_storage::lob_column

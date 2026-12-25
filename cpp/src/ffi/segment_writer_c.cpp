@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "milvus-storage/ffi_c.h"
+#include "ffi/key_retriever.h"
 #include "milvus-storage/ffi_internal/arrow_import.h"
 #include "milvus-storage/ffi_internal/bridge.h"
 #include "milvus-storage/ffi_internal/result.h"
@@ -63,6 +64,14 @@ LoonFFIResult loon_segment_writer_new(ArrowSchema* schema_raw,
                                       const LoonSegmentWriterConfig* config,
                                       const LoonProperties* properties,
                                       LoonSegmentWriterHandle* out_handle) {
+  return loon_segment_writer_new_with_keyretriever(schema_raw, config, properties, nullptr, out_handle);
+}
+
+LoonFFIResult loon_segment_writer_new_with_keyretriever(ArrowSchema* schema_raw,
+                                                        const LoonSegmentWriterConfig* config,
+                                                        const LoonProperties* properties,
+                                                        const char* (*key_retriever)(const char* metadata),
+                                                        LoonSegmentWriterHandle* out_handle) {
   if (!schema_raw || !config || !properties || !out_handle) {
     RETURN_ERROR(LOON_INVALID_ARGS,
                  "Invalid arguments: schema_raw, config, properties, and out_handle must not be null");
@@ -85,6 +94,7 @@ LoonFFIResult loon_segment_writer_new(ArrowSchema* schema_raw,
     auto config_result = ConvertWriterConfig(config, props_map);
     RETURN_ARROW_ERROR_IF(config_result.status(), LOON_ARROW_ERROR, config_result.status().ToString());
     auto cpp_config = config_result.ValueOrDie();
+    cpp_config.key_retriever = WrapCKeyRetriever(key_retriever);
 
     // resolve filesystem from properties via the fs cache
     auto fs_result = FilesystemCache::getInstance().get(props_map, cpp_config.segment_path);

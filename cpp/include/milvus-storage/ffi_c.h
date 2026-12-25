@@ -1149,6 +1149,19 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_new(struct ArrowSchema* schema,
                                                  LoonSegmentWriterHandle* out_handle);
 
 /**
+ * @brief Creates a new SegmentWriter with a key retriever for historical LOBs in rewrite mode.
+ *
+ * Follows loon_reader_set_keyretriever callback rules. key_retriever may be
+ * NULL. Keep a non-NULL key_retriever valid until the writer is closed or
+ * destroyed.
+ */
+FFI_EXPORT LoonFFIResult loon_segment_writer_new_with_keyretriever(struct ArrowSchema* schema,
+                                                                   const LoonSegmentWriterConfig* config,
+                                                                   const LoonProperties* properties,
+                                                                   const char* (*key_retriever)(const char* metadata),
+                                                                   LoonSegmentWriterHandle* out_handle);
+
+/**
  * @brief Writes a record batch to the segment
  *
  * Imports top-level columns with independent ownership, without copying buffers.
@@ -1234,6 +1247,26 @@ FFI_EXPORT LoonFFIResult loon_segment_reader_open(const char* segment_path,
                                                   const LoonSegmentReaderConfig* config,
                                                   const LoonProperties* properties,
                                                   LoonSegmentReaderHandle* out_handle);
+
+/**
+ * @brief Opens a SegmentReader with a shared key retriever for the main table and LOBs.
+ *
+ * Follows loon_reader_set_keyretriever callback rules. key_retriever may be
+ * NULL. Derived ArrowArrayStream instances must be released before
+ * loon_segment_reader_destroy. Keep a non-NULL key_retriever valid until the
+ * reader and all derived ArrowArrayStream and LoonChunkReaderHandle instances
+ * are released.
+ */
+FFI_EXPORT LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* segment_path,
+                                                                    int64_t version,
+                                                                    int64_t manifest_size,
+                                                                    struct ArrowSchema* schema,
+                                                                    const char** needed_columns,
+                                                                    int64_t num_columns,
+                                                                    const LoonSegmentReaderConfig* config,
+                                                                    const LoonProperties* properties,
+                                                                    const char* (*key_retriever)(const char* metadata),
+                                                                    LoonSegmentReaderHandle* out_handle);
 
 /**
  * @brief Gets an ArrowArrayStream from the SegmentReader
