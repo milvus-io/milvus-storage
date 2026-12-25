@@ -205,13 +205,16 @@ class MilvusStorageTransaction extends AutoCloseable {
     manifests.foreach(MilvusStorageManifest.destroyManifest)
   }
 
-  /** Register stat files and their metadata in this transaction. */
-  def updateStat(name: String, paths: Array[String], metadata: Map[String, String]): Unit = {
+  /** Add or replace one stat key with total file and uncompressed bytes across its paths. Pass 0 for unknown sizes. */
+  def updateStat(name: String, paths: Array[String], fileSize: Long, memorySize: Long,
+                 metadata: Map[String, String]): Unit = {
     requireActive()
     require(name != null && name.nonEmpty, "Stat name must not be empty")
     require(paths != null && metadata != null, "Stat paths and metadata must not be null")
+    require(fileSize >= 0L, "Stat file size must be nonnegative")
+    require(memorySize >= 0L, "Stat memory size must be nonnegative")
     val entries = metadata.toArray
-    transactionUpdateStat(transactionHandle, name, paths, entries.map(_._1), entries.map(_._2))
+    transactionUpdateStat(transactionHandle, name, paths, fileSize, memorySize, entries.map(_._1), entries.map(_._2))
   }
 
   /** Register a primary-key delta log. Pass 0 for an unknown size. */
@@ -243,6 +246,7 @@ class MilvusStorageTransaction extends AutoCloseable {
 
   // Native method declarations
   @native private def transactionUpdateStat(handle: Long, name: String, paths: Array[String],
+                                            fileSize: Long, memorySize: Long,
                                             metadataKeys: Array[String], metadataValues: Array[String]): Unit
   @native private def transactionAddDeltaLog(handle: Long, path: String, entries: Long,
                                              fileSize: Long, memorySize: Long,

@@ -171,6 +171,7 @@
     # Transaction interface
     loon_transaction_open;
     loon_transaction_get_manifest;
+    loon_transaction_get_manifest_summary;
     loon_transaction_get_read_version;
     loon_transaction_commit;
     loon_transaction_destroy;

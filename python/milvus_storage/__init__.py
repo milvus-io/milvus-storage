@@ -52,6 +52,8 @@ from .manifest import (
     ColumnGroups,
     DeltaLog,
     Manifest,
+    ManifestFileType,
+    ManifestSummary,
     StatEntry,
     destroy_column_groups,
 )
@@ -81,6 +83,8 @@ __all__ = [
     "ResolveStrategy",
     # Manifest
     "Manifest",
+    "ManifestFileType",
+    "ManifestSummary",
     "ColumnGroup",
     "ColumnGroupFile",
     "ColumnGroups",

@@ -486,6 +486,8 @@ TEST_F(ColumnGroupsTest, LegacyV3Deserialize) {
 
   EXPECT_EQ(deserialized->columnGroups().size(), 2);
   EXPECT_EQ(deserialized->stats().at("key").metadata.at("k"), "v");
+  EXPECT_EQ(deserialized->stats().at("key").file_size, 0);
+  EXPECT_EQ(deserialized->stats().at("key").memory_size, 0);
   EXPECT_TRUE(deserialized->indexes().empty());
 }
 
@@ -502,6 +504,8 @@ TEST_F(ColumnGroupsTest, LegacyV1Deserialize) {
 
   EXPECT_EQ(deserialized->columnGroups().size(), 2);
   EXPECT_TRUE(deserialized->stats().at("old_key").metadata.empty());
+  EXPECT_EQ(deserialized->stats().at("old_key").file_size, 0);
+  EXPECT_EQ(deserialized->stats().at("old_key").memory_size, 0);
   EXPECT_TRUE(deserialized->indexes().empty());
 }
 
@@ -564,11 +568,19 @@ TEST_F(ColumnGroupsTest, LegacyV6Deserialize) {
   EXPECT_EQ(deserialized->lobFiles()[0].file_size_bytes, 1024);
   EXPECT_EQ(deserialized->lobFiles()[0].total_bytes, 0);
   EXPECT_TRUE(deserialized->lobFiles()[0].properties.empty());
+  EXPECT_EQ(deserialized->summary().file_size, index.serialized_size + 1024);
+  EXPECT_EQ(deserialized->summary().memory_size, index.mem_size);
+  EXPECT_EQ(deserialized->summary().file_size_missing_mask, COLUMN_GROUP);
+  EXPECT_EQ(deserialized->summary().memory_size_missing_mask, COLUMN_GROUP | LOB);
 }
 
 static arrow::Result<Manifest> ReadLegacyAvroManifest(const nlohmann::json& schema_json) {
   const auto schema = avro::compileJsonSchemaFromString(schema_json.dump());
   avro::GenericDatum datum(schema);
+  auto& stats = datum.value<avro::GenericRecord>().field("stats").value<avro::GenericMap>();
+  auto& stat = stats.value().emplace_back("bloom", stats.schema()->leafAt(1)).second.value<avro::GenericRecord>();
+  stat.field("paths").value<avro::GenericArray>().value().emplace_back(std::string("bloom.bin"));
+  stat.field("metadata").value<avro::GenericMap>().value().emplace_back("memory_size", std::string("1024"));
   auto& files = datum.value<avro::GenericRecord>().field("lob_files").value<avro::GenericArray>();
   auto& file = files.value().emplace_back(files.schema()->leafAt(0)).value<avro::GenericRecord>();
   file.field("path").value<std::string>() = "101/_data/lob.vx";
@@ -584,13 +596,34 @@ static arrow::Result<Manifest> ReadLegacyAvroManifest(const nlohmann::json& sche
   return decoded;
 }
 
-TEST_F(ColumnGroupsTest, AvroLobFilesWithLegacySchema) {
+TEST_F(ColumnGroupsTest, AvroStatsAndLobFilesWithLegacySchema) {
   std::stringstream current_stream;
   ASSERT_STATUS_OK(Manifest{}.serialize(current_stream));
   avro::DataFileReader<avro::GenericDatum> reader(avro::istreamInputStream(current_stream));
   auto schema_json = nlohmann::json::parse(reader.dataSchema().toJson(false));
   auto& manifest_fields = schema_json.at("fields");
+  // Recreate v9 by removing the fields introduced together in v10.
+  ASSERT_EQ(manifest_fields.back().at("name"), "summary");
+  manifest_fields.erase(manifest_fields.size() - 1);
   ASSERT_EQ(manifest_fields.back().at("name"), "voe_group");
+  auto& voe_fields = manifest_fields.back().at("type").at("items").at("fields");
+  ASSERT_EQ(voe_fields.back().at("name"), "file_size");
+  voe_fields.erase(voe_fields.size() - 1);
+  ASSERT_EQ(manifest_fields.at(2).at("name"), "stats");
+  auto& stat_fields = manifest_fields.at(2).at("type").at("values").at("fields");
+  stat_fields.erase(stat_fields.end() - 2, stat_fields.end());
+
+  ASSERT_AND_ASSIGN(auto from_v9, ReadLegacyAvroManifest(schema_json));
+  const auto& stat = from_v9.stats().at("bloom");
+  EXPECT_EQ(stat.paths.at(0), "bloom.bin");
+  EXPECT_EQ(stat.metadata.at("memory_size"), "1024");
+  EXPECT_EQ(stat.file_size, 0);
+  EXPECT_EQ(stat.memory_size, 0);
+  EXPECT_EQ(from_v9.summary().file_size, 1024);
+  EXPECT_EQ(from_v9.summary().memory_size, 0);
+  EXPECT_EQ(from_v9.summary().file_size_missing_mask, STATS);
+  EXPECT_EQ(from_v9.summary().memory_size_missing_mask, STATS | LOB);
+
   manifest_fields.erase(manifest_fields.size() - 1);
 
   // V7 differs from V8 only by the missing VOE directory.
@@ -610,6 +643,7 @@ TEST_F(ColumnGroupsTest, AvroLobFilesWithLegacySchema) {
   EXPECT_EQ(decoded.lobFiles()[0].file_size_bytes, 1024);
   EXPECT_EQ(decoded.lobFiles()[0].total_bytes, 0);
   EXPECT_TRUE(decoded.lobFiles()[0].properties.empty());
+  EXPECT_EQ(decoded.summary().file_size, 1024);
 }
 
 TEST_F(ColumnGroupsTest, IndexRoundTripPreservesData) {

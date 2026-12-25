@@ -249,8 +249,8 @@ TEST_F(BridgeTest, ExportImportManifestWithDeltaLogsAndStats) {
 
   // Create stats
   std::map<std::string, Statistics> stats;
-  stats["stat_key_1"] = Statistics{{"stat_file_1.parquet", "stat_file_2.parquet"}, {}};
-  stats["stat_key_2"] = Statistics{{"stat_file_3.parquet"}, {}};
+  stats["stat_key_1"] = Statistics{{"stat_file_1.parquet", "stat_file_2.parquet"}, 5000000000, 6000000000};
+  stats["stat_key_2"] = Statistics{{"stat_file_3.parquet"}, 0, 0};
 
   // Create manifest with all components
   auto manifest = std::make_shared<Manifest>(std::move(cgs), delta_logs, stats);
@@ -285,6 +285,10 @@ TEST_F(BridgeTest, ExportImportManifestWithDeltaLogsAndStats) {
   ASSERT_NE(cmanifest->stats.stat_keys, nullptr);
   ASSERT_NE(cmanifest->stats.stat_files, nullptr);
   ASSERT_NE(cmanifest->stats.stat_file_counts, nullptr);
+  ASSERT_NE(cmanifest->stats.file_sizes, nullptr);
+  ASSERT_NE(cmanifest->stats.memory_sizes, nullptr);
+  EXPECT_EQ(cmanifest->stats.file_sizes[0], 5000000000);
+  EXPECT_EQ(cmanifest->stats.memory_sizes[0], 6000000000);
 
   // Import manifest back
   std::shared_ptr<Manifest> imported_manifest;
@@ -313,7 +317,11 @@ TEST_F(BridgeTest, ExportImportManifestWithDeltaLogsAndStats) {
   ASSERT_TRUE(imported_stats.count("stat_key_1") > 0);
   ASSERT_TRUE(imported_stats.count("stat_key_2") > 0);
   ASSERT_EQ(imported_stats.at("stat_key_1").paths.size(), 2);
+  EXPECT_EQ(imported_stats.at("stat_key_1").file_size, 5000000000);
+  EXPECT_EQ(imported_stats.at("stat_key_1").memory_size, 6000000000);
   ASSERT_EQ(imported_stats.at("stat_key_2").paths.size(), 1);
+  EXPECT_EQ(imported_stats.at("stat_key_2").file_size, 0);
+  EXPECT_EQ(imported_stats.at("stat_key_2").memory_size, 0);
 
   // Clean up
   loon_manifest_destroy(cmanifest);
@@ -503,7 +511,7 @@ TEST_F(BridgeTest, ManifestDebugStringValid) {
   delta_logs.back().properties.emplace("codec", "zstd");
 
   std::map<std::string, Statistics> stats;
-  stats["stat_key"] = Statistics{{"stat_file.parquet"}, {}};
+  stats["stat_key"] = Statistics{{"stat_file.parquet"}, 300, 400};
 
   std::vector<LobFileInfo> lob_files = {{"lobs/100/_data/lob.vortex", 100, 20, 18, 1024, 2048}};
   auto manifest = std::make_shared<Manifest>(std::move(cgs), delta_logs, stats, std::vector<Index>{}, lob_files);
@@ -518,6 +526,7 @@ TEST_F(BridgeTest, ManifestDebugStringValid) {
   EXPECT_NE(result.find("file_size=512, memory_size=2048"), std::string::npos);
   EXPECT_NE(result.find("codec=zstd"), std::string::npos);
   ASSERT_TRUE(result.find("Stats") != std::string::npos);
+  EXPECT_NE(result.find("file_size=300, memory_size=400"), std::string::npos);
   ASSERT_TRUE(result.find("LobFiles(num_files=1)") != std::string::npos);
   ASSERT_TRUE(result.find("field_id=100") != std::string::npos);
   ASSERT_TRUE(result.find("file_size_bytes=1024") != std::string::npos);
@@ -527,6 +536,15 @@ TEST_F(BridgeTest, ManifestDebugStringValid) {
   const auto partial_result = manifest_debug_string(&partial);
   EXPECT_NE(partial_result.find("path=(null), num_entries=(null), file_size=(null), memory_size=(null)"),
             std::string::npos);
+
+  partial.stats = cmanifest->stats;
+  partial.stats.file_sizes = nullptr;
+  EXPECT_NE(manifest_debug_string(&partial).find("file_size=(null), memory_size=400"), std::string::npos);
+  partial.stats.memory_sizes = nullptr;
+  EXPECT_NE(manifest_debug_string(&partial).find("key=stat_key, num_files=1, file_size=(null), memory_size=(null)"),
+            std::string::npos);
+  partial.stats.file_sizes = cmanifest->stats.file_sizes;
+  EXPECT_NE(manifest_debug_string(&partial).find("file_size=300, memory_size=(null)"), std::string::npos);
 
   loon_manifest_destroy(cmanifest);
 }
@@ -582,8 +600,11 @@ TEST_F(BridgeTest, LargeManifestSerializationRoundTrip) {
   const char** stat_files[] = {nullptr};
   uint32_t file_counts[] = {0};
   uint32_t metadata_counts[] = {1};
+  int64_t file_sizes[] = {0};
+  int64_t memory_sizes[] = {0};
   LoonManifest manifest{};
-  manifest.stats = {stat_keys, stat_files, file_counts, stat_metadata_keys, stat_metadata_values, metadata_counts, 1};
+  manifest.stats = {stat_keys,       stat_files, file_counts, stat_metadata_keys, stat_metadata_values,
+                    metadata_counts, 1,          file_sizes,  memory_sizes};
   uint8_t* data = nullptr;
   size_t size = 0;
   auto result = loon_manifest_serialize(&manifest, &data, &size);
@@ -619,6 +640,8 @@ TEST_F(BridgeTest, DeserializeLegacyManifestBytes) {
   EXPECT_STREQ(restored->stats.stat_keys[0], "rows");
   ASSERT_EQ(restored->stats.stat_file_counts[0], 1);
   EXPECT_STREQ(restored->stats.stat_files[0][0], "stat.bin");
+  EXPECT_EQ(restored->stats.file_sizes[0], 0);
+  EXPECT_EQ(restored->stats.memory_sizes[0], 0);
   EXPECT_EQ(restored->stats.stat_metadata_counts[0], 0);
   EXPECT_EQ(restored->indexes.num_indexes, 0);
   EXPECT_EQ(restored->lob_files.num_files, 0);

@@ -128,7 +128,7 @@ class MilvusStorageJniRegressionTest extends AnyFunSuite with Matchers {
     }
   }
 
-  test("addDeltaLog validates sizes and preserves UTF-8 metadata") {
+  test("addDeltaLog and updateStat validate sizes and preserve UTF-8 metadata") {
     val work = Files.createTempDirectory("storage-jni-delta")
     val properties = new MilvusStorageProperties()
     val transaction = new MilvusStorageTransaction()
@@ -152,16 +152,37 @@ class MilvusStorageJniRegressionTest extends AnyFunSuite with Matchers {
       intercept[IllegalArgumentException](transaction.addDeltaLog("bad.log", 1L, 0L, 0L, Map("a\u0000b" -> "value")))
       transaction.addDeltaLog(name, 1L, bytes.length.toLong, 6000000000L, deltaProperties)
       transaction.addDeltaLog("marker", 0L, 0L, 0L)
+      transaction.addDeltaLog("partial.log", 1L, 0L, 13L)
+      val paths = Array("bloom1.bin", "bloom2.bin")
+      intercept[IllegalArgumentException](transaction.updateStat("bad", paths, -1L, 0L, Map.empty))
+      intercept[IllegalArgumentException](transaction.updateStat("bad", paths, 0L, -1L, Map.empty))
+      transaction.updateStat("bloom", paths, 5000000000L, 7000000000L, Map("version" -> "2"))
       val version = transaction.commit()
 
       val reopened = MilvusStorageManifest.open(segment, properties, version)
-      try reopened.readVersion shouldBe version
-      finally reopened.close()
+      try {
+        reopened.readVersion shouldBe version
+        reopened.summary shouldBe ManifestSummary(5000000000L + bytes.length, 13000000013L,
+          fileSizeMissingMask = ManifestFileType.DELTA_LOG)
+      } finally reopened.close()
       val file = work.resolve(s"$segment/_metadata/manifest-$version.avro").toFile
       val reader = new DataFileReader[GenericRecord](file, new GenericDatumReader[GenericRecord]())
       try {
-        val logs = reader.next().get("delta_logs").asInstanceOf[java.util.List[GenericRecord]]
-        logs.size() shouldBe 2
+        val manifest = reader.next()
+        val summary = manifest.get("summary").asInstanceOf[GenericRecord]
+        summary.get("file_size") shouldBe 5000000000L + bytes.length
+        summary.get("memory_size") shouldBe 13000000013L
+        summary.get("file_size_missing_mask") shouldBe ManifestFileType.DELTA_LOG
+        summary.get("memory_size_missing_mask") shouldBe 0
+        val stats = manifest.get("stats").asInstanceOf[JavaMap[CharSequence, GenericRecord]].asScala
+        stats.keys.map(_.toString).toSet shouldBe Set("bloom")
+        val stat = stats.values.head
+        stat.get("file_size") shouldBe 5000000000L
+        stat.get("memory_size") shouldBe 7000000000L
+        val metadata = stat.get("metadata").asInstanceOf[JavaMap[CharSequence, CharSequence]]
+        metadata.asScala.map { case (k, v) => k.toString -> v.toString }.toMap shouldBe Map("version" -> "2")
+        val logs = manifest.get("delta_logs").asInstanceOf[java.util.List[GenericRecord]]
+        logs.size() shouldBe 3
         val storedName = logs.get(0).get("path").toString
         storedName shouldBe name
         val path = s"$deltaDir/$storedName"

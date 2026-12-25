@@ -27,17 +27,18 @@ class TestManifest:
         with Filesystem.get(properties=default_properties) as fs:
             fs.create_dir(f"{temp_case_path}/_stats")
             fs.create_dir(f"{temp_case_path}/_delta")
-            fs.write_file(stat_path, b"stat-v2")
+            stat_data = b"stat-v2"
+            fs.write_file(stat_path, stat_data)
             delta_data = b"delta-v2"
             fs.write_file(delta_path, delta_data)
             with Transaction(temp_case_path, default_properties) as txn:
                 txn.update_stat(
-                    "e2e.stat", ["stats.bin"], metadata={"version": "2", "label": "中文"}
+                    "e2e.stat", ["stats.bin"], len(stat_data), 64, metadata={"version": "2", "label": "中文"}
                 )
                 delta_properties = {"version": "2"}
                 txn.add_delta_log("delta.bin", 3, len(delta_data), 128, delta_properties)
                 second_version = txn.commit()
-            assert fs.read_file_all(stat_path) == b"stat-v2"
+            assert fs.read_file_all(stat_path) == stat_data
             assert fs.read_file_all(delta_path) == b"delta-v2"
 
         assert second_version > first_version
@@ -48,9 +49,16 @@ class TestManifest:
 
         with Transaction(temp_case_path, default_properties, read_version=second_version) as txn:
             current = txn.get_manifest()
+            assert txn.get_manifest_summary() == current.summary
+        assert current.summary.file_size == old.summary.file_size + len(stat_data) + len(delta_data)
+        assert current.summary.memory_size == old.summary.memory_size + 64 + 128
+        assert current.summary.file_size_missing_mask == 0
+        assert current.summary.memory_size_missing_mask == 0
         assert len(current.stats) == 1
         assert current.stats[0].key == "e2e.stat"
         assert current.stats[0].files == [stat_path]
+        assert current.stats[0].file_size == len(stat_data)
+        assert current.stats[0].memory_size == 64
         assert current.stats[0].metadata == {"version": "2", "label": "中文"}
         assert len(current.delta_logs) == 1
         assert current.delta_logs[0].path == delta_path
