@@ -26,6 +26,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -52,10 +53,12 @@
 #include "milvus-storage/writer.h"
 #include "milvus-storage/reader.h"
 #include "milvus-storage/column_groups.h"
+#include "milvus-storage/column_loader.h"
 #include "milvus-storage/format/column_group_lazy_reader.h"
 #include "milvus-storage/format/column_group_reader.h"
 #include "milvus-storage/format/column_group_writer.h"
 #include "milvus-storage/manifest.h"
+#include "milvus-storage/thread_pool.h"
 #include "milvus-storage/transaction/transaction.h"
 #include "test_env.h"
 
@@ -72,6 +75,13 @@ constexpr int64_t kPrebufferSmallHoleLimit = 1;
 constexpr int64_t kPrebufferLargeHoleLimit = 128LL * 1024;
 constexpr int64_t kPrebufferRangeSizeLimit = 64LL * 1024 * 1024;
 
+class CountingTaskObserver final : public folly::ThreadPoolExecutor::TaskObserver {
+  public:
+  void taskEnqueued(const folly::ThreadPoolExecutor::TaskInfo&) noexcept override { ++count; }
+
+  std::atomic<size_t> count{0};
+};
+
 class CountingExecutor final : public folly::Executor {
   public:
   void add(folly::Func func) override {
@@ -84,6 +94,32 @@ class CountingExecutor final : public folly::Executor {
   private:
   std::atomic<int> add_count_{0};
   folly::CPUThreadPoolExecutor executor_{1};
+};
+
+class RejectOnceExecutor final : public folly::Executor {
+  public:
+  explicit RejectOnceExecutor(folly::Executor& executor) : executor_(executor) {}
+
+  void add(folly::Func func) override {
+    if (add_count_.fetch_add(1) == reject_at_.load()) {
+      rejected_.post();
+      throw std::runtime_error("intentional executor rejection");
+    }
+    executor_.add(std::move(func));
+  }
+
+  void reject_after(int accepted) {
+    rejected_.reset();
+    reject_at_.store(add_count_.load() + accepted);
+  }
+
+  bool wait_for_rejection() { return rejected_.try_wait_for(std::chrono::seconds(5)); }
+
+  private:
+  folly::Executor& executor_;
+  std::atomic<int> add_count_{0};
+  std::atomic<int> reject_at_{-1};
+  folly::Baton<> rejected_;
 };
 
 class SyncOnlyChunkReader final : public ChunkReader {
@@ -127,7 +163,7 @@ class SyncOnlyReader final : public Reader {
   [[nodiscard]] std::shared_ptr<ColumnGroups> get_column_groups() const override { return nullptr; }
 
   [[nodiscard]] arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> get_record_batch_reader(
-      const std::string& /*predicate*/) const override {
+      const std::string& /*predicate*/, folly::Executor::KeepAlive<>, size_t) const override {
     return nullptr;
   }
 
@@ -147,13 +183,14 @@ class SyncOnlyReader final : public Reader {
     last_row_indices = row_indices;
     last_take_parallelism = parallelism;
     last_take_needed_columns = needed_columns;
-    return arrow::Table::MakeEmpty(arrow::schema({}));
+    return take_result;
   }
 
   void set_keyretriever(const std::function<std::string(const std::string&)>& /*callback*/) override {}
 
   mutable int64_t last_column_group_index = -1;
   mutable std::shared_ptr<std::vector<std::string>> last_chunk_needed_columns;
+  arrow::Result<std::shared_ptr<arrow::Table>> take_result = arrow::Table::MakeEmpty(arrow::schema({}));
   size_t last_take_parallelism = 0;
   std::vector<int64_t> last_row_indices;
   std::shared_ptr<std::vector<std::string>> last_take_needed_columns;
@@ -244,6 +281,24 @@ TEST(ReaderDefaultAsyncTest, DefaultAsyncDelegatesToSyncMethods) {
   EXPECT_EQ(reader.last_chunk_needed_columns, needed_columns);
   EXPECT_EQ(reader.last_row_indices, row_indices);
   EXPECT_EQ(reader.last_take_parallelism, 9);
+}
+
+TEST(ReaderDefaultAsyncTest, ColumnAccessorUsesTakeParallelismHintOnlyForAsyncReads) {
+  for (const bool async_read : {false, true}) {
+    SCOPED_TRACE(async_read);
+    auto reader = std::make_shared<SyncOnlyReader>();
+    reader->take_result =
+        arrow::Table::Make(arrow::schema({arrow::field("a", arrow::null())}), {std::make_shared<arrow::NullArray>(2)});
+    auto properties = std::make_shared<Properties>();
+    (*properties)[PROPERTY_LOADER_ASYNC_READ_ENABLED] = async_read;
+    ASSERT_AND_ASSIGN(auto accessors, ColumnAccessor::create_async(reader, {{100, "a", 0, 4, true}}, properties).get());
+    ASSERT_EQ(accessors.size(), 1);
+    const auto& accessor = accessors.front();
+    ASSERT_OK(accessor->take_async({1, 3}, 4).get().status());
+    EXPECT_EQ(reader->last_take_parallelism, async_read ? 4 : 1);
+    ASSERT_OK(accessor->take_async({1, 3}).get().status());
+    EXPECT_EQ(reader->last_take_parallelism, 1);
+  }
 }
 
 // Verifies arr->Value(access_row) matches the CreateTestData pattern for col_name
@@ -1702,7 +1757,14 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithMultipleRowGroups) {
 
   // Read and verify row alignment across multiple row groups
   auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties_));
-  auto batch_reader_result = reader->get_record_batch_reader();
+  auto storage_pool = ThreadPoolHolder::GetThreadPool(parallelism_);
+  auto observer = std::make_unique<CountingTaskObserver>();
+  const auto* storage_tasks = observer.get();
+  storage_pool->addTaskObserver(std::move(observer));
+  CountingExecutor executor;
+  auto batch_reader_result = reader->get_record_batch_reader("", &executor, parallelism_);
+  const auto open_count = executor.add_count();
+  EXPECT_GT(open_count, 0);
   ASSERT_TRUE(batch_reader_result.ok()) << batch_reader_result.status().ToString();
   auto batch_reader = std::move(batch_reader_result).ValueOrDie();
 
@@ -1730,6 +1792,88 @@ TEST_P(APIWriterReaderTest, RowAlignmentWithMultipleRowGroups) {
 
   EXPECT_EQ(total_rows, batch_size);
   EXPECT_GT(batch_count, 1);
+  EXPECT_GT(executor.add_count(), open_count);
+  EXPECT_EQ(storage_tasks->count.load(), 0);
+}
+
+TEST_P(APIWriterReaderTest, PackedScanDoesNotWaitForAsyncMetadataLeader) {
+  if (format != LOON_FORMAT_PARQUET || !IsLocalFileSystem(fs_)) {
+    GTEST_SKIP() << "This test controls the executor of a cold local Parquet metadata load.";
+  }
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
+  auto properties = std::make_shared<const Properties>(properties_);
+  ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
+  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties);
+  ASSERT_STATUS_OK(writer->write(test_batch_));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->front()->files.size(), 1);
+  auto reader = Reader::create(cgs, schema_, nullptr, properties);
+
+  folly::ManualExecutor leader_executor;
+  auto leader = reader->get_chunk_reader_async(0).via(&leader_executor);
+  // Register the in-flight metadata load, then leave its continuation pending.
+  EXPECT_EQ(leader_executor.step(), 1);
+  EXPECT_FALSE(leader.isReady());
+
+  folly::CPUThreadPoolExecutor scan_executor(2);
+  auto scan = std::async(std::launch::async, [&]() -> arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> {
+    ARROW_ASSIGN_OR_RAISE(auto batches, reader->get_record_batch_reader("", &scan_executor, parallelism_));
+    return batches->ToRecordBatches();
+  });
+  const auto completion = scan.wait_for(std::chrono::seconds(5));
+  if (completion != std::future_status::ready) {
+    // Release a blocked follower even when the regression is present.
+    leader_executor.waitFor(leader);
+  }
+  auto scan_result = scan.get();
+  leader_executor.waitFor(leader);
+  ASSERT_AND_ASSIGN(auto chunk_reader, std::move(leader).get());
+  EXPECT_GT(chunk_reader->total_number_of_chunks(), 0);
+  EXPECT_EQ(completion, std::future_status::ready);
+  ASSERT_AND_ASSIGN(auto batches, std::move(scan_result));
+  ASSERT_AND_ASSIGN(auto table, arrow::Table::FromRecordBatches(batches));
+  ASSERT_AND_ASSIGN(auto batch, table->CombineChunksToBatch());
+  EXPECT_TRUE(batch->Equals(*test_batch_));
+}
+
+TEST_P(APIWriterReaderTest, PackedScanPropagatesExecutorRejection) {
+  if (format != LOON_FORMAT_PARQUET) {
+    GTEST_SKIP() << "This test exercises the packed Parquet read chain.";
+  }
+  ASSERT_EQ(SetValue(properties_, PROPERTY_READER_PARQUET_BACKEND, "cpp"), std::nullopt);
+  auto properties = std::make_shared<const Properties>(properties_);
+  ASSERT_AND_ASSIGN(auto policy, CreateSchemaBasePolicy("id|name,value|vector", format, schema_));
+  auto writer = Writer::create(base_path_, schema_, std::move(policy), properties);
+  ASSERT_STATUS_OK(writer->write(test_batch_));
+  ASSERT_AND_ASSIGN(auto cgs, writer->close());
+  ASSERT_EQ(cgs->size(), 2);
+  auto reader = Reader::create(cgs, schema_, nullptr, properties);
+  auto check_rejection = [](const arrow::Status& status) {
+    EXPECT_EQ(status.code(), arrow::StatusCode::UnknownError) << status;
+    EXPECT_NE(status.message().find("intentional executor rejection"), std::string::npos) << status;
+  };
+
+  folly::CPUThreadPoolExecutor workers(2);
+  RejectOnceExecutor executor(workers);
+  executor.reject_after(0);
+  check_rejection(reader->get_record_batch_reader("", &executor, parallelism_).status());
+
+  ASSERT_AND_ASSIGN(auto scan, reader->get_record_batch_reader("", &executor, parallelism_));
+  executor.reject_after(0);
+  std::shared_ptr<arrow::RecordBatch> batch;
+  check_rejection(scan->ReadNext(&batch));
+
+  // Reject the second group while the first accepted open is still queued.
+  folly::ManualExecutor held_executor;
+  RejectOnceExecutor reject_second(held_executor);
+  reject_second.reject_after(1);
+  auto pending = std::async(std::launch::async,
+                            [&]() { return reader->get_record_batch_reader("", &reject_second, parallelism_); });
+  EXPECT_TRUE(reject_second.wait_for_rejection());
+  EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+  held_executor.drain();
+  check_rejection(pending.get().status());
 }
 
 TEST_P(VortexWriterBufferTest, V2BoundsRetainedInputBuffers) {
@@ -2537,6 +2681,88 @@ TEST_P(APIWriterReaderTest, AsyncReadersConvertBackendExceptionsToStatus) {
       }
     }
   };
+  // A canceled group must not mask a different group's retryable error.
+  const auto first_group =
+      std::make_shared<ColumnGroup>(ColumnGroup{{"id", "name"}, format, {cgs->front()->files.front()}});
+  const auto second_group =
+      std::make_shared<ColumnGroup>(ColumnGroup{{"value"}, format, {second_cgs->front()->files.front()}});
+  const auto loader = ColumnLoader::create(std::make_shared<Manifest>(ColumnGroups{first_group, second_group}), schema_,
+                                           properties, [tagged_error](const std::string& metadata) -> std::string {
+                                             if (metadata == "async-exception-test") {
+                                               throw folly::OperationCancelled();
+                                             }
+                                             std::rethrow_exception(tagged_error);
+                                           });
+  auto loaded = loader->load_async({"id", "value", "name"}).via(&executor).getTry();
+  ASSERT_TRUE(loaded.hasValue()) << loaded.exception().what();
+  ASSERT_TRUE(loaded.value().status().IsIOError()) << loaded.value().status();
+  EXPECT_EQ(loaded.value().status().detail(), transient.detail());
+
+  // Hold exactly one key lookup so cancellation happens after the loader
+  // or accessor has started work. A retry must still be able to read both files.
+  {
+    auto options = std::make_shared<Properties>(*properties);
+    (*options)[PROPERTY_LOADER_ASYNC_READ_ENABLED] = parallelism_ > 1;
+    (*options)[PROPERTY_READER_METADATA_CACHE_ENABLE] = true;
+    folly::Baton<> started;
+    folly::Baton<> resume;
+    std::atomic<size_t> pause_at{0};
+    std::atomic<size_t> key_requests{0};
+    const auto scan_loader =
+        ColumnLoader::create(std::make_shared<Manifest>(*cgs), schema_, options, [&](const std::string&) {
+          if (++key_requests == pause_at.load()) {
+            started.post();
+            EXPECT_TRUE(resume.try_wait_for(std::chrono::seconds(5)));
+          }
+          return key;
+        });
+    const auto cancel_during_lookup = [&](auto operation, size_t lookup = 1) {
+      SCOPED_TRACE(::testing::Message() << "cancel during key lookup " << lookup);
+      started.reset();
+      resume.reset();
+      key_requests = 0;
+      pause_at = lookup;
+      folly::CancellationSource source;
+      auto pending = operation(source.getToken()).via(&executor);
+      EXPECT_TRUE(started.try_wait_for(std::chrono::seconds(5)));
+      source.requestCancellation();
+      EXPECT_FALSE(pending.isReady());
+      resume.post();
+      auto result = std::move(pending).get();
+      pause_at = 0;
+      EXPECT_TRUE(result.status().IsCancelled()) << result.status();
+    };
+    cancel_during_lookup([&](auto token) { return scan_loader->load_async({"id"}, token); });
+    ASSERT_AND_ASSIGN(auto columns, scan_loader->load_async({"id"}).via(&executor).get());
+    const auto& accessor = columns.at(100).accessor;
+    cancel_during_lookup([&](auto token) { return accessor->get_chunk_infos_async(token); });
+    cancel_during_lookup([&](auto token) { return accessor->take_async({0}, parallelism_, token); });
+
+    // C++ Parquet replays cached encrypted footers. Bound key lookups separately
+    // from filesystem reads, allowing at most one group open and one data reader.
+    const auto file_count = cgs->front()->files.size();
+    key_requests = 0;
+    ASSERT_AND_ASSIGN(auto infos, accessor->get_chunk_infos_async().via(&executor).get());
+    ASSERT_EQ(infos->size(), file_count);
+    EXPECT_LE(key_requests.load(), file_count);
+    for (size_t i = 0; i < infos->size(); ++i) {
+      key_requests = 0;
+      ASSERT_AND_ASSIGN(auto scan, accessor->scan_async(i).via(&executor).get());
+      ASSERT_NE(scan.batch, nullptr);
+      EXPECT_TRUE(scan.batch->column(0)->Equals(test_batch_->column(0)));
+      EXPECT_LE(key_requests.load(), file_count + 1);
+    }
+    // Gate the last lookup of a warm scan, which opens the data reader
+    // after the group metadata is ready. Let a retry use the same accessor.
+    const auto scan_lookups = key_requests.load();
+    ASSERT_GT(scan_lookups, 0);
+    cancel_during_lookup([&](auto token) { return accessor->scan_async(1, "", token); }, scan_lookups);
+    ASSERT_AND_ASSIGN(auto retry_scan, accessor->scan_async(1).via(&executor).get());
+    EXPECT_EQ(retry_scan.row_offset, test_batch_->num_rows());
+    ASSERT_AND_ASSIGN(auto retry_take, accessor->take_async({0, test_batch_->num_rows()}).via(&executor).get());
+    EXPECT_EQ(retry_take.rows.size(), 2);
+  }
+
   // Check the same result contract with and without a metadata cache.
   for (const bool cached : {true, false}) {
     SCOPED_TRACE(::testing::Message() << "cache enabled=" << cached);
@@ -2685,8 +2911,8 @@ TEST_P(APIWriterReaderTest, AsyncReadersConvertBackendExceptionsToStatus) {
 }
 
 TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
-  if (format != LOON_FORMAT_PARQUET) {
-    GTEST_SKIP() << "CMEK test is only applicable for Parquet format currently.";
+  if (format != LOON_FORMAT_PARQUET && format != LOON_FORMAT_VORTEX) {
+    GTEST_SKIP() << "CMEK test is only applicable for Parquet and Vortex formats.";
   }
 
   // Test CMEK integrationfile_reader.cc:304
@@ -2714,6 +2940,35 @@ TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
   auto cgs_result = writer->close();
   ASSERT_TRUE(cgs_result.ok()) << cgs_result.status().ToString();
   auto cgs = std::move(cgs_result).ValueOrDie();
+
+  // Use only the callback for decryption, without the writer's key properties.
+  const auto manifest = std::make_shared<Manifest>(*cgs);
+  auto pool = ThreadPoolHolder::GetThreadPool(parallelism_);
+  for (const bool lazy : {false, true}) {
+    SCOPED_TRACE(lazy);
+    auto read_properties = std::make_shared<Properties>(properties_);
+    (*read_properties)[PROPERTY_LOADER_ASYNC_READ_ENABLED] = parallelism_ > 1;
+    (*read_properties)[PROPERTY_LOADER_LAZY_COLUMN_GROUP_ENABLED] = lazy;
+    (*read_properties)[PROPERTY_LOADER_WARMUP_SCALAR_FIELD] = std::string("disable");
+    std::atomic<int> key_requests{0};
+    auto loader = ColumnLoader::create(manifest, schema_, read_properties, [key, &key_requests](const std::string& id) {
+      EXPECT_EQ(id, "encryption_meta_data");
+      ++key_requests;
+      return key;
+    });
+    auto pending = loader->load_async({"id", "name"});
+    loader.reset();
+    ASSERT_AND_ASSIGN(auto columns, std::move(pending).via(pool.get()).get());
+    EXPECT_EQ(key_requests.load() == 0, lazy);
+    const auto& column = columns.at(100);
+    ASSERT_AND_ASSIGN(auto scan, column.accessor->scan_async(0, 1).via(pool.get()).get());
+    ASSERT_NE(scan.batch, nullptr);
+    EXPECT_TRUE(scan.batch->column(0)->Equals(test_batch_->column(0)->Slice(0, 1)));
+    EXPECT_GT(key_requests.load(), 0);
+    ASSERT_AND_ASSIGN(auto table, column.reader->take({0}, 1));
+    ASSERT_EQ(table->num_columns(), 2);
+    EXPECT_TRUE(table->column(1)->chunk(0)->Equals(test_batch_->column(1)->Slice(0, 1)));
+  }
 
   // Test reading with encryption
   auto reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties));
@@ -2747,11 +3002,37 @@ TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
   ASSERT_GE(called_keyretriever, 1);
   EXPECT_EQ(GetValueNoError<std::string>(std::make_shared<const api::Properties>(properties), PROPERTY_WRITER_ENC_KEY),
             encoded_key);
+
+  if (format == LOON_FORMAT_PARQUET) {
+    ASSERT_EQ(SetValue(properties, PROPERTY_READER_PARQUET_BACKEND, "rust"), std::nullopt);
+  }
+  ASSERT_EQ(SetValue(properties, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
+  auto cached_reader = Reader::create(cgs, schema_, nullptr, std::make_shared<const api::Properties>(properties));
+  std::atomic<int> lookups{0};
+  cached_reader->set_keyretriever([&](const std::string&) {
+    ++lookups;
+    return key;
+  });
+  folly::CPUThreadPoolExecutor executor(2);
+  auto open = cached_reader->get_chunk_reader_async(0).via(&executor);
+  auto take = cached_reader->take_async({0}, 1).via(&executor);
+  ASSERT_AND_ASSIGN(auto original, std::move(open).get());
+  ASSERT_AND_ASSIGN(auto row, std::move(take).get());
+  EXPECT_EQ(row->num_rows(), 1);
+  EXPECT_EQ(lookups, 1);
+
+  // A new registration gets a fresh cache. Existing readers keep the original metadata.
+  cached_reader->set_keyretriever([](const std::string&) { return std::string(32, 'x'); });
+  EXPECT_FALSE(cached_reader->get_chunk_reader_async(0).via(&executor).get().ok());
+  cached_reader->set_keyretriever(nullptr);
+  EXPECT_FALSE(cached_reader->get_chunk_reader(0).ok());
+  ASSERT_AND_ASSIGN(auto original_chunk, original->get_chunk(0));
+  EXPECT_TRUE(original_chunk->Equals(*test_batch_));
 }
 
 TEST_P(APIWriterReaderTest, DisabledMetadataCacheReopensEncryptedParquetMetadata) {
-  if (format != LOON_FORMAT_PARQUET) {
-    GTEST_SKIP() << "CMEK metadata cache test is only applicable for Parquet format currently.";
+  if (format != LOON_FORMAT_PARQUET && format != LOON_FORMAT_VORTEX) {
+    GTEST_SKIP() << "CMEK metadata cache test is only applicable for Parquet and Vortex formats.";
   }
 
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));

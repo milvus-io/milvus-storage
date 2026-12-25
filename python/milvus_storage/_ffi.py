@@ -229,6 +229,9 @@ _ffi.cdef(
         const char** delta_log_paths;
         uint32_t* delta_log_num_entries;
         uint32_t num_delta_logs;
+        int64_t* file_sizes;
+        int64_t* memory_sizes;
+        const LoonProperties* properties;
     } LoonDeltaLogs;
 
     typedef struct LoonStatsLog {
@@ -239,12 +242,36 @@ _ffi.cdef(
         const char*** stat_metadata_values;
         uint32_t* stat_metadata_counts;
         uint32_t num_stats;
+        int64_t* file_sizes;
+        int64_t* memory_sizes;
     } LoonStatsLog;
+
+    typedef struct LoonManifestSummary {
+        int64_t file_size;
+        int64_t memory_size;
+        uint32_t file_size_missing_mask;
+        uint32_t memory_size_missing_mask;
+    } LoonManifestSummary;
+
+    typedef struct LoonLobFiles {
+        struct LoonLobFileInfo* files;
+        uint32_t num_files;
+    } LoonLobFiles;
+
+    typedef struct LoonIndexes {
+        struct LoonIndexInfo* indexes;
+        uint32_t num_indexes;
+    } LoonIndexes;
 
     typedef struct LoonManifest {
         LoonColumnGroups column_groups;
         LoonDeltaLogs delta_logs;
         LoonStatsLog stats;
+        LoonLobFiles lob_files;
+        LoonIndexes indexes;
+        struct LoonVoeGroup* voe_groups;
+        size_t num_voe_groups;
+        LoonManifestSummary summary;
     } LoonManifest;
 
     void loon_manifest_destroy(LoonManifest* manifest);
@@ -319,6 +346,15 @@ _ffi.cdef(
     // ==================== Reader C Interface ====================
     typedef uintptr_t LoonReaderHandle;
 
+    LoonFFIResult loon_logical_reader_open(const LoonColumnGroups* column_groups,
+                                            const LoonProperties* properties,
+                                            const char* segment_base_path,
+                                            const char* collection_schema,
+                                            size_t schema_size,
+                                            const int64_t* field_ids,
+                                            size_t num_field_ids,
+                                            struct ArrowArrayStream* out_stream);
+
     LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
                                   struct ArrowSchema* schema,
                                   const char* const* needed_columns,
@@ -379,6 +415,7 @@ _ffi.cdef(
                                          LoonTransactionHandle* out_handle);
 
     LoonFFIResult loon_transaction_get_manifest(LoonTransactionHandle handle, LoonManifest** out_manifest);
+    LoonFFIResult loon_transaction_get_manifest_summary(LoonTransactionHandle handle, LoonManifestSummary* out_summary);
 
     LoonFFIResult loon_transaction_get_read_version(LoonTransactionHandle handle, int64_t* out_read_version);
 
@@ -404,25 +441,33 @@ _ffi.cdef(
 
     LoonFFIResult loon_transaction_add_delta_log(LoonTransactionHandle handle,
                                                  const char* path,
-                                                 int64_t num_entries);
+                                                 int64_t num_entries,
+                                                 int64_t file_size,
+                                                 int64_t memory_size,
+                                                 const LoonProperties* properties);
 
     LoonFFIResult loon_transaction_update_stat(LoonTransactionHandle handle,
                                                const char* key,
                                                const char* const* files,
                                                size_t files_len,
+                                               int64_t file_size,
+                                               int64_t memory_size,
                                                const char* const* metadata_keys,
                                                const char* const* metadata_values,
                                                size_t metadata_len);
 
     // ==================== External Table C Interface (ffi_exttable_c.h) ====================
-    LoonFFIResult loon_exttable_explore(const char** columns,
-                                        size_t col_lens,
-                                        const char* format,
-                                        const char* base_dir,
-                                        const char* explore_dir,
-                                        const LoonProperties* properties,
-                                        uint64_t* out_num_of_files,
-                                        char** out_column_groups_file_path);
+    typedef struct LoonExploreResult {
+        uint64_t num_of_files;
+        char* column_groups_file_path;
+        int64_t snapshot_id;
+        bool has_snapshot_id;
+    } LoonExploreResult;
+
+    LoonFFIResult loon_exttable_explore(
+        const char** columns, size_t col_lens, const char* format,
+        const char* base_dir, const char* explore_dir,
+        const LoonProperties* properties, LoonExploreResult* out_result);
 
     LoonFFIResult loon_exttable_get_file_info(const char* format,
                                               const char* file_path,

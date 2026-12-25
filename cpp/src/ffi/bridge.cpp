@@ -184,6 +184,25 @@ static char* copy_string(const std::string& value) {
   return result;
 }
 
+arrow::Status delta_log_properties_import(const LoonProperties* properties, DeltaLog& delta_log) {
+  if (!properties || properties->count == 0) {
+    return arrow::Status::OK();
+  }
+  if (!properties->properties) {
+    return arrow::Status::Invalid("Delta log properties are null");
+  }
+  for (size_t i = 0; i < properties->count; ++i) {
+    const auto& property = properties->properties[i];
+    if (!property.key || !property.value) {
+      return arrow::Status::Invalid("Delta log property key or value is null");
+    }
+    if (!delta_log.properties.emplace(property.key, property.value).second) {
+      return arrow::Status::Invalid("Duplicate delta log property: ", property.key);
+    }
+  }
+  return arrow::Status::OK();
+}
+
 arrow::Status lob_file_import(const LoonLobFileInfo& in_file, LobFileInfo* out_file) {
   if (in_file.num_properties > 0 && (!in_file.property_keys || !in_file.property_values)) {
     return arrow::Status::Invalid("LOB file property arrays are null");
@@ -264,8 +283,26 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
 
   *out_cmanifest = nullptr;
   try {
+    // All FFI readers expose PRIMARY_KEY logs through NUL-terminated C strings.
+    // Reject unrepresentable properties before allocating the output manifest.
+    std::vector<const DeltaLog*> pk_delta_logs;
+    for (const auto& delta : manifest->deltaLogs()) {
+      if (delta.type != DeltaLogType::PRIMARY_KEY) {
+        continue;
+      }
+      for (const auto& [key, value] : delta.properties) {
+        if (key.find('\0') != std::string::npos || value.find('\0') != std::string::npos) {
+          return arrow::Status::NotImplemented("Delta log property contains an embedded NUL for ", delta.path);
+        }
+      }
+      pk_delta_logs.push_back(&delta);
+    }
+
     // Value-initialize to ensure all pointers are nullptr
     *out_cmanifest = new LoonManifest{};
+    const auto& summary = manifest->summary();
+    (*out_cmanifest)->summary = {summary.file_size, summary.memory_size, summary.file_size_missing_mask,
+                                 summary.memory_size_missing_mask};
     (*out_cmanifest)->column_groups.column_group_array = nullptr;
     (*out_cmanifest)->column_groups.num_of_column_groups = 0;
     (*out_cmanifest)->delta_logs.delta_log_paths = nullptr;
@@ -287,25 +324,38 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
     const auto& cgs = manifest->columnGroups();
     ARROW_RETURN_NOT_OK(column_groups_export_internal(cgs, &(*out_cmanifest)->column_groups));
 
-    // Export delta logs (only PRIMARY_KEY type for FFI)
-    const auto& delta_logs = manifest->deltaLogs();
-    std::vector<std::string> delta_log_paths;
-    std::vector<uint32_t> delta_log_num_entries;
-    for (const auto& delta_log : delta_logs) {
-      if (delta_log.type == DeltaLogType::PRIMARY_KEY) {
-        delta_log_paths.push_back(delta_log.path);
-        delta_log_num_entries.push_back(static_cast<uint32_t>(delta_log.num_entries));
-      }
-    }
-    if (!delta_log_paths.empty()) {
+    if (!pk_delta_logs.empty()) {
       // Assign arrays immediately so destroy functions can clean up on exception
-      (*out_cmanifest)->delta_logs.delta_log_paths = new const char* [delta_log_paths.size()] {};
-      (*out_cmanifest)->delta_logs.delta_log_num_entries = new uint32_t[delta_log_paths.size()];
-      (*out_cmanifest)->delta_logs.num_delta_logs = static_cast<uint32_t>(delta_log_paths.size());
+      auto& logs = (*out_cmanifest)->delta_logs;
+      logs.delta_log_paths = new const char* [pk_delta_logs.size()] {};
+      logs.delta_log_num_entries = new uint32_t[pk_delta_logs.size()];
+      logs.file_sizes = new int64_t[pk_delta_logs.size()];
+      logs.memory_sizes = new int64_t[pk_delta_logs.size()];
+      logs.num_delta_logs = static_cast<uint32_t>(pk_delta_logs.size());
 
-      for (size_t i = 0; i < delta_log_paths.size(); i++) {
-        (*out_cmanifest)->delta_logs.delta_log_paths[i] = copy_string(delta_log_paths[i]);
-        (*out_cmanifest)->delta_logs.delta_log_num_entries[i] = delta_log_num_entries[i];
+      LoonProperties* properties = nullptr;
+      for (size_t i = 0; i < pk_delta_logs.size(); ++i) {
+        const auto& delta_log = *pk_delta_logs[i];
+        logs.delta_log_paths[i] = copy_string(delta_log.path);
+        logs.delta_log_num_entries[i] = static_cast<uint32_t>(delta_log.num_entries);
+        logs.file_sizes[i] = delta_log.file_size;
+        logs.memory_sizes[i] = delta_log.memory_size;
+        if (delta_log.properties.empty()) {
+          continue;
+        }
+        if (!properties) {
+          properties = new LoonProperties[pk_delta_logs.size()]{};
+          logs.properties = properties;
+        }
+        auto& out = properties[i];
+        out.properties = new LoonProperty[delta_log.properties.size()]{};
+        out.count = delta_log.properties.size();
+        size_t j = 0;
+        for (const auto& [key, value] : delta_log.properties) {
+          out.properties[j].key = copy_string(key);
+          out.properties[j].value = copy_string(value);
+          ++j;
+        }
       }
     }
 
@@ -319,11 +369,15 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
       (*out_cmanifest)->stats.stat_metadata_keys = new const char** [num_stats] {};
       (*out_cmanifest)->stats.stat_metadata_values = new const char** [num_stats] {};
       (*out_cmanifest)->stats.stat_metadata_counts = new uint32_t[num_stats];
+      (*out_cmanifest)->stats.file_sizes = new int64_t[num_stats];
+      (*out_cmanifest)->stats.memory_sizes = new int64_t[num_stats];
       (*out_cmanifest)->stats.num_stats = num_stats;
 
       size_t idx = 0;
       for (const auto& [key, stat] : stats) {
         (*out_cmanifest)->stats.stat_keys[idx] = copy_string(key);
+        (*out_cmanifest)->stats.file_sizes[idx] = stat.file_size;
+        (*out_cmanifest)->stats.memory_sizes[idx] = stat.memory_size;
 
         // Copy file paths
         size_t num_files = stat.paths.size();
@@ -358,6 +412,7 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
         const auto& group = groups[i];
         auto& out = (*out_cmanifest)->voe_groups[i];
         out.group_id = group.group_id;
+        out.file_size = group.file_size;
         if (group.fields.empty() && group.files.empty()) {
           continue;
         }
@@ -453,6 +508,10 @@ arrow::Status voe_group_import(const LoonVoeGroup& in_group, api::VoeGroup* out_
     return arrow::Status::Invalid("VOE group requires fields and files");
   }
   VoeGroup group;
+  if (in_group.file_size < 0) {
+    return arrow::Status::Invalid("VOE group file_size must be nonnegative");
+  }
+  group.file_size = in_group.file_size;
   group.fields.assign(in_group.fields, in_group.fields + in_group.num_fields);
   group.files.reserve(in_group.num_files);
   for (size_t i = 0; i < in_group.num_files; ++i) {
@@ -479,21 +538,32 @@ arrow::Status manifest_import(const LoonManifest* cmanifest,
   }
 
   // Import delta logs (only PRIMARY_KEY type supported in FFI)
+  const auto& logs = cmanifest->delta_logs;
+  if (logs.num_delta_logs > 0 &&
+      (!logs.delta_log_paths || !logs.delta_log_num_entries || !logs.file_sizes || !logs.memory_sizes)) {
+    return arrow::Status::Invalid("Missing delta log paths, entry counts or sizes");
+  }
   std::vector<DeltaLog> delta_logs;
-  delta_logs.reserve(cmanifest->delta_logs.num_delta_logs);
-  for (uint32_t i = 0; i < cmanifest->delta_logs.num_delta_logs; i++) {
-    DeltaLog delta_log;
-    delta_log.path = std::string(cmanifest->delta_logs.delta_log_paths[i]);
-    delta_log.type = DeltaLogType::PRIMARY_KEY;
-    delta_log.num_entries = cmanifest->delta_logs.delta_log_num_entries[i];
-    delta_logs.push_back(delta_log);
+  delta_logs.reserve(logs.num_delta_logs);
+  for (uint32_t i = 0; i < logs.num_delta_logs; ++i) {
+    if (!logs.delta_log_paths[i]) {
+      return arrow::Status::Invalid("Delta log path is null");
+    }
+    auto& delta_log = delta_logs.emplace_back(logs.delta_log_paths[i], DeltaLogType::PRIMARY_KEY,
+                                              logs.delta_log_num_entries[i], logs.file_sizes[i], logs.memory_sizes[i]);
+    if (logs.properties) {
+      ARROW_RETURN_NOT_OK(delta_log_properties_import(&logs.properties[i], delta_log));
+    }
   }
 
   // Import stats
+  if (cmanifest->stats.num_stats > 0 && (!cmanifest->stats.file_sizes || !cmanifest->stats.memory_sizes)) {
+    return arrow::Status::Invalid("Missing stat file or memory sizes");
+  }
   std::map<std::string, Statistics> stats;
   for (uint32_t i = 0; i < cmanifest->stats.num_stats; i++) {
     std::string key(cmanifest->stats.stat_keys[i]);
-    Statistics stat;
+    Statistics stat({}, cmanifest->stats.file_sizes[i], cmanifest->stats.memory_sizes[i]);
     stat.paths.reserve(cmanifest->stats.stat_file_counts[i]);
     for (uint32_t j = 0; j < cmanifest->stats.stat_file_counts[i]; j++) {
       stat.paths.emplace_back(cmanifest->stats.stat_files[i][j]);
@@ -569,6 +639,9 @@ arrow::Status manifest_import(const LoonManifest* cmanifest,
 
   // Create Manifest
   auto manifest = std::make_shared<Manifest>(std::move(cgs), delta_logs, stats, indexes, lob_files);
+  const auto& summary = cmanifest->summary;
+  manifest->summary() = {summary.file_size, summary.memory_size, summary.file_size_missing_mask,
+                         summary.memory_size_missing_mask};
   const size_t count = cmanifest->num_voe_groups;
   if (count && !cmanifest->voe_groups) {
     return arrow::Status::Invalid("Missing VOE group array");
@@ -580,6 +653,9 @@ arrow::Status manifest_import(const LoonManifest* cmanifest,
     auto& group = groups.emplace_back();
     if (source.num_fields || source.num_files) {
       ARROW_RETURN_NOT_OK(voe_group_import(source, &group));
+    } else {
+      // Preserve the supplied size so serialization can reject nonzero sizes for retired groups.
+      group.file_size = source.file_size;
     }
     group.group_id = source.group_id;
   }
@@ -627,27 +703,43 @@ std::string manifest_debug_string(const LoonManifest* cmanifest) {
     return "LoonManifest(null)";
   }
 
-  std::string result = "LoonManifest:\n";
+  const auto& summary = cmanifest->summary;
+  std::string result = fmt::format(
+      "LoonManifest:\n  Summary: file_size={}, memory_size={}, file_size_missing_mask={}, "
+      "memory_size_missing_mask={}\n",
+      summary.file_size, summary.memory_size, summary.file_size_missing_mask, summary.memory_size_missing_mask);
 
   // Column groups
   result += "  " + column_groups_debug_string(&cmanifest->column_groups);
 
   // Delta logs
-  result += fmt::format("  DeltaLogs(num_delta_logs={}):\n", cmanifest->delta_logs.num_delta_logs);
-  for (uint32_t i = 0; i < cmanifest->delta_logs.num_delta_logs; i++) {
-    result +=
-        fmt::format("    DeltaLog[{}]: path={}, num_entries={}\n", i,
-                    cmanifest->delta_logs.delta_log_paths[i] ? cmanifest->delta_logs.delta_log_paths[i] : "(null)",
-                    cmanifest->delta_logs.delta_log_num_entries[i]);
+  const auto& logs = cmanifest->delta_logs;
+  result += fmt::format("  DeltaLogs(num_delta_logs={}):\n", logs.num_delta_logs);
+  for (uint32_t i = 0; i < logs.num_delta_logs; ++i) {
+    result += fmt::format("    DeltaLog[{}]: path={}, num_entries={}, file_size={}, memory_size={}\n", i,
+                          logs.delta_log_paths && logs.delta_log_paths[i] ? logs.delta_log_paths[i] : "(null)",
+                          logs.delta_log_num_entries ? std::to_string(logs.delta_log_num_entries[i]) : "(null)",
+                          logs.file_sizes ? std::to_string(logs.file_sizes[i]) : "(null)",
+                          logs.memory_sizes ? std::to_string(logs.memory_sizes[i]) : "(null)");
+    if (logs.properties && logs.properties[i].properties) {
+      const auto& properties = logs.properties[i];
+      for (size_t j = 0; j < properties.count; ++j) {
+        const auto& property = properties.properties[j];
+        result += fmt::format("      {}={}\n", property.key ? property.key : "(null)",
+                              property.value ? property.value : "(null)");
+      }
+    }
   }
 
   // Stats
   result += fmt::format("  Stats(num_stats={}):\n", cmanifest->stats.num_stats);
   for (uint32_t i = 0; i < cmanifest->stats.num_stats; i++) {
     uint32_t num_metadata = cmanifest->stats.stat_metadata_counts ? cmanifest->stats.stat_metadata_counts[i] : 0;
-    result += fmt::format("    Stat[{}]: key={}, num_files={}, num_metadata={}\n", i,
-                          cmanifest->stats.stat_keys[i] ? cmanifest->stats.stat_keys[i] : "(null)",
-                          cmanifest->stats.stat_file_counts[i], num_metadata);
+    result += fmt::format(
+        "    Stat[{}]: key={}, num_files={}, file_size={}, memory_size={}, num_metadata={}\n", i,
+        cmanifest->stats.stat_keys[i] ? cmanifest->stats.stat_keys[i] : "(null)", cmanifest->stats.stat_file_counts[i],
+        cmanifest->stats.file_sizes ? std::to_string(cmanifest->stats.file_sizes[i]) : "(null)",
+        cmanifest->stats.memory_sizes ? std::to_string(cmanifest->stats.memory_sizes[i]) : "(null)", num_metadata);
     for (uint32_t j = 0; j < cmanifest->stats.stat_file_counts[i]; j++) {
       result += fmt::format("      file[{}]: {}\n", j,
                             cmanifest->stats.stat_files[i][j] ? cmanifest->stats.stat_files[i][j] : "(null)");

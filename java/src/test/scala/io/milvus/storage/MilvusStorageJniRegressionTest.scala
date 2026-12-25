@@ -10,6 +10,8 @@ import org.apache.arrow.c.{ArrowArray, ArrowSchema, Data}
 import org.apache.arrow.memory.RootAllocator
 import org.apache.arrow.vector.{BigIntVector, VarCharVector, VectorSchemaRoot}
 import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType, Schema}
+import org.apache.avro.file.DataFileReader
+import org.apache.avro.generic.{GenericDatumReader, GenericRecord}
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -124,6 +126,90 @@ class MilvusStorageJniRegressionTest extends AnyFunSuite with Matchers {
       allocator.close()
       removeTree(work)
     }
+  }
+
+  test("addDeltaLog and updateStat validate sizes and preserve UTF-8 metadata") {
+    val work = Files.createTempDirectory("storage-jni-delta")
+    val properties = new MilvusStorageProperties()
+    val transaction = new MilvusStorageTransaction()
+    var fs: MilvusStorageFileSystem = null
+    try {
+      val segment = "segment-📁"
+      val deltaDir = s"$segment/_delta"
+      val name = "delete-🧪.log"
+      val bytes = "42\n".getBytes(UTF_8)
+      val deltaProperties = Map("codec" -> "zstd", "标签🗂" -> "删除🧪", "empty" -> "")
+      properties.create(Map("fs.storage_type" -> "local", "fs.root_path" -> work.toString))
+      fs = new MilvusStorageFileSystem(properties, "")
+      fs.createDir(deltaDir, recursive = true)
+      val writer = fs.openWriter(s"$deltaDir/$name")
+      try writer.write(bytes)
+      finally writer.close()
+      transaction.begin(segment, properties)
+      intercept[IllegalArgumentException](transaction.addDeltaLog("bad.log", 1L, -1L, 0L))
+      intercept[IllegalArgumentException](transaction.addDeltaLog("bad.log", 1L, 0L, -1L))
+      intercept[IllegalArgumentException](transaction.addDeltaLog("bad.log", 1L, 0L, 0L, Map("key" -> "a\u0000b")))
+      intercept[IllegalArgumentException](transaction.addDeltaLog("bad.log", 1L, 0L, 0L, Map("a\u0000b" -> "value")))
+      transaction.addDeltaLog(name, 1L, bytes.length.toLong, 6000000000L, deltaProperties)
+      transaction.addDeltaLog("marker", 0L, 0L, 0L)
+      transaction.addDeltaLog("partial.log", 1L, 0L, 13L)
+      val paths = Array("bloom1.bin", "bloom2.bin")
+      intercept[IllegalArgumentException](transaction.updateStat("bad", paths, -1L, 0L, Map.empty))
+      intercept[IllegalArgumentException](transaction.updateStat("bad", paths, 0L, -1L, Map.empty))
+      transaction.updateStat("bloom", paths, 5000000000L, 7000000000L, Map("version" -> "2"))
+      val version = transaction.commit()
+
+      val reopened = MilvusStorageManifest.open(segment, properties, version)
+      try {
+        reopened.readVersion shouldBe version
+        reopened.summary shouldBe ManifestSummary(5000000000L + bytes.length, 13000000013L,
+          fileSizeMissingMask = ManifestFileType.DELTA_LOG)
+      } finally reopened.close()
+      val file = work.resolve(s"$segment/_metadata/manifest-$version.avro").toFile
+      val reader = new DataFileReader[GenericRecord](file, new GenericDatumReader[GenericRecord]())
+      try {
+        val manifest = reader.next()
+        val summary = manifest.get("summary").asInstanceOf[GenericRecord]
+        summary.get("file_size") shouldBe 5000000000L + bytes.length
+        summary.get("memory_size") shouldBe 13000000013L
+        summary.get("file_size_missing_mask") shouldBe ManifestFileType.DELTA_LOG
+        summary.get("memory_size_missing_mask") shouldBe 0
+        val stats = manifest.get("stats").asInstanceOf[JavaMap[CharSequence, GenericRecord]].asScala
+        stats.keys.map(_.toString).toSet shouldBe Set("bloom")
+        val stat = stats.values.head
+        stat.get("file_size") shouldBe 5000000000L
+        stat.get("memory_size") shouldBe 7000000000L
+        val metadata = stat.get("metadata").asInstanceOf[JavaMap[CharSequence, CharSequence]]
+        metadata.asScala.map { case (k, v) => k.toString -> v.toString }.toMap shouldBe Map("version" -> "2")
+        val logs = manifest.get("delta_logs").asInstanceOf[java.util.List[GenericRecord]]
+        logs.size() shouldBe 3
+        val storedName = logs.get(0).get("path").toString
+        storedName shouldBe name
+        val path = s"$deltaDir/$storedName"
+        fs.readFileAll(path).sameElements(bytes) shouldBe true
+        Files.readAllBytes(work.resolve(path)).sameElements(bytes) shouldBe true
+        logs.get(0).get("file_size") shouldBe bytes.length.toLong
+        logs.get(0).get("memory_size") shouldBe 6000000000L
+        val stored = logs.get(0).get("properties").asInstanceOf[java.util.Map[CharSequence, CharSequence]]
+        stored.asScala.map { case (key, value) => key.toString -> value.toString }.toMap shouldBe deltaProperties
+        logs.get(1).get("file_size") shouldBe 0L
+        logs.get(1).get("memory_size") shouldBe 0L
+        logs.get(1).get("properties").asInstanceOf[java.util.Map[_, _]].isEmpty shouldBe true
+      } finally reader.close()
+    } finally {
+      if (fs != null) fs.close()
+      transaction.close()
+      properties.free()
+      removeTree(work)
+    }
+  }
+
+  test("V2 column group paths round trip as UTF-8") {
+    val paths = Array("data.parquet", "数据.parquet", "数据-🧪.parquet")
+    val groups = MilvusStorageColumnGroups.createFromGroups(
+      Array(Array("100")), Array(paths), Array(Array(10L, 20L, 30L)))
+    try MilvusStorageColumnGroups.files(groups, 0).toSeq shouldBe paths.toSeq
+    finally MilvusStorageColumnGroups.destroy(groups)
   }
 
   private def withReader(body: (MilvusStorageReader, RootAllocator, MilvusStorageManifestHandle) => Unit): Unit = {

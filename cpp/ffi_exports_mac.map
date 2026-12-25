@@ -131,6 +131,7 @@ _loon_filesystem_list_metrics_sources
 _loon_filesystem_free_metrics_sources
 
 # Reader interface
+_loon_logical_reader_open
 _loon_reader_new
 _loon_reader_set_keyretriever
 _loon_get_record_batch_reader
@@ -168,6 +169,7 @@ _loon_thread_pool_singleton_release
 # Transaction interface
 _loon_transaction_open
 _loon_transaction_get_manifest
+_loon_transaction_get_manifest_summary
 _loon_transaction_get_read_version
 _loon_transaction_commit
 _loon_transaction_destroy

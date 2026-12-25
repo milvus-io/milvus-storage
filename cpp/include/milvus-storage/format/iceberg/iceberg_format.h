@@ -20,8 +20,8 @@ namespace milvus_storage {
 
 class IcebergFormat final : public Format {
   public:
-  [[nodiscard]] arrow::Result<std::vector<api::ColumnGroupFile>> explore(
-      const std::string& explore_dir, const std::shared_ptr<const api::Properties>& properties) override;
+  [[nodiscard]] arrow::Result<ExploreResult> explore(const std::string& explore_dir,
+                                                     const std::shared_ptr<const api::Properties>& properties) override;
 
   [[nodiscard]] arrow::Result<std::shared_ptr<FormatReader>> create_reader(
       const std::shared_ptr<arrow::Schema>& read_schema,

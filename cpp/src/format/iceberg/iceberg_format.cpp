@@ -21,8 +21,8 @@
 
 namespace milvus_storage {
 
-arrow::Result<std::vector<api::ColumnGroupFile>> IcebergFormat::explore(
-    const std::string& explore_dir, const std::shared_ptr<const api::Properties>& properties) {
+arrow::Result<ExploreResult> IcebergFormat::explore(const std::string& explore_dir,
+                                                    const std::shared_ptr<const api::Properties>& properties) {
   ARROW_ASSIGN_OR_RAISE(auto filesystem, FilesystemCache::getInstance().get(properties, explore_dir));
   ARROW_ASSIGN_OR_RAISE(auto fs_config, FilesystemCache::resolve_config(properties, explore_dir.c_str()));
   auto read_options = iceberg::ToReaderOptions(fs_config);
@@ -38,11 +38,11 @@ arrow::Result<std::vector<api::ColumnGroupFile>> IcebergFormat::explore(
     ARROW_ASSIGN_OR_RAISE(iceberg_uri, StorageUri::Make(parsed_uri, false));
   }
 
-  ARROW_ASSIGN_OR_RAISE(auto file_infos, iceberg::PlanFiles(iceberg_uri, snapshot_id, filesystem, read_options));
+  ARROW_ASSIGN_OR_RAISE(auto plan, iceberg::PlanFiles(iceberg_uri, snapshot_id, filesystem, read_options));
 
   std::vector<api::ColumnGroupFile> files;
-  files.reserve(file_infos.size());
-  for (const auto& info : file_infos) {
+  files.reserve(plan.files.size());
+  for (const auto& info : plan.files) {
     // Convert data file path from standard format back to Milvus format
     auto milvus_path = iceberg::ToMilvusUri(info.data_file_path, fs_config.address);
 
@@ -55,7 +55,7 @@ arrow::Result<std::vector<api::ColumnGroupFile>> IcebergFormat::explore(
     files.emplace_back(std::move(cgf));
   }
 
-  return files;
+  return ExploreResult{std::move(files), plan.snapshot_id};
 }
 
 arrow::Result<std::shared_ptr<FormatReader>> IcebergFormat::create_reader(

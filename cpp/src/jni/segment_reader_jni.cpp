@@ -14,6 +14,7 @@
 
 #include "milvus-storage/ffi_jni.h"
 #include "milvus-storage/ffi_c.h"
+#include "jni_raii.h"
 #include <arrow/c/abi.h>
 #include <string>
 #include <vector>
@@ -33,18 +34,23 @@ JNIEXPORT jlong JNICALL Java_io_milvus_storage_MilvusSegmentReader_segmentReader
                                                                                      jlongArray lob_flush_thresholds,
                                                                                      jlong properties_ptr) {
   try {
-    const char* seg_path = env->GetStringUTFChars(segment_path, nullptr);
+    milvus_storage::jni::ScopedUtf8 seg_path(env, segment_path);
+    if (!seg_path.valid())
+      return -1;
     auto* schema = reinterpret_cast<ArrowSchema*>(schema_ptr);
     auto* properties = reinterpret_cast<LoonProperties*>(properties_ptr);
 
-    // Convert needed columns
-    size_t num_columns = 0;
-    const char** columns = ConvertFromJavaStringArray(env, needed_columns, &num_columns);
-
     // Build LOB configs
+    std::vector<std::string> lob_paths;
     std::vector<LoonLobColumnConfig> lob_configs;
     if (lob_field_ids) {
       jsize n = env->GetArrayLength(lob_field_ids);
+      if (!milvus_storage::jni::ReadStrings(env, lob_base_paths, &lob_paths))
+        return -1;
+      if (lob_paths.size() != static_cast<size_t>(n)) {
+        milvus_storage::jni::Throw(env, "java/lang/IllegalArgumentException", "LOB field and path counts differ");
+        return -1;
+      }
       jlong* fids = env->GetLongArrayElements(lob_field_ids, nullptr);
       jlong* inlines = lob_inline_thresholds ? env->GetLongArrayElements(lob_inline_thresholds, nullptr) : nullptr;
       jlong* maxfiles = lob_max_file_bytes ? env->GetLongArrayElements(lob_max_file_bytes, nullptr) : nullptr;
@@ -53,8 +59,7 @@ JNIEXPORT jlong JNICALL Java_io_milvus_storage_MilvusSegmentReader_segmentReader
       lob_configs.resize(n);
       for (jsize i = 0; i < n; i++) {
         lob_configs[i].field_id = fids[i];
-        auto path = (jstring)env->GetObjectArrayElement(lob_base_paths, i);
-        lob_configs[i].lob_base_path = env->GetStringUTFChars(path, nullptr);
+        lob_configs[i].lob_base_path = lob_paths[i].c_str();
         lob_configs[i].inline_threshold = inlines ? inlines[i] : 256;
         lob_configs[i].max_lob_file_bytes = maxfiles ? maxfiles[i] : 64 * 1024 * 1024;
         lob_configs[i].flush_threshold_bytes = flushes ? flushes[i] : 16 * 1024 * 1024;
@@ -75,17 +80,16 @@ JNIEXPORT jlong JNICALL Java_io_milvus_storage_MilvusSegmentReader_segmentReader
     config.num_lob_columns = lob_configs.size();
     config.read_buffer_size = 0;  // use default
 
+    size_t num_columns = 0;
+    const char** columns = ConvertFromJavaStringArray(env, needed_columns, &num_columns);
+    if (env->ExceptionCheck())
+      return -1;
     LoonSegmentReaderHandle handle;
-    LoonFFIResult result = loon_segment_reader_open(seg_path, version, -1, schema, columns,
+    LoonFFIResult result = loon_segment_reader_open(seg_path.get(), version, -1, schema, columns,
                                                     static_cast<int64_t>(num_columns), &config, properties, &handle);
 
     // Cleanup
-    env->ReleaseStringUTFChars(segment_path, seg_path);
     FreeStringArray(env, columns, num_columns);
-    for (jsize i = 0; i < static_cast<jsize>(lob_configs.size()); i++) {
-      auto path = (jstring)env->GetObjectArrayElement(lob_base_paths, i);
-      env->ReleaseStringUTFChars(path, lob_configs[i].lob_base_path);
-    }
 
     if (!loon_ffi_is_success(&result)) {
       ThrowJavaExceptionFromFFIResult(env, &result);

@@ -1,6 +1,19 @@
 package io.milvus.storage
 
-/** Native results contain [owned manifest pointer, read version, borrowed column groups pointer]. */
+object ManifestFileType {
+  final val COLUMN_GROUP = 1 << 0
+  final val DELTA_LOG = 1 << 1
+  final val STATS = 1 << 2
+  final val INDEX = 1 << 3
+  final val LOB = 1 << 4
+  final val VOE = 1 << 5
+}
+
+/** Totals include known sizes. Each set bit identifies a file type with missing sizes. */
+final case class ManifestSummary(fileSize: Long, memorySize: Long,
+                                 fileSizeMissingMask: Int = 0, memorySizeMissingMask: Int = 0)
+
+/** Native results contain the manifest pointer, version, groups pointer, two byte totals and two missing size masks. */
 class MilvusStorageManifestNative {
   @native def getLatestColumnGroups(basePath: String, propertiesPtr: Long): Array[Long]
   @native def getColumnGroupsWithVersion(basePath: String, propertiesPtr: Long, readVersion: Long): Array[Long]
@@ -12,7 +25,8 @@ class MilvusStorageManifestNative {
 final class MilvusStorageManifestHandle private[storage] (
     private var manifestPtr: Long,
     private val groupsPtr: Long,
-    val readVersion: Long
+    val readVersion: Long,
+    val summary: ManifestSummary
 ) extends AutoCloseable {
   def columnGroupsPtr: Long = {
     if (manifestPtr == 0L) throw new IllegalStateException("Manifest is closed")
@@ -40,9 +54,13 @@ object MilvusStorageManifest {
   NativeLibraryLoader.loadLibrary()
   private val native = new MilvusStorageManifestNative()
 
+  private def manifestHandle(result: Array[Long]): MilvusStorageManifestHandle =
+    new MilvusStorageManifestHandle(result(0), result(2), result(1),
+      ManifestSummary(result(3), result(4), result(5).toInt, result(6).toInt))
+
   def open(basePath: String, properties: MilvusStorageProperties, readVersion: Long = -1L): MilvusStorageManifestHandle = {
     val result = native.getColumnGroupsWithVersion(basePath, properties.getPtr, readVersion)
-    try new MilvusStorageManifestHandle(result(0), result(2), result(1))
+    try manifestHandle(result)
     catch {
       case failure: Throwable => releaseFailedManifest(result(0), failure)
     }
@@ -62,7 +80,7 @@ object MilvusStorageManifest {
   }
 
   private def columnGroupsResult(result: Array[Long]): LatestColumnGroupsResult = {
-    try LatestColumnGroupsResult(result(2), result(1), new MilvusStorageManifestHandle(result(0), result(2), result(1)))
+    try LatestColumnGroupsResult(result(2), result(1), manifestHandle(result))
     catch {
       case failure: Throwable => releaseFailedManifest(result(0), failure)
     }

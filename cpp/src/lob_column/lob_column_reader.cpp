@@ -512,9 +512,9 @@ class LobColumnReaderImpl : public LobColumnReader {
     // Request Vortex's native view representation so all LOB read paths avoid
     // an extra VarBinView -> BinaryArray copy in Rust.
     auto schema = arrow::schema({arrow::field(field_name, text ? arrow::utf8_view() : arrow::binary_view(), false)});
-    auto reader =
-        std::make_shared<vortex::VortexFormatReader>(fs, schema, BuildLOBFilePath(config.lob_base_path, file_id),
-                                                     config.properties, std::vector<std::string>{field_name});
+    auto reader = std::make_shared<vortex::VortexFormatReader>(
+        fs, schema, BuildLOBFilePath(config.lob_base_path, file_id), config.properties,
+        std::vector<std::string>{field_name}, /*file_size=*/0, /*footer_size=*/0, config.key_retriever);
     ARROW_RETURN_NOT_OK(reader->open());
     {
       auto locked = cache->lock();
@@ -540,7 +540,11 @@ class LobColumnReaderImpl : public LobColumnReader {
 // factory function to create LobColumnReader
 arrow::Result<std::unique_ptr<LobColumnReader>> CreateLobColumnReader(std::shared_ptr<arrow::fs::FileSystem> fs,
                                                                       const LobColumnConfig& config) {
-  return std::make_unique<LobColumnReaderImpl>(std::move(fs), config);
+  auto normalized = config;
+  if (!normalized.properties) {
+    normalized.properties = std::make_shared<const api::Properties>();
+  }
+  return std::make_unique<LobColumnReaderImpl>(std::move(fs), normalized);
 }
 
 }  // namespace milvus_storage::lob_column

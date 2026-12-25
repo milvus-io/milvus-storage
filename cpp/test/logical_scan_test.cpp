@@ -13,14 +13,17 @@
 // limitations under the License.
 
 #include "include/logical_fixture.h"
+#include "milvus-storage/ffi_c.h"
 #include "milvus-storage/format/format.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/logical_reader.h"
 #include "milvus-storage/lob_column/lob_column_writer.h"
 #include "milvus-storage/reader.h"
 
+#include <arrow/c/bridge.h>
 #include <arrow/io/file.h>
 #include <arrow/util/io_util.h>
+#include <filesystem>
 #include <parquet/arrow/writer.h>
 
 namespace milvus_storage::api {
@@ -220,6 +223,126 @@ TEST(LogicalReader, NullColumnGroup) {
   auto result = OpenLogicalReader(groups, std::make_shared<Properties>(), "partition/segment", "", {});
   ASSERT_FALSE(result.ok());
   EXPECT_NE(result.status().message().find("null column group"), std::string::npos);
+}
+
+void WriteIds(const std::filesystem::path& path, std::vector<int64_t> ids) {
+  std::filesystem::create_directories(path.parent_path());
+  auto sink = io::FileOutputStream::Open(path.string()).ValueOrDie();
+  auto table = Table::Make(schema({field("100", int64())}), {ints(ids)});
+  ASSERT_TRUE(::parquet::arrow::WriteTable(*table, default_memory_pool(), sink, table->num_rows()).ok());
+  ASSERT_TRUE(sink->Close().ok());
+}
+
+TEST(LogicalReader, ExternalGroupFiles) {
+  auto root = arrow::internal::TemporaryDir::Make("external-").ValueOrDie();
+  auto local = arrow::internal::TemporaryDir::Make("local-").ValueOrDie();
+  auto props = std::make_shared<Properties>();
+  (*props)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+  (*props)[PROPERTY_FS_ROOT_PATH] = local->path().ToString();
+  (*props)["extfs.source.storage_type"] = std::string("local");
+  (*props)["extfs.source.root_path"] = root->path().ToString();
+  (*props)["extfs.source.address"] = std::string("endpoint");
+  (*props)["extfs.source.bucket_name"] = std::string("bucket");
+
+  const std::string key = "p:bucket/seg/_data/ids#v1.parquet";
+  // Reading from the default root or treating '#' as a fragment must not silently return another row.
+  WriteIds(root->path().ToString() + key, {42});
+  WriteIds(local->path().ToString() + key, {99});
+  WriteIds(root->path().ToString() + "p:bucket/seg/_data/ids", {77});
+
+  pb::CollectionSchema collection;
+  addId(collection);
+  auto group = std::make_shared<ColumnGroup>();
+  group->columns = {"100"};
+  group->format = LOON_FORMAT_PARQUET;
+  auto groups = std::make_shared<ColumnGroups>(1, group);
+  auto check = [&](const std::string& file) {
+    SCOPED_TRACE(file);
+    group->files = {{file, 0, 1, {}}};
+    auto reader =
+        OpenLogicalReader(groups, props, "s3://endpoint/bucket/p%3Abucket/seg/", collection.SerializeAsString(), {100});
+    ASSERT_TRUE(reader.ok()) << reader.status();
+    EXPECT_EQ(group->files[0].path, file);
+    auto batch = (*reader)->Next().ValueOrDie();
+    ASSERT_NE(batch, nullptr);
+    EXPECT_TRUE(batch->column(0)->Equals(ints({42})));
+  };
+  check(key);
+  check("s3://endpoint/bucket/p%3Abucket/seg/_data/ids%23v1.parquet");
+}
+
+TEST(LogicalReader, CStreamOutlivesInputs) {
+  auto dir = arrow::internal::TemporaryDir::Make("logical-").ValueOrDie();
+  ArrowArrayStream stream{};
+  {
+    auto root = dir->path().ToString();
+    WriteIds(root + "ids.parquet", {40, 42});
+    const char* keys[] = {PROPERTY_FS_STORAGE_TYPE, PROPERTY_FS_ROOT_PATH};
+    const char* values[] = {"local", root.c_str()};
+    LoonProperties props{};
+    auto result = loon_properties_create(keys, values, 2, &props);
+    ASSERT_TRUE(loon_ffi_is_success(&result)) << loon_ffi_get_errmsg(&result);
+    const char* columns[] = {"100"};
+    LoonColumnGroupFile file{"ids.parquet", 0, 2, nullptr, nullptr, 0};
+    LoonColumnGroup group{columns, 1, LOON_FORMAT_PARQUET, &file, 1};
+    LoonColumnGroups groups{&group, 1};
+    pb::CollectionSchema collection;
+    collection.set_name("a\0b", 3);
+    addId(collection);
+    auto bytes = collection.SerializeAsString();
+    int64_t id = 100;
+    result = loon_logical_reader_open(&groups, &props, "seg", bytes.data(), bytes.size(), &id, 1, &stream);
+    loon_properties_free(&props);
+    EXPECT_TRUE(loon_ffi_is_success(&result)) << loon_ffi_get_errmsg(&result);
+    loon_ffi_free_result(&result);
+  }
+  ASSERT_NE(stream.release, nullptr);
+  auto reader = ImportRecordBatchReader(&stream).ValueOrDie();
+  EXPECT_EQ(stream.release, nullptr);
+  EXPECT_EQ(reader->schema()->field_names(), std::vector<std::string>{"100"});
+  auto batch = reader->Next().ValueOrDie();
+  ASSERT_NE(batch, nullptr);
+  EXPECT_TRUE(batch->column(0)->Equals(ints({40, 42})));
+  EXPECT_EQ(reader->Next().ValueOrDie(), nullptr);
+}
+
+TEST(LogicalReader, COpenFailureClearsStream) {
+  pb::CollectionSchema collection;
+  addId(collection);
+  auto bytes = collection.SerializeAsString();
+  const char* columns[] = {"100"};
+  LoonColumnGroup group{columns, 1, LOON_FORMAT_PARQUET, nullptr, 0};
+  LoonColumnGroups groups{&group, 1};
+  LoonProperties props{};
+  int64_t id = 100;
+  auto check = [&](const char* path, int code, const char* message) {
+    ArrowArrayStream stream{};
+    stream.release = [](ArrowArrayStream*) {};
+    auto result = loon_logical_reader_open(&groups, &props, path, bytes.data(), bytes.size(), &id, 1, &stream);
+    EXPECT_EQ(result.err_code, code);
+    EXPECT_EQ(stream.release, nullptr);
+    const char* error = loon_ffi_get_errmsg(&result);
+    EXPECT_TRUE(error && std::string_view(error).find(message) != std::string_view::npos) << error;
+    loon_ffi_free_result(&result);
+  };
+  check(nullptr, loon_errcode_invalid_args, "Expected groups");
+  check("", loon_errcode_arrow, "segment base path");
+  check("seg/_metadata/", loon_errcode_arrow, "expected segment directory");
+  check("seg/_metadata/manifest-1.avro", loon_errcode_arrow, "expected segment directory");
+  check("s3:/bucket/seg", loon_errcode_arrow, "scheme://authority");
+  check("s3://endpoint/bucket%2Fseg", loon_errcode_arrow, "expected a bucket");
+  LoonColumnGroupFile file{"", 0, 1, nullptr, nullptr, 0};
+  group.files = &file;
+  group.num_of_files = 1;
+  check("s3://endpoint/bucket/seg", loon_errcode_arrow, "empty column group file path");
+  groups.column_group_array = nullptr;
+  check("seg", loon_errcode_logical, "column_group_array");
+  groups.column_group_array = &group;
+  char key[] = PROPERTY_FS_STORAGE_TYPE;
+  char value[] = "invalid";
+  LoonProperty invalid{key, value};
+  props = {&invalid, 1};
+  check("seg", loon_errcode_invalid_properties, "invalid");
 }
 
 TEST(LogicalReader, SplitParquet) { CheckSplitGroups(LOON_FORMAT_PARQUET, LOON_FORMAT_PARQUET); }

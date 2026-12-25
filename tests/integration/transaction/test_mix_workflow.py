@@ -67,7 +67,8 @@ class TestMixWorkflow:
 
         for i in range(3):
             delta_path = f"{temp_case_path}/delta_{i}.log"
-            fs.write_file(delta_path, f"delta_{i}".encode())
+            delta_data = f"delta_{i}".encode()
+            fs.write_file(delta_path, delta_data)
 
             txn = Transaction(temp_case_path, default_properties)
 
@@ -76,7 +77,7 @@ class TestMixWorkflow:
             new_cg = new_writer.close()
 
             txn.append_files(new_cg)
-            txn.add_delta_log(f"delta_{i}.log", i * 10 + 5)
+            txn.add_delta_log(f"delta_{i}.log", i * 10 + 5, file_size=len(delta_data), memory_size=0)
             txn.commit()
             txn.close()
 
@@ -120,10 +121,11 @@ class TestMixWorkflow:
         fs = Filesystem.get(properties=default_properties)
         stat_path = f"{temp_case_path}/stats/pk_delete.stat"
         fs.create_dir(f"{temp_case_path}/stats")
-        fs.write_file(stat_path, b"stat_content")
+        stat_data = b"stat_content"
+        fs.write_file(stat_path, stat_data)
 
         txn = Transaction(temp_case_path, default_properties)
-        txn.update_stat("pk.delete", ["stats/pk_delete.stat"])
+        txn.update_stat("pk.delete", ["stats/pk_delete.stat"], file_size=len(stat_data), memory_size=0)
 
         new_writer = Writer(temp_case_path, simple_schema, default_properties)
         new_writer.write(batch_generator(100, offset=1000))
@@ -139,8 +141,9 @@ class TestMixWorkflow:
         txn2.close()
 
         assert len(manifest.stats) >= 1
-        stat_keys = [s.key for s in manifest.stats]
-        assert "pk.delete" in stat_keys
+        stat = next(s for s in manifest.stats if s.key == "pk.delete")
+        assert stat.file_size == len(stat_data)
+        assert stat.memory_size == 0
 
         # Verify data content: 1000 initial + 100 appended
         batches = self._read_all_via_manifest(

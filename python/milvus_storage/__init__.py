@@ -52,11 +52,19 @@ from .manifest import (
     ColumnGroups,
     DeltaLog,
     Manifest,
+    ManifestFileType,
+    ManifestSummary,
     StatEntry,
     destroy_column_groups,
 )
 from .properties import Properties, PropertyKeys
-from .reader import ChunkMetadata, ChunkMetadataType, ChunkReader, Reader
+from .reader import (
+    ChunkMetadata,
+    ChunkMetadataType,
+    ChunkReader,
+    Reader,
+    open_logical_reader,
+)
 from .transaction import ResolveStrategy, Transaction
 from .writer import Writer
 
@@ -66,6 +74,7 @@ __all__ = [
     # Writer/Reader
     "Writer",
     "Reader",
+    "open_logical_reader",
     "ChunkReader",
     "ChunkMetadata",
     "ChunkMetadataType",
@@ -74,6 +83,8 @@ __all__ = [
     "ResolveStrategy",
     # Manifest
     "Manifest",
+    "ManifestFileType",
+    "ManifestSummary",
     "ColumnGroup",
     "ColumnGroupFile",
     "ColumnGroups",

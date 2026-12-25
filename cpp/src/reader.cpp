@@ -15,10 +15,12 @@
 #include "milvus-storage/reader.h"
 
 #include <cstdio>
+#include <exception>
 #include <mutex>
 #include <memory>
 #include <numeric>
 #include <algorithm>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -106,6 +108,8 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
    * @param schema The schema of data to read.
    * @param buffer_size The max buffer size of the packed reader.
    * @param reader_props The reader properties.
+   * @param executor Executor for group opens and batched read rounds.
+   * @param parallelism Task split target for each read round.
    */
   PackedRecordBatchReader(const std::vector<std::shared_ptr<ColumnGroup>>& column_groups,
                           MetadataCache metadata_cache,
@@ -113,7 +117,9 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
                           const std::vector<std::string>& needed_columns,
                           std::shared_ptr<const Properties> properties,
                           const std::function<std::string(const std::string&)>& key_retriever,
-                          const std::string& predicate = "")
+                          const std::string& predicate,
+                          folly::Executor::KeepAlive<> executor,
+                          size_t parallelism)
       : column_groups_(column_groups),
         metadata_cache_(std::move(metadata_cache)),
         schema_(schema),
@@ -123,9 +129,9 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
         properties_(std::move(properties)),
         key_retriever_callback_(key_retriever),
         predicate_(predicate),
+        executor_(std::move(executor)),
         number_of_chunks_per_cg_(column_groups.size()),
-        chunk_readers_(column_groups.size()),
-
+        parallelism_(parallelism),
         current_rbs_(column_groups.size()),
         current_cg_offsets_(column_groups.size(), 0),
         current_cg_chunk_indices_(column_groups.size(), 0),
@@ -143,7 +149,6 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
         milvus_storage::api::GetValueNoError<int64_t>(properties_, PROPERTY_READER_RECORD_BATCH_MAX_SIZE);
     number_of_row_limit_ =
         milvus_storage::api::GetValueNoError<int64_t>(properties_, PROPERTY_READER_RECORD_BATCH_MAX_ROWS);
-    parallelism_ = milvus_storage::ThreadPoolHolder::GetParallelism();
 
     // Predicate pushdown only supported for single column group.
     // Multi-CG filtering requires row-index tracking for cross-CG alignment.
@@ -152,12 +157,19 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
       predicate_.clear();
     }
 
-    // Create chunk readers for each column group
+    // Use synchronous metadata loading so a scan cannot wait on an async
+    // metadata leader whose executor is driven by the blocked caller.
+    std::vector<folly::SemiFuture<arrow::Result<std::unique_ptr<ColumnGroupReader>>>> opens;
+    opens.reserve(column_groups_.size());
+    for (const auto& group : column_groups_) {
+      opens.push_back(folly::makeSemiFuture().deferValue([this, group](folly::Unit) {
+        return ColumnGroupReader::create(schema_, group, needed_columns_, properties_, key_retriever_callback_,
+                                         predicate_, metadata_cache_);
+      }));
+    }
+    ARROW_ASSIGN_OR_RAISE(chunk_readers_, collect(std::move(opens)));
     bool already_set_total_rows = false;
     for (size_t i = 0; i < column_groups_.size(); ++i) {
-      ARROW_ASSIGN_OR_RAISE(chunk_readers_[i],
-                            ColumnGroupReader::create(schema_, column_groups_[i], needed_columns_, properties_,
-                                                      key_retriever_callback_, predicate_, metadata_cache_));
       number_of_chunks_per_cg_[i] = chunk_readers_[i]->total_number_of_chunks();
       if (number_of_chunks_per_cg_[i] == 0) {
         return arrow::Status::Invalid(
@@ -290,6 +302,8 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
   }
 
   private:
+  using ChunkBatches = std::vector<std::shared_ptr<arrow::RecordBatch>>;
+
   arrow::Status read_next(std::shared_ptr<arrow::RecordBatch>* out_batch) {
     // Load data, retrying if predicate filtering drained all rows in a batch
     // but more chunks remain.
@@ -482,6 +496,10 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
     }
 
     // Execute I/O
+    std::vector<ChunkBatches> record_batchs;
+    if (predicate_.empty()) {
+      ARROW_ASSIGN_OR_RAISE(record_batchs, read_chunk_groups(loaded_chunk_indices_));
+    }
     for (size_t cg_idx = 0; cg_idx < loaded_chunk_indices_.size(); ++cg_idx) {
       if (loaded_chunk_indices_[cg_idx].empty()) {
         continue;
@@ -498,9 +516,7 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
           }
         }
       } else {
-        ARROW_ASSIGN_OR_RAISE(auto record_batchs,
-                              chunk_readers_[cg_idx]->get_chunks(loaded_chunk_indices_[cg_idx], parallelism_));
-        for (const auto& record_batch : record_batchs) {
+        for (const auto& record_batch : record_batchs[cg_idx]) {
           assert(record_batch);
           current_rbs_[cg_idx].push(record_batch);
         }
@@ -510,6 +526,83 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
     }
 
     return arrow::Status::OK();
+  }
+
+  arrow::Result<std::vector<ChunkBatches>> read_chunk_groups(
+      const std::vector<std::vector<int64_t>>& loaded_chunk_indices) const {
+    std::vector<GroupedChunkTask> tasks;
+    tasks.reserve(loaded_chunk_indices.size());
+    GroupedChunkTask::SplitTraits traits;
+    traits.reader_traits.reserve(loaded_chunk_indices.size());
+    for (size_t i = 0; i < loaded_chunk_indices.size(); ++i) {
+      auto lookup = [this, i](int64_t index) -> const ChunkInfo& { return chunk_readers_[i]->get_chunk_info(index); };
+      traits.reader_traits.emplace_back(lookup);
+      for (auto& task : ChunkTask::Build(loaded_chunk_indices[i], lookup)) {
+        tasks.push_back({i, std::move(task)});
+      }
+    }
+
+    // Split once per round. A group with queued rows can have no tasks here.
+    SplitAsyncTasks(tasks, parallelism_, traits, GetAsyncTaskSplitStrategy(properties_),
+                    GetValueNoError<uint64_t>(properties_, PROPERTY_READER_ASYNC_TASK_SPLIT_SIZE_BYTES));
+    std::sort(tasks.begin(), tasks.end(), [](const GroupedChunkTask& a, const GroupedChunkTask& b) {
+      return std::tie(a.reader_index, a.task.chunk_indices.front()) <
+             std::tie(b.reader_index, b.task.chunk_indices.front());
+    });
+
+    std::vector<folly::SemiFuture<arrow::Result<ChunkBatches>>> futures;
+    futures.reserve(tasks.size());
+    for (const auto& [reader, task] : tasks) {
+      futures.push_back(chunk_readers_[reader]->get_chunks_async(task));
+    }
+    ARROW_ASSIGN_OR_RAISE(auto results, collect(std::move(futures)));
+    std::vector<ChunkBatches> batches(loaded_chunk_indices.size());
+    for (size_t i = 0; i < tasks.size(); ++i) {
+      const auto& [reader, task] = tasks[i];
+      auto& chunks = results[i];
+      if (chunks.size() != task.chunk_indices.size()) {
+        return arrow::Status::Invalid(fmt::format("Async chunk task returned {} batches for {} chunks", chunks.size(),
+                                                  task.chunk_indices.size()));
+      }
+      for (auto& record_batch : chunks) {
+        batches[reader].push_back(std::move(record_batch));
+      }
+    }
+    return batches;
+  }
+
+  // Both opens and reads must drain every child before reporting a failure.
+  template <typename T>
+  arrow::Result<std::vector<T>> collect(std::vector<folly::SemiFuture<arrow::Result<T>>> futures) const {
+    if (executor_) {
+      // Submit each deferred task separately so an executor rejection becomes
+      // a child result, and collectAll can still wait for every accepted task.
+      for (auto& future : futures) {
+        if (future.isReady()) {
+          continue;
+        }
+        try {
+          future = folly::via(executor_, [future = std::move(future), executor = executor_]() mutable {
+                     // Already on the selected executor. Avoid a second initial submission.
+                     return std::move(future).viaInlineUnsafe(std::move(executor));
+                   }).semi();
+        } catch (...) {
+          future = folly::makeSemiFuture(arrow::Result<T>(StatusFromException(std::current_exception())));
+        }
+      }
+    }
+    try {
+      auto results = folly::collectAll(std::move(futures)).get();
+      ARROW_RETURN_NOT_OK(CheckAsyncResults(results));
+      std::vector<T> values;
+      values.reserve(results.size());
+      for (auto& result : results) {
+        values.push_back(std::move(result.value()).ValueOrDie());
+      }
+      return values;
+    } catch (...) {
+      return StatusFromException(std::current_exception());
+    }
   }
 
   private:
@@ -522,6 +615,7 @@ class PackedRecordBatchReader final : public arrow::RecordBatchReader {
   std::shared_ptr<const Properties> properties_;
   std::function<std::string(const std::string&)> key_retriever_callback_;
   std::string predicate_;
+  folly::Executor::KeepAlive<> executor_;
 
   size_t end_of_offset_;                         // end offset of the data to read
   std::vector<size_t> number_of_chunks_per_cg_;  // total number of chunks for each column group
@@ -938,7 +1032,7 @@ class ReaderImpl : public Reader {
    * @brief Performs a full table scan with optional filtering and buffering
    */
   [[nodiscard]] arrow::Result<std::shared_ptr<arrow::RecordBatchReader>> get_record_batch_reader(
-      const std::string& predicate) const override {
+      const std::string& predicate, folly::Executor::KeepAlive<> executor, size_t parallelism) const override {
     // empty column groups
     if (cgs_->size() == 0) {
       if (schema_) {
@@ -969,9 +1063,17 @@ class ReaderImpl : public Reader {
       projected_schema = arrow::schema(needed_fields);
     }
 
-    auto reader =
-        std::make_shared<PackedRecordBatchReader>(needed_column_groups, std::move(metadata_cache), projected_schema,
-                                                  resolved_columns, properties_, key_retriever_callback_, predicate);
+    if (!executor) {
+      parallelism = ThreadPoolHolder::GetParallelism();
+      if (parallelism > 1) {
+        auto pool = ThreadPoolHolder::GetThreadPool(parallelism);
+        parallelism = pool->numThreads();
+        executor = folly::getKeepAliveToken(pool.get());
+      }
+    }
+    auto reader = std::make_shared<PackedRecordBatchReader>(
+        needed_column_groups, std::move(metadata_cache), projected_schema, resolved_columns, properties_,
+        key_retriever_callback_, predicate, std::move(executor), std::max<size_t>(1, parallelism));
     ARROW_RETURN_NOT_OK(reader->open());
     return reader;
   }

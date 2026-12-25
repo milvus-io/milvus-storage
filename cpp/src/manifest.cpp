@@ -17,6 +17,7 @@
 #include <sstream>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 
 #include <arrow/status.h>
 #include <arrow/result.h>
@@ -27,6 +28,7 @@
 #include <avro/Specific.hh>
 #include <avro/Stream.hh>
 #include <fmt/format.h>
+#include <nlohmann/json.hpp>
 
 #include "milvus-storage/common/path_util.h"
 #include "milvus-storage/common/layout.h"
@@ -127,14 +129,25 @@ struct codec_traits<milvus_storage::api::DeltaLog> {
     auto type_int = static_cast<int32_t>(delta_log.type);
     avro::encode(e, type_int);
     avro::encode(e, delta_log.num_entries);
+    avro::encode(e, delta_log.properties);
+    avro::encode(e, delta_log.file_size);
+    avro::encode(e, delta_log.memory_size);
   }
 
-  static void decode(Decoder& d, milvus_storage::api::DeltaLog& delta_log) {
+  static void decodeLegacyFields(Decoder& d, milvus_storage::api::DeltaLog& delta_log) {
     avro::decode(d, delta_log.path);
     int32_t type_int;
     avro::decode(d, type_int);
     delta_log.type = static_cast<milvus_storage::api::DeltaLogType>(type_int);
     avro::decode(d, delta_log.num_entries);
+  }
+
+  static void decode(Decoder& d, milvus_storage::api::DeltaLog& delta_log) {
+    decodeLegacyFields(d, delta_log);
+    // Avro resolves fields present in the writer schema before supplying defaults for missing sizes.
+    avro::decode(d, delta_log.properties);
+    avro::decode(d, delta_log.file_size);
+    avro::decode(d, delta_log.memory_size);
   }
 };
 
@@ -184,11 +197,15 @@ struct codec_traits<milvus_storage::api::Statistics> {
   static void encode(Encoder& e, const milvus_storage::api::Statistics& stat) {
     avro::encode(e, stat.paths);
     avro::encode(e, stat.metadata);
+    avro::encode(e, stat.file_size);
+    avro::encode(e, stat.memory_size);
   }
 
   static void decode(Decoder& d, milvus_storage::api::Statistics& stat) {
     avro::decode(d, stat.paths);
     avro::decode(d, stat.metadata);
+    avro::decode(d, stat.file_size);
+    avro::decode(d, stat.memory_size);
   }
 };
 
@@ -226,6 +243,7 @@ struct codec_traits<milvus_storage::api::VoeGroup> {
     avro::encode(e, group.fields);
     avro::encode(e, group.files);
     avro::encode(e, group.properties);
+    avro::encode(e, group.file_size);
   }
 
   static void decode(Decoder& d, milvus_storage::api::VoeGroup& group) {
@@ -233,6 +251,7 @@ struct codec_traits<milvus_storage::api::VoeGroup> {
     avro::decode(d, group.fields);
     avro::decode(d, group.files);
     avro::decode(d, group.properties);
+    avro::decode(d, group.file_size);
   }
 };
 
@@ -245,6 +264,10 @@ struct codec_traits<milvus_storage::api::Manifest> {
     avro::encode(e, m.indexes());
     avro::encode(e, m.lobFiles());
     avro::encode(e, m.voeGroups());
+    avro::encode(e, m.summary().file_size);
+    avro::encode(e, m.summary().memory_size);
+    e.encodeInt(static_cast<int32_t>(m.summary().file_size_missing_mask));
+    e.encodeInt(static_cast<int32_t>(m.summary().memory_size_missing_mask));
   }
 
   static void decode(Decoder& d, milvus_storage::api::Manifest& m) {
@@ -254,6 +277,10 @@ struct codec_traits<milvus_storage::api::Manifest> {
     avro::decode(d, m.indexes());
     avro::decode(d, m.lobFiles());
     avro::decode(d, m.voeGroups());
+    avro::decode(d, m.summary().file_size);
+    avro::decode(d, m.summary().memory_size);
+    m.summary().file_size_missing_mask = static_cast<uint32_t>(d.decodeInt());
+    m.summary().memory_size_missing_mask = static_cast<uint32_t>(d.decodeInt());
   }
 };
 
@@ -289,13 +316,18 @@ static const char* const MANIFEST_SCHEMA_JSON = R"({
       "type": "record", "name": "DeltaLog", "fields": [
         {"name": "path", "type": "string"},
         {"name": "type", "type": "int"},
-        {"name": "num_entries", "type": "long"}
+        {"name": "num_entries", "type": "long"},
+        {"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}},
+        {"name": "file_size", "type": "long", "default": 0},
+        {"name": "memory_size", "type": "long", "default": 0}
       ]
     }}},
     {"name": "stats", "type": {"type": "map", "values": {
       "type": "record", "name": "Statistics", "fields": [
         {"name": "paths", "type": {"type": "array", "items": "string"}},
-        {"name": "metadata", "type": {"type": "map", "values": "string"}, "default": {}}
+        {"name": "metadata", "type": {"type": "map", "values": "string"}, "default": {}},
+        {"name": "file_size", "type": "long", "default": 0},
+        {"name": "memory_size", "type": "long", "default": 0}
       ]
     }}, "default": {}},
     {"name": "indexes", "type": {"type": "array", "items": {
@@ -334,9 +366,18 @@ static const char* const MANIFEST_SCHEMA_JSON = R"({
         {"name": "group_id", "type": "long"},
         {"name": "fields", "type": {"type": "array", "items": "long"}},
         {"name": "files", "type": {"type": "array", "items": "string"}},
-        {"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}}
+        {"name": "properties", "type": {"type": "map", "values": "string"}, "default": {}},
+        {"name": "file_size", "type": "long", "default": 0}
       ]
-    }}, "default": []}
+    }}, "default": []},
+    {"name": "summary", "type": {
+      "type": "record", "name": "ManifestSummary", "fields": [
+        {"name": "file_size", "type": "long"},
+        {"name": "memory_size", "type": "long"},
+        {"name": "file_size_missing_mask", "type": "int"},
+        {"name": "memory_size_missing_mask", "type": "int"}
+      ]
+    }, "default": {"file_size": 0, "memory_size": 0, "file_size_missing_mask": 0, "memory_size_missing_mask": 0}}
   ]
 })";
 
@@ -407,7 +448,8 @@ Manifest::Manifest(const Manifest& other)
       stats_(other.stats_),
       indexes_(other.indexes_),
       lob_files_(other.lob_files_),
-      voe_groups_(other.voe_groups_) {}
+      voe_groups_(other.voe_groups_),
+      summary_(other.summary_) {}
 
 Manifest& Manifest::operator=(const Manifest& other) {
   if (this != &other) {
@@ -416,12 +458,201 @@ Manifest& Manifest::operator=(const Manifest& other) {
   return *this;
 }
 
-// The raw backup codec also reads and writes these names without path conversion.
-static arrow::Status CheckVoeLayout(const std::vector<VoeGroup>& groups) {
+arrow::Status DeltaLog::ValidateSizes() const {
+  if (file_size < 0 || memory_size < 0) {
+    return arrow::Status::Invalid("Delta log sizes must be nonnegative for ", path, ", file_size=", file_size,
+                                  ", memory_size=", memory_size);
+  }
+  return arrow::Status::OK();
+}
+
+arrow::Status Statistics::ValidateSizes(std::string_view key) const {
+  if (file_size < 0 || memory_size < 0) {
+    return arrow::Status::Invalid("Stat sizes must be nonnegative for ", key, ", file_size=", file_size,
+                                  ", memory_size=", memory_size);
+  }
+  return arrow::Status::OK();
+}
+
+arrow::Result<ManifestSummary> Manifest::ComputeSummary() const {
+  // Column group and LOB files are deduplicated by exact path. When reusing
+  // files across transactions, pass the full paths returned by ReadFrom().
+  // WriteTo() converts paths to relative form only after we compute the summary.
+  ManifestSummary total;
+  // Typed sizes use zero for unknown. Column properties track presence separately.
+  const auto add = [&total](int64_t file_size, int64_t memory_size, uint32_t missing_on_zero = 0) -> arrow::Status {
+    if (file_size < 0 || memory_size < 0) {
+      return arrow::Status::Invalid("Negative size in manifest: file_size=", file_size, ", memory_size=", memory_size);
+    }
+    constexpr auto max = std::numeric_limits<int64_t>::max();
+    if (file_size > max - total.file_size || memory_size > max - total.memory_size) {
+      return arrow::Status::Invalid("Manifest summary size overflow");
+    }
+    total.file_size += file_size;
+    total.memory_size += memory_size;
+    if (file_size == 0) {
+      total.file_size_missing_mask |= missing_on_zero;
+    }
+    if (memory_size == 0) {
+      total.memory_size_missing_mask |= missing_on_zero;
+    }
+    return arrow::Status::OK();
+  };
+
+  const auto merge_size = [](int64_t& known, int64_t size, std::string_view path, const char* metric) -> arrow::Status {
+    if (size < 0) {
+      return arrow::Status::Invalid("Negative ", metric, " for ", path, ": ", size);
+    }
+    if (size != 0) {
+      if (known != 0 && known != size) {
+        return arrow::Status::Invalid("Conflicting ", metric, " for ", path, ": ", known, " and ", size);
+      }
+      known = size;
+    }
+    return arrow::Status::OK();
+  };
+
+  // Group references first so only one file's active column sizes are held at a time.
+  struct ColumnReference {
+    const ColumnGroup& group;
+    const ColumnGroupFile& file;
+  };
+  std::unordered_map<std::string_view, std::vector<ColumnReference>> data_files;
+  for (const auto& group : column_groups_) {
+    if (group) {
+      for (const auto& file : group->files) {
+        data_files[file.path].push_back({*group, file});
+      }
+    }
+  }
+  for (const auto& [path, refs] : data_files) {
+    int64_t file_size = 0;
+    bool has_active_columns = false;
+    bool has_column_sizes = false;
+    std::unordered_map<std::string_view, std::optional<int64_t>> columns;
+    for (const auto& ref : refs) {
+      const auto& file = ref.file;
+      has_active_columns |= !ref.group.columns.empty();
+      if (const auto it = file.properties.find(kPropertyFileSize); it != file.properties.end()) {
+        const auto [ok, size] = convert::convertFunc<int64_t>(it->second);
+        if (!ok) {
+          return arrow::Status::Invalid("Invalid file_size for ", file.path, ": ", it->second);
+        }
+        ARROW_RETURN_NOT_OK(merge_size(file_size, size, path, kPropertyFileSize));
+      }
+      const auto it = file.properties.find(kPropertyColumnUncompressedSizes);
+      if (it == file.properties.end()) {
+        continue;
+      }
+      const auto sizes = nlohmann::json::parse(it->second, nullptr, false);
+      if (!sizes.is_object()) {
+        return arrow::Status::Invalid("Invalid column_uncompressed_sizes for ", file.path);
+      }
+      // Only build the active column set when some reference supplies sizes for this file.
+      if (!has_column_sizes) {
+        for (const auto& source : refs) {
+          for (const auto& column : source.group.columns) {
+            columns.try_emplace(column);
+          }
+        }
+        has_column_sizes = true;
+      }
+      // A file's metadata can describe columns owned by other groups, or already dropped.
+      for (const auto& [column, size] : sizes.items()) {
+        const auto active = columns.find(column);
+        if (active == columns.end()) {
+          continue;
+        }
+        if (!size.is_number_unsigned() || size.get<uint64_t>() > std::numeric_limits<int64_t>::max()) {
+          return arrow::Status::Invalid("Invalid uncompressed size for column ", column, " in ", file.path);
+        }
+        const auto bytes = size.get<int64_t>();
+        if (active->second && *active->second != bytes) {
+          return arrow::Status::Invalid("Conflicting uncompressed sizes for column ", column, " in ", path);
+        }
+        active->second = bytes;
+      }
+    }
+    if (file_size == 0) {
+      total.file_size_missing_mask |= COLUMN_GROUP;
+    }
+    ARROW_RETURN_NOT_OK(add(file_size, 0));
+    if (!has_column_sizes && has_active_columns) {
+      total.memory_size_missing_mask |= COLUMN_GROUP;
+      continue;
+    }
+    for (const auto& [column, size] : columns) {
+      if (!size) {
+        total.memory_size_missing_mask |= COLUMN_GROUP;
+      } else {
+        ARROW_RETURN_NOT_OK(add(0, *size));
+      }
+    }
+  }
+
+  for (const auto& delta : delta_logs_) {
+    ARROW_RETURN_NOT_OK(delta.ValidateSizes());
+    if (delta.num_entries == 0 && delta.file_size == 0 && delta.memory_size == 0) {
+      continue;  // Zero-entry marker.
+    }
+    ARROW_RETURN_NOT_OK(add(delta.file_size, delta.memory_size, DELTA_LOG));
+  }
+  for (const auto& [key, stat] : stats_) {
+    ARROW_RETURN_NOT_OK(stat.ValidateSizes(key));
+    ARROW_RETURN_NOT_OK(add(stat.file_size, stat.memory_size, stat.paths.empty() ? 0U : STATS));
+  }
+  for (const auto& index : indexes_) {
+    ARROW_RETURN_NOT_OK(add(index.serialized_size, index.mem_size, INDEX));
+  }
+  std::unordered_map<std::string_view, std::pair<int64_t, int64_t>> lob_sizes;
+  for (const auto& lob : lob_files_) {
+    auto& [file_size, memory_size] = lob_sizes[lob.path];
+    ARROW_RETURN_NOT_OK(merge_size(file_size, lob.file_size_bytes, lob.path, "LOB file_size_bytes"));
+    ARROW_RETURN_NOT_OK(merge_size(memory_size, lob.total_bytes, lob.path, "LOB total_bytes"));
+  }
+  for (const auto& [path, sizes] : lob_sizes) {
+    ARROW_RETURN_NOT_OK(add(sizes.first, sizes.second, LOB));
+  }
+  for (const auto& group : voe_groups_) {
+    if (!group.fields.empty()) {
+      // VOE groups contribute only to stored bytes and the file size mask.
+      if (group.file_size == 0) {
+        total.file_size_missing_mask |= VOE;
+      }
+      ARROW_RETURN_NOT_OK(add(group.file_size, 0));
+    }
+  }
+  return total;
+}
+
+static arrow::Status CheckManifestMetadata(const Manifest& manifest) {
+  // Reject negative sizes on both read and write, since backup and restore bypass the transaction API.
+  // Zero means unknown and is the default for older manifests that omit these fields.
+  for (const auto& delta : manifest.deltaLogs()) {
+    ARROW_RETURN_NOT_OK(delta.ValidateSizes());
+  }
+  for (const auto& [key, stat] : manifest.stats()) {
+    ARROW_RETURN_NOT_OK(stat.ValidateSizes(key));
+  }
+  const auto& summary = manifest.summary();
+  if (summary.file_size < 0 || summary.memory_size < 0) {
+    return arrow::Status::Invalid("Manifest summary sizes must be nonnegative");
+  }
+  // Avro stores the unsigned masks as nonnegative signed ints.
+  constexpr uint32_t max_avro_int = std::numeric_limits<int32_t>::max();
+  if (summary.file_size_missing_mask > max_avro_int || summary.memory_size_missing_mask > max_avro_int) {
+    return arrow::Status::Invalid("Manifest summary masks must be nonnegative");
+  }
+
+  // The raw backup codec also reads and writes these names without path conversion.
+  const auto& groups = manifest.voeGroups();
   for (size_t i = 0; i < groups.size(); ++i) {
     const auto& group = groups[i];
     if (group.group_id != static_cast<int64_t>(i) || group.fields.empty() != group.files.empty()) {
       return arrow::Status::Invalid("Invalid VOE group directory");
+    }
+    if (group.file_size < 0 || (group.fields.empty() && group.file_size != 0)) {
+      return arrow::Status::Invalid("Invalid file_size for VOE group ", group.group_id);
     }
     for (const auto& file : group.files) {
       if (file.empty() || file == "." || file == ".." || file.find_first_of("/:") != std::string::npos ||
@@ -435,7 +666,7 @@ static arrow::Status CheckVoeLayout(const std::vector<VoeGroup>& groups) {
 
 arrow::Status Manifest::serialize(std::ostream& output_stream) const {
   try {
-    ARROW_RETURN_NOT_OK(CheckVoeLayout(voe_groups_));
+    ARROW_RETURN_NOT_OK(CheckManifestMetadata(*this));
     auto avro_output = avro::ostreamOutputStream(output_stream);
     avro::DataFileWriter<Manifest> writer(std::move(avro_output), getManifestSchema());
     writer.write(*this);
@@ -460,6 +691,7 @@ arrow::Status Manifest::deserialize(std::istream& input_stream) {
     indexes_.clear();
     lob_files_.clear();
     voe_groups_.clear();
+    summary_ = {};
     return arrow::Status::Invalid(msg);
   };
 
@@ -473,14 +705,17 @@ arrow::Status Manifest::deserialize(std::istream& input_stream) {
     input_stream.clear();
     input_stream.seekg(0);
 
+    bool has_summary = false;
     if (std::memcmp(header, "Obj\x01", 4) == 0) {
       // Standard Avro OCF format - schema resolution is automatic
       auto avro_input = avro::istreamInputStream(input_stream);
       avro::DataFileReader<Manifest> reader(std::move(avro_input), getManifestSchema());
+      size_t summary_index;
+      has_summary = reader.dataSchema().root()->nameIndex("summary", summary_index);
       if (!reader.read(*this)) {
         return error("Failed to deserialize Manifest: no record in Avro file");
       }
-      const auto status = CheckVoeLayout(voe_groups_);
+      const auto status = CheckManifestMetadata(*this);
       if (!status.ok()) {
         return error(status.message());
       }
@@ -490,6 +725,13 @@ arrow::Status Manifest::deserialize(std::istream& input_stream) {
       deserializeLegacy(input_stream);
     }
 
+    // Only manifests written before v10 need their summary derived from the entries.
+    if (!has_summary) {
+      const auto status = ComputeSummary().Value(&summary_);
+      if (!status.ok()) {
+        return error(status.message());
+      }
+    }
     return arrow::Status::OK();
   } catch (const avro::Exception& e) {
     return error(fmt::format("Failed to deserialize Manifest: {}", e.what()));  // NOLINT
@@ -540,10 +782,24 @@ void Manifest::deserializeLegacy(std::istream& input_stream) {
       column_groups_.push_back(std::move(cg));
     }
   }
-  avro::decode(*decoder, delta_logs_);
+  // The raw MILV format predates delta file sizes and has no writer schema.
+  delta_logs_.clear();
+  for (size_t n = decoder->arrayStart(); n != 0; n = decoder->arrayNext()) {
+    for (size_t i = 0; i < n; ++i) {
+      avro::codec_traits<DeltaLog>::decodeLegacyFields(*decoder, delta_logs_.emplace_back());
+    }
+  }
 
   if (version >= 3) {
-    avro::decode(*decoder, stats_);
+    // Raw MILV statistics contain paths and metadata but no size fields.
+    stats_.clear();
+    for (size_t n = decoder->mapStart(); n != 0; n = decoder->mapNext()) {
+      for (size_t i = 0; i < n; ++i) {
+        auto& stat = stats_[decoder->decodeString()];
+        avro::decode(*decoder, stat.paths);
+        avro::decode(*decoder, stat.metadata);
+      }
+    }
   } else {
     std::map<std::string, std::vector<std::string>> legacy_stats;
     avro::decode(*decoder, legacy_stats);

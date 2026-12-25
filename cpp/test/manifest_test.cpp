@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -23,6 +24,9 @@
 #include <arrow/api.h>
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/api.h>
+#include <avro/DataFile.hh>
+#include <avro/Generic.hh>
+#include <avro/Stream.hh>
 
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/common/config.h"
@@ -94,7 +98,7 @@ TEST_F(ManifestTest, KnownSizeSkipsMetadataLookup) {
     }
   };
   const auto path = get_manifest_filepath(base_path_, 1);
-  Manifest manifest({}, {{get_delta_filepath(base_path_, "delete"), DeltaLogType::PRIMARY_KEY, 7}});
+  Manifest manifest({}, {{get_delta_filepath(base_path_, "delete"), DeltaLogType::PRIMARY_KEY, 7, 0, 0}});
   int64_t size = -1;
   ASSERT_STATUS_OK(Manifest::WriteTo(fs_, path, manifest, &size));
   ASSERT_AND_ASSIGN(auto info, fs_->GetFileInfo(path));
@@ -124,6 +128,15 @@ TEST_F(ManifestTest, EmptyManifestRoundTrip) {
   EXPECT_TRUE(read_back->stats().empty());
   EXPECT_TRUE(read_back->indexes().empty());
   EXPECT_TRUE(read_back->lobFiles().empty());
+  EXPECT_EQ(read_back->summary().file_size_missing_mask, 0);
+  EXPECT_EQ(read_back->summary().memory_size_missing_mask, 0);
+
+  manifest.deltaLogs().emplace_back("marker", DeltaLogType::PRIMARY_KEY, 0, 0, 0);
+  manifest.stats()["metadata-only"].metadata["version"] = "1";
+  manifest.voeGroups().push_back({0, {}, {}});
+  ASSERT_AND_ASSIGN(const auto summary, manifest.ComputeSummary());
+  EXPECT_EQ(summary.file_size_missing_mask, 0);
+  EXPECT_EQ(summary.memory_size_missing_mask, 0);
 }
 
 TEST_F(ManifestTest, IndexPathsUnderPrefixRoundTrip) {
@@ -263,49 +276,83 @@ TEST_F(ManifestTest, ColumnGroupsRoundTrip) {
 }
 
 TEST_F(ManifestTest, DeltaLogsRoundTrip) {
-  DeltaLog d1{
-      .path = get_delta_filepath(base_path_, "del1.parquet"), .type = DeltaLogType::PRIMARY_KEY, .num_entries = 50};
-  DeltaLog d2{
-      .path = get_delta_filepath(base_path_, "del2.parquet"), .type = DeltaLogType::POSITIONAL, .num_entries = 30};
-  DeltaLog d3{
-      .path = get_delta_filepath(base_path_, "del3.parquet"), .type = DeltaLogType::EQUALITY, .num_entries = 10};
+  const DeltaLog d1{get_delta_filepath(base_path_, "del1.parquet"), DeltaLogType::PRIMARY_KEY, 50, 0, 0};
+  DeltaLog d2{get_delta_filepath(base_path_, "del2.parquet"), DeltaLogType::POSITIONAL, 30, 5000000000, 6000000000};
+  d2.properties = {{"codec", "zstd"}};
+  const DeltaLog d3{get_delta_filepath(base_path_, "del3.parquet"), DeltaLogType::EQUALITY, 10, 512, 1024};
 
   Manifest manifest({}, {d1, d2, d3});
+  ASSERT_AND_ASSIGN(manifest.summary(), manifest.ComputeSummary());
   auto read_back = RoundTrip(manifest);
 
   ASSERT_EQ(read_back->deltaLogs().size(), 3);
+  EXPECT_EQ(read_back->summary().file_size_missing_mask, DELTA_LOG);
+  EXPECT_EQ(read_back->summary().memory_size_missing_mask, DELTA_LOG);
   EXPECT_EQ(read_back->deltaLogs()[0].type, DeltaLogType::PRIMARY_KEY);
   EXPECT_EQ(read_back->deltaLogs()[0].num_entries, 50);
+  EXPECT_EQ(read_back->deltaLogs()[0].file_size, 0);
+  EXPECT_EQ(read_back->deltaLogs()[0].memory_size, 0);
+  EXPECT_TRUE(read_back->deltaLogs()[0].properties.empty());
   EXPECT_EQ(read_back->deltaLogs()[1].type, DeltaLogType::POSITIONAL);
   EXPECT_EQ(read_back->deltaLogs()[1].num_entries, 30);
+  EXPECT_EQ(read_back->deltaLogs()[1].file_size, d2.file_size);
+  EXPECT_EQ(read_back->deltaLogs()[1].memory_size, d2.memory_size);
+  EXPECT_EQ(read_back->deltaLogs()[1].properties, d2.properties);
   EXPECT_EQ(read_back->deltaLogs()[2].type, DeltaLogType::EQUALITY);
   EXPECT_EQ(read_back->deltaLogs()[2].num_entries, 10);
+  EXPECT_EQ(read_back->deltaLogs()[2].file_size, d3.file_size);
+  EXPECT_EQ(read_back->deltaLogs()[2].memory_size, d3.memory_size);
+  EXPECT_EQ(read_back->deltaLogs()[2].properties, d3.properties);
+
+  auto& delta = manifest.deltaLogs()[0];
+  for (auto* size : {&delta.file_size, &delta.memory_size}) {
+    *size = -1;
+    std::ostringstream output;
+    EXPECT_TRUE(manifest.serialize(output).IsInvalid());
+    EXPECT_TRUE(output.str().empty());
+    *size = 0;
+  }
 }
 
 TEST_F(ManifestTest, StatsRoundTrip) {
-  Statistics stat1;
-  stat1.paths = {get_stats_filepath(base_path_, "bloom_100.bin"), get_stats_filepath(base_path_, "bloom_101.bin")};
-  stat1.metadata = {{"type", "bloom_filter"}, {"fpp", "0.01"}};
-
-  Statistics stat2;
-  stat2.paths = {get_stats_filepath(base_path_, "bm25_101.bin")};
-  stat2.metadata = {};
+  const Statistics stat1{
+      {get_stats_filepath(base_path_, "bloom_100.bin"), get_stats_filepath(base_path_, "bloom_101.bin")},
+      5000000000,
+      6000000000,
+      {{"type", "bloom_filter"}, {"fpp", "0.01"}}};
+  const Statistics stat2{{get_stats_filepath(base_path_, "bm25_101.bin")}, 0, 0};
 
   std::map<std::string, Statistics> stats = {{"bloom_filter.100", stat1}, {"bm25.101", stat2}};
 
   Manifest manifest({}, {}, stats);
+  ASSERT_AND_ASSIGN(manifest.summary(), manifest.ComputeSummary());
   auto read_back = RoundTrip(manifest);
 
   ASSERT_EQ(read_back->stats().size(), 2);
+  EXPECT_EQ(read_back->summary().file_size_missing_mask, STATS);
+  EXPECT_EQ(read_back->summary().memory_size_missing_mask, STATS);
 
   auto& rs1 = read_back->stats().at("bloom_filter.100");
   EXPECT_EQ(rs1.paths.size(), 2);
+  EXPECT_EQ(rs1.file_size, stat1.file_size);
+  EXPECT_EQ(rs1.memory_size, stat1.memory_size);
   EXPECT_EQ(rs1.metadata.at("type"), "bloom_filter");
   EXPECT_EQ(rs1.metadata.at("fpp"), "0.01");
 
   auto& rs2 = read_back->stats().at("bm25.101");
   EXPECT_EQ(rs2.paths.size(), 1);
+  EXPECT_EQ(rs2.file_size, 0);
+  EXPECT_EQ(rs2.memory_size, 0);
   EXPECT_TRUE(rs2.metadata.empty());
+
+  auto& stat = manifest.stats().at("bm25.101");
+  for (auto* size : {&stat.file_size, &stat.memory_size}) {
+    *size = -1;
+    std::ostringstream output;
+    EXPECT_TRUE(manifest.serialize(output).IsInvalid());
+    EXPECT_TRUE(output.str().empty());
+    *size = 0;
+  }
 }
 
 TEST_F(ManifestTest, IndexesRoundTrip) {
@@ -408,8 +455,7 @@ TEST_F(ManifestTest, FullManifestRoundTrip) {
   auto cg2 = MakeCG({"value", "vector"}, LOON_FORMAT_PARQUET,
                     {{.path = get_data_filepath(base_path_, "cg2.parquet"), .start_index = 0, .end_index = 1000}});
 
-  std::vector<DeltaLog> deltas = {
-      {.path = get_delta_filepath(base_path_, "del.parquet"), .type = DeltaLogType::PRIMARY_KEY, .num_entries = 20}};
+  std::vector<DeltaLog> deltas = {{get_delta_filepath(base_path_, "del.parquet"), DeltaLogType::PRIMARY_KEY, 20, 0, 0}};
 
   Statistics stat;
   stat.paths = {get_stats_filepath(base_path_, "bloom.bin")};
@@ -427,8 +473,15 @@ TEST_F(ManifestTest, FullManifestRoundTrip) {
   lob_prefix += "lobs/";
   std::vector<LobFileInfo> lob_files = {{lob_prefix + "100/_data/lob_001.vortex", 100, 500, 480, 65536, 131072}};
 
+  cg1->files[0].Set(kPropertyFileSize, 101);
+  cg1->files[0].Set(kPropertyColumnUncompressedSizes, R"({"id":111,"name":222})");
   Manifest manifest({cg1, cg2}, deltas, stats, indexes, lob_files);
+  ASSERT_AND_ASSIGN(manifest.summary(), manifest.ComputeSummary());
   auto read_back = RoundTrip(manifest);
+  EXPECT_EQ(read_back->summary().file_size, 65536 + 101);
+  EXPECT_EQ(read_back->summary().memory_size, 131072 + 333);
+  EXPECT_EQ(read_back->summary().file_size_missing_mask, COLUMN_GROUP | DELTA_LOG | STATS | INDEX);
+  EXPECT_EQ(read_back->summary().memory_size_missing_mask, COLUMN_GROUP | DELTA_LOG | STATS | INDEX);
 
   EXPECT_EQ(read_back->columnGroups().size(), 2);
   EXPECT_EQ(read_back->deltaLogs().size(), 1);
@@ -444,6 +497,101 @@ TEST_F(ManifestTest, FullManifestRoundTrip) {
   // Verify LOB file
   EXPECT_EQ(read_back->lobFiles()[0].field_id, 100);
   EXPECT_EQ(read_back->lobFiles()[0].total_rows, 500);
+}
+
+TEST_F(ManifestTest, SummaryMergesDuplicateFileMetadata) {
+  const auto a = MakeCG(
+      {"a"}, LOON_FORMAT_PARQUET,
+      {{.path = "shared", .start_index = 0, .end_index = 3}, {.path = "shared", .start_index = 3, .end_index = 6}});
+  const auto b = MakeCG({"b"}, LOON_FORMAT_PARQUET, {{.path = "shared", .end_index = 6}});
+  a->files[1].Set(kPropertyFileSize, 10);
+  b->files[0].Set(kPropertyFileSize, 10);
+  Manifest manifest({a, b}, {}, {}, {}, {{"lob", 101, 6, 5, 20, 0}, {"lob", 101, 6, 4, 0, 50}});
+
+  // With no column sizes, still count the file once and validate all its references.
+  ASSERT_AND_ASSIGN(const auto missing, manifest.ComputeSummary());
+  EXPECT_EQ(missing.file_size, 30);
+  EXPECT_EQ(missing.memory_size, 50);
+  EXPECT_EQ(missing.file_size_missing_mask, 0);
+  EXPECT_EQ(missing.memory_size_missing_mask, COLUMN_GROUP);
+  b->files[0].Set(kPropertyFileSize, 11);
+  EXPECT_TRUE(manifest.ComputeSummary().status().IsInvalid());
+  b->files[0].Set(kPropertyFileSize, 10);
+
+  a->files[0].Set(kPropertyColumnUncompressedSizes, R"({"a":30,"b":40,"dropped":9})");
+  a->files[1].Set(kPropertyColumnUncompressedSizes, R"({"a":30})");
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_AND_ASSIGN(const auto summary, manifest.ComputeSummary());
+    EXPECT_EQ(summary.file_size, 30);
+    EXPECT_EQ(summary.memory_size, 120);
+    EXPECT_EQ(summary.file_size_missing_mask, 0);
+    EXPECT_EQ(summary.memory_size_missing_mask, 0);
+    std::swap(manifest.columnGroups().front(), manifest.columnGroups().back());
+    std::swap(manifest.lobFiles().front(), manifest.lobFiles().back());
+  }
+
+  // A shared path cannot hide conflicting measurements or invalid metadata.
+  b->files[0].Set(kPropertyColumnUncompressedSizes, R"({"b":41})");
+  EXPECT_TRUE(manifest.ComputeSummary().status().IsInvalid());
+  b->files[0].Set(kPropertyColumnUncompressedSizes, "bad-json");
+  EXPECT_TRUE(manifest.ComputeSummary().status().IsInvalid());
+  b->files[0].Set(kPropertyColumnUncompressedSizes, R"({"b":40})");
+  manifest.lobFiles()[1].file_size_bytes = 21;
+  EXPECT_TRUE(manifest.ComputeSummary().status().IsInvalid());
+  manifest.lobFiles()[1].file_size_bytes = 20;
+  manifest.lobFiles()[0].total_bytes = 51;
+  EXPECT_TRUE(manifest.ComputeSummary().status().IsInvalid());
+}
+
+TEST_F(ManifestTest, RejectsInvalidSummarySizes) {
+  const auto max = std::numeric_limits<int64_t>::max();
+  Manifest manifest({}, {{"delta", DeltaLogType::PRIMARY_KEY, 1, max, max}});
+  ASSERT_AND_ASSIGN(const auto valid, manifest.ComputeSummary());
+  EXPECT_EQ(valid.file_size, max);
+  EXPECT_EQ(valid.memory_size, max);
+  for (const auto& stat : {Statistics{{"file"}, 1, 0}, Statistics{{"memory"}, 0, 1}}) {
+    manifest.stats()["stat"] = stat;
+    EXPECT_TRUE(manifest.ComputeSummary().status().IsInvalid());
+  }
+  for (const auto& summary : {ManifestSummary{-1, 0}, ManifestSummary{0, -1}, ManifestSummary{0, 0, 1U << 31, 0},
+                              ManifestSummary{0, 0, 0, 1U << 31}}) {
+    Manifest invalid;
+    invalid.summary() = summary;
+    std::ostringstream output;
+    EXPECT_TRUE(invalid.serialize(output).IsInvalid());
+    EXPECT_TRUE(output.str().empty());
+  }
+
+  auto cg = MakeCG({"id"}, LOON_FORMAT_PARQUET, {{.path = "data"}});
+  for (const auto* sizes : {"bad-json", R"({"id":-1})", R"({"id":null})", R"({"id":9223372036854775808})"}) {
+    cg->files[0].Set(kPropertyColumnUncompressedSizes, sizes);
+    EXPECT_TRUE(Manifest({cg}).ComputeSummary().status().IsInvalid());
+  }
+  cg->files[0].properties.clear();
+  for (const auto* size : {"bad", "-1", "9223372036854775808"}) {
+    cg->files[0].Set(kPropertyFileSize, size);
+    EXPECT_TRUE(Manifest({cg}).ComputeSummary().status().IsInvalid());
+  }
+
+  std::stringstream source;
+  ASSERT_STATUS_OK(Manifest{}.serialize(source));
+  avro::DataFileReader<avro::GenericDatum> reader(avro::istreamInputStream(source));
+  for (const auto* field : {"file_size_missing_mask", "memory_size_missing_mask"}) {
+    avro::GenericDatum datum(reader.dataSchema());
+    auto& summary = datum.value<avro::GenericRecord>().field("summary").value<avro::GenericRecord>();
+    summary.field(field).value<int32_t>() = -1;
+    std::stringstream stream;
+    avro::DataFileWriter<avro::GenericDatum> writer(avro::ostreamOutputStream(stream), reader.dataSchema());
+    writer.write(datum);
+    writer.close();
+
+    Manifest decoded;
+    const auto status = decoded.deserialize(stream);
+    ASSERT_TRUE(status.IsInvalid()) << status;
+    EXPECT_EQ(status.message(), "Manifest summary masks must be nonnegative");
+    EXPECT_EQ(decoded.summary().file_size_missing_mask, 0);
+    EXPECT_EQ(decoded.summary().memory_size_missing_mask, 0);
+  }
 }
 
 // ---------- Column Group Policy Tests ----------
@@ -687,8 +835,7 @@ TEST_F(ManifestTest, ColumnGroupsXFormatsXFiles) {
                              .end_index = 3000,
                              .properties = {{api::kPropertyMetadata, std::string(1, '\x02')}}}});
 
-  DeltaLog delta{
-      .path = get_delta_filepath(base_path_, "del.parquet"), .type = DeltaLogType::POSITIONAL, .num_entries = 100};
+  const DeltaLog delta{get_delta_filepath(base_path_, "del.parquet"), DeltaLogType::POSITIONAL, 100, 0, 0};
 
   Statistics stat;
   stat.paths = {get_stats_filepath(base_path_, "bloom.bin")};

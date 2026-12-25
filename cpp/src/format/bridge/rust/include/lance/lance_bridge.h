@@ -155,6 +155,8 @@ class BlockingDataset {
 
   arrow::Result<std::vector<uint64_t>> GetAllFragmentIds() const;
 
+  arrow::Result<rust::Vec<ffi::LanceFragmentInfo>> ExploreFragments() const;
+
   arrow::Result<std::vector<uint64_t>> GetFragmentDeletionPositions(uint64_t fragment_id) const;
 
   arrow::Result<uint64_t> GetFragmentPhysicalRowCount(uint64_t fragment_id) const;

@@ -39,6 +39,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "protobuf>=5.27.0",
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
     "black>=22.0.0",
@@ -47,6 +48,7 @@ dev = [
     "mypy>=0.990",
 ]
 test = [
+    "protobuf>=5.27.0",
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
 ]
@@ -76,6 +78,7 @@ milvus_storage = ["lib/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["../cpp/build/Release/logical-proto"]
 python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"

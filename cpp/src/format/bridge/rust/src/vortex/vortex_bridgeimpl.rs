@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
+use futures::FutureExt;
 use once_cell::sync::OnceCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::{Display, Formatter};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow::array::ArrayData;
 use arrow::compute::nullif;
@@ -27,9 +28,12 @@ use vortex::buffer::Buffer;
 use vortex::dtype::arrow::FromArrowType;
 use vortex::dtype::{DType as RustDType, DecimalDType, FieldName, Nullability, PType as RustPType};
 use vortex::encodings::zstd::Zstd;
-use vortex::error::{VortexError, VortexResult};
+use vortex::error::{VortexError, VortexResult, vortex_err};
 use vortex::expr::Expression;
 use vortex::expr::stats::Stat;
+use vortex::file::encryption::{
+    EncryptionAlgorithm, EncryptionKey, FileDecryption, FileEncryption, KeyConfig, KeyRetriever,
+};
 use vortex::file::{OpenOptionsSessionExt, SegmentSpec, Writer};
 use vortex::io::runtime::BlockingRuntime;
 use vortex::layout::layouts::row_idx::row_idx;
@@ -45,6 +49,7 @@ use vortex::file::WriteStrategyBuilder;
 use crate::VORTEX_RT;
 use crate::VORTEX_SESSION;
 use crate::filesystem_c::*;
+use crate::key_retriever_ffi::{FfiKeyRetrieverCore, KEY_NOT_FOUND};
 use crate::vortex_ffi as ffi;
 use crate::vortex_layout_strategy_v2::{LAYOUT_ID, build_row_group_strategy};
 
@@ -52,6 +57,14 @@ use crate::vortex_layout_strategy_v2::{LAYOUT_ID, build_row_group_strategy};
 // It is the regular V1 zonemap layout, distinct from Milvus' V2 row-group zonemap.
 const VORTEX_ZONED_LAYOUT_ID: &str = "vortex.stats";
 const VORTEX_HEADER_SIZE: u64 = 4;
+
+pub(crate) fn unwrap_data_layout(root: &LayoutRef) -> VortexResult<LayoutRef> {
+    if root.encoding_id().as_ref() == "vortex.encrypted" {
+        root.child(0)
+    } else {
+        Ok(root.clone())
+    }
+}
 
 fn footer_start_from_segments(segments: &[SegmentSpec]) -> Result<u64, VortexError> {
     segments
@@ -86,6 +99,47 @@ mod tests {
         }];
 
         assert!(footer_start_from_segments(&segments).is_err());
+    }
+
+    #[test]
+    fn required_footer_tail_size_handles_encrypted_and_malformed_tails() -> Result<()> {
+        use vortex::buffer::ByteBufferMut;
+        use vortex::file::WriteOptionsSessionExt;
+
+        assert!(vortex_required_footer_tail_size(&[], 0).is_err());
+        assert!(vortex_required_footer_tail_size(&[0u8; 8], 8).is_err());
+
+        let key = EncryptionKey::from([0x33; 32]);
+        let array = Buffer::from((0i64..4096).collect::<Vec<_>>()).into_array();
+        let mut bytes = ByteBufferMut::empty();
+        VORTEX_RT.block_on(
+            VORTEX_SESSION
+                .write_options()
+                .with_encryption(FileEncryption::new(KeyConfig::new(key, b"k".as_slice())))
+                .write(&mut bytes, array.to_array_stream()),
+        )?;
+        let file = bytes.freeze();
+        let file_size = file.len() as u64;
+
+        // Only EOF bytes -> asks for exact postscript + EOF tail.
+        let eof_only = &file[file.len() - vortex::file::EOF_SIZE..];
+        let ps_tail = vortex_required_footer_tail_size(eof_only, file_size)?;
+        assert!(ps_tail > vortex::file::EOF_SIZE as u64);
+        assert!(ps_tail < file_size);
+
+        // Postscript + EOF -> asks for exact full footer tail without calling KMS.
+        let ps_slice = &file[file.len() - ps_tail as usize..];
+        let full_footer_tail = vortex_required_footer_tail_size(ps_slice, file_size)?;
+        assert!(full_footer_tail >= ps_tail);
+        assert!(full_footer_tail < file_size);
+
+        // Full footer tail -> satisfied without further expansion.
+        let footer_slice = &file[file.len() - full_footer_tail as usize..];
+        assert_eq!(
+            vortex_required_footer_tail_size(footer_slice, file_size)?,
+            full_footer_tail
+        );
+        Ok(())
     }
 
     #[test]
@@ -982,7 +1036,6 @@ pub const VORTEX_BASIC_STATS: &[Stat] = &[
 
 pub const VORTEX_NON_STATS: &[Stat] = &[Stat::UncompressedSizeInBytes];
 
-const VORTEX_FORMAT_V1: u32 = 1;
 const VORTEX_FORMAT_V2: u32 = 2;
 
 /// Per-value Zstd level 3 compression scheme for UTF-8 columns.
@@ -1036,6 +1089,48 @@ pub(crate) struct VortexWriter {
     pub format_version: u32,
     pub row_group_max_size: u64,
     pub enable_zstd: bool,
+    encryption: Option<FileEncryption>,
+}
+
+fn ensure_not_in_tokio_runtime(op: &str) -> Result<()> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        bail!("Cannot synchronously invoke {op} from within an active Tokio runtime");
+    }
+    Ok(())
+}
+
+fn build_vortex_write_options(
+    enable_stats: bool,
+    format_version: u32,
+    row_group_max_size: u64,
+    enable_zstd: bool,
+    encryption: Option<FileEncryption>,
+) -> VortexWriteOptions {
+    let stats_options = if enable_stats {
+        VORTEX_BASIC_STATS.to_vec()
+    } else {
+        VORTEX_NON_STATS.to_vec()
+    };
+    let strategy = if format_version == VORTEX_FORMAT_V2 {
+        build_row_group_strategy(
+            row_group_max_size,
+            enable_stats,
+            Arc::<[Stat]>::from(stats_options.clone()),
+            enable_zstd,
+        )
+    } else {
+        // Preserve the original V1 layout strategy.
+        WriteStrategyBuilder::default()
+            .with_inline_array_node(true)
+            .build()
+    };
+    let mut options = VortexWriteOptions::new(VORTEX_SESSION.clone())
+        .with_file_statistics(stats_options)
+        .with_strategy(strategy);
+    if let Some(enc) = encryption {
+        options = options.with_encryption(enc);
+    }
+    options
 }
 
 pub(crate) unsafe fn open_writer(
@@ -1045,10 +1140,39 @@ pub(crate) unsafe fn open_writer(
     format_version: u32,
     row_group_max_size: u64,
     enable_zstd: bool,
+    enc_enable: bool,
+    raw_key: &[u8],
+    enc_meta: &[u8],
+    enc_algorithm: &str,
 ) -> Result<Box<VortexWriter>, Box<dyn std::error::Error>> {
     if format_version == VORTEX_FORMAT_V2 && row_group_max_size == 0 {
         return Err("format_version=V2 requires row_group_max_size > 0".into());
     }
+    let encryption = if enc_enable {
+        let algorithm = match enc_algorithm {
+            "AES_GCM_V1" => EncryptionAlgorithm::AesGcm,
+            "AES_GCM_CTR_V1" => EncryptionAlgorithm::MilvusAesGcmCtr,
+            other => {
+                return Err(format!("Unsupported Vortex encryption algorithm: {other}").into());
+            }
+        };
+        let enc = FileEncryption::new(KeyConfig::new(
+            EncryptionKey::try_from_slice(raw_key)?,
+            enc_meta.to_vec(),
+        ))
+        .with_algorithm(algorithm);
+        build_vortex_write_options(
+            enable_stats,
+            format_version,
+            row_group_max_size,
+            enable_zstd,
+            Some(enc.clone()),
+        )
+        .validate_encryption()?;
+        Some(enc)
+    } else {
+        None
+    };
     Ok(Box::new(VortexWriter {
         fswrapper_ptr,
         path: path.to_string(),
@@ -1058,6 +1182,7 @@ pub(crate) unsafe fn open_writer(
         format_version,
         row_group_max_size,
         enable_zstd,
+        encryption,
     }))
 }
 
@@ -1093,33 +1218,16 @@ impl VortexWriter {
             .map_err(|e| VortexError::from(e))?;
             self.writer_handle = Some(writer_handle);
 
-            // stats options
-            let stats_options = if self.enable_stats {
-                VORTEX_BASIC_STATS.to_vec()
-            } else {
-                VORTEX_NON_STATS.to_vec()
-            };
-            let strategy = if self.format_version == VORTEX_FORMAT_V2 {
-                build_row_group_strategy(
-                    self.row_group_max_size,
-                    self.enable_stats,
-                    Arc::<[Stat]>::from(stats_options.clone()),
-                    self.enable_zstd,
-                )
-            } else {
-                // Preserve the original V1 layout strategy.
-                WriteStrategyBuilder::default()
-                    .with_inline_array_node(true)
-                    .build()
-            };
-
-            let writer = VortexWriteOptions::new(VORTEX_SESSION.clone())
-                .with_file_statistics(stats_options)
-                .with_strategy(strategy)
-                .writer(objw, vortex_schema);
-
-            self.inner_writer = Some(writer);
+            let options = build_vortex_write_options(
+                self.enable_stats,
+                self.format_version,
+                self.row_group_max_size,
+                self.enable_zstd,
+                self.encryption.clone(),
+            );
+            self.inner_writer = Some(options.writer(objw, vortex_schema));
         }
+        ensure_not_in_tokio_runtime("VortexWriter::write")?;
         let mut inner_writer = self.inner_writer.take().unwrap();
 
         let converted_array = ArrayRef::from_arrow(&converted_array, false)?;
@@ -1133,6 +1241,7 @@ impl VortexWriter {
 
     pub(crate) unsafe fn flush(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(writer_handle) = self.writer_handle.as_ref() {
+            ensure_not_in_tokio_runtime("VortexWriter::flush")?;
             VORTEX_RT
                 .block_on(writer_handle.flush())
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
@@ -1144,6 +1253,7 @@ impl VortexWriter {
         &mut self,
     ) -> Result<crate::vortex_ffi::VortexWriteSummary, Box<dyn std::error::Error>> {
         if let Some(w) = self.inner_writer.take() {
+            ensure_not_in_tokio_runtime("VortexWriter::close")?;
             let summary = VORTEX_RT
                 .block_on(w.finish())
                 .map_err(|e| Box::new(VortexError::from(e)) as Box<dyn std::error::Error>)?;
@@ -1169,7 +1279,7 @@ impl VortexWriter {
             // The Milvus V2 writer places the ZoneMap segments before the footer.
             // Include them in the tail read hint so the initial read caches them.
             let mut tail_start = footer_start;
-            let root = footer.layout();
+            let root = unwrap_data_layout(footer.layout())?;
             if root.encoding_id().as_ref() == LAYOUT_ID {
                 let mut zones = Vec::new();
                 collect_layout_segment_ids(&root.child(1)?, &mut zones)?;
@@ -1202,9 +1312,8 @@ impl VortexWriter {
 
 pub(crate) struct VortexFile {
     inner: vortex::file::VortexFile,
-    fswrapper: crate::filesystem_c::ThreadSafePtr<c_void>,
-    path: String,
-    file_size: u64,
+    resolved_key: Option<Arc<EncryptionKey>>,
+    read_source: Arc<ObjectStoreReadSourceCpp>,
     default_window: CoalescingWindowKey,
     views_by_window: Mutex<HashMap<CoalescingWindowKey, vortex::file::VortexFile>>,
     split_lengths: OnceCell<Box<[u64]>>,
@@ -1243,6 +1352,85 @@ fn default_ffi_coalescing_window() -> crate::vortex_ffi::CoalescingWindow {
 
 pub(crate) fn vortex_eof_size() -> u64 {
     vortex::file::EOF_SIZE as u64
+}
+
+pub(crate) fn vortex_required_footer_tail_size(tail_bytes: &[u8], file_size: u64) -> Result<u64> {
+    let eof_size = vortex::file::EOF_SIZE;
+    if tail_bytes.len() < eof_size {
+        bail!(
+            "Vortex tail read of {} bytes is smaller than EOF size {}",
+            tail_bytes.len(),
+            eof_size
+        );
+    }
+    if tail_bytes.len() as u64 > file_size {
+        bail!(
+            "Vortex tail read of {} bytes exceeds file size {}",
+            tail_bytes.len(),
+            file_size
+        );
+    }
+
+    let eof_loc = tail_bytes.len() - eof_size;
+    if tail_bytes[eof_loc + 4..] != vortex::file::MAGIC_BYTES {
+        bail!("Malformed Vortex file: invalid magic bytes");
+    }
+    let version = u16::from_le_bytes([tail_bytes[eof_loc], tail_bytes[eof_loc + 1]]);
+    if version != vortex::file::VERSION {
+        bail!("Malformed Vortex file: unsupported version {version}");
+    }
+    let ps_size = u16::from_le_bytes([tail_bytes[eof_loc + 2], tail_bytes[eof_loc + 3]]) as usize;
+    if ps_size > usize::from(vortex::file::MAX_POSTSCRIPT_SIZE) {
+        bail!("Vortex postscript exceeds maximum size");
+    }
+    let ps_tail_size = (ps_size + eof_size) as u64;
+    if ps_tail_size > file_size {
+        bail!(
+            "Vortex postscript tail size {} exceeds file size {}",
+            ps_tail_size,
+            file_size
+        );
+    }
+    if tail_bytes.len() < ps_size + eof_size {
+        return Ok(ps_tail_size);
+    }
+
+    struct ProbeKeyRetriever;
+    #[async_trait::async_trait]
+    impl KeyRetriever for ProbeKeyRetriever {
+        async fn retrieve_key(&self, _: &[u8]) -> VortexResult<EncryptionKey> {
+            Err(vortex_err!("Probe key retriever should not be invoked"))
+        }
+    }
+
+    let mut deserializer = vortex::file::Footer::deserializer(
+        vortex::buffer::ByteBuffer::copy_from(tail_bytes),
+        VORTEX_SESSION.clone(),
+    )
+    .with_size(file_size)
+    .with_decryption(
+        FileDecryption::new(Arc::new(ProbeKeyRetriever)).with_plaintext_files_allowed(),
+    );
+
+    match deserializer.deserialize()? {
+        vortex::file::DeserializeStep::NeedMoreData { offset, .. } => {
+            if offset < VORTEX_HEADER_SIZE {
+                bail!(
+                    "Vortex footer offset {offset} overlaps file header ({VORTEX_HEADER_SIZE} bytes)"
+                );
+            }
+            if offset > file_size {
+                bail!("Vortex footer offset {offset} exceeds file size {file_size}");
+            }
+            Ok(file_size - offset)
+        }
+        vortex::file::DeserializeStep::NeedKeys | vortex::file::DeserializeStep::Done(_) => {
+            Ok(tail_bytes.len() as u64)
+        }
+        vortex::file::DeserializeStep::NeedFileSize => {
+            bail!("Unexpected Vortex footer NeedFileSize step")
+        }
+    }
 }
 
 fn zone_map_statistics_batch(zones: &StructArray) -> Result<RecordBatch> {
@@ -1292,27 +1480,20 @@ impl VortexFile {
         &self,
         window: &crate::vortex_ffi::CoalescingWindow,
     ) -> Result<vortex::file::VortexFile> {
-        let read_source = ObjectStoreReadSourceCpp::new(
-            self.fswrapper.as_ptr(),
-            &self.path,
-            self.file_size,
-            to_vortex_coalesce_window(window),
-            VORTEX_RT.handle(),
-        )
-        .map_err(VortexError::from)?;
-
-        // Other coalescing views already have the parsed footer and only read data.
-        read_source.start_data_reads();
+        let read_source = self
+            .read_source
+            .with_coalesce_config(to_vortex_coalesce_window(window));
         let footer = self.inner.footer().clone();
-        let file = VORTEX_RT.block_on(async move {
-            VORTEX_SESSION
-                .open_options()
-                .with_footer(footer)
-                .open(Arc::new(read_source))
-                .await
-                .map_err(VortexError::from)
-        })?;
-
+        let mut options = VORTEX_SESSION.open_options().with_footer(footer);
+        if let Some(key) = &self.resolved_key {
+            options = options.with_decryption(FileDecryption::new(key.clone()));
+        }
+        // Both the footer and key are already available. This path also runs
+        // on inline continuations where blocking a Tokio worker would panic.
+        let file = options
+            .open(Arc::new(read_source))
+            .now_or_never()
+            .ok_or_else(|| vortex_err!("Unexpected pending Vortex window open"))??;
         Ok(file)
     }
 
@@ -1427,16 +1608,13 @@ impl VortexFile {
     }
 
     pub(crate) fn root_layout_encoding(&self) -> String {
-        self.inner
-            .footer()
-            .layout()
-            .encoding_id()
-            .as_ref()
-            .to_string()
+        let layout = self.inner.footer().layout();
+        let data_layout = unwrap_data_layout(layout).unwrap_or_else(|_| layout.clone());
+        data_layout.encoding_id().as_ref().to_string()
     }
 
     pub(crate) fn row_group_zone_map_count(&self) -> Result<u64> {
-        let root = self.inner.footer().layout();
+        let root = unwrap_data_layout(self.inner.footer().layout())?;
         if root.encoding_id().as_ref() != LAYOUT_ID {
             return Ok(0);
         }
@@ -1449,8 +1627,6 @@ impl VortexFile {
         callback: usize,
         context: usize,
     ) -> Result<()> {
-        use futures::FutureExt;
-
         let callback: VortexAsyncCallback = unsafe { std::mem::transmute(callback) };
         let inner = self.inner.clone();
         let out_stream = out_stream as usize;
@@ -1502,7 +1678,7 @@ impl VortexFile {
     }
 
     pub(crate) fn row_group_zone_map_data_before_zones(&self) -> Result<bool> {
-        let root = self.inner.footer().layout();
+        let root = unwrap_data_layout(self.inner.footer().layout())?;
         if root.encoding_id().as_ref() != LAYOUT_ID {
             return Ok(false);
         }
@@ -1534,9 +1710,9 @@ impl VortexFile {
     }
 
     pub(crate) fn zone_map_segment_ids(&self) -> Result<Vec<u64>> {
-        let root = self.inner.footer().layout();
+        let root = unwrap_data_layout(self.inner.footer().layout())?;
         let mut segment_ids = Vec::new();
-        collect_zone_map_segment_ids(root, &mut segment_ids)?;
+        collect_zone_map_segment_ids(&root, &mut segment_ids)?;
         sorted_u64_segment_ids(segment_ids)
     }
 
@@ -1581,7 +1757,7 @@ impl VortexFile {
     /// V2 units use row-group granularity. V1 units use field/flat granularity.
     pub(crate) fn field_layout_units(&self, field_name: &str) -> Result<Vec<u64>> {
         let footer = self.inner.footer();
-        let root = footer.layout();
+        let root = unwrap_data_layout(footer.layout())?;
 
         let units = if root.encoding_id().as_ref() == LAYOUT_ID {
             build_v2_row_group_units(&root, field_name)?
@@ -1605,6 +1781,7 @@ impl VortexFile {
             return Ok(candidate_row_group_ids.to_vec());
         };
 
+        ensure_not_in_tokio_runtime("VortexFile::prune_row_groups")?;
         crate::vortex_layout_strategy_v2::prune_row_groups(
             self.inner.footer().layout(),
             self.inner.segment_source(),
@@ -1768,12 +1945,59 @@ fn build_v1_flat_units(root: &LayoutRef, field_name: &str) -> Result<Vec<u64>> {
     Ok(result)
 }
 
+// Each open tracks its own resolved key for additional coalescing windows.
+// The dynamic callback is only needed during this first open.
+struct TrackingVortexKeyRetriever {
+    core: Arc<FfiKeyRetrieverCore>,
+    resolved: OnceLock<Arc<EncryptionKey>>,
+}
+
+#[async_trait::async_trait]
+impl KeyRetriever for TrackingVortexKeyRetriever {
+    async fn retrieve_key(&self, key_metadata: &[u8]) -> VortexResult<EncryptionKey> {
+        let meta = key_metadata.to_vec();
+        let core = self.core.clone();
+        let key = crate::TOKIO_RT
+            .spawn_blocking(move || {
+                core.retrieve_with(&meta, |result| match result {
+                    Ok(key) => EncryptionKey::try_from_slice(key),
+                    // Never forward raw native diagnostic text through the Vortex bridge;
+                    // keep only a pure-digit FFI error code marker for retry classification.
+                    Err((KEY_NOT_FOUND, _)) => Err(vortex_err!("Vortex key not found")),
+                    Err((_, err_bytes)) => {
+                        const MARKER: &[u8] = b"__LOON_FFI_ERRCODE__=";
+                        if let Some(rest) = err_bytes.strip_prefix(MARKER)
+                            && let Some(semi) = rest.iter().position(|&b| b == b';')
+                            && semi > 0
+                            && rest[..semi].iter().all(|b| b.is_ascii_digit())
+                        {
+                            // Safe: verified all ASCII digits above.
+                            let code = std::str::from_utf8(&rest[..semi]).unwrap();
+                            Err(vortex_err!(
+                                "__LOON_FFI_ERRCODE__={code}; Vortex KeyRetriever callback failed"
+                            ))
+                        } else {
+                            Err(vortex_err!("Vortex KeyRetriever callback failed"))
+                        }
+                    }
+                })
+            })
+            .await
+            .map_err(|_| vortex_err!("Vortex key retrieval task failed"))??;
+        self.resolved
+            .set(Arc::new(key.clone()))
+            .map_err(|_| vortex_err!("Vortex file requested more than one key"))?;
+        Ok(key)
+    }
+}
+
 async fn open_file_impl(
     fswrapper_addr: usize,
     path: String,
     file_size: u64,
     footer_size: u64,
     cache_initial_read: bool,
+    key_retriever: Option<FfiKeyRetrieverCore>,
 ) -> Result<Box<VortexFile>> {
     let default_window = default_ffi_coalescing_window();
     let read_source = ObjectStoreReadSourceCpp::new(
@@ -1797,38 +2021,65 @@ async fn open_file_impl(
         open_options =
             open_options.with_initial_read_size(footer_size as usize + vortex::file::EOF_SIZE);
     }
+    let tracker = key_retriever.map(|core| {
+        Arc::new(TrackingVortexKeyRetriever {
+            core: Arc::new(core),
+            resolved: OnceLock::new(),
+        })
+    });
+    if let Some(retriever) = &tracker {
+        open_options = open_options
+            .with_decryption(FileDecryption::new(retriever.clone()).with_plaintext_files_allowed());
+    }
     let read_source = Arc::new(read_source);
     let file = open_options
         .open(read_source.clone())
         .await
         .map_err(VortexError::from)?;
 
+    let resolved_key = tracker.and_then(|retriever| retriever.resolved.get().cloned());
     read_source.start_data_reads();
 
     Ok(Box::new(VortexFile {
         inner: file,
-        fswrapper: crate::filesystem_c::ThreadSafePtr::new(fswrapper_addr as *mut c_void),
-        path,
-        file_size,
+        resolved_key,
+        read_source,
         default_window: CoalescingWindowKey::from_ffi(&default_window),
         views_by_window: Mutex::new(HashMap::new()),
         split_lengths: OnceCell::new(),
     }))
 }
 
+/// # Safety
+/// The C++ fs_holder_ must outlive vxfile_: the read source borrows fswrapper_ptr.
+/// Key callback addresses transfer ownership per FfiKeyRetrieverCore::take.
 pub(crate) unsafe fn open_file(
     fswrapper_ptr: *mut u8,
     path: &str,
     file_size: u64,
     footer_size: u64,
     cache_initial_read: bool,
+    key_retriever_ctx: usize,
+    key_retrieve_fn: usize,
+    key_free_fn: usize,
+    key_drop_ctx_fn: usize,
 ) -> Result<Box<VortexFile>> {
+    let retriever = unsafe {
+        FfiKeyRetrieverCore::take(
+            key_retriever_ctx,
+            key_retrieve_fn,
+            key_free_fn,
+            key_drop_ctx_fn,
+        )?
+    };
+    ensure_not_in_tokio_runtime("VortexFile::open")?;
     VORTEX_RT.block_on(open_file_impl(
         fswrapper_ptr as usize,
         path.to_string(),
         file_size,
         footer_size,
         cache_initial_read,
+        retriever,
     ))
 }
 
@@ -1850,7 +2101,9 @@ fn open_callback_error(
 /// callback exactly once with either an owned raw VortexFile handle or an error.
 ///
 /// # Safety
-/// * fswrapper_ptr must remain valid until callback is invoked.
+/// * fswrapper_ptr must remain valid until callback and for the full lifetime
+///   of the returned VortexFile. C++ fs_holder_ must outlive vxfile_.
+/// * Key callback addresses transfer ownership per FfiKeyRetrieverCore::take.
 /// * path must point to path_len readable bytes for the duration of this call.
 /// * callback and ctx must remain valid until callback is invoked.
 #[unsafe(no_mangle)]
@@ -1861,54 +2114,63 @@ pub unsafe extern "C" fn vortex_open_file_async(
     file_size: u64,
     footer_size: u64,
     cache_initial_read: bool,
+    key_retriever_ctx: usize,
+    key_retrieve_fn: usize,
+    key_free_fn: usize,
+    key_drop_ctx_fn: usize,
     callback: VortexOpenAsyncCallback,
     ctx: *mut c_void,
 ) {
-    if path.is_null() && path_len != 0 {
-        open_callback_error(callback, ctx, "vortex async open received a null path");
-        return;
-    }
-
-    let path = if path_len == 0 {
-        String::new()
-    } else {
-        let path_bytes = unsafe { std::slice::from_raw_parts(path, path_len) };
-        match std::str::from_utf8(path_bytes) {
-            Ok(path) => path.to_string(),
-            Err(error) => {
-                open_callback_error(callback, ctx, format!("invalid UTF-8 path: {error}"));
-                return;
+    // Adopt the native key context before any fallible setup. The completion
+    // context belongs to the task only after successful submission.
+    let submitted = std::panic::catch_unwind(|| -> Result<()> {
+        let retriever = unsafe {
+            FfiKeyRetrieverCore::take(
+                key_retriever_ctx,
+                key_retrieve_fn,
+                key_free_fn,
+                key_drop_ctx_fn,
+            )?
+        };
+        let path = if path_len == 0 {
+            String::new()
+        } else {
+            if path.is_null() {
+                bail!("vortex async open received a null path");
             }
-        }
-    };
-
-    let fswrapper_addr = fswrapper_ptr as usize;
-    let ctx_addr = ctx as usize;
-    crate::TOKIO_RT.spawn(async move {
-        use futures::FutureExt;
-
-        match std::panic::AssertUnwindSafe(open_file_impl(
-            fswrapper_addr,
+            let bytes = unsafe { std::slice::from_raw_parts(path, path_len) };
+            std::str::from_utf8(bytes)
+                .map_err(|error| anyhow!("invalid UTF-8 path: {error}"))?
+                .to_owned()
+        };
+        let opening = open_file_impl(
+            fswrapper_ptr as usize,
             path,
             file_size,
             footer_size,
             cache_initial_read,
-        ))
-        .catch_unwind()
-        .await
-        {
-            Ok(Ok(file)) => {
-                let handle = Box::into_raw(file) as usize;
-                unsafe { callback(ctx_addr as *mut c_void, handle, std::ptr::null()) };
+            retriever,
+        );
+        let ctx_addr = ctx as usize;
+        crate::TOKIO_RT.spawn(async move {
+            let result = std::panic::AssertUnwindSafe(opening).catch_unwind().await;
+            let ctx = ctx_addr as *mut c_void;
+            match result {
+                Ok(Ok(file)) => {
+                    let handle = Box::into_raw(file) as usize;
+                    unsafe { callback(ctx, handle, std::ptr::null()) };
+                }
+                Ok(Err(error)) => open_callback_error(callback, ctx, error),
+                Err(_) => open_callback_error(callback, ctx, "vortex async open panicked"),
             }
-            Ok(Err(error)) => open_callback_error(callback, ctx_addr as *mut c_void, error),
-            Err(_) => open_callback_error(
-                callback,
-                ctx_addr as *mut c_void,
-                "vortex async open panicked",
-            ),
-        }
+        });
+        Ok(())
     });
+    match submitted {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => open_callback_error(callback, ctx, error),
+        Err(_) => open_callback_error(callback, ctx, "vortex async open submission panicked"),
+    }
 }
 
 pub(crate) struct VortexScanBuilder {
@@ -2048,6 +2310,9 @@ impl std::iter::Iterator for VortexRecordBatchReader {
     type Item = Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Err(err) = ensure_not_in_tokio_runtime("VortexRecordBatchReader::next") {
+            return Some(Err(ArrowError::ExternalError(err.into())));
+        }
         match self.iter.next() {
             Some(result) => Some(result.map_err(|e| ArrowError::ExternalError(Box::new(e)))),
             None => None,
@@ -2193,6 +2458,9 @@ pub(crate) unsafe fn scan_builder_into_stream(
         Ok(RecordBatch::from(arrow.as_struct().clone()))
     });
 
+    if !empty_selection {
+        ensure_not_in_tokio_runtime("VortexScanBuilder::into_stream")?;
+    }
     let iter: Box<dyn Iterator<Item = vortex::error::VortexResult<RecordBatch>> + Send> =
         if empty_selection {
             Box::new(std::iter::empty())
@@ -2321,7 +2589,7 @@ pub unsafe extern "C" fn vortex_scan_collect_async(
     let send_ctx = ctx as usize;
 
     crate::TOKIO_RT.spawn(async move {
-        use futures::{FutureExt, StreamExt};
+        use futures::StreamExt;
 
         let collect_result = std::panic::AssertUnwindSafe(async move {
             let mut batches: Vec<RecordBatch> = Vec::new();

@@ -57,37 +57,40 @@ bool ChunkTask::SplitTraits::split_by_bytes(std::vector<ChunkTask>& tasks, uint6
   if (target_bytes == 0) {
     return false;
   }
-  for (const auto& task : tasks) {
-    for (auto index : task.chunk_indices) {
-      if (!get_chunk_info_(index).read_size.has_value()) {
-        return false;
-      }
-    }
-  }
-
   std::vector<ChunkTask> result;
   for (const auto& task : tasks) {
-    uint64_t bytes = 0;
-    ChunkTask current{
-        .file_index = task.file_index, .range_start = task.range_start, .cancellation = task.cancellation};
-    for (auto index : task.chunk_indices) {
-      const auto& info = get_chunk_info_(index);
-      const auto size = *info.read_size;
-      if (!current.chunk_indices.empty() && (bytes >= target_bytes || size > target_bytes - bytes)) {
-        result.push_back(std::move(current));
-        current = ChunkTask{
-            .file_index = task.file_index, .range_start = info.row_offset_in_file, .cancellation = task.cancellation};
-        bytes = 0;
-      }
-      current.chunk_indices.push_back(index);
-      current.range_end = info.row_offset_in_file + info.number_of_rows;
-      bytes += size;
-    }
-    if (!current.chunk_indices.empty()) {
-      result.push_back(std::move(current));
+    if (!split_by_bytes(task, target_bytes, result)) {
+      return false;
     }
   }
   tasks = std::move(result);
+  return true;
+}
+
+bool ChunkTask::SplitTraits::split_by_bytes(const ChunkTask& task,
+                                            uint64_t target_bytes,
+                                            std::vector<ChunkTask>& out) const {
+  uint64_t bytes = 0;
+  ChunkTask current{.file_index = task.file_index, .range_start = task.range_start, .cancellation = task.cancellation};
+  for (auto index : task.chunk_indices) {
+    const auto& info = get_chunk_info_(index);
+    if (!info.read_size) {
+      return false;
+    }
+    const auto size = *info.read_size;
+    if (!current.chunk_indices.empty() && (bytes >= target_bytes || size > target_bytes - bytes)) {
+      out.push_back(std::move(current));
+      current = ChunkTask{
+          .file_index = task.file_index, .range_start = info.row_offset_in_file, .cancellation = task.cancellation};
+      bytes = 0;
+    }
+    current.chunk_indices.push_back(index);
+    current.range_end = info.row_offset_in_file + info.number_of_rows;
+    bytes += size;
+  }
+  if (!current.chunk_indices.empty()) {
+    out.push_back(std::move(current));
+  }
   return true;
 }
 
@@ -133,6 +136,38 @@ std::vector<ChunkTask> ChunkTask::Build(const std::vector<int64_t>& chunk_indice
     tasks.push_back(std::move(current));
   }
   return tasks;
+}
+
+size_t GroupedChunkTask::SplitTraits::size(const GroupedChunkTask& task) const {
+  return reader_traits[task.reader_index].size(task.task);
+}
+
+bool GroupedChunkTask::SplitTraits::can_split(const GroupedChunkTask& task) const {
+  return reader_traits[task.reader_index].can_split(task.task);
+}
+
+GroupedChunkTask GroupedChunkTask::SplitTraits::split(GroupedChunkTask& left) const {
+  return {left.reader_index, reader_traits[left.reader_index].split(left.task)};
+}
+
+bool GroupedChunkTask::SplitTraits::split_by_bytes(std::vector<GroupedChunkTask>& tasks, uint64_t target_bytes) const {
+  if (target_bytes == 0) {
+    return false;
+  }
+  // Keep the original ranges for the entire round until every group has sizes.
+  std::vector<GroupedChunkTask> result;
+  std::vector<ChunkTask> splits;
+  for (const auto& [reader, task] : tasks) {
+    splits.clear();
+    if (!reader_traits[reader].split_by_bytes(task, target_bytes, splits)) {
+      return false;
+    }
+    for (auto& split : splits) {
+      result.push_back({reader, std::move(split)});
+    }
+  }
+  tasks = std::move(result);
+  return true;
 }
 
 size_t TakeTask::SplitTraits::size(const TakeTask& task) const { return task.file_offsets.size(); }
@@ -380,6 +415,13 @@ template void SplitAsyncTasks<ChunkTask, ChunkTask::SplitTraits>(std::vector<Chu
                                                                  const ChunkTask::SplitTraits& traits,
                                                                  AsyncTaskSplitStrategy strategy,
                                                                  uint64_t target_bytes);
+
+template void SplitAsyncTasks<GroupedChunkTask, GroupedChunkTask::SplitTraits>(
+    std::vector<GroupedChunkTask>& tasks,
+    size_t target_count,
+    const GroupedChunkTask::SplitTraits& traits,
+    AsyncTaskSplitStrategy strategy,
+    uint64_t target_bytes);
 
 template void SplitAsyncTasks<TakeTask, TakeTask::SplitTraits>(std::vector<TakeTask>& tasks,
                                                                size_t target_count,

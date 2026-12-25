@@ -40,6 +40,7 @@ use lance_core::utils::deletion::DeletionVector;
 use lance_encoding::version::LanceFileVersion;
 
 use crate::lance_ffi::{LanceColumnMemoryEstimate, LanceDataStorageFormat};
+use crate::lance_fingerprint::LanceFingerprint;
 
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
@@ -427,9 +428,42 @@ impl BlockingDataset {
             .find(|f| f.id == id)
             .cloned()
     }
-}
 
-impl BlockingDataset {
+    pub fn explore_fragments(&self) -> Result<Vec<crate::lance_ffi::LanceFragmentInfo>> {
+        let manifest = self.inner.manifest();
+        let root = self.inner.uri();
+        if manifest.fragments.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fingerprints = LanceFingerprint::new(manifest, root)?;
+        // Readers look up fragments by ID, so each ID must identify exactly one file set.
+        let mut ids = HashSet::with_capacity(manifest.fragments.len());
+        manifest
+            .fragments
+            .iter()
+            .map(|fragment| {
+                if !ids.insert(fragment.id) {
+                    return Err(LanceError::invalid_input(format!(
+                        "Duplicate Lance fragment ID {}",
+                        fragment.id
+                    )));
+                }
+                let row_count = fragment.num_rows().ok_or_else(|| {
+                    LanceError::invalid_input(format!(
+                        "Fragment {} has no row count metadata",
+                        fragment.id
+                    ))
+                })? as u64;
+                let fingerprint = fingerprints.calculate(fragment, row_count)?;
+                Ok(crate::lance_ffi::LanceFragmentInfo {
+                    id: fragment.id,
+                    row_count,
+                    fingerprint,
+                })
+            })
+            .collect()
+    }
+
     pub fn io_stats_incremental(&self) -> crate::lance_ffi::LanceIOStats {
         let stats = self.object_store.io_stats_incremental();
         crate::lance_ffi::LanceIOStats {
@@ -536,7 +570,7 @@ pub fn open_dataset(
     storage_options_values: Vec<String>,
     version: u64,
 ) -> Result<Box<BlockingDataset>> {
-    TOKIO_RT.block_on(open_dataset_impl(
+    block_on(open_dataset_impl(
         filesystem,
         uri,
         storage_options_keys,
@@ -545,16 +579,48 @@ pub fn open_dataset(
     ))
 }
 
-fn lance_async_panic_error(payload: Box<dyn std::any::Any + Send>) -> LanceError {
-    let message = payload
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| payload.downcast_ref::<&str>().copied())
-        .unwrap_or("unknown panic payload");
-    LanceError::Internal {
-        message: format!("Lance async operation panicked: {message}"),
+/// Marks the message of a panic for the C++ bridge (kPanicMarker), which reports an error
+/// that callers do not retry.
+const RUST_PANIC_MARKER: &str = "__RUST_PANICKED__";
+
+/// Returns a caught panic as an error, and marks the panic of a task that Lance spawned,
+/// which Lance itself returns as an error.
+fn panic_to_error<T>(result: std::thread::Result<Result<T>>) -> Result<T> {
+    let message = match result {
+        Ok(Err(error)) if is_task_panic(&error) => error.to_string(),
+        Ok(result) => return result,
+        Err(payload) => payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown panic payload")
+            .to_owned(),
+    };
+    Err(LanceError::Internal {
+        message: format!("{RUST_PANIC_MARKER}; Lance panicked: {message}"),
         location: snafu::location!(),
-    }
+    })
+}
+
+fn is_task_panic(error: &LanceError) -> bool {
+    std::iter::successors(Some(error as &(dyn std::error::Error + 'static)), |cause| {
+        cause.source()
+    })
+    .filter_map(|cause| cause.downcast_ref::<tokio::task::JoinError>())
+    .any(tokio::task::JoinError::is_panic)
+}
+
+/// Returns a panic as an error. Lance trusts what it reads from a file, such as offsets and
+/// type names, so a corrupt file can make it panic, and a panic that reaches the C++ caller
+/// aborts the process.
+fn catch_panic<T>(call: impl FnOnce() -> Result<T>) -> Result<T> {
+    panic_to_error(std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)))
+}
+
+/// Runs a Lance future on the bridge's runtime and returns a panic as an error. That
+/// includes the panic of Tokio itself when C++ calls this on a thread of the runtime.
+fn block_on<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    catch_panic(|| TOKIO_RT.block_on(future))
 }
 
 // transfer owned results through the completion callback. The callback reclaims
@@ -567,22 +633,22 @@ unsafe fn spawn_lance_async(
 ) -> Result<()> {
     let callback: unsafe extern "C" fn(*mut std::ffi::c_void, u64, *const std::ffi::c_char) =
         unsafe { std::mem::transmute(callback) };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    catch_panic(|| {
         TOKIO_RT.spawn(async move {
-            let error = match std::panic::AssertUnwindSafe(future).catch_unwind().await {
-                Ok(Ok(value)) => {
+            let result = std::panic::AssertUnwindSafe(future).catch_unwind().await;
+            let error = match panic_to_error(result) {
+                Ok(value) => {
                     unsafe { callback(context as *mut std::ffi::c_void, value, std::ptr::null()) };
                     return;
                 }
-                Ok(Err(error)) => error.to_string(),
-                Err(payload) => lance_async_panic_error(payload).to_string(),
+                Err(error) => error.to_string(),
             };
             let error = std::ffi::CString::new(error.replace('\0', "\\0"))
                 .expect("interior NULs were escaped");
             unsafe { callback(context as *mut std::ffi::c_void, 0, error.as_ptr()) };
         });
-    }))
-    .map_err(lance_async_panic_error)
+        Ok(())
+    })
 }
 
 pub unsafe fn open_dataset_async(
@@ -643,7 +709,7 @@ pub fn resolve_latest_dataset_version(
     storage_options_keys: Vec<String>,
     storage_options_values: Vec<String>,
 ) -> Result<u64> {
-    TOKIO_RT.block_on(resolve_latest_dataset_version_impl(
+    block_on(resolve_latest_dataset_version_impl(
         filesystem,
         uri,
         storage_options_keys,
@@ -695,7 +761,7 @@ pub unsafe fn write_dataset(
         ..Default::default()
     };
     let builder = DatasetBuilder::from_uri(uri).with_read_params(read_params);
-    let existing_dataset = match TOKIO_RT.block_on(builder.load()) {
+    let existing_dataset = match block_on(builder.load()) {
         Ok(dataset) => Some(dataset),
         Err(LanceError::DatasetNotFound { .. } | LanceError::NotFound { .. }) => None,
         Err(error) => return Err(error),
@@ -738,12 +804,12 @@ pub unsafe fn write_dataset(
     write_params.store_params = Some(store_params);
 
     let inner = match existing_dataset {
-        Some(dataset) => TOKIO_RT.block_on(Dataset::write(
+        Some(dataset) => block_on(Dataset::write(
             reader,
             Arc::new(dataset),
             Some(write_params),
         ))?,
-        None => TOKIO_RT.block_on(Dataset::write(reader, uri, Some(write_params)))?,
+        None => block_on(Dataset::write(reader, uri, Some(write_params)))?,
     };
     Ok(inner
         .manifest()
@@ -770,8 +836,8 @@ pub fn delete_rows(
         ..Default::default()
     };
     let builder = DatasetBuilder::from_uri(uri).with_read_params(read_params);
-    let mut dataset = TOKIO_RT.block_on(builder.load())?;
-    TOKIO_RT.block_on(dataset.delete(predicate))?;
+    let mut dataset = block_on(builder.load())?;
+    block_on(dataset.delete(predicate))?;
     Ok(())
 }
 
@@ -796,7 +862,7 @@ pub fn create_scalar_index(
         params: (!index_params_json.is_empty()).then(|| index_params_json.to_owned()),
     };
     let builder = DatasetBuilder::from_uri(uri).with_read_params(read_params);
-    TOKIO_RT.block_on(async {
+    block_on(async {
         let mut dataset = builder.load().await?;
         dataset
             .create_index_builder(&[column], IndexType::Scalar, &params)
@@ -809,7 +875,7 @@ pub fn create_scalar_index(
 pub fn externalize_row_ids_for_testing(uri: &str) -> Result<()> {
     use lance_table::format::{ExternalFile, RowIdMeta};
 
-    TOKIO_RT.block_on(async {
+    block_on(async {
         let dataset = Dataset::open(uri).await?;
         let store = dataset.object_store(None).await?;
         let mut updated_fragments = dataset.manifest().fragments.as_ref().clone();
@@ -856,9 +922,10 @@ impl Iterator for BatchFutStreamReader {
     type Item = RustResult<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // Use the runtime handle to block on the async stream
-        self.runtime_handle
-            .block_on(async { self.stream.next().await })
+        // Use the runtime handle to block on the async stream. The C++ caller gets this
+        // batch through an Arrow C callback, which must not unwind (see catch_panic).
+        catch_panic(|| self.runtime_handle.block_on(self.stream.next()).transpose())
+            .transpose()
             .map(|res| {
                 // Convert Lance Error to Arrow Error
                 res.map_err(|e| ArrowError::from_external_error(Box::new(e)))
@@ -1326,12 +1393,14 @@ impl BlockingFragmentReader {
 
     /// Estimate all top-level dataset columns from retained footers, without I/O.
     pub fn estimate_fragment_column_memory(&self) -> Result<Vec<LanceColumnMemoryEstimate>> {
-        crate::lance_memory_estimator::estimate_fragment_column_memory(
-            self.fragment.schema(),
-            self.fragment.metadata(),
-            &self.files_metadata.files,
-            self.files_metadata.sorted_deletions.len() as u64,
-        )
+        catch_panic(|| {
+            crate::lance_memory_estimator::estimate_fragment_column_memory(
+                self.fragment.schema(),
+                self.fragment.metadata(),
+                &self.files_metadata.files,
+                self.files_metadata.sorted_deletions.len() as u64,
+            )
+        })
     }
 
     pub unsafe fn estimate_fragment_column_memory_async(
@@ -1377,9 +1446,7 @@ impl BlockingFragmentReader {
 
     pub fn take_as_single_batch(&self, indices: &[u32], out_array: *mut u8) -> Result<()> {
         let physical_indices = self.map_logical_indices(indices);
-        let ffi_array = TOKIO_RT
-            .block_on(self.inner.take_as_batch(&physical_indices, None))?
-            .to_ffi_array();
+        let ffi_array = block_on(self.inner.take_as_batch(&physical_indices, None))?.to_ffi_array();
         let out_array = out_array as *mut FFI_ArrowArray;
         // # Safety
         // Arrow C array interface
@@ -1431,8 +1498,7 @@ impl BlockingFragmentReader {
         out_stream: *mut u8,
     ) -> Result<()> {
         let physical_indices = self.map_logical_indices(indices);
-        let read_batch_fut_stream =
-            TOKIO_RT.block_on(self.inner.take(&physical_indices, batch_size, None));
+        let read_batch_fut_stream = block_on(self.inner.take(&physical_indices, batch_size, None));
 
         let ffi_stream = read_batch_fut_stream?
             .to_ffi_stream(Arc::new(self.projection.clone()), TOKIO_RT.handle().clone());
@@ -1444,7 +1510,7 @@ impl BlockingFragmentReader {
     }
 
     pub unsafe fn read_all_as_stream(&self, batch_size: u32, out_stream: *mut u8) -> Result<()> {
-        let read_batch_fut_stream = TOKIO_RT.block_on(self.inner.read_all(batch_size))?;
+        let read_batch_fut_stream = block_on(self.inner.read_all(batch_size))?;
 
         let ffi_stream = read_batch_fut_stream
             .to_ffi_stream(Arc::new(self.projection.clone()), TOKIO_RT.handle().clone());
@@ -1459,7 +1525,7 @@ impl BlockingFragmentReader {
         batch_size: u32,
         out_stream: *mut u8,
     ) -> Result<()> {
-        let read_batch_fut_stream = TOKIO_RT.block_on(self.inner.read_range(range, batch_size))?;
+        let read_batch_fut_stream = block_on(self.inner.read_range(range, batch_size))?;
 
         let ffi_stream = read_batch_fut_stream
             .to_ffi_stream(Arc::new(self.projection.clone()), TOKIO_RT.handle().clone());
@@ -1581,7 +1647,7 @@ pub unsafe fn open_fragment_reader(
     let files_metadata = unsafe { metadata.as_ref() }
         .map(|metadata| metadata.for_fragment(dataset, fragment_id))
         .transpose()?;
-    TOKIO_RT.block_on(open_fragment_reader_impl(
+    block_on(open_fragment_reader_impl(
         dataset,
         fragment_id,
         schema,
@@ -1638,7 +1704,7 @@ pub fn get_fragment_deletion_positions(
                 location: snafu::location!(),
             })?;
     let fragment = FileFragment::new(Arc::new(dataset.inner.clone()), fragment_meta);
-    let dv = TOKIO_RT.block_on(fragment.get_deletion_vector())?;
+    let dv = block_on(fragment.get_deletion_vector())?;
     match dv {
         Some(dv) => {
             let mut positions: Vec<u64> =
@@ -1727,14 +1793,12 @@ pub unsafe fn get_fragment_schema(
     // fragment, matching the schema order used by the column memory estimator.
     // The clone is cheap because Dataset internally wraps state in Arcs.
     let file_fragment = FileFragment::new(Arc::new(dataset.inner.clone()), fragment_meta);
-    let lance_schema = file_fragment.schema();
-    let arrow_schema: ArrowSchema = lance_schema.into();
-
-    let ffi_schema = arrow::ffi::FFI_ArrowSchema::try_from(&arrow_schema).map_err(|e| {
-        LanceError::InvalidInput {
+    let ffi_schema = catch_panic(|| {
+        let arrow_schema: ArrowSchema = file_fragment.schema().into();
+        arrow::ffi::FFI_ArrowSchema::try_from(&arrow_schema).map_err(|e| LanceError::InvalidInput {
             source: format!("Failed to export fragment schema: {}", e).into(),
             location: snafu::location!(),
-        }
+        })
     })?;
 
     let out_ptr = out_schema_ptr as *mut arrow::ffi::FFI_ArrowSchema;
@@ -1773,12 +1837,12 @@ pub struct BlockingScanner {
 
 impl BlockingScanner {
     pub fn count_rows(&self) -> Result<u64> {
-        Ok(TOKIO_RT.block_on(self.inner.count_rows())?)
+        Ok(block_on(self.inner.count_rows())?)
     }
 
     pub unsafe fn open_stream(&self, out_stream: *mut u8) -> Result<()> {
-        let stream = TOKIO_RT.block_on(self.inner.try_into_stream())?;
-        let batches: Vec<RecordBatch> = TOKIO_RT.block_on(stream.try_collect::<Vec<_>>())?;
+        let stream = block_on(self.inner.try_into_stream())?;
+        let batches: Vec<RecordBatch> = block_on(stream.try_collect::<Vec<_>>())?;
 
         let reader = VecBatchReader {
             batches: batches.into_iter(),
@@ -1811,9 +1875,12 @@ pub unsafe fn create_scanner(
         .map(|f| f.name().as_str())
         .collect();
 
-    let mut scanner = dataset.inner.scan();
-    scanner.project(&column_names)?;
-    scanner.batch_size(batch_size as usize);
+    let scanner = catch_panic(|| {
+        let mut scanner = dataset.inner.scan();
+        scanner.project(&column_names)?;
+        scanner.batch_size(batch_size as usize);
+        Ok(scanner)
+    })?;
 
     Ok(Box::new(BlockingScanner {
         inner: scanner,
@@ -1842,8 +1909,8 @@ pub unsafe fn dataset_take(
         .map(|f| f.name().as_str())
         .collect();
 
-    let projection = dataset.inner.schema().project(&column_names)?;
-    let batch = TOKIO_RT.block_on(dataset.inner.take(indices, projection))?;
+    let projection = catch_panic(|| dataset.inner.schema().project(&column_names))?;
+    let batch = block_on(dataset.inner.take(indices, projection))?;
 
     let reader = VecBatchReader {
         batches: vec![batch].into_iter(),

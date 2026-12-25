@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 
+#include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/properties.h"
 
 namespace milvus_storage::lob_column {
@@ -69,6 +70,9 @@ struct LobColumnConfig {
 
   // storage properties (filesystem config, compression, etc.)
   std::shared_ptr<const api::Properties> properties = std::make_shared<const api::Properties>();
+
+  // key retriever for encrypted external LOB files (including historical files in rewrite mode)
+  KeyRetriever key_retriever = nullptr;
 };
 
 // manager for a single LOB column (TEXT or BINARY)

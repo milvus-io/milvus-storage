@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright Zilliz
 
+use crate::key_retriever_ffi::{
+    FfiKeyRetrieverCore, KEY_NOT_FOUND, KEY_PERMISSION_DENIED, KEY_TIMED_OUT,
+};
 use parquet::encryption::decrypt::{FileDecryptionProperties, KeyRetriever};
 use parquet::errors::{ParquetError, Result};
-use std::ffi::c_void;
-use std::ptr;
+use std::io::{self, Write};
 use std::sync::Arc;
 
 fn validate_key_length(length: usize) -> Result<()> {
@@ -49,123 +51,41 @@ pub(crate) fn build_reader_decryption_properties(
     }
 }
 
-// Fixed status codes returned by the C++ key-retriever callback.
-// Unknown codes are mapped to a generic retrieval failure.
-const KEY_OK: i32 = 0;
-const KEY_TIMED_OUT: i32 = 2;
-const KEY_PERMISSION_DENIED: i32 = 3;
-const KEY_NOT_FOUND: i32 = 4;
-
-type KeyRetrieveFn = unsafe extern "C" fn(
-    *mut c_void,
-    *const u8,
-    usize,
-    *mut *mut u8,
-    *mut usize,
-    *mut *mut u8,
-    *mut usize,
-) -> i32;
-type KeyFreeFn = unsafe extern "C" fn(*mut u8, usize);
-type KeyContextDropFn = unsafe extern "C" fn(*mut c_void);
-
-/// Bridges a C++ key-retriever callback into `parquet::encryption::decrypt::KeyRetriever`
-/// using binary-safe `(ptr, len)` buffers so raw AES keys containing NUL bytes are preserved.
-pub(crate) struct CKeyRetriever {
-    context: *mut c_void,
-    retrieve_fn: KeyRetrieveFn,
-    free_fn: KeyFreeFn,
-    drop_context_fn: KeyContextDropFn,
-}
-
-// Safety: `CKeyRetriever::new` requires thread-safe, non-unwinding native callbacks.
-unsafe impl Send for CKeyRetriever {}
-unsafe impl Sync for CKeyRetriever {}
-
-impl CKeyRetriever {
-    /// # Safety
-    /// Transfers ownership of `context` to this retriever. All callbacks must be
-    /// thread-safe and must not unwind across FFI. Empty key metadata is passed as
-    /// `(null, 0)`. On `KEY_OK`, `retrieve_fn` must return `key_len` readable bytes
-    /// in `out_key`. On error, it may optionally return `err_len` readable diagnostic
-    /// bytes in `out_err`. `free_fn` is invoked for both `out_key` and `out_err`
-    /// on every call and must tolerate a null pointer.
-    pub(crate) unsafe fn new(
-        context: *mut c_void,
-        retrieve_fn: KeyRetrieveFn,
-        free_fn: KeyFreeFn,
-        drop_context_fn: KeyContextDropFn,
-    ) -> Self {
-        Self {
-            context,
-            retrieve_fn,
-            free_fn,
-            drop_context_fn,
-        }
-    }
-}
-
-impl KeyRetriever for CKeyRetriever {
+impl KeyRetriever for FfiKeyRetrieverCore {
     fn retrieve_key(&self, key_metadata: &[u8]) -> Result<Vec<u8>> {
-        let mut key_ptr = ptr::null_mut();
-        let mut key_len = 0;
-        let mut err_ptr = ptr::null_mut();
-        let mut err_len = 0;
-        let metadata_ptr = if key_metadata.is_empty() {
-            ptr::null()
-        } else {
-            key_metadata.as_ptr()
-        };
-        let status = unsafe {
-            (self.retrieve_fn)(
-                self.context,
-                metadata_ptr,
-                key_metadata.len(),
-                &mut key_ptr,
-                &mut key_len,
-                &mut err_ptr,
-                &mut err_len,
-            )
-        };
-        let result = if status == KEY_OK && !key_ptr.is_null() {
-            validate_key_length(key_len)
-                .map(|()| unsafe { std::slice::from_raw_parts(key_ptr, key_len) }.to_vec())
-        } else {
-            let native_detail = if !err_ptr.is_null() && err_len > 0 {
-                let bytes = unsafe { std::slice::from_raw_parts(err_ptr, err_len) };
-                let detail = String::from_utf8_lossy(bytes).trim().to_owned();
-                (!detail.is_empty()).then_some(detail)
-            } else {
-                None
-            };
-            let reason = match status {
-                KEY_TIMED_OUT => "Rust Parquet key retrieval timed out",
-                KEY_PERMISSION_DENIED => "Rust Parquet key retrieval permission denied",
-                KEY_NOT_FOUND => "Rust Parquet key not found",
-                _ => "Rust Parquet key retrieval failed",
-            };
-            let message = match native_detail {
-                Some(detail) => format!("{reason}: {detail}"),
-                None => reason.to_owned(),
-            };
-            Err(ParquetError::General(message))
-        };
-        unsafe {
-            (self.free_fn)(key_ptr, key_len);
-            (self.free_fn)(err_ptr, err_len);
-        }
-        result
-    }
-}
-
-impl Drop for CKeyRetriever {
-    fn drop(&mut self) {
-        unsafe { (self.drop_context_fn)(self.context) }
+        self.retrieve_with(key_metadata, |result| match result {
+            Ok(key) => validate_key_length(key.len())
+                .inspect_err(|error| {
+                    let _ = writeln!(io::stderr(), "Warning: {error}");
+                })
+                .map(|()| key.to_vec()),
+            Err((status, diagnostic)) => {
+                let reason = match status {
+                    KEY_TIMED_OUT => "Rust Parquet key retrieval timed out",
+                    KEY_PERMISSION_DENIED => "Rust Parquet key retrieval permission denied",
+                    KEY_NOT_FOUND => "Rust Parquet key not found",
+                    _ => "Rust Parquet key retrieval failed",
+                };
+                // parquet-rs may suppress column-key errors. Keep key material and
+                // arbitrary callback diagnostics out of the log.
+                let _ = writeln!(io::stderr(), "Warning: {reason} (callback status {status})");
+                let detail = String::from_utf8_lossy(diagnostic);
+                let message = match detail.trim() {
+                    "" => reason.to_owned(),
+                    detail => format!("{reason}: {detail}"),
+                };
+                Err(ParquetError::General(message))
+            }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::key_retriever_ffi::KEY_OK;
+    use std::ffi::c_void;
+    use std::ptr;
 
     unsafe extern "C" fn test_retrieve(
         _ctx: *mut c_void,
@@ -199,8 +119,9 @@ mod tests {
 
     #[test]
     fn retriever_preserves_binary_keys_and_rejects_aes192() {
-        let retriever =
-            unsafe { CKeyRetriever::new(ptr::null_mut(), test_retrieve, test_free, test_drop) };
+        let retriever = unsafe {
+            FfiKeyRetrieverCore::new(ptr::null_mut(), test_retrieve, test_free, test_drop)
+        };
         for len in [16, 32] {
             let mut key = vec![0xff; len];
             key[len / 2] = 0;
@@ -250,7 +171,7 @@ mod tests {
                 saw_null_metadata: AtomicBool::new(false),
             };
             let retriever = unsafe {
-                CKeyRetriever::new(
+                FfiKeyRetrieverCore::new(
                     ptr::from_mut(&mut state).cast(),
                     report_status,
                     test_free,
@@ -285,7 +206,7 @@ mod tests {
 
         let mut detail = "file encryption zone 17 does not match bound keyset zone 29";
         let retriever = unsafe {
-            CKeyRetriever::new(
+            FfiKeyRetrieverCore::new(
                 ptr::from_mut(&mut detail).cast(),
                 fail_with_detail,
                 test_free,
@@ -304,7 +225,7 @@ mod tests {
 
         let mut blank = "   ";
         let blank_retriever = unsafe {
-            CKeyRetriever::new(
+            FfiKeyRetrieverCore::new(
                 ptr::from_mut(&mut blank).cast(),
                 fail_with_detail,
                 test_free,

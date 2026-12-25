@@ -129,6 +129,62 @@ TEST(AsyncTasksTest, ChunkTaskBuildGroupsByFileAndMergesContiguousRanges) {
   EXPECT_EQ(tasks[2].range_end, 7);
 }
 
+TEST(AsyncTasksTest, ChunkTasksSplitAcrossReadersUsingTheirOwnMetadata) {
+  std::vector<std::vector<ChunkInfo>> infos(3);
+  for (size_t i : {0, 2}) {
+    const size_t rows = i == 0 ? 10 : 7;
+    for (size_t j = 0; j < 4; ++j) {
+      infos[i].push_back(
+          {.file_index = 0, .row_offset_in_file = j * rows, .number_of_rows = rows, .read_size = i == 0 ? 2 : 4});
+    }
+  }
+  GroupedChunkTask::SplitTraits traits;
+  std::vector<GroupedChunkTask> natural;
+  for (size_t i = 0; i < infos.size(); ++i) {
+    auto lookup = [&, i](int64_t index) -> const ChunkInfo& { return infos.at(i).at(index); };
+    traits.reader_traits.emplace_back(lookup);
+    if (!infos[i].empty()) {
+      for (auto& task : ChunkTask::Build({0, 1, 2, 3}, lookup)) {
+        natural.push_back({i, std::move(task)});
+      }
+    }
+  }
+  ASSERT_EQ(natural.size(), 2);
+
+  // Both groups use file 0 and identical chunk indices but different row and byte sizes.
+  auto tasks = natural;
+  SplitAsyncTasks(tasks, 4, traits, AsyncTaskSplitStrategy::kSplitToParallelism);
+  ASSERT_EQ(tasks.size(), 4);
+  for (const auto& [reader, task] : tasks) {
+    EXPECT_EQ(task.chunk_indices.size(), 2);
+    EXPECT_EQ(task.range_end - task.range_start, reader == 0 ? 20 : 14);
+  }
+
+  tasks = natural;
+  SplitAsyncTasks(tasks, 4, traits, AsyncTaskSplitStrategy::kSplitByBytes, 8);
+  ASSERT_EQ(tasks.size(), 3);
+  EXPECT_EQ(tasks[0].reader_index, 0);
+  EXPECT_EQ(tasks[0].task.range_end, 40);
+  EXPECT_EQ(tasks[1].reader_index, 2);
+  EXPECT_EQ(tasks[1].task.range_end, 14);
+  EXPECT_EQ(tasks[2].reader_index, 2);
+  EXPECT_EQ(tasks[2].task.range_start, 14);
+  EXPECT_EQ(tasks[2].task.range_end, 28);
+
+  // The first group has already split by bytes when the second runs out of
+  // metadata. The parallelism fallback must see both original ranges.
+  infos[2][3].read_size.reset();
+  tasks = natural;
+  SplitAsyncTasks(tasks, 2, traits, AsyncTaskSplitStrategy::kSplitByBytes, 2);
+  ASSERT_EQ(tasks.size(), natural.size());
+  for (size_t i = 0; i < tasks.size(); ++i) {
+    EXPECT_EQ(tasks[i].reader_index, natural[i].reader_index);
+    EXPECT_EQ(tasks[i].task.chunk_indices, natural[i].task.chunk_indices);
+    EXPECT_EQ(tasks[i].task.range_start, natural[i].task.range_start);
+    EXPECT_EQ(tasks[i].task.range_end, natural[i].task.range_end);
+  }
+}
+
 TEST(AsyncTasksTest, TakeTaskBuildGroupsRowsByColumnGroupAndFile) {
   auto group = std::make_shared<ColumnGroup>();
   group->files = {

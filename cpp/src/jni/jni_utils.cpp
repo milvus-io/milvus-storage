@@ -15,12 +15,66 @@
 #include "milvus-storage/ffi_jni.h"
 #include "milvus-storage/ffi_c.h"
 #include "jni_raii.h"
+#include <arrow/result.h>
+#include <arrow/util/utf8.h>
+#include <boost/nowide/utf/convert.hpp>
+#include <algorithm>
 #include <cstring>
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <utility>
 
 using namespace milvus_storage::jni;
+
+namespace milvus_storage::jni {
+
+bool JavaStringToUtf8(JNIEnv* env, jstring value, std::string& out) {
+  if (env->ExceptionCheck())
+    return false;
+  if (value == nullptr) {
+    Throw(env, "java/lang/IllegalArgumentException", "String argument must not be null");
+    return false;
+  }
+  const auto length = env->GetStringLength(value);
+  const auto release = [env, value](const jchar* chars) { env->ReleaseStringChars(value, chars); };
+  std::unique_ptr<const jchar, decltype(release)> chars(env->GetStringChars(value, nullptr), release);
+  if (!chars)
+    return false;
+  const std::u16string_view utf16(reinterpret_cast<const char16_t*>(chars.get()), static_cast<size_t>(length));
+  auto utf8 = arrow::util::UTF16StringToUTF8(utf16);
+  if (!utf8.ok()) {
+    Throw(env, "java/lang/IllegalArgumentException", utf8.status().message().c_str());
+    return false;
+  }
+  out = std::move(utf8).ValueOrDie();
+  if (out.find('\0') != std::string::npos) {
+    Throw(env, "java/lang/IllegalArgumentException", "String contains an embedded NUL");
+    return false;
+  }
+  if (out.size() > std::numeric_limits<uint32_t>::max()) {
+    Throw(env, "java/lang/IllegalArgumentException", "String exceeds the C API length limit");
+    return false;
+  }
+  return true;
+}
+
+jstring Utf8ToJavaString(JNIEnv* env, std::string_view utf8) {
+  if (env->ExceptionCheck())
+    return nullptr;
+  const auto utf16 = arrow::util::UTF8StringToUTF16(utf8);
+  if (!utf16.ok()) {
+    Throw(env, "java/lang/IllegalArgumentException", utf16.status().message().c_str());
+    return nullptr;
+  }
+  if (utf16->size() > static_cast<size_t>(std::numeric_limits<jsize>::max())) {
+    Throw(env, "java/lang/IllegalArgumentException", "String exceeds the JVM length limit");
+    return nullptr;
+  }
+  return env->NewString(reinterpret_cast<const jchar*>(utf16->data()), static_cast<jsize>(utf16->size()));
+}
+
+}  // namespace milvus_storage::jni
 
 void ThrowJavaExceptionFromFFIResult(JNIEnv* env, const struct LoonFFIResult* result) {
   if (env->ExceptionCheck() || loon_ffi_is_success(const_cast<LoonFFIResult*>(result)))
@@ -32,7 +86,13 @@ void ThrowJavaExceptionFromFFIResult(JNIEnv* env, const struct LoonFFIResult* re
   if (ctor == nullptr)
     return;
   const char* message = loon_ffi_get_errmsg(const_cast<LoonFFIResult*>(result));
-  LocalRef<jstring> text(env, env->NewStringUTF(message != nullptr ? message : ""));
+  // Native errors can contain non-UTF-8 path bytes. Replace malformed sequences
+  // in diagnostics so decoding never hides the original FFI error code.
+  const std::string_view bytes = message != nullptr ? message : "";
+  const auto length = std::min<size_t>(bytes.size(), std::numeric_limits<jsize>::max());
+  const auto utf16 = boost::nowide::utf::convert_string<char16_t>(bytes.data(), bytes.data() + length);
+  LocalRef<jstring> text(
+      env, env->NewString(reinterpret_cast<const jchar*>(utf16.data()), static_cast<jsize>(utf16.size())));
   if (text.get() == nullptr)
     return;
   LocalRef<jobject> exception(env, env->NewObject(cls.get(), ctor, static_cast<jint>(result->err_code), text.get()));
@@ -61,7 +121,7 @@ jobjectArray ConvertToJavaStringArray(JNIEnv* env, const char* const* strings, s
         Throw(env, "java/lang/IllegalArgumentException", "String array element must not be null");
         return nullptr;
       }
-      LocalRef<jstring> value(env, env->NewStringUTF(strings[i]));
+      LocalRef<jstring> value(env, Utf8ToJavaString(env, strings[i]));
       if (value.get() == nullptr)
         return nullptr;
       env->SetObjectArrayElement(result.get(), static_cast<jsize>(i), value.get());

@@ -184,6 +184,55 @@ JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageWriter_writerDestroy(
 // ==================== JNI Reader Interface ====================
 
 /**
+ * @brief Open a logical batch reader and export its projected Arrow schema
+ *
+ * Inputs are borrowed for the duration of this call.
+ *
+ * @param env JNI environment
+ * @param obj Java object
+ * @param groups Column groups from the pinned manifest
+ * @param properties Filesystem properties used to open the manifest
+ * @param path Nonempty segment directory
+ * @param schema Serialized Milvus CollectionSchema bytes
+ * @param ids Unique top-level field IDs in output order
+ * @param out_schema Pointer to an empty ArrowSchema (caller must import or release on success)
+ * @return Owned batch reader handle for logicalReaderReadNext and logicalReaderDestroy
+ */
+JNIEXPORT jlong JNICALL Java_io_milvus_storage_MilvusStorageReader_logicalReaderOpen(JNIEnv* env,
+                                                                                     jobject obj,
+                                                                                     jlong groups,
+                                                                                     jlong properties,
+                                                                                     jstring path,
+                                                                                     jbyteArray schema,
+                                                                                     jlongArray ids,
+                                                                                     jlong out_schema);
+
+/**
+ * @brief Read the next logical batch using the schema exported at open
+ *
+ * @param env JNI environment
+ * @param obj Java object
+ * @param handle Logical reader handle
+ * @param array_addr Pointer to an empty ArrowArray (caller must import or release on success)
+ * @return true when a batch was produced, false on EOF
+ */
+JNIEXPORT jboolean JNICALL Java_io_milvus_storage_MilvusStorageReader_logicalReaderReadNext(JNIEnv* env,
+                                                                                            jobject obj,
+                                                                                            jlong handle,
+                                                                                            jlong array_addr);
+
+/**
+ * @brief Release the logical reader and its stream
+ *
+ * @param env JNI environment
+ * @param obj Java object
+ * @param handle Logical reader handle
+ */
+JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageReader_logicalReaderDestroy(JNIEnv* env,
+                                                                                       jobject obj,
+                                                                                       jlong handle);
+
+/**
  * @brief Create a new Reader
  *
  * @param env JNI environment

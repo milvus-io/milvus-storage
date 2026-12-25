@@ -2,7 +2,8 @@
 Manifest and column group structures for milvus-storage.
 """
 
-from typing import Dict, List, Optional
+from enum import IntFlag
+from typing import Dict, List, NamedTuple, Optional
 
 from ._ffi import column_groups_debug_string, get_ffi, get_library
 
@@ -385,14 +386,31 @@ class DeltaLog:
     Attributes:
         path: Path to the delta log file
         num_entries: Number of entries in the log
+        file_size: File size in bytes, or 0 if unknown
+        memory_size: Uncompressed size in bytes, or 0 if unknown
+        properties: Optional metadata
     """
 
-    def __init__(self, path: str, num_entries: int):
+    def __init__(
+        self,
+        path: str,
+        num_entries: int,
+        file_size: int,
+        memory_size: int,
+        properties: Optional[Dict[str, str]] = None,
+    ):
         self.path = path
         self.num_entries = num_entries
+        self.file_size = file_size
+        self.memory_size = memory_size
+        self.properties = properties or {}
 
     def __repr__(self) -> str:
-        return f"DeltaLog(path={self.path!r}, num_entries={self.num_entries})"
+        return (
+            f"DeltaLog(path={self.path!r}, num_entries={self.num_entries}, "
+            f"file_size={self.file_size}, memory_size={self.memory_size}, "
+            f"properties={self.properties!r})"
+        )
 
 
 class StatEntry:
@@ -402,19 +420,60 @@ class StatEntry:
     Attributes:
         key: Stat key (e.g., "pk.delete", "bloomfilter", "bm25")
         files: List of file paths for this stat
+        file_size: Total file size in bytes for this key, or 0 if unknown
+        memory_size: Total uncompressed size in bytes for this key, or 0 if unknown
         metadata: Dict of key-value metadata pairs
     """
 
-    def __init__(self, key: str, files: List[str], metadata: Optional[dict] = None):
+    def __init__(
+        self,
+        key: str,
+        files: List[str],
+        file_size: int,
+        memory_size: int,
+        metadata: Optional[Dict[str, str]] = None,
+    ):
         self.key = key
         self.files = files
+        self.file_size = file_size
+        self.memory_size = memory_size
         self.metadata = metadata or {}
 
     def __repr__(self) -> str:
         return (
             f"StatEntry(key={self.key!r}, "
             f"num_files={len(self.files)}, "
+            f"file_size={self.file_size}, memory_size={self.memory_size}, "
             f"num_metadata={len(self.metadata)})"
+        )
+
+
+class ManifestFileType(IntFlag):
+    """File types represented in the manifest's missing size masks."""
+
+    COLUMN_GROUP = 1 << 0
+    DELTA_LOG = 1 << 1
+    STATS = 1 << 2
+    INDEX = 1 << 3
+    LOB = 1 << 4
+    VOE = 1 << 5
+
+
+class ManifestSummary(NamedTuple):
+    """Known byte totals. A set mask bit identifies a type with an incomplete total."""
+
+    file_size: int = 0
+    memory_size: int = 0
+    file_size_missing_mask: ManifestFileType = ManifestFileType(0)
+    memory_size_missing_mask: ManifestFileType = ManifestFileType(0)
+
+    @classmethod
+    def _from_c(cls, summary) -> "ManifestSummary":
+        return cls(
+            summary.file_size,
+            summary.memory_size,
+            ManifestFileType(summary.file_size_missing_mask),
+            ManifestFileType(summary.memory_size_missing_mask),
         )
 
 
@@ -428,6 +487,7 @@ class Manifest:
         column_groups: List of column groups
         delta_logs: List of delta logs
         stats: List of stat entries
+        summary: Known byte totals for the entire snapshot
     """
 
     def __init__(
@@ -435,10 +495,12 @@ class Manifest:
         column_groups: Optional[List[ColumnGroup]] = None,
         delta_logs: Optional[List[DeltaLog]] = None,
         stats: Optional[List[StatEntry]] = None,
+        summary: ManifestSummary = ManifestSummary(),
     ):
         self.column_groups = column_groups or []
         self.delta_logs = delta_logs or []
         self.stats = stats or []
+        self.summary = summary
 
     @classmethod
     def _from_c(cls, c_manifest, ffi) -> "Manifest":
@@ -482,7 +544,23 @@ class Manifest:
         for i in range(dl.num_delta_logs):
             path = ffi.string(dl.delta_log_paths[i]).decode("utf-8")
             num_entries = dl.delta_log_num_entries[i]
-            delta_logs.append(DeltaLog(path, num_entries))
+            properties = {}
+            if dl.properties:
+                raw_properties = dl.properties[i]
+                for j in range(raw_properties.count):
+                    entry = raw_properties.properties[j]
+                    key = ffi.string(entry.key).decode("utf-8")
+                    value = ffi.string(entry.value).decode("utf-8")
+                    properties[key] = value
+            delta_logs.append(
+                DeltaLog(
+                    path,
+                    num_entries,
+                    dl.file_sizes[i],
+                    dl.memory_sizes[i],
+                    properties,
+                )
+            )
 
         # Parse stats
         stats = []
@@ -499,9 +577,9 @@ class Manifest:
                     mk = ffi.string(st.stat_metadata_keys[i][j]).decode("utf-8")
                     mv = ffi.string(st.stat_metadata_values[i][j]).decode("utf-8")
                     metadata[mk] = mv
-            stats.append(StatEntry(key, files, metadata))
+            stats.append(StatEntry(key, files, st.file_sizes[i], st.memory_sizes[i], metadata))
 
-        return cls(column_groups, delta_logs, stats)
+        return cls(column_groups, delta_logs, stats, ManifestSummary._from_c(c_manifest.summary))
 
     def __repr__(self) -> str:
         return (

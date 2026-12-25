@@ -1,8 +1,10 @@
 filters:
   ".*":
     approvers:
-      - yuruiz
+      - somfornot
       - jiaqizho
     reviewers:
-      - yuruiz
+      - somfornot
       - jiaqizho
+      - huachaohuang
+      - ffacs

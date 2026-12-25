@@ -38,6 +38,7 @@
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/interfaces.h>
 #include <arrow/record_batch.h>
+#include <arrow/util/base64.h>
 #include <arrow/util/io_util.h>
 
 #include <boost/filesystem/operations.hpp>
@@ -1113,6 +1114,58 @@ TEST_F(VortexLocalFormatTest, TestTranslaterRejectsInvalidInputs) {
   auto local_fs = std::make_shared<arrow::fs::LocalFileSystem>();
   ASSERT_STATUS_NOT_OK(
       VortexTranslater::Make(cell_metas, file_system_, test_file_name_, local_fs, "test-file.vx.sparse").status());
+}
+
+TEST_F(VortexLocalFormatTest, TestEncryptedFooterReaderAndTranslater) {
+  const std::string key(24, '\x22');
+  api::SetValue(properties_, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS, "true");
+  api::SetValue(properties_, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, "131072");
+  properties_[PROPERTY_WRITER_ENC_ENABLE] = true;
+  properties_[PROPERTY_WRITER_ENC_KEY] = arrow::util::base64_encode(key);
+  properties_[PROPERTY_WRITER_ENC_META] = std::string("sparse-key");
+
+  for (const char* alg : {ENCRYPTION_ALGORITHM_AES_GCM_V1, ENCRYPTION_ALGORITHM_AES_GCM_CTR_V1}) {
+    SCOPED_TRACE(alg);
+    properties_[PROPERTY_WRITER_ENC_ALGORITHM] = std::string(alg);
+    ASSERT_AND_ASSIGN(auto cgfile, WriteVortexFile());
+    const auto file_size = cgfile.Get<uint64_t>(api::kPropertyFileSize);
+    const auto footer_size = cgfile.Get<uint64_t>(api::kPropertyFooterSize);
+
+    auto sparse_fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+    KeyRetriever kr = [key](const std::string& m) {
+      EXPECT_EQ(m, "sparse-key");
+      return key;
+    };
+    auto fr =
+        std::make_shared<VortexFooterReader>(sparse_fs, "enc.sparse", test_file_name_, file_size, footer_size, kr);
+    ASSERT_STATUS_OK(fr->Open(file_system_, true));
+    ASSERT_AND_ASSIGN(auto pruned, fr->PruneRowGroups("id >= 1000000", {0}));
+    EXPECT_TRUE(pruned.empty());
+
+    ASSERT_AND_ASSIGN(auto metas, BuildVortexCellMetas(fr, "id"));
+    ASSERT_AND_ASSIGN(auto planner, VortexPlanner::Make(fr, "id", metas));
+    ASSERT_AND_ASSIGN(auto plan, planner->PlanForRowRange(0, recordBatchsRows()));
+    ASSERT_AND_ASSIGN(auto translater,
+                      VortexTranslater::Make(metas, file_system_, test_file_name_, sparse_fs, "enc.sparse"));
+    auto sparse_props = properties_;
+    sparse_props[PROPERTY_READER_VORTEX_CACHE_INITIAL_READ] = false;
+    auto reader =
+        std::make_shared<VortexFormatReader>(sparse_fs, arrow::schema({schema_->field(0)}), "enc.sparse",
+                                             std::make_shared<const api::Properties>(sparse_props),
+                                             std::vector<std::string>{"id"}, file_size, fr->footer_size(), kr);
+    ASSERT_STATUS_OK(reader->open());
+    std::vector<milvus::cachinglayer::cid_t> cids(metas->size());
+    for (size_t i = 0; i < metas->size(); ++i) cids[i] = static_cast<milvus::cachinglayer::cid_t>(i);
+    auto guards = translater->get_cells(nullptr, cids);
+    ASSERT_AND_ASSIGN(auto stream, reader->read_with_plan(plan.read_plan));
+    ASSERT_AND_ASSIGN(auto chunked, arrow::ImportChunkedArray(&stream));
+    ASSERT_EQ(chunked->length(), static_cast<int64_t>(recordBatchsRows()));
+    ASSERT_AND_ASSIGN(auto decrypted_rb, ChunkedArrayToRecordBatch(chunked));
+    arrow::ArrayVector expected_ids;
+    for (const auto& rb : record_batches_) expected_ids.push_back(rb->column(0));
+    ASSERT_AND_ASSIGN(auto expected_id_array, arrow::Concatenate(expected_ids));
+    EXPECT_TRUE(decrypted_rb->column(0)->Equals(*expected_id_array));
+  }
 }
 
 }  // namespace milvus_storage

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <map>
 #include <optional>
@@ -41,7 +42,27 @@ namespace milvus_storage::api {
 // - Version 6: Bumped to supplement Index metadata for transaction publication
 // - Version 7: Added total_bytes and properties to Avro LOB file metadata
 // - Version 8: Added optional VOE groups
-constexpr int32_t MANIFEST_VERSION = 8;
+// - Version 9: Added file_size, memory_size and properties to delta logs
+// - Version 10: Added stats sizes, VOE group file sizes, manifest byte totals and missing size masks
+constexpr int32_t MANIFEST_VERSION = 10;
+
+// Persisted bit assignments shared with the LOON_MANIFEST_FILE_* constants in the C API.
+enum ManifestFileType : uint32_t {
+  COLUMN_GROUP = 1U << 0,
+  DELTA_LOG = 1U << 1,
+  STATS = 1U << 2,
+  INDEX = 1U << 3,
+  LOB = 1U << 4,
+  VOE = 1U << 5,
+};
+
+// Totals include known sizes. A set bit means at least one size of that type is unknown.
+struct ManifestSummary {
+  int64_t file_size = 0;    ///< Total stored bytes across all file types
+  int64_t memory_size = 0;  ///< Total estimated memory bytes excluding VOE groups
+  uint32_t file_size_missing_mask = 0;
+  uint32_t memory_size_missing_mask = 0;
+};
 
 /**
  * @brief Metadata for a single LOB (Large Object) file
@@ -51,7 +72,7 @@ constexpr int32_t MANIFEST_VERSION = 8;
  * and query optimization.
  */
 struct LobFileInfo {
-  std::string path{};           ///< Relative path to the LOB file
+  std::string path{};           ///< Relative path on disk, full path after ReadFrom()
   int64_t field_id = 0;         ///< Field ID this LOB file belongs to
   int64_t total_rows = 0;       ///< Total number of rows in the LOB file
   int64_t valid_rows = 0;       ///< Number of valid (non-deleted) rows
@@ -89,9 +110,18 @@ enum class DeltaLogType {
  * @brief Delta log entry structure
  */
 struct DeltaLog {
-  std::string path;     ///< Relative path to the delta log file
-  DeltaLogType type;    ///< Type of delta log
-  int64_t num_entries;  ///< Number of entries in the delta log
+  std::string path;                                           ///< Relative path to the delta log file
+  DeltaLogType type = DeltaLogType::PRIMARY_KEY;              ///< Type of delta log
+  int64_t num_entries = 0;                                    ///< Number of entries in the delta log
+  int64_t file_size = 0;                                      ///< File bytes, or 0 if unknown
+  int64_t memory_size = 0;                                    ///< Uncompressed bytes, or 0 if unknown
+  std::unordered_map<std::string, std::string> properties{};  ///< Optional metadata
+
+  DeltaLog() = default;
+  DeltaLog(std::string p, DeltaLogType log_type, int64_t entries, int64_t file_bytes, int64_t memory_bytes)
+      : path(std::move(p)), type(log_type), num_entries(entries), file_size(file_bytes), memory_size(memory_bytes) {}
+
+  [[nodiscard]] arrow::Status ValidateSizes() const;
 };
 
 /**
@@ -123,12 +153,23 @@ struct Index {
 /**
  * @brief Statistics entry for a named stat key
  *
- * Each stat key (e.g., "bloom_filter.100", "bm25.101") maps to a
- * Statistics containing file paths and optional metadata key-value pairs.
+ * Each stat key (e.g., "bloom_filter.100", "bm25.101") stores totals
+ * across all its files and optional metadata.
  */
 struct Statistics {
   std::vector<std::string> paths;               ///< File paths for this statistic
+  int64_t file_size = 0;                        ///< Total file bytes, or 0 if unknown
+  int64_t memory_size = 0;                      ///< Total uncompressed bytes, or 0 if unknown
   std::map<std::string, std::string> metadata;  ///< Arbitrary key-value metadata
+
+  Statistics() = default;
+  Statistics(std::vector<std::string> files,
+             int64_t file_bytes,
+             int64_t memory_bytes,
+             std::map<std::string, std::string> meta = {})
+      : paths(std::move(files)), file_size(file_bytes), memory_size(memory_bytes), metadata(std::move(meta)) {}
+
+  [[nodiscard]] arrow::Status ValidateSizes(std::string_view key) const;
 };
 
 // One snapshot-local group of validity and offset files. Retired slots keep their ordinal.
@@ -137,6 +178,7 @@ struct VoeGroup {
   std::vector<int64_t> fields;                      ///< Field IDs covered in this snapshot
   std::vector<std::string> files;                   ///< Names on disk, full paths after ReadFrom
   std::map<std::string, std::string> properties{};  ///< Reserved for future group metadata
+  int64_t file_size = 0;                            ///< Total stored bytes for this group, or 0 if unknown
 };
 
 class Manifest;
@@ -227,6 +269,11 @@ class Manifest final {
   [[nodiscard]] std::vector<VoeGroup>& voeGroups() { return voe_groups_; }
   [[nodiscard]] const std::vector<VoeGroup>& voeGroups() const { return voe_groups_; }
 
+  // Materialized on read and after applyUpdates. ComputeSummary also works on manually edited manifests.
+  [[nodiscard]] const ManifestSummary& summary() const { return summary_; }
+  [[nodiscard]] ManifestSummary& summary() { return summary_; }
+  [[nodiscard]] arrow::Result<ManifestSummary> ComputeSummary() const;
+
   /**
    * @brief Get the manifest format version
    * After deserialization, this is the reader schema version for Avro OCF
@@ -250,7 +297,7 @@ class Manifest final {
    * @brief Write a manifest to filesystem. Always uses conditional write (fails if file exists).
    * @param fs Arrow filesystem (must be FileSystemProxy wrapping SubTreeFileSystem)
    * @param path Path to write the manifest file
-   * @param manifest Manifest to write
+   * @param manifest Finalized snapshot with its summary already computed by applyUpdates
    * @param out_manifest_size Optional output size in bytes, written only on success
    * @return Status (AlreadyExists if file already exists)
    */
@@ -264,8 +311,8 @@ class Manifest final {
    */
   static void CleanCache();
 
-  // Raw stream codecs used by the backup/restore FFI. They do not normalize paths
-  // or provide transaction-safe reads and commits.
+  // Raw stream codecs used by the backup/restore FFI. Serialization preserves the supplied summary.
+  // They do not normalize paths or provide transaction-safe reads and commits.
   [[nodiscard]] arrow::Status serialize(std::ostream& output_stream) const;
   arrow::Status deserialize(std::istream& input_stream);
 
@@ -283,6 +330,7 @@ class Manifest final {
   std::vector<Index> indexes_;               ///< Index entries for columns
   std::vector<LobFileInfo> lob_files_;       ///< LOB file metadata for TEXT/BLOB columns
   std::vector<VoeGroup> voe_groups_;         ///< Validity and offset file groups
+  ManifestSummary summary_;
 
   static milvus_storage::LRUCache<std::string, std::shared_ptr<Manifest>>& getCache();
 };

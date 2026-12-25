@@ -1,5 +1,10 @@
 package io.milvus.storage
 
+import scala.util.Using
+
+import org.apache.arrow.c.{ArrowSchema, Data}
+import org.apache.arrow.memory.BufferAllocator
+
 /**
  * Scala wrapper for MilvusStorage Reader
  * Provides functionality to read data from Milvus Storage
@@ -32,6 +37,36 @@ class MilvusStorageReader {
   def create(columnGroups: Long, schemaPtr: Long, neededColumns: Array[String], propertiesPtr: Long): Unit = {
     if (isDestroyed) throw new IllegalStateException("Reader has been destroyed")
     readerHandle = readerNew(columnGroups, schemaPtr, neededColumns, propertiesPtr)
+  }
+
+  /** Open a sequential logical projection of a pinned V3 segment.
+   *
+   * Pass the segment directory and properties used to open the manifest, its
+   * borrowed column groups, the serialized CollectionSchema and unique top-level
+   * IDs in output order. The inputs can be released after open. The caller owns
+   * the returned reader and must keep the allocator alive for all batches.
+   */
+  def openLogicalReader(
+      columnGroups: Long,
+      segmentBasePath: String,
+      collectionSchema: Array[Byte],
+      fieldIds: Array[Long],
+      properties: MilvusStorageProperties,
+      allocator: BufferAllocator): MilvusLogicalReader = {
+    require(segmentBasePath != null && !segmentBasePath.contains('\u0000'), "Invalid segment directory")
+    Using.resource(ArrowSchema.allocateNew(allocator)) { exported =>
+      val handle = logicalReaderOpen(columnGroups, properties.getPtr, segmentBasePath, collectionSchema,
+        fieldIds, exported.memoryAddress())
+      try {
+        // Arrow releases the exported schema even if import fails.
+        val schema = Data.importSchema(allocator, exported, null)
+        new MilvusLogicalReader(this, handle, schema, allocator)
+      } catch {
+        case failure: Throwable =>
+          logicalReaderDestroy(handle)
+          throw failure
+      }
+    }
   }
 
   /**
@@ -171,6 +206,11 @@ class MilvusStorageReader {
    * Check if reader is valid
    */
   def isValid: Boolean = !isDestroyed && readerHandle != 0
+
+  @native private[storage] def logicalReaderOpen(columnGroups: Long, properties: Long, path: String,
+      schema: Array[Byte], ids: Array[Long], outSchema: Long): Long
+  @native private[storage] def logicalReaderReadNext(handle: Long, arrayAddr: Long): Boolean
+  @native private[storage] def logicalReaderDestroy(handle: Long): Unit
 
   @native private def readerNew(columnGroups: Long, schemaPtr: Long, neededColumns: Array[String], propertiesPtr: Long): Long
   @native private def getChunkReader(readerHandle: Long, columnGroupId: Long, neededColumns: Array[String]): Long

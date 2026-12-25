@@ -26,6 +26,7 @@
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/ffi_internal/v2_column_groups_builder.h"
 #include "milvus-storage/ffi_jni.h"
+#include "jni_raii.h"
 
 #include <cstdint>
 #include <exception>
@@ -40,18 +41,6 @@ void ThrowJava(JNIEnv* env, const char* cls_name, const std::string& msg) {
   if (exc != nullptr) {
     env->ThrowNew(exc, msg.c_str());
   }
-}
-
-// Copy a jstring into std::string; returns false if the jstring is null.
-bool ReadJString(JNIEnv* env, jstring js, std::string* out) {
-  if (js == nullptr)
-    return false;
-  const char* s = env->GetStringUTFChars(js, nullptr);
-  if (s == nullptr)
-    return false;
-  out->assign(s);
-  env->ReleaseStringUTFChars(js, s);
-  return true;
 }
 
 }  // namespace
@@ -104,29 +93,9 @@ Java_io_milvus_storage_MilvusStorageColumnGroupsNative_createFromGroups(JNIEnv* 
         return 0;
       }
 
-      const jsize num_cols = env->GetArrayLength(jcols);
-      cols[g].resize(num_cols);
-      for (jsize c = 0; c < num_cols; ++c) {
-        jstring js = static_cast<jstring>(env->GetObjectArrayElement(jcols, c));
-        if (!ReadJString(env, js, &cols[g][c])) {
-          ThrowJava(env, "java/lang/IllegalArgumentException",
-                    "group[" + std::to_string(g) + "].columns[" + std::to_string(c) + "] is null");
-          return 0;
-        }
-        env->DeleteLocalRef(js);
-      }
-
-      const jsize num_files = env->GetArrayLength(jfiles);
-      files[g].resize(num_files);
-      for (jsize f = 0; f < num_files; ++f) {
-        jstring js = static_cast<jstring>(env->GetObjectArrayElement(jfiles, f));
-        if (!ReadJString(env, js, &files[g][f])) {
-          ThrowJava(env, "java/lang/IllegalArgumentException",
-                    "group[" + std::to_string(g) + "].files[" + std::to_string(f) + "] is null");
-          return 0;
-        }
-        env->DeleteLocalRef(js);
-      }
+      if (!milvus_storage::jni::ReadStrings(env, jcols, &cols[g]) ||
+          !milvus_storage::jni::ReadStrings(env, jfiles, &files[g]))
+        return 0;
 
       const jsize num_rcs = env->GetArrayLength(jrcs);
       row_counts[g].resize(num_rcs);

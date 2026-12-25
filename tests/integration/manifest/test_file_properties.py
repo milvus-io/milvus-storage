@@ -8,7 +8,7 @@ import sys
 import pyarrow as pa
 import pytest
 from milvus_storage import Reader, Transaction, Writer
-from milvus_storage.manifest import ColumnGroups
+from milvus_storage.manifest import ColumnGroup, ColumnGroups
 
 
 @pytest.mark.e2e_smoke
@@ -39,11 +39,41 @@ def test_file_properties_survive_commit_and_reopen(
         manifest = txn.get_manifest()
     assert len(manifest.column_groups) == 1
     assert manifest.column_groups[0].files[0].properties == expected_properties
+    assert manifest.summary.file_size == int(expected_properties["file_size"])
+    assert manifest.summary.memory_size == sum(
+        json.loads(expected_properties["column_uncompressed_sizes"]).values()
+    )
+    assert manifest.summary.file_size_missing_mask == 0
+    assert manifest.summary.memory_size_missing_mask == 0
 
     with ColumnGroups.from_list(manifest.column_groups) as groups:
         with Reader(groups, simple_schema, properties=default_properties) as reader:
             actual = pa.Table.from_batches(list(reader.scan())).to_pydict()
     assert actual == batch.to_pydict()
+
+
+def test_summary_counts_shared_file_once(
+    temp_case_path, simple_schema, batch_generator, default_properties
+):
+    with Writer(temp_case_path, simple_schema, default_properties) as writer:
+        writer.write(batch_generator(12))
+        with writer.close() as groups:
+            (group,) = groups.to_list()
+    (file,) = group.files
+    column_sizes = json.loads(file.properties["column_uncompressed_sizes"])
+    assert len(group.columns) > 1
+    # Register two disjoint projections of the same physical file across commits.
+    for columns in [group.columns[:1], group.columns[1:]]:
+        with Transaction(temp_case_path, default_properties) as txn:
+            txn.add_column_group(ColumnGroup(columns, group.format, [file]))
+            txn.commit()
+    with Transaction(temp_case_path, default_properties) as txn:
+        manifest = txn.get_manifest()
+        assert txn.get_manifest_summary() == manifest.summary
+    assert len(manifest.column_groups) == 2
+    assert manifest.summary.file_size == int(file.properties["file_size"])
+    assert manifest.summary.memory_size == sum(column_sizes.values())
+    assert manifest.summary.file_size_missing_mask == manifest.summary.memory_size_missing_mask == 0
 
 
 def test_committed_properties_and_rows_survive_new_process(

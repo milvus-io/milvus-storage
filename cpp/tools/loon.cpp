@@ -419,12 +419,12 @@ static arrow::Result<std::vector<ColumnGroupFile>> ExploreIceberg(const std::str
     ARROW_ASSIGN_OR_RAISE(iceberg_uri, StorageUri::Make(parsed_uri, false));
   }
 
-  ARROW_ASSIGN_OR_RAISE(auto file_infos,
+  ARROW_ASSIGN_OR_RAISE(auto plan,
                         milvus_storage::iceberg::PlanFiles(iceberg_uri, snapshot_id, filesystem, read_options));
 
   std::vector<ColumnGroupFile> files;
-  files.reserve(file_infos.size());
-  for (const auto& info : file_infos) {
+  files.reserve(plan.files.size());
+  for (const auto& info : plan.files) {
     auto milvus_path = milvus_storage::iceberg::ToMilvusUri(info.data_file_path, fs_config.address);
 
     std::unordered_map<std::string, std::string> file_props;
@@ -605,6 +605,10 @@ static int DoDescribe(int argc, char** argv) {
 
     // Build folly::dynamic tree
     folly::dynamic root = folly::dynamic::object("path", manifest_path)("version", manifest->version());
+    const auto& summary = manifest->summary();
+    root["summary"] = folly::dynamic::object("file_size", summary.file_size)("memory_size", summary.memory_size)(
+        "file_size_missing_mask", summary.file_size_missing_mask)("memory_size_missing_mask",
+                                                                  summary.memory_size_missing_mask);
 
     // Column groups
     folly::dynamic cg_arr = folly::dynamic::array;
@@ -632,9 +636,14 @@ static int DoDescribe(int argc, char** argv) {
 
     // Delta logs
     folly::dynamic dl_arr = folly::dynamic::array;
-    for (auto& dl : manifest->deltaLogs()) {
+    for (const auto& dl : manifest->deltaLogs()) {
+      folly::dynamic properties = folly::dynamic::object;
+      for (const auto& [key, value] : dl.properties) {
+        properties[key] = value;
+      }
       dl_arr.push_back(
-          folly::dynamic::object("path", dl.path)("type", static_cast<int>(dl.type))("num_entries", dl.num_entries));
+          folly::dynamic::object("path", dl.path)("type", static_cast<int>(dl.type))("num_entries", dl.num_entries)(
+              "file_size", dl.file_size)("memory_size", dl.memory_size)("properties", std::move(properties)));
     }
     root["delta_logs"] = std::move(dl_arr);
 
@@ -645,7 +654,8 @@ static int DoDescribe(int argc, char** argv) {
       for (auto& p : stat.paths) paths.push_back(p);
       folly::dynamic meta = folly::dynamic::object;
       for (auto& [mk, mv] : stat.metadata) meta[mk] = mv;
-      stats_obj[key] = folly::dynamic::object("paths", std::move(paths))("metadata", std::move(meta));
+      stats_obj[key] = folly::dynamic::object("paths", std::move(paths))("file_size", stat.file_size)(
+          "memory_size", stat.memory_size)("metadata", std::move(meta));
     }
     root["stats"] = std::move(stats_obj);
 

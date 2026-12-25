@@ -4,6 +4,10 @@
 	check-error-ratchet update-error-ratchet \
 	aws gcp azure aliyun tencent huawei
 
+# select_compiler.sh is sourced by the conan recipes and uses bash syntax, so
+# run all recipes with bash instead of the default /bin/sh (dash on Debian/Ubuntu).
+SHELL := /bin/bash
+
 TEST_THREADS ?= 4
 ifneq ($(TIDY_THREADS),)
 	TIDY_THREAD_PARAMETER := -j ${TIDY_THREADS}
@@ -19,6 +23,16 @@ build_type := $(or $(BUILD_TYPE),Release)
 use_jni := $(or $(USE_JNI),False)
 use_python_binding := $(or $(USE_PYTHON_BINDING),False)
 
+# Optional compiler toolchain override for the whole build, e.g.
+#   make WITH_COMPILER=gcc-15
+#   make WITH_COMPILER=clang-19
+# cpp/scripts/select_compiler.sh (sourced by the conan recipes below) resolves
+# WITH_COMPILER into CC/CXX/CONAN_EXTRA, so both the conan dependency graph
+# (conan install) and the C++ core (conan build) compile with the requested
+# compiler instead of the system default. It is a no-op when WITH_COMPILER is
+# unset.
+WITH_COMPILER ?=
+
 libcxx_setting = -s:h compiler.cppstd=20 -s:b compiler.cppstd=20
 uname_s := $(shell uname -s)
 ifeq ($(uname_s),Darwin)
@@ -31,13 +45,17 @@ endif
 # Common conan flags. arrow is pinned by recipe revision in conanfile.py, so
 # --build=missing is enough: a matching binary from the cache/remote is reused
 # instead of force-rebuilding arrow from source in every job.
-CONAN_SETTINGS = ${libcxx_setting} -s:h build_type=${build_type} -s:b build_type=${build_type}
+# $${CONAN_EXTRA} is expanded by the recipe shell, which sources
+# cpp/scripts/select_compiler.sh first; it pins the compiler settings when
+# WITH_COMPILER is set and is empty otherwise.
+CONAN_SETTINGS = ${libcxx_setting} -s:h build_type=${build_type} -s:b build_type=${build_type} $${CONAN_EXTRA}
 CONAN_BASE = conan install .. --build=missing ${CONAN_SETTINGS}
 
 # Resolve/install Conan dependencies only, without building the project. Used by
 # the lint job to materialize the package include dirs referenced by the build
 # job's compile database when the restored cache is not an exact primary-key hit.
 deps:
+	@WITH_COMPILER="$(WITH_COMPILER)" source $(CURDIR)/scripts/select_compiler.sh && \
 	mkdir -p build && cd build && \
 	${CONAN_BASE} \
 	-o "&:with_ut=${with_ut}" -o "&:with_tools=${with_tools}" -o "&:with_benchmark=${with_benchmark}" -o "&:with_asan=${use_asan}" \
@@ -55,10 +73,12 @@ build: deps
 	@echo "use_python_binding: ${use_python_binding}"
 	@echo "with_fiu: ${with_fiu}"
 
+	@WITH_COMPILER="$(WITH_COMPILER)" source $(CURDIR)/scripts/select_compiler.sh && \
 	cd build && \
 	conan build .. ${CONAN_SETTINGS} \
 	-o "&:with_ut=${with_ut}" -o "&:with_tools=${with_tools}" -o "&:with_benchmark=${with_benchmark}" -o "&:with_asan=${use_asan}" \
 	-o "&:with_jni=${use_jni}" -o "&:with_python_binding=${use_python_binding}" -o "&:with_fiu=${with_fiu}"
+	@$(CURDIR)/scripts/print_compiler_version.sh ${build_type}
 
 package: build
 	mkdir -p build && cd build && \
@@ -67,6 +87,7 @@ package: build
 python-lib:
 	@echo "Building library for Python bindings with hidden symbols..."
 	@echo "with_fiu: ${with_fiu}"
+	@WITH_COMPILER="$(WITH_COMPILER)" source $(CURDIR)/scripts/select_compiler.sh && \
 	mkdir -p build && cd build && \
 	${CONAN_BASE} \
 	-o "&:with_ut=False" -o "&:with_benchmark=False" -o "&:with_asan=False" -o "&:with_jni=False" -o "&:with_jemalloc=False" \
@@ -76,9 +97,11 @@ python-lib:
 	-o "&:with_ut=False" -o "&:with_benchmark=False" -o "&:with_asan=False" -o "&:with_jni=False" -o "&:with_jemalloc=False" \
 	-o "&:with_python_binding=True" -o "&:with_fiu=${with_fiu}" \
 	-o "&:with_tools=${with_tools}"
+	@$(CURDIR)/scripts/print_compiler_version.sh ${build_type}
 
 java-lib:
 	@echo "Building library for Java/Scala dependencies..."
+	@WITH_COMPILER="$(WITH_COMPILER)" source $(CURDIR)/scripts/select_compiler.sh && \
 	mkdir -p build && cd build && \
 	${CONAN_BASE} \
 	-o "&:with_ut=False" -o "&:with_benchmark=False" -o "&:with_asan=False" -o "&:with_jni=True" -o "&:with_jemalloc=False" \
@@ -86,6 +109,7 @@ java-lib:
 	conan build .. ${CONAN_SETTINGS} \
 	-o "&:with_ut=False" -o "&:with_benchmark=False" -o "&:with_asan=False" -o "&:with_jni=True" -o "&:with_jemalloc=False" \
 	-o "&:with_python_binding=False" -o "&:with_fiu=${with_fiu}"
+	@$(CURDIR)/scripts/print_compiler_version.sh ${build_type}
 
 clean:
 	rm -rf build

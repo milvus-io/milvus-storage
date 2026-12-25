@@ -126,6 +126,10 @@ class SegmentReaderImpl : public SegmentReader {
     auto needed_columns = std::make_shared<std::vector<std::string>>(storage_column_names);
     reader_ = api::Reader::create(column_groups_, storage_schema_, needed_columns, config_.properties);
 
+    if (config_.key_retriever) {
+      reader_->set_keyretriever(config_.key_retriever);
+    }
+
     // create LobColumnReaders for each TEXT column in extracted columns
     for (int extracted_idx : lob_column_indices_) {
       auto field = extracted_schema_->field(extracted_idx);
@@ -139,7 +143,14 @@ class SegmentReaderImpl : public SegmentReader {
         return arrow::Status::Invalid("TEXT column config not found for field_id: " + std::to_string(field_id));
       }
 
-      ARROW_ASSIGN_OR_RAISE(auto text_reader, lob_column::CreateLobColumnReader(fs_, it->second));
+      auto lob_config = it->second;
+      if (!lob_config.properties || lob_config.properties->empty()) {
+        lob_config.properties = config_.properties;
+      }
+      if (!lob_config.key_retriever) {
+        lob_config.key_retriever = config_.key_retriever;
+      }
+      ARROW_ASSIGN_OR_RAISE(auto text_reader, lob_column::CreateLobColumnReader(fs_, lob_config));
       lob_readers_[extracted_idx] = std::move(text_reader);
     }
 

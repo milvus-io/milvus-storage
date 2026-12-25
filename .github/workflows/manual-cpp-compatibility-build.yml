@@ -345,11 +345,14 @@ jobs:
           INPUT_BUILD_TYPE: ${{ github.event.inputs.build_type }}
         run: |
           set -euo pipefail
-          # milvus-storage's cpp/Makefile has no CONAN_EXTRA hook; override
-          # CONAN_SETTINGS instead. The profile carries the compiler settings
-          # and tools.build:compiler_executables. On macOS the override also
-          # replicates the Makefile's libcxx_setting (libc++ for host/build) and
-          # the arrow/*:compiler.cppstd=17 pin used by cpp-mac-ci.
+          # The cpp/Makefile has a WITH_COMPILER hook, but this workflow
+          # predates it and carries its own profile-based mechanism (profile
+          # [settings] + tools.build:compiler_executables, extra -o options).
+          # Overriding CONAN_SETTINGS on the make command line takes precedence
+          # over the Makefile's $${CONAN_EXTRA} append, so the two mechanisms do
+          # not interact. On macOS the override also replicates the Makefile's
+          # libcxx_setting (libc++ for host/build) and the
+          # arrow/*:compiler.cppstd=17 pin used by cpp-mac-ci.
           # build_type drives both the Conan dependency settings and the
           # project's own CMake build so they always agree.
           CONAN_SETTINGS="-pr:h $CONAN_PROFILE -pr:b $CONAN_PROFILE -s:h build_type=$INPUT_BUILD_TYPE -s:b build_type=$INPUT_BUILD_TYPE -s:h compiler.cppstd=20 -s:b compiler.cppstd=20"

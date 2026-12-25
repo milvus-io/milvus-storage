@@ -15,6 +15,7 @@
 #include "milvus-storage/ffi_jni.h"
 #include "jni_raii.h"
 #include <memory>
+#include <string>
 #include <vector>
 
 using namespace milvus_storage::jni;
@@ -45,12 +46,17 @@ jlongArray OpenManifest(JNIEnv* env, jstring path, jlong properties, jlong versi
   ManifestOwner owned(manifest, &loon_manifest_destroy);
   if (!CheckResult(env, result))
     return nullptr;
-  jlongArray output = env->NewLongArray(3);
+  jlongArray output = env->NewLongArray(7);
   if (output == nullptr)
     return nullptr;
-  const jlong values[] = {reinterpret_cast<jlong>(manifest), actual_version,
-                          reinterpret_cast<jlong>(&manifest->column_groups)};
-  env->SetLongArrayRegion(output, 0, 3, values);
+  const jlong values[] = {reinterpret_cast<jlong>(manifest),
+                          actual_version,
+                          reinterpret_cast<jlong>(&manifest->column_groups),
+                          manifest->summary.file_size,
+                          manifest->summary.memory_size,
+                          manifest->summary.file_size_missing_mask,
+                          manifest->summary.memory_size_missing_mask};
+  env->SetLongArrayRegion(output, 0, 7, values);
   if (env->ExceptionCheck())
     return nullptr;
   owned.release();
@@ -175,8 +181,15 @@ JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transacti
   });
 }
 
-JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transactionUpdateStat(
-    JNIEnv* env, jobject, jlong handle, jstring key, jobjectArray files, jobjectArray keys, jobjectArray values) {
+JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transactionUpdateStat(JNIEnv* env,
+                                                                                             jobject,
+                                                                                             jlong handle,
+                                                                                             jstring key,
+                                                                                             jobjectArray files,
+                                                                                             jlong file_size,
+                                                                                             jlong memory_size,
+                                                                                             jobjectArray keys,
+                                                                                             jobjectArray values) {
   GuardVoid(env, [&] {
     ScopedUtf8 name(env, key);
     if (!name.valid())
@@ -193,22 +206,42 @@ JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transacti
     const auto key_pointers = StringPointers(key_values);
     const auto value_pointers = StringPointers(metadata_values);
     CheckResult(env, loon_transaction_update_stat(static_cast<LoonTransactionHandle>(handle), name.get(),
-                                                  file_pointers.data(), file_pointers.size(), key_pointers.data(),
-                                                  value_pointers.data(), key_pointers.size()));
+                                                  file_pointers.data(), file_pointers.size(), file_size, memory_size,
+                                                  key_pointers.data(), value_pointers.data(), key_pointers.size()));
   });
 }
 
-JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transactionAddDeltaLog(
-    JNIEnv* env, jobject, jlong handle, jstring path, jlong entries) {
+JNIEXPORT void JNICALL Java_io_milvus_storage_MilvusStorageTransaction_transactionAddDeltaLog(JNIEnv* env,
+                                                                                              jobject,
+                                                                                              jlong handle,
+                                                                                              jstring path,
+                                                                                              jlong entries,
+                                                                                              jlong file_size,
+                                                                                              jlong memory_size,
+                                                                                              jobjectArray keys,
+                                                                                              jobjectArray values) {
   GuardVoid(env, [&] {
-    ScopedUtf8 p(env, path);
-    if (!p.valid())
+    ScopedUtf8 delta_path(env, path);
+    if (!delta_path.valid())
       return;
     if (entries < 0) {
       Throw(env, "java/lang/IllegalArgumentException", "Delta entry count must be nonnegative");
       return;
     }
-    CheckResult(env, loon_transaction_add_delta_log(static_cast<LoonTransactionHandle>(handle), p.get(), entries));
+    std::vector<std::string> property_keys, property_values;
+    if (!ReadStrings(env, keys, &property_keys) || !ReadStrings(env, values, &property_values))
+      return;
+    if (property_keys.size() != property_values.size()) {
+      Throw(env, "java/lang/IllegalArgumentException", "Delta log property keys and values must have equal lengths");
+      return;
+    }
+    std::vector<LoonProperty> property_entries(property_keys.size());
+    for (size_t i = 0; i < property_keys.size(); ++i) {
+      property_entries[i] = {property_keys[i].data(), property_values[i].data()};
+    }
+    const LoonProperties properties{property_entries.data(), property_entries.size()};
+    CheckResult(env, loon_transaction_add_delta_log(static_cast<LoonTransactionHandle>(handle), delta_path.get(),
+                                                    entries, file_size, memory_size, &properties));
   });
 }
 

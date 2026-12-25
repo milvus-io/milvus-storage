@@ -233,6 +233,9 @@ typedef struct LoonDeltaLogs {
   const char** delta_log_paths;
   uint32_t* delta_log_num_entries;
   uint32_t num_delta_logs;
+  int64_t* file_sizes;               ///< File bytes per log, 0 if unknown
+  int64_t* memory_sizes;             ///< Uncompressed bytes per log, 0 if unknown
+  const LoonProperties* properties;  ///< Optional array with one entry per log, owned by the manifest on output
 } LoonDeltaLogs;
 
 /**
@@ -246,6 +249,8 @@ typedef struct LoonStatsLog {
   const char*** stat_metadata_values;  // Array of metadata value arrays per stat
   uint32_t* stat_metadata_counts;      // Count of metadata entries per stat
   uint32_t num_stats;
+  int64_t* file_sizes;    ///< Total file bytes per stat key, 0 if unknown
+  int64_t* memory_sizes;  ///< Total uncompressed bytes per stat key, 0 if unknown
 } LoonStatsLog;
 
 /**
@@ -318,7 +323,23 @@ typedef struct LoonVoeGroup {
   size_t num_fields;
   const char* const* files;
   size_t num_files;
+  int64_t file_size;  ///< Total file bytes for the group, or 0 if unknown
 } LoonVoeGroup;
+
+#define LOON_MANIFEST_FILE_COLUMN_GROUP (1U << 0)
+#define LOON_MANIFEST_FILE_DELTA_LOG (1U << 1)
+#define LOON_MANIFEST_FILE_STATS (1U << 2)
+#define LOON_MANIFEST_FILE_INDEX (1U << 3)
+#define LOON_MANIFEST_FILE_LOB (1U << 4)
+#define LOON_MANIFEST_FILE_VOE (1U << 5)  // File size only.
+
+// Totals include known sizes. Each mask is the OR of LOON_MANIFEST_FILE_* types with missing sizes.
+typedef struct LoonManifestSummary {
+  int64_t file_size;
+  int64_t memory_size;
+  uint32_t file_size_missing_mask;
+  uint32_t memory_size_missing_mask;
+} LoonManifestSummary;
 
 /**
  * @brief C structure representing a Manifest
@@ -342,6 +363,7 @@ typedef struct LoonManifest {
   LoonIndexes indexes;
   LoonVoeGroup* voe_groups;
   size_t num_voe_groups;
+  LoonManifestSummary summary;  ///< Backup and restore preserve the supplied totals and missing size masks.
 } LoonManifest;
 
 /**
@@ -366,9 +388,9 @@ FFI_EXPORT LoonFFIResult loon_manifest_serialize(const LoonManifest* manifest, u
  * @warning This low-level interface bypasses transaction-safe reads and commits.
  * Do not use it in normal read/write paths; use the transaction APIs instead.
  * It performs no filesystem I/O or path normalization. Paths are returned as stored.
- * Supports the same Avro and legacy formats as the manifest reader. Delta logs that
- * LoonManifest cannot represent (non-PRIMARY_KEY type or entry count outside uint32_t)
- * return loon_errcode_not_support rather than silently losing data.
+ * Supports the same Avro and legacy formats as the manifest reader. Returns
+ * loon_errcode_not_support for non-PRIMARY_KEY delta logs, entry counts outside
+ * uint32_t, or delta log property keys or values containing embedded NULs.
  *
  * @param data Input binary buffer, borrowed only for this call
  * @param size Input buffer size in bytes (must be nonzero)
@@ -485,11 +507,12 @@ typedef uintptr_t LoonWriterHandle;
  * @brief Creates a new Writer for a milvus storage dataset
  *
  * When writer.enc.enable is true, writer.enc.key must contain the standard
- * padded Base64 encoding of the binary AES key (C++ backend: 16, 24 or 32 bytes; Rust: 16 or 32 bytes), for both
- * C and native C++ writers. Properties retain this text; the Parquet writer
- * decodes the key when creating encryption properties. Invalid keys fail the
- * write/close operation that creates the Parquet writer. writer.enc.meta is
- * passed through unchanged.
+ * padded Base64 encoding of the binary AES key (Vortex and C++ Parquet: 16, 24 or 32 bytes;
+ * Rust Parquet: 16 or 32 bytes), for both C and native C++ writers. Properties retain this text;
+ * the writer decodes the key when creating encryption properties. Invalid keys fail the
+ * write/close operation that creates the format writer. writer.enc.meta is
+ * passed through as a NUL-terminated string in the C API (embedded NUL bytes
+ * are not supported through C properties or C key-retriever callbacks).
  *
  * @param base_path Base path in the filesystem to write data
  * @param schema Arrow schema handle
@@ -687,6 +710,31 @@ FFI_EXPORT void loon_chunk_reader_destroy(LoonChunkReaderHandle reader);
 
 // ==================== Reader C Interface ====================
 
+/**
+ * @brief Opens a sequential logical reader for a pinned V3 segment
+ *
+ * All inputs are borrowed only for the duration of this call.
+ *
+ * @param column_groups Column groups from the pinned manifest
+ * @param properties Filesystem properties used to open the manifest
+ * @param segment_base_path Nonempty segment directory without the manifest filename or its _metadata directory
+ * @param collection_schema Serialized Milvus CollectionSchema protobuf bytes
+ * @param schema_size Number of bytes in collection_schema
+ * @param field_ids Unique top-level field IDs in output order (use the parent ID for a struct array)
+ * @param num_field_ids Number of field IDs (must be greater than zero)
+ * @param out_stream Empty ArrowArrayStream to populate. On success, the caller must move or release the stream
+ *                   exactly once. On failure, the release callback is NULL.
+ * @return 0 on success, otherwise an error code
+ */
+FFI_EXPORT LoonFFIResult loon_logical_reader_open(const LoonColumnGroups* column_groups,
+                                                  const LoonProperties* properties,
+                                                  const char* segment_base_path,
+                                                  const char* collection_schema,
+                                                  size_t schema_size,
+                                                  const int64_t* field_ids,
+                                                  size_t num_field_ids,
+                                                  struct ArrowArrayStream* out_stream);
+
 /// Opaque handle for Reader
 typedef uintptr_t LoonReaderHandle;
 
@@ -709,15 +757,21 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
                                          LoonReaderHandle* out_handle);
 
 /**
- * @brief Sets a key retriever callback for dynamic key retrieval
- * use to the KMS(key management system) integration.
+ * @brief Registers a callback to retrieve decryption keys by metadata.
  *
- * The callback receives key metadata and returns the standard padded Base64
- * encoding of the raw AES key (C++ backend: 16, 24 or 32 bytes; Rust: 16 or 32 bytes). Its returned string is
- * borrowed and must remain valid until this adapter has copied it; storage
- * does not free it. Null or invalid encoding means no usable key and fails
- * encrypted reads. The adapter decodes before passing the key to the native
- * C++ reader, whose callback continues to return raw binary key bytes.
+ * The callback receives NUL-terminated metadata (binary metadata with embedded
+ * NUL bytes is truncated in the C API) and returns a borrowed
+ * standard padded Base64 AES key (16, 24 or 32 raw bytes for Vortex and
+ * C++ Parquet, 16 or 32 for Rust Parquet). Return NULL for an unavailable
+ * key or callback error. Never throw across the C boundary. NULL, empty or
+ * invalid keys fail decryption.
+ *
+ * Each registration serializes its callbacks, including reading the borrowed
+ * result, which must remain valid until the next call for that registration.
+ * Synchronize shared buffers across registrations. Never synchronously reenter
+ * the same registration, even via a derived stream or chunk reader. Use a
+ * bounded timeout and keep the callback alive until all associated handles
+ * and streams have been released.
  *
  * This is a setup-only API and is not thread-safe with read operations. Call it
  * before creating record batch readers, chunk readers, or calling take.
@@ -876,6 +930,10 @@ FFI_EXPORT LoonFFIResult loon_transaction_open(const char* base_path,
  */
 FFI_EXPORT LoonFFIResult loon_transaction_get_manifest(LoonTransactionHandle handle, LoonManifest** out_manifest);
 
+/** Copy the read snapshot's known byte totals without exporting the full manifest. */
+FFI_EXPORT LoonFFIResult loon_transaction_get_manifest_summary(LoonTransactionHandle handle,
+                                                               LoonManifestSummary* out_summary);
+
 /**
  * @brief Get the read version of the transaction
  *
@@ -949,20 +1007,28 @@ FFI_EXPORT LoonFFIResult loon_transaction_append_files(LoonTransactionHandle han
  * @param handle Transaction handle
  * @param path Relative path to the delta log file
  * @param num_entries Number of entries in the delta log
+ * @param file_size Nonnegative file size in bytes, or 0 if unknown
+ * @param memory_size Nonnegative uncompressed size in bytes, or 0 if unknown
+ * @param properties Optional metadata copied by this call, or NULL
  * @return result of FFI
  * @note Type is hardcoded to PRIMARY_KEY internally
  */
 FFI_EXPORT LoonFFIResult loon_transaction_add_delta_log(LoonTransactionHandle handle,
                                                         const char* path,
-                                                        int64_t num_entries);
+                                                        int64_t num_entries,
+                                                        int64_t file_size,
+                                                        int64_t memory_size,
+                                                        const LoonProperties* properties);
 
 /**
- * @brief Add a stat entry to the transaction updates
+ * @brief Add or replace one stat entry, preserving other keys
  *
  * @param handle Transaction handle
  * @param key Stat key (e.g., "pk.delete", "bloomfilter", "bm25")
  * @param files Array of file paths for this stat
  * @param files_len Number of files in the array
+ * @param file_size Nonnegative total file bytes for this key, or 0 if unknown
+ * @param memory_size Nonnegative total uncompressed bytes for this key, or 0 if unknown
  * @param metadata_keys Array of metadata key strings (NULL if no metadata)
  * @param metadata_values Array of metadata value strings (NULL if no metadata)
  * @param metadata_len Number of metadata key-value pairs
@@ -972,6 +1038,8 @@ FFI_EXPORT LoonFFIResult loon_transaction_update_stat(LoonTransactionHandle hand
                                                       const char* key,
                                                       const char* const* files,
                                                       size_t files_len,
+                                                      int64_t file_size,
+                                                      int64_t memory_size,
                                                       const char* const* metadata_keys,
                                                       const char* const* metadata_values,
                                                       size_t metadata_len);
@@ -1081,6 +1149,19 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_new(struct ArrowSchema* schema,
                                                  LoonSegmentWriterHandle* out_handle);
 
 /**
+ * @brief Creates a new SegmentWriter with a key retriever for historical LOBs in rewrite mode.
+ *
+ * Follows loon_reader_set_keyretriever callback rules. key_retriever may be
+ * NULL. Keep a non-NULL key_retriever valid until the writer is closed or
+ * destroyed.
+ */
+FFI_EXPORT LoonFFIResult loon_segment_writer_new_with_keyretriever(struct ArrowSchema* schema,
+                                                                   const LoonSegmentWriterConfig* config,
+                                                                   const LoonProperties* properties,
+                                                                   const char* (*key_retriever)(const char* metadata),
+                                                                   LoonSegmentWriterHandle* out_handle);
+
+/**
  * @brief Writes a record batch to the segment
  *
  * Imports top-level columns with independent ownership, without copying buffers.
@@ -1166,6 +1247,26 @@ FFI_EXPORT LoonFFIResult loon_segment_reader_open(const char* segment_path,
                                                   const LoonSegmentReaderConfig* config,
                                                   const LoonProperties* properties,
                                                   LoonSegmentReaderHandle* out_handle);
+
+/**
+ * @brief Opens a SegmentReader with a shared key retriever for the main table and LOBs.
+ *
+ * Follows loon_reader_set_keyretriever callback rules. key_retriever may be
+ * NULL. Derived ArrowArrayStream instances must be released before
+ * loon_segment_reader_destroy. Keep a non-NULL key_retriever valid until the
+ * reader and all derived ArrowArrayStream and LoonChunkReaderHandle instances
+ * are released.
+ */
+FFI_EXPORT LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* segment_path,
+                                                                    int64_t version,
+                                                                    int64_t manifest_size,
+                                                                    struct ArrowSchema* schema,
+                                                                    const char** needed_columns,
+                                                                    int64_t num_columns,
+                                                                    const LoonSegmentReaderConfig* config,
+                                                                    const LoonProperties* properties,
+                                                                    const char* (*key_retriever)(const char* metadata),
+                                                                    LoonSegmentReaderHandle* out_handle);
 
 /**
  * @brief Gets an ArrowArrayStream from the SegmentReader

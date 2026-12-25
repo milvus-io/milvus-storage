@@ -133,6 +133,7 @@
     loon_filesystem_free_metrics_sources;
 
     # Reader interface
+    loon_logical_reader_open;
     loon_reader_new;
     loon_reader_set_keyretriever;
     loon_get_record_batch_reader;
@@ -170,6 +171,7 @@
     # Transaction interface
     loon_transaction_open;
     loon_transaction_get_manifest;
+    loon_transaction_get_manifest_summary;
     loon_transaction_get_read_version;
     loon_transaction_commit;
     loon_transaction_destroy;

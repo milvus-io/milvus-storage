@@ -55,6 +55,29 @@ class MilvusStorageFileSystemTest extends AnyFunSuite {
     }
   }
 
+  test("JNI and Java NIO share UTF-8 paths in both directions") {
+    withFileSystem { (fs, root) =>
+      val bytes = "utf8".getBytes(StandardCharsets.UTF_8)
+      val path = "数据-🧪.bin"
+      Files.write(root.resolve(path), bytes)
+      assert(fs.exists(path))
+      assert(fs.fileSize(path) == bytes.length)
+      val reader = fs.openReader(path)
+      try assert(reader.readAt(0L, bytes.length).sameElements(bytes))
+      finally reader.close()
+      val listed = fs.list("", recursive = false)
+      assert(listed.length == 1)
+      assert(listed.head.path == path)
+      fs.deleteFile(listed.head.path)
+      assert(!Files.exists(root.resolve(path)))
+      val missing = intercept[MilvusStorageException](fs.readFileAll(path))
+      assert(missing.errorCode() == 12) // LOON_FILE_NOT_FOUND
+      assert(missing.getMessage.contains(path))
+      fs.writeFile(path, bytes)
+      assert(Files.readAllBytes(root.resolve(path)).sameElements(bytes))
+    }
+  }
+
   test("empty files round trip and missing files surface native failures") {
     withFileSystem { (filesystem, _) =>
       filesystem.writeFile("empty", Array.emptyByteArray)
@@ -122,6 +145,9 @@ class MilvusStorageFileSystemTest extends AnyFunSuite {
   test("writers reject invalid arguments and preserve native failures") {
     withFileSystem { (filesystem, _) =>
       intercept[IllegalArgumentException](filesystem.openWriter(null, conditional = true))
+      intercept[IllegalArgumentException](filesystem.writeFile("nul\u0000path", Array[Byte](1)))
+      intercept[IllegalArgumentException](filesystem.openWriter("unpaired-" + 0xd800.toChar))
+      assert(!filesystem.exists("nul"))
       val writer = filesystem.openWriter("data", conditional = true)
       try {
         intercept[IllegalArgumentException](writer.write(null))

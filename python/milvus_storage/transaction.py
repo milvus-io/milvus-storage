@@ -12,7 +12,7 @@ from ._ffi import (
     get_library,
 )
 from .exceptions import InvalidArgumentError, ResourceError
-from .manifest import ColumnGroup, ColumnGroups, Manifest
+from .manifest import ColumnGroup, ColumnGroups, Manifest, ManifestSummary
 from .properties import Properties
 
 
@@ -115,12 +115,19 @@ class Transaction:
         check_result(result)
 
         c_manifest = manifest_ptr[0]
-        manifest = Manifest._from_c(c_manifest, self._ffi)
+        try:
+            return Manifest._from_c(c_manifest, self._ffi)
+        finally:
+            self._lib.loon_manifest_destroy(c_manifest)
 
-        # Free C manifest
-        self._lib.loon_manifest_destroy(c_manifest)
+    def get_manifest_summary(self) -> ManifestSummary:
+        """Read the snapshot byte totals without copying its file lists."""
+        if self._closed:
+            raise ResourceError("Transaction is closed")
 
-        return manifest
+        summary = self._ffi.new("LoonManifestSummary*")
+        check_result(self._lib.loon_transaction_get_manifest_summary(self._handle, summary))
+        return ManifestSummary._from_c(summary)
 
     def get_read_version(self) -> int:
         """
@@ -232,13 +239,23 @@ class Transaction:
         result = self._lib.loon_transaction_append_files(self._handle, c_column_groups)
         check_result(result)
 
-    def add_delta_log(self, path: str, num_entries: int) -> None:
+    def add_delta_log(
+        self,
+        path: str,
+        num_entries: int,
+        file_size: int,
+        memory_size: int,
+        properties: Optional[Dict[str, str]] = None,
+    ) -> None:
         """
         Add a delta log to the transaction.
 
         Args:
             path: Relative path to the delta log file
             num_entries: Number of entries in the delta log
+            file_size: File size in bytes, or 0 if unknown
+            memory_size: Uncompressed size in bytes, or 0 if unknown
+            properties: Optional metadata
 
         Raises:
             ResourceError: If transaction is closed or committed
@@ -252,19 +269,37 @@ class Transaction:
 
         if num_entries < 0:
             raise InvalidArgumentError(f"num_entries must be non-negative, got {num_entries}")
-
+        if file_size < 0:
+            raise InvalidArgumentError(f"file_size must be non-negative, got {file_size}")
+        if memory_size < 0:
+            raise InvalidArgumentError(f"memory_size must be non-negative, got {memory_size}")
+        delta_properties = Properties(properties) if properties else None
         result = self._lib.loon_transaction_add_delta_log(
-            self._handle, path.encode("utf-8"), num_entries
+            self._handle,
+            path.encode("utf-8"),
+            num_entries,
+            file_size,
+            memory_size,
+            delta_properties._get_c_properties() if delta_properties else self._ffi.NULL,
         )
         check_result(result)
 
-    def update_stat(self, key: str, files: List[str], metadata: dict = None) -> None:
+    def update_stat(
+        self,
+        key: str,
+        files: List[str],
+        file_size: int,
+        memory_size: int,
+        metadata: Optional[Dict[str, str]] = None,
+    ) -> None:
         """
-        Add or update a stat entry.
+        Add or replace one stat entry, preserving other keys.
 
         Args:
             key: Stat key (e.g., "pk.delete", "bloomfilter", "bm25")
             files: List of file paths for this stat
+            file_size: Total file size in bytes for this key, or 0 if unknown
+            memory_size: Total uncompressed size in bytes for this key, or 0 if unknown
             metadata: Optional dict of string key-value metadata pairs
 
         Raises:
@@ -279,6 +314,10 @@ class Transaction:
 
         if not key:
             raise InvalidArgumentError("key cannot be empty")
+        if file_size < 0:
+            raise InvalidArgumentError(f"file_size must be non-negative, got {file_size}")
+        if memory_size < 0:
+            raise InvalidArgumentError(f"memory_size must be non-negative, got {memory_size}")
 
         # Build C array for files
         files_c = [self._ffi.new("char[]", f.encode("utf-8")) for f in files]
@@ -301,6 +340,8 @@ class Transaction:
             key.encode("utf-8"),
             files_array,
             len(files),
+            file_size,
+            memory_size,
             meta_keys_array,
             meta_vals_array,
             meta_len,

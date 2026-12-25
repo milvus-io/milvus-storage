@@ -16,6 +16,7 @@
 
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/format/vortex/vortex_planner.h"
+#include "common/key_retriever_c.h"
 #include "runtime/bridge_util.h"
 #include "vortex/vortex_bridge.h"
 
@@ -471,12 +472,11 @@ arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr> VortexFormatReader::Me
     const api::ColumnGroupFile& file,
     const std::shared_ptr<const api::Properties>& properties,
     const KeyRetriever& key_retriever) {
-  (void)key_retriever;
   ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, file.path));
   ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(file.path));
   auto reader = std::make_shared<VortexFormatReader>(
       std::move(fs), nullptr, uri.key, properties, std::vector<std::string>{},
-      file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize));
+      file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize), key_retriever);
   ARROW_RETURN_NOT_OK(reader->open());
   return create_metadata_from_reader(reader, file);
 }
@@ -485,17 +485,16 @@ folly::SemiFuture<arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr>>
 VortexFormatReader::MetaTrait::load_metadata_async(const api::ColumnGroupFile& file,
                                                    const std::shared_ptr<const api::Properties>& properties,
                                                    const KeyRetriever& key_retriever) {
-  (void)key_retriever;
-
   // Defer reader construction so cache followers can join the same-key
   // singleflight before the Tokio open is submitted.
   return folly::makeSemiFuture().deferValue(
-      [file, properties](folly::Unit) -> folly::SemiFuture<arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr>> {
+      [file, properties,
+       key_retriever](folly::Unit) -> folly::SemiFuture<arrow::Result<VortexFormatReader::MetaTrait::MetadataPtr>> {
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, file.path));
         FOLLY_ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(file.path));
         auto reader = std::make_shared<VortexFormatReader>(
             std::move(fs), nullptr, uri.key, properties, std::vector<std::string>{},
-            file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize));
+            file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize), key_retriever);
         // Snapshot immutable schema/split metadata only after async open succeeds.
         return reader->open_async().deferValue(
             [reader = std::move(reader), file](arrow::Status status) -> arrow::Result<MetadataPtr> {
@@ -546,12 +545,14 @@ VortexFormatReader::VortexFormatReader(const std::shared_ptr<arrow::fs::FileSyst
                                        const std::shared_ptr<const milvus_storage::api::Properties>& properties,
                                        const std::vector<std::string>& needed_columns,
                                        uint64_t file_size,
-                                       uint64_t footer_size)
+                                       uint64_t footer_size,
+                                       KeyRetriever key_retriever)
     : fs_holder_(std::make_shared<FileSystemWrapper>(fs)),
       proj_cols_(needed_columns),
       path_(path),
       read_schema_(schema),
       properties_(properties),
+      key_retriever_(std::move(key_retriever)),
       file_size_(file_size),
       footer_size_(footer_size),
       vxfile_(nullptr) {}
@@ -606,7 +607,7 @@ arrow::Status VortexFormatReader::open() {
   ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
                         api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
   auto vxfile = VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_, file_size_, footer_size_,
-                                       cache_initial_read);
+                                       cache_initial_read, key_retriever_);
   if (!vxfile.ok()) {
     return MakeBridgeErrorStatus("Failed to open vortex file", vxfile.status());
   }
@@ -688,10 +689,16 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
   };
   // Validation failures may call back synchronously, so transfer ownership
   // before crossing the FFI boundary.
-  auto* raw_ctx = ctx.release();
-
+  std::unique_ptr<CppKeyRetrieverContext> key_ctx;
+  if (key_retriever_) {
+    // Request the structured error-code prefix; Rust strips all callback diagnostic text.
+    key_ctx =
+        std::make_unique<CppKeyRetrieverContext>(CppKeyRetrieverContext{key_retriever_, /*include_diagnostic=*/true});
+  }
+  auto keys = ReleaseKeyRetriever(std::move(key_ctx));
   vortex_open_file_async(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_.data(), path_.size(), file_size_,
-                         footer_size_, cache_initial_read, vortex_open_async_callback, raw_ctx);
+                         footer_size_, cache_initial_read, keys.ctx, keys.retrieve_fn, keys.free_fn, keys.drop_ctx_fn,
+                         vortex_open_async_callback, ctx.release());
   if (!enable_statistics) {
     return semi_future;
   }

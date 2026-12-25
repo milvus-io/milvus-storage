@@ -54,9 +54,9 @@ delta_kernel_default_engine = { git = "https://github.com/delta-io/delta-kernel-
 z85 = "3"
 
 # Vortex Ecosystem
-vortex = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a", features = ["tokio"] }
-vortex-btrblocks = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a" }
-vortex-compressor = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a" }
+vortex = { git = "https://github.com/zilliztech/vortex", rev = "074b7abf0dec71993d1a388df40e14e83c741a89", features = ["tokio"] }
+vortex-btrblocks = { git = "https://github.com/zilliztech/vortex", rev = "074b7abf0dec71993d1a388df40e14e83c741a89" }
+vortex-compressor = { git = "https://github.com/zilliztech/vortex", rev = "074b7abf0dec71993d1a388df40e14e83c741a89" }
 
 # Lance Ecosystem
 # Cloud features remain enabled for native Lance writers. Lance reads use the
@@ -87,6 +87,7 @@ iceberg-storage-opendal = { version = "0.9", features = ["opendal-s3", "opendal-
 typetag = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 chrono = "0.4"
 uuid = { version = "1", features = ["v7"] }
 
@@ -122,7 +123,7 @@ cxx-build = "1.0.184"
 
 [patch.crates-io]
 # Keep Paimon on the same Vortex fork as the bridge.
-vortex = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a" }
+vortex = { git = "https://github.com/zilliztech/vortex", rev = "074b7abf0dec71993d1a388df40e14e83c741a89" }
 
 lance = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }
 lance-core = { git = "https://github.com/zilliztech/lance", rev = "3f4cf5fa6ea7ca1111406845e3a54cfc8d169bb9" }

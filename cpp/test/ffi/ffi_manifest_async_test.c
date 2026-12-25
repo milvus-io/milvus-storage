@@ -140,7 +140,7 @@ static void test_async_open_minio(void) {
   LoonFFIResult result = loon_transaction_open(path, &properties, 0, -1, 0, 0, &sync_transaction);
   ck_assert_msg(result.err_code == 0, "%s", result.message);
   loon_ffi_free_result(&result);
-  result = loon_transaction_add_delta_log(sync_transaction, "_delta/delete", 42);
+  result = loon_transaction_add_delta_log(sync_transaction, "_delta/delete", 42, 0, 0, NULL);
   ck_assert_int_eq(result.err_code, 0);
   loon_ffi_free_result(&result);
   int64_t version = -1;
@@ -168,7 +168,7 @@ static void test_async_open_minio(void) {
   ck_assert_int_eq(manifest->delta_logs.num_delta_logs, 1);
   loon_manifest_destroy(manifest);
   // A transaction must retain a normal filesystem after open completes.
-  result = loon_transaction_add_delta_log(state.transaction, "_delta/sync-after-open", 1);
+  result = loon_transaction_add_delta_log(state.transaction, "_delta/sync-after-open", 1, 0, 0, NULL);
   ck_assert_int_eq(result.err_code, 0);
   loon_ffi_free_result(&result);
   result = loon_transaction_commit(state.transaction, &version, NULL);
@@ -192,7 +192,7 @@ static void test_async_open_minio(void) {
       nanosleep(&delay, NULL);
     }
     loon_async_release(&operation);
-    result = loon_transaction_add_delta_log(state.transaction, "_delta/later-sync", 1);
+    result = loon_transaction_add_delta_log(state.transaction, "_delta/later-sync", 1, 0, 0, NULL);
     ck_assert_int_eq(result.err_code, 0);
     loon_ffi_free_result(&result);
     result = loon_transaction_commit(state.transaction, &version, NULL);
@@ -226,7 +226,7 @@ static void test_async_commit_roundtrip(void) {
   loon_async_release(&operation);
   ck_assert_int_eq(state.code, 0);
   LoonTransactionHandle transaction = state.transaction;
-  result = loon_transaction_add_delta_log(transaction, "_delta/delete", 42);
+  result = loon_transaction_add_delta_log(transaction, "_delta/delete", 42, 512, 1024, NULL);
   ck_assert_int_eq(result.err_code, 0);
   loon_ffi_free_result(&result);
   const char* columns[] = {"vector"};
@@ -245,7 +245,13 @@ static void test_async_commit_roundtrip(void) {
   ck_assert_int_eq(result.err_code, 0);
   loon_ffi_free_result(&result);
   const char* files[] = {"_stats/bloom"};
-  result = loon_transaction_update_stat(transaction, "bloom", files, 1, NULL, NULL, 0);
+  result = loon_transaction_update_stat(transaction, "bloom", files, 1, 128, 256, NULL, NULL, 0);
+  ck_assert_int_eq(result.err_code, 0);
+  loon_ffi_free_result(&result);
+  const int64_t fields[] = {100};
+  const char* voe_files[] = {"validity", "offsets"};
+  LoonVoeGroup voe = {0, fields, 1, voe_files, 2, 32};
+  result = loon_transaction_add_voe_group(transaction, voe);
   ck_assert_int_eq(result.err_code, 0);
   loon_ffi_free_result(&result);
   const char* lob_property_keys[] = {"future_lob_stat"};
@@ -293,6 +299,14 @@ static void test_async_commit_roundtrip(void) {
   ck_assert_int_eq(manifest->indexes.num_indexes, 1);
   ck_assert_int_eq(manifest->delta_logs.num_delta_logs, 1);
   ck_assert_int_eq(manifest->stats.num_stats, 1);
+  ck_assert_int_eq(manifest->stats.file_sizes[0], 128);
+  ck_assert_int_eq(manifest->stats.memory_sizes[0], 256);
+  ck_assert_int_eq(manifest->summary.file_size, 512 + 128 + 128 + 32);
+  ck_assert_int_eq(manifest->summary.memory_size, 1024 + 256 + 512);
+  ck_assert_int_eq(manifest->summary.file_size_missing_mask,
+                   LOON_MANIFEST_FILE_COLUMN_GROUP | LOON_MANIFEST_FILE_INDEX);
+  ck_assert_int_eq(manifest->summary.memory_size_missing_mask,
+                   LOON_MANIFEST_FILE_COLUMN_GROUP | LOON_MANIFEST_FILE_INDEX);
   ck_assert_int_eq(manifest->lob_files.num_files, 1);
   ck_assert_int_eq(manifest->lob_files.files[0].total_bytes, 512);
   ck_assert_int_eq(manifest->lob_files.files[0].num_properties, 1);
@@ -310,7 +324,10 @@ static void test_async_commit_roundtrip(void) {
   result = loon_transaction_drop_index(transaction, 7);
   ck_assert_int_eq(result.err_code, 0);
   loon_ffi_free_result(&result);
-  result = loon_transaction_add_delta_log(transaction, "_delta/second", 2);
+  result = loon_transaction_drop_voe_field(transaction, 100);
+  ck_assert_int_eq(result.err_code, 0);
+  loon_ffi_free_result(&result);
+  result = loon_transaction_add_delta_log(transaction, "_delta/second", 2, 0, 0, NULL);
   ck_assert_int_eq(result.err_code, 0);
   loon_ffi_free_result(&result);
   state.calls = 0;
@@ -332,6 +349,16 @@ static void test_async_commit_roundtrip(void) {
   ck_assert_int_eq(manifest->column_groups.column_group_array[0].num_of_files, 2);
   ck_assert_int_eq(manifest->indexes.num_indexes, 0);
   ck_assert_int_eq(manifest->delta_logs.num_delta_logs, 2);
+  ck_assert_int_eq(manifest->delta_logs.file_sizes[0], 512);
+  ck_assert_int_eq(manifest->delta_logs.memory_sizes[0], 1024);
+  ck_assert_int_eq(manifest->delta_logs.file_sizes[1], 0);
+  ck_assert_int_eq(manifest->delta_logs.memory_sizes[1], 0);
+  ck_assert_int_eq(manifest->summary.file_size, 512 + 128 + 128);
+  ck_assert_int_eq(manifest->summary.memory_size, 1024 + 256 + 512);
+  ck_assert_int_eq(manifest->summary.file_size_missing_mask,
+                   LOON_MANIFEST_FILE_COLUMN_GROUP | LOON_MANIFEST_FILE_DELTA_LOG);
+  ck_assert_int_eq(manifest->summary.memory_size_missing_mask,
+                   LOON_MANIFEST_FILE_COLUMN_GROUP | LOON_MANIFEST_FILE_DELTA_LOG);
   ck_assert_int_eq(manifest->lob_files.num_files, 1);
   ck_assert_int_eq(manifest->lob_files.files[0].num_properties, 1);
   ck_assert_str_eq(manifest->lob_files.files[0].property_keys[0], "future_lob_stat");
@@ -472,7 +499,7 @@ static void test_async_context_isolation(void) {
   loon_ffi_free_result(&result);
   loon_async_context_destroy(first);
   // Rejection must leave the transaction available to another context.
-  result = loon_transaction_add_delta_log(transaction, "_delta/context", 1);
+  result = loon_transaction_add_delta_log(transaction, "_delta/context", 1, 0, 0, NULL);
   ck_assert_int_eq(result.err_code, 0);
   loon_ffi_free_result(&result);
   state.expected_executor = &executor;

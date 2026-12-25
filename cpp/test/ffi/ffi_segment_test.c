@@ -243,6 +243,10 @@ static void test_segment_error_handling(void) {
   ck_assert(!loon_ffi_is_success(&rc));
   loon_ffi_free_result(&rc);
 
+  rc = loon_segment_writer_new_with_keyretriever(NULL, NULL, NULL, NULL, NULL);
+  ck_assert(!loon_ffi_is_success(&rc));
+  loon_ffi_free_result(&rc);
+
   rc = loon_segment_writer_write(0, NULL);
   ck_assert(!loon_ffi_is_success(&rc));
   loon_ffi_free_result(&rc);
@@ -259,6 +263,10 @@ static void test_segment_error_handling(void) {
   loon_segment_write_output_free(NULL);
 
   rc = loon_segment_reader_open(NULL, -1, -1, NULL, NULL, 0, NULL, NULL, NULL);
+  ck_assert(!loon_ffi_is_success(&rc));
+  loon_ffi_free_result(&rc);
+
+  rc = loon_segment_reader_open_with_keyretriever(NULL, -1, -1, NULL, NULL, 0, NULL, NULL, NULL, NULL);
   ck_assert(!loon_ffi_is_success(&rc));
   loon_ffi_free_result(&rc);
 
