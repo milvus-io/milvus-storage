@@ -17,8 +17,8 @@ The benchmark executable is located at `build/Release/benchmark/benchmark`.
 # Run all benchmarks
 ./build/Release/benchmark/benchmark
 
-# Filter by regex
-./build/Release/benchmark/benchmark --benchmark_filter="Typical/"
+# List the daily cases without connecting to storage
+./build/Release/benchmark/benchmark --benchmark_filter='^Typical/' --benchmark_list_tests
 
 # Multiple patterns (use | separator)
 ./build/Release/benchmark/benchmark --benchmark_filter="MilvusStorage_Read|MilvusStorage_Take"
@@ -138,8 +138,72 @@ Simple read/write performance tests for quick validation:
 
 ## Typical Benchmarks
 
-Benchmarks with `Typical/` prefix are representative tests with common parameter configurations, suitable for quick validation:
+Run this command from the repository root in Jenkins or locally.
 
 ```bash
-./build/Release/benchmark/benchmark --benchmark_filter="Typical/"
+cpp/scripts/nightly-benchmark.sh
 ```
+
+The agent needs the [C++ build environment](../../README.md), Python 3 and
+an existing MinIO test bucket. Supply `TEST_ENV_ADDRESS`, `TEST_ENV_BUCKET_NAME`,
+`TEST_ENV_ACCESS_KEY`, `TEST_ENV_SECRET_KEY` and `TEST_ENV_REGION` through the
+job environment. The defaults match the local test server on port 9000,
+bucket `test-bucket` and region `us-east-1`. Set `TEST_ENV_USE_SSL=true` for HTTPS.
+Jenkins manages MinIO and CPU placement. Each fixture creates and deletes its
+own directory under `format_benchmark/`.
+
+The script builds Release with tests and ASAN disabled. It requests FIU, JNI
+and Python bindings off and records the actual values in `system-info.txt`
+because a reused CMake cache can retain earlier settings.
+It checks the exact `^Typical/` registrations and runs all 22 cases in three
+separate processes. Each round checks names, row counts, timing, throughput
+and RSS as applicable. A missing, duplicate, skipped or failed case fails the job.
+The script ignores `CUSTOM_SEGMENT_PATH` and uses repeatable synthetic inputs.
+
+### Jenkins artifacts
+
+Archive `benchmark-results/` from the repository root, including on failure.
+The directory contains build and system information, the registration list,
+each process's JSON and log, and the HTML and JSON summaries. The report shows
+median latency, throughput and reader memory. Real-time CV is the sample
+standard deviation divided by the mean. A CV above 10% produces a warning.
+
+The first successful run saves `last-success.json`. A reused workspace compares
+the next run with this file. For a clean workspace, set `BENCHMARK_BASELINE`
+to the absolute path of a previous successful `summary.json` outside the output
+directory. Only matching cases are compared. New cases have no previous time,
+and retired cases do not block a run. Positive latency changes indicate a
+slowdown. Failed runs leave the last successful baseline intact.
+
+### Daily cases
+
+The matrix has 11 cases each for Parquet and Vortex.
+
+| Case under `Typical/` | Workload per format | Cases per format |
+|---|---|---:|
+| `MilvusStorage_Write` | Write and commit a transaction | 1 |
+| `MilvusStorage_Read` | Open and scan with a 1- or 8-thread pool | 2 |
+| `MilvusStorage_Take` | Take 1,000 random rows with one thread | 1 |
+| `ReadProjection` | Read one column with an 8-thread pool | 1 |
+| `MilvusStorage_MultiReader` | 16 concurrent readers sharing an 8-thread pool | 1 |
+| `OpenManyFormatReadersRSS` | Open 10,000 readers sharing one metadata object | 1 |
+| `CrtReader/ConcurrentOpenRead` | 16 readers, one chunk each, CRT off and on | 2 |
+| `CrtReader/ConcurrentOpenTake` | 16 readers, three rows each, CRT off and on | 2 |
+
+Compare `real_time` for latency and `rss_reader_delta` for reader memory.
+Run a fresh process for each memory sample. With `--benchmark_repetitions`,
+the allocator can reuse memory from earlier repetitions and reduce the
+observed RSS increase. `peak_memory` is the process-wide high-water mark.
+
+The CRT cases require remote storage. Their names encode `format` (0 for
+Parquet, 1 for Vortex) and `crt` (0 for off, 1 for on). Both modes use the
+same synchronous Reader calls and time the read after opening and warming
+up the readers. For local files, run the other 14 cases from `cpp/`.
+
+```bash
+TEST_ENV_STORAGE_TYPE=local ./build/Release/benchmark/benchmark \
+  --benchmark_filter='^Typical/(MilvusStorage_|ReadProjection_|OpenManyFormatReadersRSS_)'
+```
+
+Run V2/V3 and Lance Native comparisons separately with
+`--benchmark_filter='^(V2V3BenchFixture/|StorageLayerFixture/LanceNative_)'`.

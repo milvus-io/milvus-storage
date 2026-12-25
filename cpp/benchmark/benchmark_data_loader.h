@@ -31,7 +31,7 @@ namespace benchmark {
 //=============================================================================
 
 enum class DataLoaderType {
-  SYNTHETIC = 0,  // Use CreateTestData/CreateTestSchema
+  SYNTHETIC = 0,  // Generate deterministic benchmark data
   MILVUS_SEGMENT  // Load from Milvus segment directory
 };
 

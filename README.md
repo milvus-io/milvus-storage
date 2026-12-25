@@ -149,9 +149,12 @@ make test
 # Test with MinIO, RustFS, and Azurite
 make test-all
 
-# Run benchmarks
-./build/Release/benchmark/benchmark --benchmark_filter="Typical/"
+# Build, run and report the daily suite using the configured MinIO test bucket
+./scripts/nightly-benchmark.sh
 ```
+
+See [Typical benchmarks](cpp/benchmark/benchmark.md#typical-benchmarks) for the
+Jenkins entry point, storage settings and comparison reports.
 
 ### Integration Tests (Python)
 

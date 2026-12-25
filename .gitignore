@@ -16,6 +16,7 @@ AGENTS.md
 compile_commands.json
 CMakeUserPresets.json
 dist/*
+/benchmark-results/
 
 # C++ and Conan
 cpp/build/*

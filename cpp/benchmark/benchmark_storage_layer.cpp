@@ -75,11 +75,17 @@ class StorageLayerFixture : public FormatBenchFixtureBase<> {
   public:
   void SetUp(::benchmark::State& st) override {
     FormatBenchFixtureBase<>::SetUp(st);
+    if (st.skipped()) {
+      return;
+    }
 
     // Get schema from data loader
     schema_ = GetLoaderSchema();
 
     // Pre-load all batches for write benchmarks (measure pure write performance)
+    // Google Benchmark reuses the fixture for calibration and repetitions.
+    total_bytes_ = 0;
+    total_rows_ = 0;
     auto reader_result = GetLoaderBatchReader();
     if (!reader_result.ok()) {
       st.SkipWithError(("Failed to get batch reader: " + reader_result.status().ToString()).c_str());
@@ -212,13 +218,17 @@ class StorageLayerFixture : public FormatBenchFixtureBase<> {
 
     ARROW_ASSIGN_OR_RAISE(auto batch_reader, reader->get_record_batch_reader());
 
+    int64_t rows = 0;
     std::shared_ptr<arrow::RecordBatch> batch;
     while (true) {
       ARROW_RETURN_NOT_OK(batch_reader->ReadNext(&batch));
       if (!batch) {
         break;
       }
-      // No stats collection in benchmark loop
+      rows += batch->num_rows();
+    }
+    if (rows != total_rows_) {
+      return arrow::Status::Invalid("Scan returned ", rows, " rows, expected ", total_rows_);
     }
     return arrow::Status::OK();
   }
@@ -241,14 +251,15 @@ class StorageLayerFixture : public FormatBenchFixtureBase<> {
 
     ARROW_ASSIGN_OR_RAISE(auto table, reader->take(indices));
     out_rows += table->num_rows();
-    for (int i = 0; i < table->num_columns(); ++i) {
-      for (const auto& chunk : table->column(i)->chunks()) {
-        for (const auto& buffer : chunk->data()->buffers) {
-          if (buffer) {
-            out_bytes += buffer->size();
-          }
-        }
+    // Measure the logical rows selected, including vector values in nested arrays.
+    arrow::TableBatchReader batches(*table);
+    std::shared_ptr<arrow::RecordBatch> batch;
+    while (true) {
+      ARROW_RETURN_NOT_OK(batches.ReadNext(&batch));
+      if (!batch) {
+        break;
       }
+      out_bytes += CalculateRawDataSize(batch);
     }
     return arrow::Status::OK();
   }
@@ -267,7 +278,9 @@ class StorageLayerFixture : public FormatBenchFixtureBase<> {
     }
 
     ARROW_ASSIGN_OR_RAISE(auto table, reader->take(indices));
-    // No stats collection in benchmark loop
+    if (table->num_rows() != static_cast<int64_t>(indices.size())) {
+      return arrow::Status::Invalid("Take returned ", table->num_rows(), " rows, expected ", indices.size());
+    }
     return arrow::Status::OK();
   }
 
@@ -669,24 +682,6 @@ BENCHMARK_REGISTER_F(StorageLayerFixture, LanceNative_Take)
     ->Unit(::benchmark::kMillisecond)
     ->UseRealTime();
 
-// Typical: Lance benchmarks
-BENCHMARK_REGISTER_F(StorageLayerFixture, LanceNative_WriteCommit)
-    ->Name("Typical/Lance_Write")
-    ->Unit(::benchmark::kMillisecond)
-    ->UseRealTime();
-
-BENCHMARK_REGISTER_F(StorageLayerFixture, LanceNative_OpenRead)
-    ->Name("Typical/Lance_Read")
-    ->Args({8})  // 8 threads
-    ->Unit(::benchmark::kMillisecond)
-    ->UseRealTime();
-
-BENCHMARK_REGISTER_F(StorageLayerFixture, LanceNative_Take)
-    ->Name("Typical/Lance_Take")
-    ->Args({1000, 8})  // 1000 rows + 8 threads
-    ->Unit(::benchmark::kMillisecond)
-    ->UseRealTime();
-
 //=============================================================================
 // Lance Multi-Reader Concurrency Benchmark
 //=============================================================================
@@ -819,7 +814,7 @@ BENCHMARK_DEFINE_F(StorageLayerFixture, MilvusStorage_MultiReader)(::benchmark::
     std::vector<std::thread> reader_threads;
     std::atomic<int64_t> rows_read{0};
     std::atomic<int64_t> bytes_read{0};
-    std::atomic<bool> has_error{false};
+    std::vector<arrow::Status> reader_statuses(num_readers);
 
     // Launch N reader threads, each opens its own transaction
     reader_threads.reserve(num_readers);
@@ -849,9 +844,7 @@ BENCHMARK_DEFINE_F(StorageLayerFixture, MilvusStorage_MultiReader)(::benchmark::
           return arrow::Status::OK();
         };
 
-        if (!read_all().ok()) {
-          has_error = true;
-        }
+        reader_statuses[i] = read_all();
       });
     }
 
@@ -860,9 +853,8 @@ BENCHMARK_DEFINE_F(StorageLayerFixture, MilvusStorage_MultiReader)(::benchmark::
       t.join();
     }
 
-    if (has_error) {
-      st.SkipWithError("Reader error in concurrent read");
-      return;
+    for (const auto& status : reader_statuses) {
+      BENCH_ASSERT_STATUS_OK(status, st);
     }
 
     total_rows += rows_read.load();
@@ -890,8 +882,8 @@ BENCHMARK_REGISTER_F(StorageLayerFixture, MilvusStorage_MultiReader)
     ->UseRealTime();
 
 //=============================================================================
-// Typical Benchmarks (Quick validation with representative parameters)
-// Run with: --benchmark_filter="Typical/"
+// Typical Benchmarks
+// Run with: --benchmark_filter="^Typical/"
 //=============================================================================
 
 // Typical: MilvusStorage Parquet
@@ -919,9 +911,9 @@ BENCHMARK_REGISTER_F(StorageLayerFixture, MilvusStorage_Take)
     ->Unit(::benchmark::kMillisecond)
     ->UseRealTime();
 
-BENCHMARK_REGISTER_F(StorageLayerFixture, MilvusStorage_Take)
-    ->Name("Typical/MilvusStorage_Take_Parquet")
-    ->Args({0, 1000, 8})  // Parquet + 1000 rows + 8 threads
+BENCHMARK_REGISTER_F(StorageLayerFixture, MilvusStorage_MultiReader)
+    ->Name("Typical/MilvusStorage_MultiReader_Parquet")
+    ->Args({0, 16, 8})  // Parquet + 16 readers + 8 pool threads
     ->Unit(::benchmark::kMillisecond)
     ->UseRealTime();
 
@@ -950,9 +942,9 @@ BENCHMARK_REGISTER_F(StorageLayerFixture, MilvusStorage_Take)
     ->Unit(::benchmark::kMillisecond)
     ->UseRealTime();
 
-BENCHMARK_REGISTER_F(StorageLayerFixture, MilvusStorage_Take)
-    ->Name("Typical/MilvusStorage_Take_Vortex_8T")
-    ->Args({1, 1000, 8})  // Vortex + 1000 rows + 8 threads
+BENCHMARK_REGISTER_F(StorageLayerFixture, MilvusStorage_MultiReader)
+    ->Name("Typical/MilvusStorage_MultiReader_Vortex")
+    ->Args({1, 16, 8})  // Vortex + 16 readers + 8 pool threads
     ->Unit(::benchmark::kMillisecond)
     ->UseRealTime();
 

@@ -80,7 +80,7 @@ struct PreparedData {
   std::shared_ptr<ColumnGroups> column_groups;
   std::shared_ptr<std::vector<std::string>> projection;
   uint64_t file_size = 0;
-  size_t chunk_count = 0;
+  std::vector<uint64_t> chunk_rows;
 };
 
 constexpr size_t kTakeRowsPerReader = 3;
@@ -91,6 +91,7 @@ constexpr size_t kTakeNumRows = 40960;
 constexpr size_t kReadNumRows = 40960;
 constexpr size_t kReadVectorDim = 128;
 constexpr size_t kReadThreads = 512;
+constexpr size_t kTypicalReaders = 16;
 constexpr size_t kGetAllChunksThreads = 128;
 constexpr size_t kGetAllChunksRawBytes = 64ULL * 1024 * 1024;
 constexpr size_t kGetAllChunksNumRows = kGetAllChunksRawBytes / kTakeVectorRowBytes;
@@ -363,7 +364,7 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
 
   bool CheckCommonRequirements(::benchmark::State& st, const std::string& format, CrtIoMode mode) {
     if (!IsCloudEnv()) {
-      st.SkipWithError("CRT reader benchmark requires STORAGE_TYPE=remote");
+      st.SkipWithError("CRT reader benchmark requires TEST_ENV_STORAGE_TYPE=remote");
       return false;
     }
     if (!CheckFormatAvailable(st, format)) {
@@ -406,17 +407,16 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
       return arrow::Status::Invalid("Failed to create CRT reader benchmark reader");
     }
     ARROW_ASSIGN_OR_RAISE(auto chunk_reader, reader->get_chunk_reader(0, projection));
-    const auto chunk_count = chunk_reader->total_number_of_chunks();
-    if (chunk_count == 0) {
+    if (chunk_reader->total_number_of_chunks() == 0) {
       return arrow::Status::Invalid("Prepared CRT reader benchmark data has no readable chunks");
     }
+    ARROW_ASSIGN_OR_RAISE(out->chunk_rows, chunk_reader->get_chunk_rows());
 
     const auto& file = (*cgs)[0]->files[0];
     out->schema = loader.schema();
     out->column_groups = std::move(cgs);
     out->projection = projection;
     out->file_size = file.Get<uint64_t>(api::kPropertyFileSize);
-    out->chunk_count = chunk_count;
     return arrow::Status::OK();
   }
 
@@ -489,7 +489,7 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
         }
 
         for (size_t i = 0; i < warmup_reads; ++i) {
-          const auto chunk_index = static_cast<int64_t>((reader_id + i) % prepared.chunk_count);
+          const auto chunk_index = static_cast<int64_t>((reader_id + i) % prepared.chunk_rows.size());
           auto maybe_batch = chunk_reader->get_chunk(chunk_index);
           if (!maybe_batch.ok()) {
             fail(maybe_batch.status().ToString(), false);
@@ -508,7 +508,7 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
         }
 
         for (size_t i = 0; i < chunks_per_reader; ++i) {
-          const auto chunk_index = static_cast<int64_t>((reader_id + i) % prepared.chunk_count);
+          const auto chunk_index = static_cast<int64_t>((reader_id + i) % prepared.chunk_rows.size());
           auto maybe_batch = chunk_reader->get_chunk(chunk_index);
           if (!maybe_batch.ok()) {
             fail(maybe_batch.status().ToString(), false);
@@ -925,7 +925,7 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
     st.counters["warmup_reads"] =
         ::benchmark::Counter(static_cast<double>(warmup_reads), ::benchmark::Counter::kDefaults);
     st.counters["chunks"] =
-        ::benchmark::Counter(static_cast<double>(prepared.chunk_count), ::benchmark::Counter::kDefaults);
+        ::benchmark::Counter(static_cast<double>(prepared.chunk_rows.size()), ::benchmark::Counter::kDefaults);
     st.counters["open_wall_ms"] = ::benchmark::Counter(total_open_wall_ms, ::benchmark::Counter::kAvgIterations);
     st.counters["warmup_wall_ms"] = ::benchmark::Counter(total_warmup_wall_ms, ::benchmark::Counter::kAvgIterations);
     st.counters["read_wall_ms"] = ::benchmark::Counter(total_read_wall_ms, ::benchmark::Counter::kAvgIterations);
@@ -934,7 +934,7 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
         ::benchmark::Counter(static_cast<double>(peak_threads), ::benchmark::Counter::kDefaults);
     ReportThroughput(st, total_bytes_read, total_rows_read);
     ReportSize(st, "read_payload", total_bytes_read);
-    ReportSize(st, "file_size", static_cast<int64_t>(prepared.file_size));
+    ReportSize(st, "file_size", static_cast<int64_t>(prepared.file_size), ::benchmark::Counter::kDefaults);
     st.SetLabel(format + "/" + CrtIoModeName(mode) + "/" + std::to_string(reader_count) + "readers/" + label_suffix +
                 "/" + config.label);
   }
@@ -956,8 +956,8 @@ class CrtReaderBenchmark : public FormatBenchFixtureBase<false, false> {
     BENCH_ASSERT_STATUS_OK(PrepareData(format, properties, config, VectorProjection(), &prepared), st);
 
     std::vector<int64_t> chunk_indices;
-    chunk_indices.reserve(prepared.chunk_count);
-    for (size_t i = 0; i < prepared.chunk_count; ++i) {
+    chunk_indices.reserve(prepared.chunk_rows.size());
+    for (size_t i = 0; i < prepared.chunk_rows.size(); ++i) {
       chunk_indices.emplace_back(static_cast<int64_t>(i));
     }
 
@@ -1009,6 +1009,13 @@ BENCHMARK_DEFINE_F(CrtReaderBenchmark, ConcurrentOpenRead)(::benchmark::State& s
   auto config = FullSyntheticConfig();
   BENCH_ASSERT_STATUS_OK(PrepareData(format, properties, config, nullptr, &prepared), st);
 
+  // Each reader takes one chunk. Derive the expected count from the file before timing the reads.
+  int64_t expected_rows = 0;
+  for (size_t reader_id = 0; reader_id < reader_count; ++reader_id) {
+    expected_rows += static_cast<int64_t>(prepared.chunk_rows[reader_id % prepared.chunk_rows.size()]);
+  }
+  st.counters["expected_rows"] = static_cast<double>(expected_rows);
+
   double total_open_wall_ms = 0;
   double total_warmup_wall_ms = 0;
   double total_read_wall_ms = 0;
@@ -1022,6 +1029,11 @@ BENCHMARK_DEFINE_F(CrtReaderBenchmark, ConcurrentOpenRead)(::benchmark::State& s
     BENCH_ASSERT_AND_ASSIGN(
         auto metrics, RunConcurrentChunkReaders(prepared, properties, reader_count, chunks_per_reader, warmup_reads),
         st);
+    if (metrics.rows_read != expected_rows) {
+      st.SkipWithError("Chunk readers returned " + std::to_string(metrics.rows_read) + " rows, expected " +
+                       std::to_string(expected_rows));
+      return;
+    }
     st.SetIterationTime(metrics.read_wall_ms / 1000.0);
     total_open_wall_ms += metrics.open_wall_ms;
     total_warmup_wall_ms += metrics.warmup_wall_ms;
@@ -1168,6 +1180,30 @@ BENCHMARK_REGISTER_F(CrtReaderBenchmark, ConcurrentOpenGetAllChunksCompressed)
         {static_cast<int64_t>(CrtIoMode::Block), static_cast<int64_t>(CrtIoMode::AsyncCrt)},
         {kGetAllChunksCompressedThreads},
     })
+    ->Unit(::benchmark::kMillisecond)
+    ->UseManualTime();
+
+// Keep the daily MinIO comparison at the same concurrency as MilvusStorage_MultiReader.
+BENCHMARK_REGISTER_F(CrtReaderBenchmark, ConcurrentOpenRead)
+    ->Name("Typical/CrtReader/ConcurrentOpenRead")
+    ->ArgsProduct({
+        {0, 1},
+        {static_cast<int64_t>(CrtIoMode::Block), static_cast<int64_t>(CrtIoMode::AsyncCrt)},
+        {kTypicalReaders},
+    })
+    ->ArgNames({"format", "crt", "readers"})
+    ->Unit(::benchmark::kMillisecond)
+    ->UseManualTime();
+
+BENCHMARK_REGISTER_F(CrtReaderBenchmark, ConcurrentOpenTake)
+    ->Name("Typical/CrtReader/ConcurrentOpenTake")
+    ->ArgsProduct({
+        {0, 1},
+        {static_cast<int64_t>(CrtIoMode::Block), static_cast<int64_t>(CrtIoMode::AsyncCrt)},
+        {kTypicalReaders},
+        {kTakeRowsPerReader},
+    })
+    ->ArgNames({"format", "crt", "readers", "rows"})
     ->Unit(::benchmark::kMillisecond)
     ->UseManualTime();
 

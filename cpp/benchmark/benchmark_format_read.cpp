@@ -214,6 +214,9 @@ class FormatReadBenchmark : public FormatBenchFixtureBase<> {
   public:
   void SetUp(::benchmark::State& st) override {
     FormatBenchFixtureBase<>::SetUp(st);
+    if (st.skipped()) {
+      return;
+    }
 
     // Get schema from data loader
     schema_ = GetLoaderSchema();
@@ -968,20 +971,8 @@ BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadEncrypted)
 
 //=============================================================================
 // Typical Benchmarks
-// Run with: --benchmark_filter="Typical/"
+// Run with: --benchmark_filter="^Typical/"
 //=============================================================================
-
-BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadFullScan)
-    ->Name("Typical/ReadFullScan_Parquet")
-    ->Args({0, 8, 1})  // Parquet + 8 threads + Default
-    ->Unit(::benchmark::kMillisecond)
-    ->UseRealTime();
-
-BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadFullScan)
-    ->Name("Typical/ReadFullScan_Vortex")
-    ->Args({1, 8, 1})  // Vortex + 8 threads + Default
-    ->Unit(::benchmark::kMillisecond)
-    ->UseRealTime();
 
 BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadProjection)
     ->Name("Typical/ReadProjection_Parquet")
@@ -995,15 +986,17 @@ BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadProjection)
     ->Unit(::benchmark::kMillisecond)
     ->UseRealTime();
 
-BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadTake)
-    ->Name("Typical/ReadTake_Parquet")
-    ->Args({0, 1000, 1, 8, 1})  // Parquet + 1000 rows + Random + 8 threads + Default
+BENCHMARK_REGISTER_F(FormatReadBenchmark, OpenManyFormatReadersRSS)
+    ->Name("Typical/OpenManyFormatReadersRSS_Parquet")
+    ->Args({0, 10000})
+    ->Iterations(1)
     ->Unit(::benchmark::kMillisecond)
     ->UseRealTime();
 
-BENCHMARK_REGISTER_F(FormatReadBenchmark, ReadTake)
-    ->Name("Typical/ReadTake_Vortex")
-    ->Args({1, 1000, 1, 8, 1})  // Vortex + 1000 rows + Random + 8 threads + Default
+BENCHMARK_REGISTER_F(FormatReadBenchmark, OpenManyFormatReadersRSS)
+    ->Name("Typical/OpenManyFormatReadersRSS_Vortex")
+    ->Args({1, 10000})
+    ->Iterations(1)
     ->Unit(::benchmark::kMillisecond)
     ->UseRealTime();
 

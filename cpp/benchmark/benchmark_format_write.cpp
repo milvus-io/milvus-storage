@@ -416,37 +416,6 @@ BENCHMARK_REGISTER_F(FormatWriteBenchmark, CompressionAnalysis)
     ->Iterations(3);  // Few iterations since we're measuring file size
 
 //=============================================================================
-// Typical Benchmarks
-// Run with: --benchmark_filter="Typical/"
-//=============================================================================
-
-BENCHMARK_REGISTER_F(FormatWriteBenchmark, WriteComparison)
-    ->Name("Typical/FormatWrite_Parquet")
-    ->Args({0, 1, 1})  // Parquet + Medium + Default
-    ->Unit(::benchmark::kMillisecond)
-    ->UseRealTime();
-
-BENCHMARK_REGISTER_F(FormatWriteBenchmark, WriteComparison)
-    ->Name("Typical/FormatWrite_Vortex")
-    ->Args({1, 1, 1})  // Vortex + Medium + Default
-    ->Unit(::benchmark::kMillisecond)
-    ->UseRealTime();
-
-BENCHMARK_REGISTER_F(FormatWriteBenchmark, CompressionAnalysis)
-    ->Name("Typical/Compression_Parquet")
-    ->Args({0, 1})  // Parquet + Medium
-    ->Unit(::benchmark::kMillisecond)
-    ->UseRealTime()
-    ->Iterations(3);
-
-BENCHMARK_REGISTER_F(FormatWriteBenchmark, CompressionAnalysis)
-    ->Name("Typical/Compression_Vortex")
-    ->Args({1, 1})  // Vortex + Medium
-    ->Unit(::benchmark::kMillisecond)
-    ->UseRealTime()
-    ->Iterations(3);
-
-//=============================================================================
 // Parquet Backend Comparison Benchmarks
 // Run with: --benchmark_filter="ParquetBackendBench/"
 // Exclude with: --benchmark_filter="-ParquetBackendBench/"
