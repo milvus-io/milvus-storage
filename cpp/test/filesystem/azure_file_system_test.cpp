@@ -37,6 +37,7 @@
 #include <arrow/util/thread_pool.h>
 #include <arrow/util/io_util.h>
 #include <azure/core/http/http.hpp>
+#include <azure/core/url.hpp>
 #include <azure/storage/blobs.hpp>
 #include <azure/storage/files/datalake.hpp>
 
@@ -54,6 +55,21 @@ class TestAzureOptions : public ::testing::Test {
   static void ConfigureToken(AzureOptions& options,
                              std::shared_ptr<Azure::Core::Credentials::TokenCredential> credential) {
     options.token_credential_ = std::move(credential);
+  }
+
+  static Result<std::shared_ptr<AzureFileSystem>> MakeBlobLookupFilesystem(AzureOptions options,
+                                                                           bool workload_identity = true,
+                                                                           bool force_flat = true) {
+    options.force_flat_namespace = force_flat;
+    ARROW_RETURN_NOT_OK(options.ConfigureAnonymousCredential());
+    ARROW_ASSIGN_OR_RAISE(auto fs, AzureFileSystem::Make(options));
+    if (workload_identity) {
+      // The SDK refuses bearer credentials over loopback HTTP. Keep the anonymous
+      // transport and select the credential policy on the test filesystem only.
+      auto& policy = const_cast<AzureOptions&>(fs->options());
+      policy.credential_kind_ = AzureOptions::CredentialKind::kWorkloadIdentity;
+    }
+    return fs;
   }
 
   using TokenCallback = std::function<Azure::Core::Credentials::AccessToken()>;
@@ -1081,6 +1097,145 @@ TEST_F(TestAzureOptions, ExplicitCancellationBeforeDataDeadlineStaysCancelled) {
   const auto status = (*fs)->GetFileInfo("container").status();
   EXPECT_TRUE(status.IsCancelled()) << status;
   EXPECT_EQ(ExtendStatusDetail::UnwrapStatus(status), nullptr);
+}
+
+namespace {
+
+std::string BlobListResponse(const std::string& name = {}) {
+  std::string body =
+      "<?xml version=\"1.0\" encoding=\"utf-8\"?><EnumerationResults ContainerName=\"container\"><Blobs>";
+  if (!name.empty()) {
+    body += "<Blob><Name>" + name +
+            "</Name><Properties><Last-Modified>Wed, 01 Jan 2025 00:00:00 GMT</Last-Modified>"
+            "<Content-Length>42</Content-Length><BlobType>BlockBlob</BlobType></Properties></Blob>";
+  }
+  body += "</Blobs><NextMarker /></EnumerationResults>";
+  return "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: " + std::to_string(body.size()) +
+         "\r\nConnection: close\r\n\r\n" + body;
+}
+
+std::string BlobPermissionDenied(int request_id, const std::string& code = "AuthorizationPermissionMismatch") {
+  return "HTTP/1.1 403 Forbidden\r\nx-ms-error-code: " + code + "\r\nx-ms-request-id: denied-" +
+         std::to_string(request_id) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+}
+
+}  // namespace
+
+TEST_F(TestAzureOptions, FlatBlobLookupRetriesOnlyTheDeniedList) {
+  for (const bool trailing_slash : {false, true}) {
+    SCOPED_TRACE(trailing_slash);
+    std::atomic<int> lookups{0};
+    std::atomic<int> probes{0};
+    DelayedAzureServer server([&](const std::string& line) {
+      EXPECT_TRUE(line.starts_with("GET "));
+      EXPECT_NE(line.find("comp=list"), std::string::npos);
+      if (line.find("delimiter=") != std::string::npos) {
+        ++lookups;
+        if (trailing_slash) {
+          return std::make_pair(BlobListResponse("blob.txt"), std::string());
+        }
+      } else {
+        ++probes;
+        EXPECT_NE(Azure::Core::Url::Decode(line).find("prefix=blob/"), std::string::npos);
+      }
+      const auto count = trailing_slash ? probes.load() : lookups.load();
+      return std::make_pair(
+          count == 1 ? BlobPermissionDenied(count) : BlobListResponse(trailing_slash ? "blob/child" : "blob"),
+          std::string());
+    });
+    const auto fs = MakeBlobLookupFilesystem(LoopbackOptions(server, 5000));
+    ASSERT_TRUE(fs.ok()) << fs.status();
+    const auto info = (*fs)->GetFileInfo("container/blob");
+    ASSERT_TRUE(info.ok()) << info.status();
+    EXPECT_EQ(info->type(), trailing_slash ? FileType::Directory : FileType::File);
+    EXPECT_EQ(lookups.load(), trailing_slash ? 1 : 2);
+    EXPECT_EQ(probes.load(), trailing_slash ? 2 : 0);
+  }
+}
+
+TEST_F(TestAzureOptions, FlatBlobLookupStillMapsMissingContainerToNotFound) {
+  std::atomic<int> requests{0};
+  DelayedAzureServer server([&](const std::string& line) {
+    EXPECT_NE(line.find("comp=list"), std::string::npos);
+    if (++requests == 1) {
+      return std::make_pair(BlobPermissionDenied(1), std::string());
+    }
+    return std::make_pair(
+        std::string("HTTP/1.1 404 Not Found\r\nx-ms-error-code: ContainerNotFound\r\nContent-Length: 0\r\n"
+                    "Connection: close\r\n\r\n"),
+        std::string());
+  });
+  const auto fs = MakeBlobLookupFilesystem(LoopbackOptions(server, 5000));
+  ASSERT_TRUE(fs.ok()) << fs.status();
+  const auto info = (*fs)->GetFileInfo("container/blob");
+  ASSERT_TRUE(info.ok()) << info.status();
+  EXPECT_EQ(info->type(), FileType::NotFound);
+  EXPECT_EQ(requests.load(), 2);
+}
+
+TEST_F(TestAzureOptions, FlatBlobLookupNeverRetriesTheUpload) {
+  std::atomic<int> lists{0};
+  std::atomic<int> puts{0};
+  DelayedAzureServer server([&](const std::string& line) {
+    if (line.starts_with("PUT ")) {
+      return std::make_pair(BlobPermissionDenied(++puts), std::string());
+    }
+    EXPECT_NE(line.find("comp=list"), std::string::npos);
+    return std::make_pair(++lists == 1 ? BlobPermissionDenied(1) : BlobListResponse(), std::string());
+  });
+  const auto fs = MakeBlobLookupFilesystem(LoopbackOptions(server, 5000));
+  ASSERT_TRUE(fs.ok()) << fs.status();
+  const auto stream = (*fs)->OpenOutputStream("container/blob", nullptr);
+  ASSERT_FALSE(stream.ok());
+  EXPECT_NE(stream.status().message().find("AuthorizationPermissionMismatch"), std::string::npos);
+  EXPECT_EQ(lists.load(), 2);
+  EXPECT_EQ(puts.load(), 1);
+}
+
+TEST_F(TestAzureOptions, FlatBlobLookupPreservesFinalDenial) {
+  struct Case {
+    bool workload_identity;
+    bool force_flat;
+    const char* code;
+    int timeout_ms;
+    int attempts;
+    bool second_probe = false;
+  };
+  for (const auto& c : {
+           Case{true, true, "AuthorizationPermissionMismatch", 0, 4},
+           // One successful first lookup plus a shared budget of three retries across both lists.
+           Case{true, true, "AuthorizationPermissionMismatch", 0, 5, true},
+           Case{true, true, "AuthorizationPermissionMismatch", 250, 1},
+           Case{true, true, "AuthorizationPermissionMismatch", 1250, 2},
+           Case{true, true, "AuthorizationFailure", 5000, 1},
+           Case{false, true, "AuthorizationPermissionMismatch", 5000, 1},
+           Case{true, false, "AuthorizationPermissionMismatch", 5000, 1},
+       }) {
+    SCOPED_TRACE(::testing::Message() << c.code << " workload=" << c.workload_identity << " flat=" << c.force_flat
+                                      << " timeout=" << c.timeout_ms);
+    std::atomic<int> lists{0};
+    DelayedAzureServer server([&](const std::string& line) {
+      EXPECT_TRUE(line.starts_with("GET "));
+      EXPECT_NE(line.find("comp=list"), std::string::npos);
+      const auto attempt = ++lists;
+      if (c.second_probe && attempt == 2) {
+        return std::make_pair(BlobListResponse("blob.txt"), std::string());
+      }
+      return std::make_pair(BlobPermissionDenied(attempt, c.code), std::string());
+    });
+    const auto fs = MakeBlobLookupFilesystem(LoopbackOptions(server, c.timeout_ms), c.workload_identity, c.force_flat);
+    ASSERT_TRUE(fs.ok()) << fs.status();
+    TestAzureFileSystem::SetHierarchicalNamespaceSupport(
+        **fs, static_cast<int>(internal::HierarchicalNamespaceSupport::kDisabled));
+    const auto stream = (*fs)->OpenConditionalOutputStream("container/blob", nullptr);
+    ASSERT_FALSE(stream.ok());
+    const auto detail = ExtendStatusDetail::UnwrapStatus(stream.status());
+    ASSERT_NE(detail, nullptr) << stream.status();
+    EXPECT_EQ(detail->code(), ExtendStatusCode::AwsErrorAccessDenied);
+    EXPECT_FALSE(detail->retryable());
+    EXPECT_EQ(lists.load(), c.attempts);
+    EXPECT_NE(stream.status().message().find("request_id:denied-" + std::to_string(c.attempts)), std::string::npos);
+  }
 }
 
 TEST(AzureFileSystem, ForceFlatNamespaceNeverCallsDfsEndpoint) {

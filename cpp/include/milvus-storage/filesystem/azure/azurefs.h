@@ -80,6 +80,7 @@ class AzureSasTokenPolicy;
 /// Functions are provided for explicit configuration of credentials if that is preferred.
 struct ARROW_EXPORT AzureOptions {
   friend class TestAzureOptions;
+  friend class AzureFileSystem;
 
   /// \brief The name of the Azure Storage Account being accessed.
   ///
