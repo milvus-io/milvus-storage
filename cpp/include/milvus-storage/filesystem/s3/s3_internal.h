@@ -76,9 +76,11 @@ inline bool IsThrottlingError(const Aws::Client::AWSError<Error>& error) {
   if (error.GetResponseCode() == Aws::Http::HttpResponseCode::TOO_MANY_REQUESTS) {
     return true;
   }
+  // AWS (SlowDown, Throttling, ThrottlingException), MinIO (SlowDownRead, SlowDownWrite),
+  // Aliyun OSS (QpsLimitExceeded) and other S3-compatible stores (TooManyRequest(s)).
   static const char* const kThrottlingNames[] = {
-      "SlowDown",   "SlowDownRead",        "SlowDownWrite",        "TooManyRequest",   "TooManyRequests",
-      "Throttling", "ThrottlingException", "RequestLimitExceeded", "QpsLimitExceeded", "RequestThrottled",
+      "SlowDown",       "SlowDownRead",    "SlowDownWrite",    "Throttling", "ThrottlingException",
+      "TooManyRequest", "TooManyRequests", "QpsLimitExceeded",
   };
   const auto& name = error.GetExceptionName();
   for (const char* throttling_name : kThrottlingNames) {
@@ -246,11 +248,10 @@ std::optional<arrow::Status> tryMakeRetryableExtendArrowError(const Aws::Client:
       break;
   }
 
-  const auto exception_name = error.GetExceptionName();
-  if (exception_name == "SlowDown" || exception_name == "SlowDownWrite") {
+  if (IsThrottlingError(error)) {
     return MakeExtendError(ExtendStatusCode::StorageTransientThrottling, message, message /* extra_info */);
   }
-  if (exception_name == "XMinioServerNotInitialized") {
+  if (error.GetExceptionName() == "XMinioServerNotInitialized") {
     return MakeExtendError(ExtendStatusCode::StorageTransientService, message, message /* extra_info */);
   }
   if (error.ShouldRetry()) {
@@ -470,14 +471,13 @@ class ConnectRetryStrategy : public Aws::Client::RetryStrategy {
   public:
   static const int32_t kDefaultRetryInterval = 200;     /* milliseconds */
   static const int32_t kDefaultMaxRetryDuration = 6000; /* milliseconds */
+  // Throttling errors back off exponentially with jitter, up to kMaxThrottlingRetries.
+  static constexpr int32_t kMaxThrottlingRetries = 7;
+  static constexpr int32_t kMaxThrottlingDelay = 3000; /* milliseconds */
 
   explicit ConnectRetryStrategy(int32_t retry_interval = kDefaultRetryInterval,
                                 int32_t max_retry_duration = kDefaultMaxRetryDuration)
       : retry_interval_(retry_interval), max_retry_duration_(max_retry_duration) {}
-
-  // Throttling errors back off exponentially with jitter, up to kMaxThrottlingRetries.
-  static const int32_t kMaxThrottlingRetries = 7;
-  static const int32_t kMaxThrottlingDelay = 3000; /* milliseconds */
 
   bool ShouldRetry(const Aws::Client::AWSError<Aws::Client::CoreErrors>& error,
                    long attempted_retries) const override {  // NOLINT runtime/int

@@ -932,6 +932,18 @@ TEST_F(S3UnitTest, TestErrorToStatusPermanentVsTransient) {
     EXPECT_EQ(detail->code(), ExtendStatusCode::StorageTransientThrottling);
     EXPECT_TRUE(detail->retryable());
   }
+  // Throttling with a code the SDK does not know (S3-compatible stores, Aliyun OSS)
+  // arrives as UNKNOWN + non-retryable and must still be classified as throttling.
+  for (const char* name : {"TooManyRequest", "QpsLimitExceeded"}) {
+    Aws::Client::AWSError<Aws::S3::S3Errors> error(Aws::S3::S3Errors::UNKNOWN,
+                                                   Aws::Client::RetryableType::NOT_RETRYABLE, name, "rate limited");
+    auto status = fs::internal::ErrorToStatus("test", error);
+    ASSERT_STATUS_NOT_OK(status);
+    auto detail = ExtendStatusDetail::UnwrapStatus(status);
+    ASSERT_NE(detail, nullptr) << name;
+    EXPECT_EQ(detail->code(), ExtendStatusCode::StorageTransientThrottling) << name;
+    EXPECT_TRUE(detail->retryable()) << name;
+  }
   // Recognized retryable transient: explicit retryable throttling detail.
   {
     Aws::Client::AWSError<Aws::S3::S3Errors> error(
@@ -1253,6 +1265,21 @@ TEST_F(S3UnitTest, TestIsConnectError) {
         Aws::Client::CoreErrors::UNKNOWN, Aws::Client::RetryableType::NOT_RETRYABLE, "SlowDownWrite", "rate limited");
     EXPECT_TRUE(fs::internal::IsConnectError(error));
   }
+  // HTTP 429 with a code the SDK does not know
+  {
+    Aws::Client::AWSError<Aws::Client::CoreErrors> error(Aws::Client::CoreErrors::UNKNOWN,
+                                                         Aws::Client::RetryableType::NOT_RETRYABLE, "TooManyRequest",
+                                                         "Too Many Requests");
+    error.SetResponseCode(Aws::Http::HttpResponseCode::TOO_MANY_REQUESTS);
+    EXPECT_TRUE(fs::internal::IsConnectError(error));
+  }
+  // Aliyun OSS throttling code
+  {
+    Aws::Client::AWSError<Aws::Client::CoreErrors> error(Aws::Client::CoreErrors::UNKNOWN,
+                                                         Aws::Client::RetryableType::NOT_RETRYABLE, "QpsLimitExceeded",
+                                                         "rate limited");
+    EXPECT_TRUE(fs::internal::IsConnectError(error));
+  }
   // XMinioServerNotInitialized
   {
     Aws::Client::AWSError<Aws::Client::CoreErrors> error(Aws::Client::CoreErrors::UNKNOWN,
@@ -1266,6 +1293,41 @@ TEST_F(S3UnitTest, TestIsConnectError) {
         Aws::Client::CoreErrors::ACCESS_DENIED, Aws::Client::RetryableType::NOT_RETRYABLE, "AccessDenied", "forbidden");
     EXPECT_FALSE(fs::internal::IsConnectError(error));
   }
+}
+
+TEST_F(S3UnitTest, TestConnectRetryStrategyThrottling) {
+  using fs::internal::ConnectRetryStrategy;
+  ConnectRetryStrategy strategy;
+  const int64_t interval = ConnectRetryStrategy::kDefaultRetryInterval;
+  Aws::Client::AWSError<Aws::Client::CoreErrors> throttled(Aws::Client::CoreErrors::UNKNOWN,
+                                                           Aws::Client::RetryableType::NOT_RETRYABLE, "TooManyRequest",
+                                                           "Too Many Requests");
+  throttled.SetResponseCode(Aws::Http::HttpResponseCode::TOO_MANY_REQUESTS);
+
+  // Throttling is retried a bounded number of times.
+  EXPECT_TRUE(strategy.ShouldRetry(throttled, 0));
+  EXPECT_TRUE(strategy.ShouldRetry(throttled, ConnectRetryStrategy::kMaxThrottlingRetries - 1));
+  EXPECT_FALSE(strategy.ShouldRetry(throttled, ConnectRetryStrategy::kMaxThrottlingRetries));
+
+  // Throttling backs off exponentially with jitter, capped at kMaxThrottlingDelay.
+  for (int i = 0; i < 100; ++i) {
+    auto first = strategy.CalculateDelayBeforeNextRetry(throttled, 0);
+    EXPECT_GE(first, interval / 2);
+    EXPECT_LE(first, interval);
+    auto last = strategy.CalculateDelayBeforeNextRetry(throttled, ConnectRetryStrategy::kMaxThrottlingRetries - 1);
+    EXPECT_GE(last, ConnectRetryStrategy::kMaxThrottlingDelay / 2);
+    EXPECT_LE(last, ConnectRetryStrategy::kMaxThrottlingDelay);
+  }
+
+  // Connect errors keep the fixed interval.
+  Aws::Client::AWSError<Aws::Client::CoreErrors> network(Aws::Client::CoreErrors::NETWORK_CONNECTION, true);
+  EXPECT_TRUE(strategy.ShouldRetry(network, 0));
+  EXPECT_EQ(strategy.CalculateDelayBeforeNextRetry(network, 3), interval);
+
+  // Non-retryable errors are not retried.
+  Aws::Client::AWSError<Aws::Client::CoreErrors> denied(
+      Aws::Client::CoreErrors::ACCESS_DENIED, Aws::Client::RetryableType::NOT_RETRYABLE, "AccessDenied", "forbidden");
+  EXPECT_FALSE(strategy.ShouldRetry(denied, 0));
 }
 
 TEST_F(S3UnitTest, TestS3ErrorClassification) {
