@@ -23,6 +23,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <thread>
 
 #include "milvus-storage/filesystem/azure/azurefs.h"
 #include "milvus-storage/filesystem/azure/azure_sas_token_policy.h"
@@ -2619,9 +2620,43 @@ class AzureFileSystem::Impl {
                                ". GetFileInfo is unable to determine whether the path exists.");
     };
     DataRequestDeadline deadline(options_.request_timeout_ms);
+    // A recently granted workload identity can intermittently get a permission
+    // mismatch for the same prefix. Retry only the read-only probe, never the
+    // enclosing operation (which may create a blob). Both probes share the
+    // retry budget, and each SDK request keeps its original deadline.
+    int retries_left = 3;
+    auto delay = std::chrono::milliseconds(500);
+    const auto list = [&](const auto& request) -> Result<decltype(request(Core::Context{}))> {
+      const auto context = deadline.NewContext();
+      while (true) {
+        try {
+          return request(context);
+        } catch (const Storage::StorageException& exception) {
+          if (IsContainerNotFound(exception)) {
+            // No container means an empty listing for either lookup.
+            return decltype(request(context)){};
+          }
+          if (!options_.force_flat_namespace ||
+              options_.credential_kind_ != AzureOptions::CredentialKind::kWorkloadIdentity ||
+              exception.StatusCode != Http::HttpStatusCode::Forbidden ||
+              exception.ErrorCode != "AuthorizationPermissionMismatch" || retries_left == 0 ||
+              context.GetDeadline() <= std::chrono::system_clock::now() + delay) {
+            return on_error(exception);
+          }
+          std::this_thread::sleep_for(delay);
+          if (context.IsCancelled()) {
+            return on_error(exception);
+          }
+          --retries_left;
+          delay *= 2;
+        }
+      }
+    };
     try {
       FileInfo info{location.all};
-      auto list_response = container_client.ListBlobsByHierarchy(kDelimiter, options, deadline.NewContext());
+      ARROW_ASSIGN_OR_RAISE(auto list_response, list([&](const Core::Context& context) {
+                              return container_client.ListBlobsByHierarchy(kDelimiter, options, context);
+                            }));
       // Since PageSizeHint=1, we expect at most one entry in either Blobs or
       // BlobPrefixes. A BlobPrefix always ends with kDelimiter ("/"), so we can
       // distinguish between a directory and a file by checking if we received a
@@ -2663,7 +2698,9 @@ class AzureFileSystem::Impl {
           // Therefore we make an extra list operation with the trailing slash to confirm
           // whether the path is a directory.
           options.Prefix = internal::EnsureTrailingSlash(location.path);
-          auto list_with_trailing_slash_response = container_client.ListBlobs(options, deadline.NewContext());
+          ARROW_ASSIGN_OR_RAISE(auto list_with_trailing_slash_response, list([&](const Core::Context& context) {
+                                  return container_client.ListBlobs(options, context);
+                                }));
           if (!list_with_trailing_slash_response.Blobs.empty()) {
             info.set_type(FileType::Directory);
             return info;
@@ -2674,11 +2711,6 @@ class AzureFileSystem::Impl {
       return info;
     } catch (const OperationCancelledException& exception) {
       return deadline.Cancelled(exception);
-    } catch (const Storage::StorageException& exception) {
-      if (IsContainerNotFound(exception)) {
-        return FileInfo{location.all, FileType::NotFound};
-      }
-      return on_error(exception);
     } catch (const Azure::Core::Http::TransportException& exception) {
       return on_error(exception);
     } catch (const Azure::Core::Credentials::AuthenticationException& exception) {
