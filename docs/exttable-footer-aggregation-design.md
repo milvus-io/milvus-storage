@@ -63,7 +63,7 @@ sequenceDiagram
 
 | ColumnGroup 格式 | PR 1 写端（提取 `footer_bytes`） | PR 1 读端（`load_metadata_from_footer`） | 备注 |
 |---|---|---|---|
-| `parquet` | **一期启用**：尾读末 64 KiB，校验 `"PAR1"`（跳过 `"PARE"`），拷贝精确末 `len + 8` 字节；发布后回填 `kPropertyFileSize` / `kPropertyFooterSize` | **一期启用**：纯内存解码并校验非加密明文 `FileMetaData` -> `FromParquetSchema` + `row_group_infos` 构造标准 `MetadataPtr`（不调 `OpenInputFile`） | 首个落地格式，完整跑通写/读/缓存/FFI 闭环 |
+| `parquet` | **一期启用**：尾读末 64 KiB，校验 `"PAR1"`（跳过 `"PARE"`），拷贝精确末 `len + 8` 字节；发布后回填 `kPropertyFileSize` / `kPropertyFooterSize` | **一期启用（C++ & Rust 双后端）**：`ParquetFormatReader` 与 `ParquetRustFormatReader` 均纯内存解码并校验非加密明文 Footer 构造标准 `MetadataPtr`（不调 `OpenInputFile`） | 首个落地格式，完整跑通写/读/缓存/FFI 闭环 |
 | `iceberg-table` / `deltalake-table` / `paimon-table` (`direct-file`+`parquet`) | 后续按同接口插拔（跳过建包；接入时不改写 `file.properties` 以保护 `FragmentIdentity` 哈希） | 后续按同接口插拔（各自实现 `MetaTrait::load_metadata_from_footer` 透传给内层 `ParquetFormatReader`） | 容器、Manifest v11、`MetadataCache` 均无需改动 |
 | `vortex` / `paimon-table` (`vortex`) | 后续按同接口插拔（提取末 `footer_size + 8` 字节） | 后续按同接口插拔（实现 `VortexFormatReader::MetaTrait::load_metadata_from_footer`） | 容器、Manifest v11、`MetadataCache` 均无需改动 |
 | `lance-table` / `paimon-table` (`data-split`) / `milvus-table` | 跳过建包 | 不适用，走原生路径 | Lance 已有 `_versions/*.manifest` 聚合；Paimon `data-split` 为多文件 LSM Split |
@@ -300,9 +300,9 @@ class FooterBundleBuilder {
 
 | 阶段 | 仓库与依赖 | 核心交付 |
 |---|---|---|
-| **PR 1** | `milvus-storage` | Manifest v11 + `ColumnGroup.footer_bundles` 与路径归一化；2 公开开关与 3 导出符号；通用 `format/footer_bundle.h`（公开 `FooterBytes` / `FooterBundleBuildOptions` / `FooterBundleBuilder`）；3 列 `(path, file_size, footer_bytes)` 容器；`MetadataCache` 懒加载与防死锁 Singleflight；`ParquetFormatReader::MetaTrait::load_metadata_from_footer` 与 `key_retriever` 明文复用；C++ / C FFI / Python 绑定与单测。 |
+| **PR 1** | `milvus-storage` | Manifest v11 + `ColumnGroup.footer_bundles` 与路径归一化；2 公开开关与 3 导出符号；通用 `format/footer_bundle.h`（公开 `FooterBytes` / `FooterBundleBuildOptions` / `FooterBundleBuilder`）；3 列 `(path, file_size, footer_bytes)` Vortex 容器；`MetadataCache` 懒加载与防死锁 Singleflight；`ParquetFormatReader` 与 `ParquetRustFormatReader` 双后端 `MetaTrait::load_metadata_from_footer` 与 `key_retriever` 明文复用；C++ / C FFI / Python 绑定与单测。 |
 | **PR 2** | `milvus`（依赖 PR 1） | 升级 `CMakeLists.txt` pin 并透传 2 开关；DataNode `CreateSegmentManifestWithBasePathAndExtfs` 调用建包（并发信号量上限 `64`、非嵌套 `acquireManifestFFI`、提交失败 best-effort 删除 bundle）；`ExecuteFunctionsForSegment` / `openInputReader` 透传外部源配置；增量 Refresh 与 GC 集成测试。 |
-| **PR 3** | `milvus-storage`（依赖 PR 1 及 Rust 迁移） | 按同一 `FooterBytes` 契约插拔 Iceberg / Delta Lake / Paimon / Vortex 及 Rust `parquet_reader_impl.rs`；`> 16 MiB` 大包按容器 RG `[min_path, max_path]` 裁剪；跨端测试与对象存储压测。 |
+| **PR 3** | `milvus-storage`（依赖 PR 1） | 按同一 `FooterBytes` 契约插拔 Iceberg / Delta Lake / Paimon / Vortex；`> 16 MiB` 大包按容器 chunk `[min_path, max_path]` 裁剪；跨端测试与对象存储压测。 |
 
 **PR 1 核心验证清单**：
 - **Manifest v11 与事务**：v10/v11 Avro OCF 双向读写、非法条目过滤与路径归一化、`AppendFiles` 深拷贝合并重排。

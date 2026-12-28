@@ -63,7 +63,8 @@ mod parquet_reader_impl;
 mod parquet_writer_impl;
 use parquet_reader_impl::{
     RustParquetMetadata, RustParquetReader, open_parquet_reader, open_parquet_reader_async,
-    open_parquet_reader_with_metadata, take_parquet_reader_handle,
+    open_parquet_reader_with_metadata, parse_parquet_metadata_from_footer,
+    take_parquet_reader_handle,
 };
 use parquet_writer_impl::{RustParquetWriter, open_parquet_writer};
 
@@ -229,6 +230,10 @@ pub mod parquet_ffi {
             context: usize,
         ) -> Result<()>;
         unsafe fn take_parquet_reader_handle(handle: u64) -> Box<RustParquetReader>;
+        fn parse_parquet_metadata_from_footer(
+            footer_bytes: &[u8],
+            file_size: u64,
+        ) -> Result<Box<RustParquetMetadata>>;
 
         fn metadata(self: &RustParquetReader) -> Box<RustParquetMetadata>;
         unsafe fn read_row_groups(

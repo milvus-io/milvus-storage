@@ -46,6 +46,9 @@ class RustParquetMetadataHandle {
   public:
   explicit RustParquetMetadataHandle(rust::Box<ffi::RustParquetMetadata> metadata) : metadata_(std::move(metadata)) {}
 
+  static arrow::Result<std::shared_ptr<RustParquetMetadataHandle>> FromFooterBytes(const std::string& footer_bytes,
+                                                                                   uint64_t file_size);
+
   size_t CacheSize() const;
   arrow::Result<std::shared_ptr<arrow::Schema>> ExportSchema() const;
   std::optional<std::string> GetKVMetaData(const std::string& key) const;

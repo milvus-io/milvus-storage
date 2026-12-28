@@ -243,6 +243,16 @@ arrow::Result<ffi::ParquetFileSizes> RustWriterBridge::Close(const arrow::KeyVal
 
 // ==================== RustParquetMetadataHandle ====================
 
+arrow::Result<std::shared_ptr<RustParquetMetadataHandle>> RustParquetMetadataHandle::FromFooterBytes(
+    const std::string& footer_bytes, uint64_t file_size) {
+  return CatchRustResult<std::shared_ptr<RustParquetMetadataHandle>>("parse Rust Parquet footer metadata", [&] {
+    auto metadata = ffi::parse_parquet_metadata_from_footer(
+        rust::Slice<const uint8_t>(reinterpret_cast<const uint8_t*>(footer_bytes.data()), footer_bytes.size()),
+        file_size);
+    return std::make_shared<RustParquetMetadataHandle>(std::move(metadata));
+  });
+}
+
 size_t RustParquetMetadataHandle::CacheSize() const { return metadata_->cache_size(); }
 
 arrow::Result<std::shared_ptr<arrow::Schema>> RustParquetMetadataHandle::ExportSchema() const {

@@ -43,6 +43,7 @@
 #include "milvus-storage/format/footer_bundle.h"
 #include "milvus-storage/format/format_reader_cache.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
+#include "milvus-storage/format/parquet/parquet_rust_format_reader.h"
 #include "milvus-storage/manifest.h"
 #include "milvus-storage/reader.h"
 #include "milvus-storage/transaction/transaction.h"
@@ -53,6 +54,9 @@ namespace milvus_storage::test {
 namespace {
 using namespace api;
 using PR = parquet::ParquetFormatReader;
+using PRR = parquet::ParquetRustFormatReader;
+static_assert(FormatReaderWithFooterBundle<PR>);
+static_assert(FormatReaderWithFooterBundle<PRR>);
 using namespace std::chrono_literals;
 
 struct Counts {
@@ -1247,6 +1251,168 @@ TEST_F(FooterBundleTest, OpenWithStatisticsFromBundleDoesNotOpenDataFiles) {
   EXPECT_EQ(static_cast<const arrow::Int32Scalar&>(*stat1.min).value, 100);
   EXPECT_EQ(static_cast<const arrow::Int32Scalar&>(*stat1.max).value, 200);
   EXPECT_EQ(*stat1.null_count, 0U);
+}
+
+TEST_F(FooterBundleTest, RustBackendMixedEncryptedReaderMatrix) {
+  (*props)[PROPERTY_READER_PARQUET_BACKEND] = std::string("rust");
+  for (int i = 0; i < 20; ++i) add(fmt::format("plain-{:02}", i), i);
+  ::parquet::FileEncryptionProperties::Builder enc(aes_key);
+  add("encrypted.parquet", 20, 1, enc.footer_key_metadata("aes")->build());
+  ASSERT_STATUS_OK(build());
+  for (auto& file : group->files) file.properties.clear();  // Exercise the file_size carried by the bundle.
+  auto encrypted = group->files.back();
+  for (bool keyed : {false, true}) {
+    if (!keyed)
+      group->files.pop_back();
+    else
+      group->files.push_back(encrypted);
+    std::vector<int64_t> rows(group->files.size());
+    std::iota(rows.begin(), rows.end(), 0);
+    for (bool async : {false, true}) {
+      for (bool open : {false, true}) {
+        auto r = reader(keyed);
+        auto before = counting->counts.gets.load();
+        counting->counts.plaintext_heads = 0;
+        counting->counts.plaintext_tail_reads = 0;
+        if (open) {
+          ASSERT_AND_ASSIGN(auto chunks,
+                            async ? std::move(r->get_chunk_reader_async(0)).get() : r->get_chunk_reader(0));
+          EXPECT_EQ(chunks->total_number_of_chunks(), rows.size());
+        }
+        for (int round = 0; round < 2; ++round) {
+          ASSERT_AND_ASSIGN(auto table, async ? std::move(r->take_async(rows, 4)).get() : r->take(rows, 4));
+          ASSERT_EQ(table->num_rows(), rows.size());
+          for (int i = 0; i < rows.size(); ++i) {
+            ASSERT_AND_ASSIGN(auto value, table->column(0)->GetScalar(i));
+            EXPECT_EQ(static_cast<const arrow::Int32Scalar&>(*value).value, i);
+          }
+        }
+        EXPECT_EQ(counting->counts.gets, before + 1);
+        EXPECT_EQ(counting->counts.heads, 0);
+        EXPECT_EQ(counting->counts.plaintext_heads, 0);
+        EXPECT_EQ(counting->counts.plaintext_tail_reads, 0);
+      }
+    }
+    if (!keyed) {
+      group->files.push_back(encrypted);
+      EXPECT_FALSE(reader()->get_chunk_reader(0).ok());
+      EXPECT_FALSE(std::move(reader()->get_chunk_reader_async(0)).get().ok());
+      EXPECT_FALSE(reader()->take({20}).ok());
+      EXPECT_FALSE(std::move(reader()->take_async({20})).get().ok());
+      group->files.pop_back();
+    }
+  }
+}
+
+TEST_F(FooterBundleTest, RustBackendStatisticsAndFallback) {
+  (*props)[PROPERTY_READER_PARQUET_BACKEND] = std::string("rust");
+  auto write_values = [&](const std::string& path, const std::vector<int32_t>& values) {
+    std::filesystem::create_directories((root / path).parent_path());
+    arrow::Int32Builder builder;
+    for (int32_t v : values) {
+      ASSERT_STATUS_OK(builder.Append(v));
+    }
+    ASSERT_AND_ASSIGN(auto array, builder.Finish());
+    auto table = arrow::Table::Make(schema, {array});
+    ASSERT_AND_ASSIGN(auto sink, fs->OpenOutputStream(path));
+    ASSERT_STATUS_OK(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, 1024,
+                                                  ::parquet::WriterProperties::Builder().build(),
+                                                  ::parquet::ArrowWriterProperties::Builder().store_schema()->build()));
+    ASSERT_STATUS_OK(sink->Close());
+    group->files.push_back({path, 0, static_cast<int64_t>(values.size())});
+  };
+  write_values("segment/_data/r1.parquet", {5, 15, 25});
+  write_values("segment/_data/r2.parquet", {50, 150});
+  ASSERT_STATUS_OK(build());
+  for (auto& file : group->files) {
+    file.properties.clear();
+  }
+
+  (*props)[PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC] = true;
+
+  std::atomic<int> data_file_opens{0};
+  struct ClearWrap {
+    std::shared_ptr<CountingFs> fs;
+    ~ClearWrap() { fs->wrap_input = nullptr; }
+  } clear_wrap{counting};
+  counting->wrap_input =
+      [&data_file_opens](
+          const arrow::fs::FileInfo& info,
+          const std::shared_ptr<arrow::io::RandomAccessFile>&) -> std::shared_ptr<arrow::io::RandomAccessFile> {
+    if (!CountingFs::is_bundle(info.path())) {
+      ++data_file_opens;
+    }
+    return nullptr;
+  };
+
+  MetadataCache cache;
+  counting->counts.plaintext_tail_reads = 0;
+  ASSERT_AND_ASSIGN(auto md0, cache.load_metadata<PRR>(*group, group->files[0], props, {}));
+  ASSERT_AND_ASSIGN(auto md1, std::move(cache.load_metadata_async<PRR>(*group, group->files[1], props, {})).get());
+  EXPECT_EQ(data_file_opens.load(), 0);
+  EXPECT_EQ(counting->counts.plaintext_tail_reads.load(), 0);
+
+  ASSERT_EQ(md0->row_group_infos.size(), 1);
+  ASSERT_NE(md0->row_group_infos[0].column_statistics, nullptr);
+  const auto& stat0 = md0->row_group_infos[0].column_statistics->at("id");
+  ASSERT_TRUE(stat0.min && stat0.max && stat0.null_count.has_value());
+  EXPECT_EQ(static_cast<const arrow::Int32Scalar&>(*stat0.min).value, 5);
+  EXPECT_EQ(static_cast<const arrow::Int32Scalar&>(*stat0.max).value, 25);
+  EXPECT_EQ(*stat0.null_count, 0U);
+
+  ASSERT_EQ(md1->row_group_infos.size(), 1);
+  ASSERT_NE(md1->row_group_infos[0].column_statistics, nullptr);
+  const auto& stat1 = md1->row_group_infos[0].column_statistics->at("id");
+  ASSERT_TRUE(stat1.min && stat1.max && stat1.null_count.has_value());
+  EXPECT_EQ(static_cast<const arrow::Int32Scalar&>(*stat1.min).value, 50);
+  EXPECT_EQ(static_cast<const arrow::Int32Scalar&>(*stat1.max).value, 150);
+  EXPECT_EQ(*stat1.null_count, 0U);
+
+  // Size mismatch between manifest and bundle triggers fallback to native Rust open.
+  counting->wrap_input = nullptr;
+  auto conflict_file = group->files[0];
+  conflict_file.Set(kPropertyFileSize,
+                    static_cast<uint64_t>(std::filesystem::file_size(root / conflict_file.path) + 1));
+  // Calling load_metadata_from_footer directly must reject the size mismatch.
+  FooterBytes mismatch{std::filesystem::file_size(root / conflict_file.path), "invalid"};
+  EXPECT_TRUE(PRR::MetaTrait::load_metadata_from_footer(conflict_file, mismatch, props, {}).status().IsInvalid());
+
+  // Signed plaintext footer (PAR1 with encryption_algorithm + encrypted columns) must be rejected
+  // by Rust footer parser so MetadataCache falls back to native key_retriever decryption.
+  ::parquet::FileEncryptionProperties::Builder signed_enc(aes_key);
+  signed_enc.set_plaintext_footer()->footer_key_metadata("aes");
+  add("segment/_data/signed_plain.parquet", 77, 1, signed_enc.build());
+  const auto signed_disk = root / "segment/_data/signed_plain.parquet";
+  const auto signed_size = std::filesystem::file_size(signed_disk);
+  std::string signed_bytes(signed_size, '\0');
+  {
+    std::ifstream in(signed_disk, std::ios::binary);
+    in.read(signed_bytes.data(), static_cast<std::streamsize>(signed_size));
+  }
+  ASSERT_GE(signed_bytes.size(), 12U);
+  uint32_t signed_footer_len = 0;
+  std::memcpy(&signed_footer_len, signed_bytes.data() + signed_bytes.size() - 8, sizeof(signed_footer_len));
+  const size_t signed_tail_bytes = static_cast<size_t>(signed_footer_len) + 8;
+  ASSERT_LT(signed_tail_bytes, signed_bytes.size());
+  FooterBytes signed_footer{signed_size, signed_bytes.substr(signed_bytes.size() - signed_tail_bytes)};
+  EXPECT_FALSE(PRR::MetaTrait::load_metadata_from_footer(group->files.back(), signed_footer, props, {}).ok());
+
+  // Corrupt Thrift bytes with valid PAR1 trailer must also be rejected cleanly without panicking.
+  const auto plain_disk = root / "segment/_data/r1.parquet";
+  const auto plain_size = std::filesystem::file_size(plain_disk);
+  std::string plain_bytes(plain_size, '\0');
+  {
+    std::ifstream in(plain_disk, std::ios::binary);
+    in.read(plain_bytes.data(), static_cast<std::streamsize>(plain_size));
+  }
+  uint32_t plain_footer_len = 0;
+  std::memcpy(&plain_footer_len, plain_bytes.data() + plain_bytes.size() - 8, sizeof(plain_footer_len));
+  const size_t plain_tail_bytes = static_cast<size_t>(plain_footer_len) + 8;
+  std::string corrupt_tail = plain_bytes.substr(plain_bytes.size() - plain_tail_bytes);
+  corrupt_tail[0] = static_cast<char>(corrupt_tail[0] ^ 0xFF);
+  EXPECT_FALSE(
+      PRR::MetaTrait::load_metadata_from_footer(group->files[0], FooterBytes{plain_size, corrupt_tail}, props, {})
+          .ok());
 }
 }  // namespace
 }  // namespace milvus_storage::test
