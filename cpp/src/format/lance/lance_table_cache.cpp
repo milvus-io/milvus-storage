@@ -38,7 +38,7 @@ namespace {
 // levels with distinct identities and ownership:
 //
 //   LanceDatasetCache (process-wide)
-//     key: {dataset version, base URI, filesystem cache key, filesystem alias}
+//     key: {dataset version, base URI, filesystem cache key}
 //     value: weak_ptr<BlockingDataset>
 //
 //   FormatReaderMetadataCache (owned by one top-level Reader)
@@ -79,7 +79,6 @@ class LanceDatasetCache final {
     uint64_t version;
     std::string base_uri;
     std::string filesystem_cache_key;
-    std::string filesystem_alias;
 
     bool operator==(const Key&) const = default;
     auto operator<=>(const Key&) const = default;
@@ -296,9 +295,8 @@ arrow::Result<std::shared_ptr<BlockingDataset>> LanceTableReader::get_or_open_da
     const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
     const StorageOptions& read_options,
     const std::string& filesystem_cache_key,
-    const std::string& filesystem_alias,
     uint64_t version) {
-  const LanceDatasetCache::Key key{version, base_uri, filesystem_cache_key, filesystem_alias};
+  const LanceDatasetCache::Key key{version, base_uri, filesystem_cache_key};
   return LanceDatasetCache::Instance().GetOrOpen(
       key, [&]() { return BlockingDataset::Open(ToStandardLanceUri(base_uri), filesystem, read_options, version); });
 }
@@ -308,9 +306,8 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<BlockingDataset>>> LanceTableRea
     const std::shared_ptr<arrow::fs::FileSystem>& filesystem,
     const StorageOptions& read_options,
     const std::string& filesystem_cache_key,
-    const std::string& filesystem_alias,
     uint64_t version) {
-  const LanceDatasetCache::Key key{version, base_uri, filesystem_cache_key, filesystem_alias};
+  const LanceDatasetCache::Key key{version, base_uri, filesystem_cache_key};
   return LanceDatasetCache::Instance().GetOrOpenAsync(key, [base_uri, filesystem, read_options, version]() {
     return load_dataset_async(ToStandardLanceUri(base_uri), filesystem, read_options, version);
   });
