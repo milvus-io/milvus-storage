@@ -95,12 +95,16 @@ struct codec_traits<milvus_storage::api::FooterBundleInfo> {
     avro::encode(e, bundle.file_size);
     avro::encode(e, bundle.min_path);
     avro::encode(e, bundle.max_path);
+    avro::encode(e, bundle.format_version);
+    avro::encode(e, bundle.encoding);
   }
   static void decode(Decoder& d, milvus_storage::api::FooterBundleInfo& bundle) {
     avro::decode(d, bundle.path);
     avro::decode(d, bundle.file_size);
     avro::decode(d, bundle.min_path);
     avro::decode(d, bundle.max_path);
+    avro::decode(d, bundle.format_version);
+    avro::decode(d, bundle.encoding);
   }
 };
 
@@ -334,7 +338,9 @@ static const char* const MANIFEST_SCHEMA_JSON = R"({
             {"name": "path", "type": "string"},
             {"name": "file_size", "type": "long", "default": 0},
             {"name": "min_path", "type": "string", "default": ""},
-            {"name": "max_path", "type": "string", "default": ""}
+            {"name": "max_path", "type": "string", "default": ""},
+            {"name": "format_version", "type": "string", "default": ""},
+            {"name": "encoding", "type": "string", "default": ""}
           ]
         }}, "default": []}
       ]

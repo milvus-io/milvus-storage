@@ -832,6 +832,22 @@ pub mod vortex_ffi {
         unsafe fn flush(self: &mut VortexWriter) -> Result<()>;
         unsafe fn close(self: &mut VortexWriter) -> Result<VortexWriteSummary>;
 
+        // in-memory buffer codec (for footer bundles)
+        type VortexBufferWriter;
+        fn open_buffer_writer() -> Box<VortexBufferWriter>;
+        unsafe fn push(
+            self: &mut VortexBufferWriter,
+            in_schema: *mut u8,
+            in_array: *mut u8,
+        ) -> Result<u64>;
+        fn compressed_bytes(self: &VortexBufferWriter) -> u64;
+        fn finish(self: &mut VortexBufferWriter) -> Result<Vec<u8>>;
+        unsafe fn read_vortex_buffer(
+            bytes: &[u8],
+            expected_schema: *mut u8,
+            out_stream: *mut u8,
+        ) -> Result<()>;
+
         // reader
         type VortexFile;
         fn row_count(self: &VortexFile) -> u64;

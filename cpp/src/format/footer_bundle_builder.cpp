@@ -21,12 +21,12 @@
 #include <vector>
 
 #include <arrow/api.h>
+#include <arrow/c/bridge.h>
 #include <arrow/io/interfaces.h>
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <folly/ScopeGuard.h>
 #include <folly/futures/Future.h>
-#include <parquet/arrow/writer.h>
 
 #include "milvus-storage/common/config.h"
 #include "milvus-storage/common/layout.h"
@@ -34,6 +34,7 @@
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
 #include "milvus-storage/thread_pool.h"
+#include "vortex/vortex_bridge.h"
 
 namespace milvus_storage {
 namespace {
@@ -43,14 +44,8 @@ struct BundleRowGroup {
   arrow::UInt64Builder sizes;
   arrow::BinaryBuilder tails;
   uint64_t byte_count = 0;
-  uint64_t first_path_size = 0;
-  uint64_t last_path_size = 0;
 
   arrow::Status append(const std::string& path, const FooterBytes& footer) {
-    if (paths.length() == 0) {
-      first_path_size = path.size();
-    }
-    last_path_size = path.size();
     ARROW_RETURN_NOT_OK(paths.Append(path));
     ARROW_RETURN_NOT_OK(sizes.Append(footer.file_size));
     ARROW_RETURN_NOT_OK(tails.Append(footer.bytes));
@@ -58,73 +53,32 @@ struct BundleRowGroup {
     return arrow::Status::OK();
   }
 
-  arrow::Status flush(::parquet::arrow::FileWriter& writer) {
+  arrow::Result<uint64_t> flush(vortex::VortexBufferWriter& writer) {
     auto count = paths.length();
     ARROW_ASSIGN_OR_RAISE(auto path, paths.Finish());
     ARROW_ASSIGN_OR_RAISE(auto size, sizes.Finish());
     ARROW_ASSIGN_OR_RAISE(auto tail, tails.Finish());
     byte_count = 0;
-    first_path_size = 0;
-    last_path_size = 0;
-    return writer.WriteTable(*arrow::Table::Make(footer_bundle::schema(), {path, size, tail}), count);
+    auto batch = arrow::RecordBatch::Make(footer_bundle::schema(), count, {path, size, tail});
+    ArrowArray c_array{};
+    ArrowSchema c_schema{};
+    ARROW_RETURN_NOT_OK(arrow::ExportRecordBatch(*batch, &c_array, &c_schema));
+    return writer.Push(c_schema, c_array);
   }
 };
 
 struct BundleWriter {
-  std::shared_ptr<arrow::io::OutputStream> sink;
-  std::unique_ptr<::parquet::arrow::FileWriter> writer;
+  std::shared_ptr<arrow::fs::FileSystem> fs;
+  std::string key;
+  vortex::VortexBufferWriter writer = vortex::VortexBufferWriter::Open();
   api::FooterBundleInfo info;
-  int64_t last_tell = 0;
-  uint64_t max_rg_bytes = 0;
-  uint64_t num_row_groups = 0;
-  uint64_t path_stats_bytes = 0;
-  bool finalized = false;
-
-  void abort() noexcept {
-    if (sink && !finalized && !sink->closed()) {
-      (void)sink->Abort();
-    }
-    writer.reset();
-    sink.reset();
-  }
-
-  ~BundleWriter() { abort(); }
-
-  BundleWriter() = default;
-  BundleWriter(BundleWriter&& other) noexcept
-      : sink(std::move(other.sink)),
-        writer(std::move(other.writer)),
-        info(std::move(other.info)),
-        last_tell(other.last_tell),
-        max_rg_bytes(other.max_rg_bytes),
-        num_row_groups(other.num_row_groups),
-        path_stats_bytes(other.path_stats_bytes),
-        finalized(other.finalized) {
-    other.finalized = true;
-  }
-  BundleWriter& operator=(BundleWriter&& other) noexcept {
-    if (this != &other) {
-      abort();
-      sink = std::move(other.sink);
-      writer = std::move(other.writer);
-      info = std::move(other.info);
-      last_tell = other.last_tell;
-      max_rg_bytes = other.max_rg_bytes;
-      num_row_groups = other.num_row_groups;
-      path_stats_bytes = other.path_stats_bytes;
-      finalized = other.finalized;
-      other.finalized = true;
-    }
-    return *this;
-  }
-  BundleWriter(const BundleWriter&) = delete;
-  BundleWriter& operator=(const BundleWriter&) = delete;
+  uint64_t max_chunk_bytes = 0;
+  uint64_t num_chunks = 0;
 };
 
 arrow::Result<BundleWriter> open_bundle_writer(const std::string& base_path,
                                                const std::string& first_path,
-                                               const std::shared_ptr<const api::Properties>& properties,
-                                               const FooterBundleBuildOptions& options) {
+                                               const std::shared_ptr<const api::Properties>& properties) {
   ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, base_path));
   ARROW_ASSIGN_OR_RAISE(auto base, StorageUri::Parse(base_path));
   auto dir = get_manifest_path(base.key);
@@ -132,9 +86,11 @@ arrow::Result<BundleWriter> open_bundle_writer(const std::string& base_path,
     ARROW_RETURN_NOT_OK(fs->CreateDir(dir));
   }
   auto uuid = boost::uuids::to_string(boost::uuids::random_generator()());
-  auto key = (std::filesystem::path(dir) / ("footers-" + uuid + ".parquet")).string();
+  auto key = (std::filesystem::path(dir) / ("footers-" + uuid + ".vortex")).string();
 
   BundleWriter out;
+  out.fs = std::move(fs);
+  out.key = key;
   if (base.IsAbsoluteUri()) {
     base.key = key;
     ARROW_ASSIGN_OR_RAISE(out.info.path, StorageUri::Make(base));
@@ -142,22 +98,8 @@ arrow::Result<BundleWriter> open_bundle_writer(const std::string& base_path,
     out.info.path = key;
   }
   out.info.min_path = first_path;
-  ARROW_ASSIGN_OR_RAISE(out.sink, fs->OpenOutputStream(key));
-  auto props = ::parquet::WriterProperties::Builder()
-                   .compression(::parquet::Compression::ZSTD)
-                   ->compression_level(3)
-                   ->disable_dictionary()
-                   ->data_pagesize(std::clamp<uint64_t>(options.row_group_bytes, 1024 * 1024, INT64_MAX))
-                   ->max_row_group_length(INT64_MAX)
-                   ->disable_statistics()
-                   ->enable_statistics("path")
-                   ->max_statistics_size(SIZE_MAX)
-                   ->build();
-  ARROW_ASSIGN_OR_RAISE(out.writer, ::parquet::arrow::FileWriter::Open(*footer_bundle::schema(),
-                                                                       arrow::default_memory_pool(), out.sink, props));
-  ARROW_RETURN_NOT_OK(out.writer->AddKeyValueMetadata(arrow::key_value_metadata(
-      {footer_bundle::kVersionKey, footer_bundle::kEncodingKey}, {"1", footer_bundle::kEncoding})));
-  ARROW_ASSIGN_OR_RAISE(out.last_tell, out.sink->Tell());
+  out.info.format_version = footer_bundle::kFormatVersion;
+  out.info.encoding = footer_bundle::kEncoding;
   return out;
 }
 
@@ -252,12 +194,20 @@ arrow::Status build_group(const std::string& base_path,
   std::optional<BundleWriter> bundle;
   auto close_bundle = [&](BundleWriter& current) -> arrow::Result<api::FooterBundleInfo> {
     if (rows.paths.length() > 0) {
-      ARROW_RETURN_NOT_OK(rows.flush(*current.writer));
+      ARROW_RETURN_NOT_OK(rows.flush(current.writer).status());
     }
-    ARROW_RETURN_NOT_OK(current.writer->Close());
-    ARROW_ASSIGN_OR_RAISE(current.info.file_size, current.sink->Tell());
-    ARROW_RETURN_NOT_OK(current.sink->Close());
-    current.finalized = true;
+    ARROW_ASSIGN_OR_RAISE(auto bytes, current.writer.Finish());
+    active_bundle_path = current.info.path;
+    ARROW_ASSIGN_OR_RAISE(auto sink, current.fs->OpenOutputStream(current.key));
+    auto abort_sink = folly::makeGuard([&]() noexcept {
+      if (sink && !sink->closed()) {
+        (void)sink->Abort();
+      }
+    });
+    ARROW_RETURN_NOT_OK(sink->Write(bytes.data(), static_cast<int64_t>(bytes.size())));
+    ARROW_RETURN_NOT_OK(sink->Close());
+    abort_sink.dismiss();
+    current.info.file_size = static_cast<int64_t>(bytes.size());
     active_bundle_path.clear();
     return std::move(current.info);
   };
@@ -285,28 +235,22 @@ arrow::Status build_group(const std::string& base_path,
       continue;
     }
     if (!bundle) {
-      ARROW_ASSIGN_OR_RAISE(bundle, open_bundle_writer(base_path, entry.path, properties, options));
-      active_bundle_path = bundle->info.path;
+      ARROW_ASSIGN_OR_RAISE(bundle, open_bundle_writer(base_path, entry.path, properties));
     }
     ARROW_RETURN_NOT_OK(rows.append(entry.path, *result));
     entry.file_size = result->file_size;
     entry.footer_size = result->bytes.size();
     bundle->info.max_path = entry.path;
     if (rows.byte_count >= options.row_group_bytes) {
-      const uint64_t rg_path_stats = rows.first_path_size + rows.last_path_size;
-      ARROW_RETURN_NOT_OK(rows.flush(*bundle->writer));
+      ARROW_ASSIGN_OR_RAISE(auto chunk_bytes, rows.flush(bundle->writer));
       if (options.max_shard_bytes > 0) {
-        ARROW_ASSIGN_OR_RAISE(auto written, bundle->sink->Tell());
-        const uint64_t rg_bytes = written > bundle->last_tell ? static_cast<uint64_t>(written - bundle->last_tell) : 0;
-        bundle->last_tell = written;
-        bundle->max_rg_bytes = std::max(bundle->max_rg_bytes, rg_bytes);
-        ++bundle->num_row_groups;
-        bundle->path_stats_bytes += rg_path_stats;
-        // Reserve headroom for the outer Parquet footer and the next compressed row group
-        // so rolled shards stay within max_shard_bytes (e.g. Talon's 512 KiB SmallReads threshold).
-        const uint64_t est_footer_bytes = 4096 + bundle->num_row_groups * 512 + bundle->path_stats_bytes * 2;
-        const uint64_t next_rg_budget = bundle->max_rg_bytes + 512 + rg_path_stats * 2;
-        if (static_cast<uint64_t>(written) + next_rg_budget + est_footer_bytes >= options.max_shard_bytes) {
+        bundle->max_chunk_bytes = std::max(bundle->max_chunk_bytes, chunk_bytes);
+        ++bundle->num_chunks;
+        // Reserve headroom for the Vortex footer, per-chunk FlatLayout metadata, and the next
+        // compressed chunk so rolled shards stay within max_shard_bytes (e.g. Talon's 512 KiB SmallReads threshold).
+        const uint64_t est_overhead_bytes = 4096 + bundle->num_chunks * 512;
+        const uint64_t next_chunk_budget = bundle->max_chunk_bytes + 512;
+        if (bundle->writer.CompressedBytes() + next_chunk_budget + est_overhead_bytes >= options.max_shard_bytes) {
           ARROW_ASSIGN_OR_RAISE(auto info, close_bundle(*bundle));
           built_bundles.push_back(std::move(info));
           bundle.reset();

@@ -22,9 +22,13 @@ use arrow_array::{
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 
+use vortex::array::arrays::StructArray as VortexStructArray;
+use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrow::{ArrowSessionExt, FromArrowArray};
+use vortex::array::stream::ArrayStreamAdapter;
+use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
-use vortex::buffer::Buffer;
+use vortex::buffer::{Buffer, ByteBuffer};
 use vortex::dtype::arrow::FromArrowType;
 use vortex::dtype::{DType as RustDType, DecimalDType, FieldName, Nullability, PType as RustPType};
 use vortex::encodings::zstd::Zstd;
@@ -34,13 +38,25 @@ use vortex::expr::stats::Stat;
 use vortex::file::encryption::{
     EncryptionAlgorithm, EncryptionKey, FileDecryption, FileEncryption, KeyConfig, KeyRetriever,
 };
-use vortex::file::{OpenOptionsSessionExt, SegmentSpec, Writer};
+use vortex::file::{OpenOptionsSessionExt, SegmentSpec, WriteOptionsSessionExt, Writer};
 use vortex::io::runtime::BlockingRuntime;
+use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+use vortex::layout::layouts::collect::CollectStrategy;
+use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::layout::layouts::row_idx::row_idx;
+use vortex::layout::layouts::table::TableStrategy;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::layout::{LayoutChildType, LayoutRef};
 use vortex::scan::selection::Selection;
-use vortex_btrblocks::{ArrayAndStats, CascadingCompressor, CompressorContext, Scheme};
+use vortex_btrblocks::schemes::binary::{BinaryConstantScheme, BinaryDictScheme};
+use vortex_btrblocks::schemes::float::ALPRDScheme;
+use vortex_btrblocks::schemes::string::{
+    FSSTScheme, NullDominatedSparseScheme, StringConstantScheme, StringDictScheme,
+};
+use vortex_btrblocks::{
+    ArrayAndStats, BtrBlocksCompressor, BtrBlocksCompressorBuilder, CascadingCompressor,
+    CompressorContext, Scheme, SchemeExt,
+};
 use vortex_compressor::estimate::{CompressionEstimate, EstimateVerdict};
 
 use vortex::file::VortexWriteOptions;
@@ -1078,6 +1094,232 @@ impl Scheme for StringZstdScheme {
         let compacted = data.array_as_varbinview().into_owned().compact_buffers()?;
         Ok(Zstd::from_var_bin_view_without_dict(&compacted, 3, 1, exec_ctx)?.into_array())
     }
+}
+
+/// Cross-row Zstd level 3 compression scheme for UTF-8 columns in whole-shard
+/// bundles (`values_per_frame = 8192`, no dict). Emits the standard Vortex Zstd
+/// encoding so any standard Vortex reader can decode it.
+#[derive(Debug, Copy, Clone)]
+struct BundleStringZstdScheme;
+
+impl Scheme for BundleStringZstdScheme {
+    fn scheme_name(&self) -> &'static str {
+        "milvus.bundle.string.zstd"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        canonical.dtype().is_utf8()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let compacted = data.array_as_varbinview().into_owned().compact_buffers()?;
+        Ok(Zstd::from_var_bin_view_without_dict(&compacted, 3, 8192, exec_ctx)?.into_array())
+    }
+}
+
+/// Cross-row Zstd level 3 compression scheme for Binary columns in whole-shard
+/// bundles (`values_per_frame = 8192`, no dict).
+#[derive(Debug, Copy, Clone)]
+struct BundleBinaryZstdScheme;
+
+impl Scheme for BundleBinaryZstdScheme {
+    fn scheme_name(&self) -> &'static str {
+        "milvus.bundle.binary.zstd"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        canonical.dtype().is_binary()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let compacted = data.array_as_varbinview().into_owned().compact_buffers()?;
+        Ok(Zstd::from_var_bin_view_without_dict(&compacted, 3, 8192, exec_ctx)?.into_array())
+    }
+}
+
+fn bundle_compressor() -> BtrBlocksCompressor {
+    BtrBlocksCompressorBuilder::default()
+        .exclude_schemes([
+            ALPRDScheme.id(),
+            StringDictScheme.id(),
+            FSSTScheme.id(),
+            StringConstantScheme.id(),
+            NullDominatedSparseScheme.id(),
+            BinaryDictScheme.id(),
+            BinaryConstantScheme.id(),
+        ])
+        .with_new_scheme(&BundleStringZstdScheme)
+        .with_new_scheme(&BundleBinaryZstdScheme)
+        .build()
+}
+
+pub(crate) struct VortexBufferWriter {
+    dtype: Option<RustDType>,
+    chunks: Vec<ArrayRef>,
+    compressed_bytes: u64,
+    compressor: BtrBlocksCompressor,
+}
+
+pub(crate) fn open_buffer_writer() -> Box<VortexBufferWriter> {
+    Box::new(VortexBufferWriter {
+        dtype: None,
+        chunks: Vec::new(),
+        compressed_bytes: 0,
+        compressor: bundle_compressor(),
+    })
+}
+
+impl VortexBufferWriter {
+    pub(crate) unsafe fn push(&mut self, in_schema: *mut u8, in_array: *mut u8) -> Result<u64> {
+        let ffi_array = unsafe { FFI_ArrowArray::from_raw(in_array as *mut FFI_ArrowArray) };
+        let ffi_schema = unsafe { FFI_ArrowSchema::from_raw(in_schema as *mut FFI_ArrowSchema) };
+        let arrow_schema = Schema::try_from(&ffi_schema)?;
+        let arrow_struct = StructArray::from(
+            unsafe { arrow_array::ffi::from_ffi(ffi_array, &ffi_schema) }
+                .map_err(VortexError::from)?,
+        );
+        let vortex_schema = RustDType::from_arrow(&arrow_schema);
+        match &self.dtype {
+            Some(existing) if existing != &vortex_schema => {
+                bail!("VortexBufferWriter schema mismatch");
+            }
+            None => self.dtype = Some(vortex_schema),
+            _ => {}
+        }
+        if arrow_struct.len() == 0 {
+            return Ok(0);
+        }
+
+        let mut exec_ctx = VORTEX_SESSION.create_execution_ctx();
+        let vortex_array = ArrayRef::from_arrow(&arrow_struct, false)?;
+        let struct_array = vortex_array.execute::<VortexStructArray>(&mut exec_ctx)?;
+        let names = struct_array.names().clone();
+        let len = struct_array.len();
+        let mut compressed_fields = Vec::with_capacity(names.len());
+        let mut chunk_bytes = 0u64;
+        for field in struct_array.iter_unmasked_fields() {
+            let compressed = self.compressor.compress(field, &mut exec_ctx)?;
+            chunk_bytes = chunk_bytes.saturating_add(compressed.nbytes() as u64);
+            compressed_fields.push(compressed);
+        }
+        let compressed_struct =
+            VortexStructArray::try_new(names, compressed_fields, len, Validity::NonNullable)?
+                .into_array();
+        self.chunks.push(compressed_struct);
+        self.compressed_bytes = self.compressed_bytes.saturating_add(chunk_bytes);
+        Ok(chunk_bytes)
+    }
+
+    pub(crate) fn compressed_bytes(&self) -> u64 {
+        self.compressed_bytes
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<Vec<u8>> {
+        let dtype = self
+            .dtype
+            .take()
+            .ok_or_else(|| anyhow!("Cannot finish empty VortexBufferWriter"))?;
+        let chunks = std::mem::take(&mut self.chunks);
+        let estimated = self.compressed_bytes as usize;
+        self.compressed_bytes = 0;
+
+        ensure_not_in_tokio_runtime("VortexBufferWriter::finish")?;
+        let flat = FlatLayoutStrategy::default();
+        let chunked = Arc::new(ChunkedLayoutStrategy::new(flat.clone()));
+        let validity = Arc::new(CollectStrategy::new(flat));
+        let strategy = Arc::new(TableStrategy::new(validity, chunked));
+
+        let mut out = Vec::with_capacity(estimated.saturating_add(4096));
+        let stream =
+            ArrayStreamAdapter::new(dtype, futures::stream::iter(chunks.into_iter().map(Ok)));
+        VORTEX_RT
+            .block_on(
+                VORTEX_SESSION
+                    .write_options()
+                    .with_strategy(strategy)
+                    .with_file_statistics(vec![])
+                    .write(&mut out, stream),
+            )
+            .map_err(VortexError::from)?;
+        Ok(out)
+    }
+}
+
+pub(crate) unsafe fn read_vortex_buffer(
+    bytes: &[u8],
+    expected_schema: *mut u8,
+    out_stream: *mut u8,
+) -> Result<()> {
+    let ffi_schema = unsafe { FFI_ArrowSchema::from_raw(expected_schema as *mut FFI_ArrowSchema) };
+    let arrow_schema = Schema::try_from(&ffi_schema)?;
+    let expected_dtype = RustDType::from_arrow(&arrow_schema);
+
+    let file = VORTEX_SESSION
+        .open_options()
+        .open_buffer(ByteBuffer::copy_from(bytes))
+        .map_err(VortexError::from)?;
+    if file.dtype() != &expected_dtype {
+        bail!(
+            "Unexpected vortex buffer schema: expected {:?}, got {:?}",
+            expected_dtype,
+            file.dtype()
+        );
+    }
+
+    ensure_not_in_tokio_runtime("read_vortex_buffer")?;
+    let data_type = DataType::Struct(arrow_schema.fields().clone());
+    let scan = file
+        .scan()?
+        .map(move |chunk| {
+            let target = Field::new("", data_type.clone(), chunk.dtype().is_nullable());
+            let mut ctx = VORTEX_SESSION.create_execution_ctx();
+            let arrow = VORTEX_SESSION
+                .arrow()
+                .execute_arrow(chunk, Some(&target), &mut ctx)?;
+            Ok(RecordBatch::from(arrow.as_struct().clone()))
+        })
+        .prepare()?;
+    let mut batches = Vec::new();
+    for batch in VORTEX_RT.block_on_stream(scan.execute_stream(None)?) {
+        batches.push(batch.map_err(VortexError::from)?);
+    }
+    let reader: Box<dyn RecordBatchReader + Send> = Box::new(VecBatchReader {
+        schema: Arc::new(arrow_schema),
+        batches: batches.into_iter(),
+    });
+    let stream = FFI_ArrowArrayStream::new(reader);
+    unsafe { std::ptr::write(out_stream as *mut FFI_ArrowArrayStream, stream) };
+    Ok(())
 }
 
 pub(crate) struct VortexWriter {

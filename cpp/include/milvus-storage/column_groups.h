@@ -75,6 +75,8 @@ struct FooterBundleInfo {
   int64_t file_size = 0;
   std::string min_path;
   std::string max_path;
+  std::string format_version;
+  std::string encoding;
 };
 
 /**

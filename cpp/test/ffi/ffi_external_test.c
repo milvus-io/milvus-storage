@@ -812,7 +812,10 @@ static void test_exttable_build_footer_bundle(void) {
   LoonFooterBundleInfo* bundle = result->footer_bundles;
   ck_assert(bundle->file_size > 0);
   ck_assert(strstr(bundle->path, "external-footer-bundle/_metadata/footers-") == bundle->path);
+  ck_assert(strstr(bundle->path, ".vortex") != NULL);
   ck_assert(strcmp(bundle->min_path, path) == 0 && strcmp(bundle->max_path, path) == 0);
+  ck_assert(strcmp(bundle->format_version, "1") == 0);
+  ck_assert(strcmp(bundle->encoding, "raw_tail_v1") == 0);
 
   LoonReaderHandle reader;
   struct ArrowSchema* schema = create_test_struct_schema();

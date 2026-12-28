@@ -125,6 +125,8 @@ void destroy_column_group(LoonColumnGroup* ccg) {
       delete[] const_cast<char*>(ccg->footer_bundles[i].path);
       delete[] const_cast<char*>(ccg->footer_bundles[i].min_path);
       delete[] const_cast<char*>(ccg->footer_bundles[i].max_path);
+      delete[] const_cast<char*>(ccg->footer_bundles[i].format_version);
+      delete[] const_cast<char*>(ccg->footer_bundles[i].encoding);
     }
     delete[] ccg->footer_bundles;
     ccg->footer_bundles = nullptr;

@@ -24,6 +24,7 @@
 #include <thread>
 
 #include <arrow/api.h>
+#include <arrow/c/bridge.h>
 #include <arrow/io/api.h>
 #include <avro/Compiler.hh>
 #include <avro/DataFile.hh>
@@ -46,6 +47,7 @@
 #include "milvus-storage/reader.h"
 #include "milvus-storage/transaction/transaction.h"
 #include "test_env.h"
+#include "vortex/vortex_bridge.h"
 
 namespace milvus_storage::test {
 namespace {
@@ -262,30 +264,31 @@ TEST_F(FooterBundleTest, WriteContract) {
   EXPECT_TRUE(groups[1]->footer_bundles.empty());
   EXPECT_TRUE(groups[2]->footer_bundles.empty());
   auto b = group->footer_bundles.front();
+  EXPECT_TRUE(b.path.ends_with(".vortex")) << b.path;
   EXPECT_EQ(b.min_path, prefix + "a");
   EXPECT_EQ(b.max_path, prefix + "z");
+  EXPECT_EQ(b.format_version, "1");
+  EXPECT_EQ(b.encoding, "raw_tail_v1");
   EXPECT_EQ(b.file_size, std::filesystem::file_size(root / b.path));
-  std::unique_ptr<::parquet::arrow::FileReader> file;
   ASSERT_AND_ASSIGN(auto input, arrow::io::ReadableFile::Open((root / b.path).string()));
-  ASSERT_STATUS_OK(::parquet::arrow::OpenFile(input, arrow::default_memory_pool(), &file));
-  auto md = file->parquet_reader()->metadata();
-  EXPECT_EQ(md->num_row_groups(), 2);
-  EXPECT_EQ(md->key_value_metadata()->Get("milvus.footer_bundle.format_version").ValueOr(""), "1");
-  EXPECT_EQ(md->key_value_metadata()->Get("milvus.footer_bundle.encoding").ValueOr(""), "raw_tail_v1");
-  std::shared_ptr<arrow::Table> table;
-  ASSERT_STATUS_OK(file->ReadTable(&table));
-  EXPECT_TRUE(table->schema()->Equals(
-      *arrow::schema({arrow::field("path", arrow::utf8(), false), arrow::field("file_size", arrow::uint64(), false),
-                      arrow::field("footer_bytes", arrow::binary(), false)})));
+  ASSERT_AND_ASSIGN(auto raw_buf, input->Read(b.file_size));
+  ASSERT_GE(raw_buf->size(), 8);
+  EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(raw_buf->data()), 4), "VTXF");
+  auto expected_schema =
+      arrow::schema({arrow::field("path", arrow::utf8(), false), arrow::field("file_size", arrow::uint64(), false),
+                     arrow::field("footer_bytes", arrow::binary(), false)});
+  ArrowSchema c_schema{};
+  ASSERT_STATUS_OK(arrow::ExportSchema(*expected_schema, &c_schema));
+  ASSERT_AND_ASSIGN(auto c_stream,
+                    vortex::ReadVortexBuffer(raw_buf->data(), static_cast<size_t>(raw_buf->size()), c_schema));
+  ASSERT_AND_ASSIGN(auto batch_reader, arrow::ImportRecordBatchReader(&c_stream));
+  ASSERT_AND_ASSIGN(auto table, batch_reader->ToTable());
+  EXPECT_TRUE(table->schema()->Equals(*expected_schema));
   ASSERT_EQ(table->num_rows(), 2);
   for (int i = 0; i < 2; ++i) {
     auto path = i ? b.max_path : b.min_path;
-    auto rg = md->RowGroup(i);
-    ASSERT_TRUE(rg->ColumnChunk(0)->is_stats_set());
-    EXPECT_EQ(rg->ColumnChunk(0)->statistics()->EncodeMin(), path);
-    EXPECT_EQ(rg->ColumnChunk(0)->statistics()->EncodeMax(), path);
-    EXPECT_FALSE(rg->ColumnChunk(1)->is_stats_set());
-    EXPECT_FALSE(rg->ColumnChunk(2)->is_stats_set());
+    ASSERT_AND_ASSIGN(auto path_scalar, table->column(0)->GetScalar(i));
+    EXPECT_EQ(static_cast<const arrow::StringScalar&>(*path_scalar).value->ToString(), path);
     ASSERT_AND_ASSIGN(auto item, table->column(2)->GetScalar(i));
     auto tail = static_cast<const arrow::BinaryScalar&>(*item).value;
     auto& source = group->files[1 - i];
@@ -472,7 +475,7 @@ TEST_F(FooterBundleTest, OverlapConsumeAndFallback) {
   EXPECT_GT(counting->counts.plaintext_tail_reads, tail_before);
   EXPECT_EQ(counting->counts.gets, 2);
 
-  for (const auto& fault : {"oversize", "missing", "size-conflict", "corrupt", "version"}) {
+  for (const auto& fault : {"oversize", "missing", "size-conflict", "corrupt", "version", "encoding"}) {
     SCOPED_TRACE(fault);
     auto bundle = original;
     file.properties.clear();
@@ -480,36 +483,45 @@ TEST_F(FooterBundleTest, OverlapConsumeAndFallback) {
       bundle.file_size = 16 * 1024 * 1024 + 1;
     if (std::string_view(fault) == "missing")
       bundle.path += "-missing";
+    if (std::string_view(fault) == "version")
+      bundle.format_version = "2";
+    if (std::string_view(fault) == "encoding")
+      bundle.encoding = "raw_tail_v2";
     if (std::string_view(fault) == "corrupt") {
       bundle.path += fault;
       std::ofstream(root / bundle.path) << "corrupt";
       bundle.file_size = 7;
     }
-    if (std::string_view(fault) == "size-conflict" || std::string_view(fault) == "version") {
+    if (std::string_view(fault) == "size-conflict") {
+      auto bundle_schema =
+          arrow::schema({arrow::field("path", arrow::utf8(), false), arrow::field("file_size", arrow::uint64(), false),
+                         arrow::field("footer_bytes", arrow::binary(), false)});
       ASSERT_AND_ASSIGN(auto input, arrow::io::ReadableFile::Open((root / original.path).string()));
-      std::unique_ptr<::parquet::arrow::FileReader> src;
-      ASSERT_STATUS_OK(::parquet::arrow::OpenFile(input, arrow::default_memory_pool(), &src));
-      std::shared_ptr<arrow::Table> table;
-      ASSERT_STATUS_OK(src->ReadTable(&table));
-      auto kv = src->parquet_reader()->metadata()->key_value_metadata()->Copy();
-      if (std::string_view(fault) == "version") {
-        ASSERT_STATUS_OK(kv->Set("milvus.footer_bundle.format_version", "2"));
-      } else {
-        auto size = std::filesystem::file_size(root / "b");
-        file.Set(kPropertyFileSize, size);
-        arrow::UInt64Builder sizes;
-        ASSERT_STATUS_OK(sizes.Append(size + 1));
-        ASSERT_AND_ASSIGN(auto wrong, sizes.Finish());
-        ASSERT_AND_ASSIGN(table, table->SetColumn(1, table->field(1), std::make_shared<arrow::ChunkedArray>(wrong)));
-      }
+      ASSERT_AND_ASSIGN(auto orig_buf, input->Read(original.file_size));
+      ArrowSchema read_schema{};
+      ASSERT_STATUS_OK(arrow::ExportSchema(*bundle_schema, &read_schema));
+      ASSERT_AND_ASSIGN(auto c_stream,
+                        vortex::ReadVortexBuffer(orig_buf->data(), static_cast<size_t>(orig_buf->size()), read_schema));
+      ASSERT_AND_ASSIGN(auto reader_stream, arrow::ImportRecordBatchReader(&c_stream));
+      ASSERT_AND_ASSIGN(auto table, reader_stream->ToTable());
+      ASSERT_AND_ASSIGN(auto combined, table->CombineChunksToBatch());
+      auto size = std::filesystem::file_size(root / "b");
+      file.Set(kPropertyFileSize, size);
+      arrow::UInt64Builder sizes;
+      ASSERT_STATUS_OK(sizes.Append(size + 1));
+      ASSERT_AND_ASSIGN(auto wrong, sizes.Finish());
+      auto modified = arrow::RecordBatch::Make(bundle_schema, 1, {combined->column(0), wrong, combined->column(2)});
+      auto writer = vortex::VortexBufferWriter::Open();
+      ArrowArray c_array{};
+      ArrowSchema c_schema{};
+      ASSERT_STATUS_OK(arrow::ExportRecordBatch(*modified, &c_array, &c_schema));
+      ASSERT_AND_ASSIGN(auto ignored_bytes, writer.Push(c_schema, c_array));
+      (void)ignored_bytes;
+      ASSERT_AND_ASSIGN(auto encoded, writer.Finish());
       bundle.path += fault;
       ASSERT_AND_ASSIGN(auto sink, fs->OpenOutputStream(bundle.path));
-      ASSERT_AND_ASSIGN(auto writer,
-                        ::parquet::arrow::FileWriter::Open(*table->schema(), arrow::default_memory_pool(), sink));
-      ASSERT_STATUS_OK(writer->AddKeyValueMetadata(kv));
-      ASSERT_STATUS_OK(writer->WriteTable(*table));
-      ASSERT_STATUS_OK(writer->Close());
-      ASSERT_AND_ASSIGN(bundle.file_size, sink->Tell());
+      ASSERT_STATUS_OK(sink->Write(encoded.data(), static_cast<int64_t>(encoded.size())));
+      bundle.file_size = static_cast<int64_t>(encoded.size());
       ASSERT_STATUS_OK(sink->Close());
     }
     group->footer_bundles = {bundle};
@@ -522,8 +534,10 @@ TEST_F(FooterBundleTest, OverlapConsumeAndFallback) {
       EXPECT_GT(counting->counts.plaintext_tail_reads, tails);
       EXPECT_EQ(md->file_schema->num_fields(), 1);
     }
-    if (std::string_view(fault) == "oversize")
+    if (std::string_view(fault) == "oversize" || std::string_view(fault) == "version" ||
+        std::string_view(fault) == "encoding") {
       EXPECT_EQ(counting->counts.gets, before);
+    }
   }
 }
 
@@ -597,14 +611,14 @@ TEST_F(FooterBundleTest, SingleThreadAndAbandonment) {
 
 TEST_F(FooterBundleTest, ManifestRoundTripAndV10Resolution) {
   const std::string path = "segment/_metadata/manifest-1.avro";
-  group->footer_bundles = {{"segment/_metadata/z", 20, "z", "z"},
+  group->footer_bundles = {{"segment/_metadata/z", 20, "z", "z", "1", "raw_tail_v1"},
                            {"", 1, "a", "b"},
                            {"bad", 0, "a", "a"},
                            {"bad", 1, "", "a"},
                            {"bad", 1, "a", ""},
                            {"bad", 1, "z", "a"},
-                           {"segment/_metadata/a", 10, "a", "c"},
-                           {"segment/_metadata/b", 10, "a", "b"}};
+                           {"segment/_metadata/a", 10, "a", "c", "1", "raw_tail_v1"},
+                           {"segment/_metadata/b", 10, "a", "b", "1", "raw_tail_v1"}};
   Manifest manifest;
   manifest.columnGroups() = groups;
   ASSERT_STATUS_OK(Manifest::WriteTo(fs, path, manifest));
@@ -613,6 +627,8 @@ TEST_F(FooterBundleTest, ManifestRoundTripAndV10Resolution) {
   const auto& valid = restored->columnGroups()[0]->footer_bundles;
   ASSERT_EQ(valid.size(), 3);
   EXPECT_EQ(valid[0].path, "segment/_metadata/a");
+  EXPECT_EQ(valid[0].format_version, "1");
+  EXPECT_EQ(valid[0].encoding, "raw_tail_v1");
   EXPECT_EQ(valid[1].path, "segment/_metadata/b");
   EXPECT_EQ(valid[2].path, "segment/_metadata/z");
 
@@ -1087,19 +1103,15 @@ TEST_F(FooterBundleTest, CorruptZstdPageIsNegativeCached) {
   ASSERT_STATUS_OK(build());
   ASSERT_EQ(group->footer_bundles.size(), 1);
 
-  // Corrupt compressed ZSTD data-page bytes while keeping outer PAR1 magic and Parquet footer intact.
+  // Corrupt compressed ZSTD segment bytes while keeping outer VTXF header and footer intact.
   const auto bundle_disk = root / group->footer_bundles[0].path;
   std::string raw;
   {
     std::ifstream in(bundle_disk, std::ios::binary);
     raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   }
-  ASSERT_GT(raw.size(), 16U);
-  uint32_t footer_len = 0;
-  std::memcpy(&footer_len, raw.data() + raw.size() - 8, sizeof(footer_len));
-  ASSERT_GT(raw.size(), static_cast<size_t>(footer_len) + 16U);
-  const size_t data_end = raw.size() - 8 - footer_len;
-  for (size_t i = 4 + (data_end - 4) / 4; i < data_end; ++i) {
+  ASSERT_GT(raw.size(), 64U);
+  for (size_t i = 16; i < raw.size() / 2; ++i) {
     raw[i] = static_cast<char>(raw[i] ^ 0xFF);
   }
   {

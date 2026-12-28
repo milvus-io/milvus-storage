@@ -11,7 +11,7 @@
 对象存储上的外部表（裸 Parquet、Iceberg、Delta Lake、Paimon）常包含数百至数万个数据文件。QueryNode / IndexNode 冷打开外部 Segment 时，每个文件通常触发 1 次 `HEAD` 与 1 到 2 次尾部 `GET`，千文件即产生 2,000 到 3,000 次 RPC，推高尾延迟与请求费用。
 
 ### 1.2 核心方案：Segment 级原始 Footer Bytes 聚合
-DataNode 为外部 Segment 写持久化 Segment Manifest 时，将同 `ColumnGroup` 引用的外部数据文件**原始末尾 Footer 字节**聚合写入外层 Parquet 容器 `{SegmentManifestBasePath}/_metadata/footers-{uuid}.parquet`（主存储 `fs.*`），并在 Manifest v11 的 `ColumnGroup.footer_bundles` 中登记分片描述符 `{path, file_size, min_path, max_path}`。
+DataNode 为外部 Segment 写持久化 Segment Manifest 时，将同 `ColumnGroup` 引用的外部数据文件**原始末尾 Footer 字节**聚合写入外层 Vortex 容器 `{SegmentManifestBasePath}/_metadata/footers-{uuid}.vortex`（主存储 `fs.*`），并在 Manifest v11 的 `ColumnGroup.footer_bundles` 中登记分片描述符 `{path, file_size, min_path, max_path, format_version, encoding}`。
 
 ### 1.3 架构原则（原生分层，零跨层污染）
 1. **职责归位，绝不越界**：
@@ -40,7 +40,7 @@ sequenceDiagram
     DN->>B: loon_exttable_build_footer_bundle(base_path, cgs, props)
     B->>EXT: 按文件格式提取原始末尾 footer_bytes (并发窗口尾读)
     EXT-->>B: [file_size - N, file_size) 原始字节
-    B->>FS: 写 _metadata/footers-{uuid}.parquet 并 Close()
+    B->>FS: 写 _metadata/footers-{uuid}.vortex 并 Close()
     B-->>DN: 返回更新后的 ColumnGroups (含 footer_bundles)
     DN->>FS: Commit Manifest v11
 
@@ -72,7 +72,9 @@ sequenceDiagram
 
 ---
 
-## 3. CPU 解码基准与选型依据
+## 3. 基准测试与选型依据
+
+### 3.1 Footer 载荷选型：原始尾部字节（Thrift）vs FlatBuffers
 
 在 `parquet 59.3.2`（`--release`，单核，5 列投影，含 `List`/`Struct`/`Decimal128`/`Timestamp` 与完整列统计）下实测内存字节构造可用 Reader 的 CPU 耗时：
 
@@ -87,9 +89,41 @@ sequenceDiagram
 
 Zstd level 3 外层容器可将 1,000 × 100 列原始尾部字节（`43,478 KiB`）压缩至 `7,702.7 KiB`（**5.6x** 压缩率）。20 到 100 列千文件冷解单核仅 `17` 到 `71 ms`（8 核 `< 10 ms`），远小于消除 1,000 次 S3 RPC 带来的秒级收益；存原始尾部字节同时原生兼容 C++ `libparquet`、Rust `parquet-rs` 与未来其它列存格式。
 
+### 3.2 容器格式选型：Vortex vs Parquet（真实 Parquet Footer 样本，Release `-O3`，ZSTD level 3，中位数）
+
+两者均以 `row_group_bytes = 256 KiB`（未压缩 chunk）编码 3 列 `(path, file_size, footer_bytes)`，实测编码体积、编码耗时与整包内存解码耗时：
+
+**典型单 Segment 规模（10–100 文件）**：
+
+| 场景（数据量 / 原始体积） | Parquet 体积 | Vortex 体积 | Parquet 编码 | Vortex 编码 | Parquet 解码 | Vortex 解码 | 解码差值 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 窄表 4 列 1 RG × 10 文件（raw `10.5 KiB`） | `2.9 KiB` | `3.9 KiB` | `0.23 ms` | `0.49 ms` | `0.16 ms` | `0.28 ms` | `+0.12 ms` |
+| 窄表 4 列 1 RG × 50 文件（raw `52.3 KiB`） | `7.2 KiB` | `8.4 KiB` | `0.25 ms` | `1.69 ms` | `0.15 ms` | `0.84 ms` | `+0.69 ms` |
+| 窄表 4 列 1 RG × 100 文件（raw `104.6 KiB`） | `12.2 KiB` | `13.7 KiB` | `0.40 ms` | `2.12 ms` | `0.27 ms` | `1.15 ms` | `+0.88 ms` |
+| 中表 16 列 4 RG × 10 文件（raw `81.6 KiB`） | `20.7 KiB` | `21.6 KiB` | `0.60 ms` | `2.59 ms` | `0.27 ms` | `1.17 ms` | `+0.90 ms` |
+| 中表 16 列 4 RG × 50 文件（raw `408.0 KiB`） | `95.5 KiB` | `96.4 KiB` | `2.76 ms` | `4.50 ms` | `0.80 ms` | `1.83 ms` | `+1.03 ms` |
+| 中表 16 列 4 RG × 100 文件（raw `816.0 KiB`） | `188.9 KiB` | `189.3 KiB` | `5.24 ms` | `11.32 ms` | `1.53 ms` | `2.32 ms` | `+0.79 ms` |
+| 宽表 64 列 8 RG × 20 文件（raw `1.13 MiB`） | `332.4 KiB` | `332.4 KiB` | `8.86 ms` | `12.28 ms` | `2.09 ms` | `2.57 ms` | `+0.48 ms` |
+| 宽表 64 列 8 RG × 50 文件（raw `2.83 MiB`） | `834.8 KiB` | `832.8 KiB` | `21.75 ms` | `30.38 ms` | `5.22 ms` | **`4.16 ms`** | **`-1.06 ms`** |
+| 宽表 64 列 8 RG × 100 文件（raw `5.66 MiB`） | `1668.9 KiB` | `1663.3 KiB` | `43.66 ms` | **`29.70 ms`** | `8.99 ms` | **`3.59 ms`** | **`-5.40 ms`** |
+
+**大规模与 `256 KiB` 分块对照（200–1,000 文件）**：
+
+| 场景（数据量 / 原始体积） | Parquet 体积（压缩率） | Vortex 体积（压缩率） | Parquet 编码 | Vortex 编码 | Parquet 解码 | Vortex 解码 | Vortex/Parquet 解码比 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 窄表 4 列 1 RG × 1,000 文件（256 KiB chunk，raw `1045.7 KiB`） | `108.0 KiB` (9.7x) | `110.3 KiB` (9.5x) | `2.10 ms` | `2.78 ms` | `1.56 ms` | `1.79 ms` | `1.15x` |
+| 中表 16 列 4 RG × 500 文件（256 KiB chunk，raw `4079.6 KiB`） | `932.8 KiB` (4.4x) | `930.7 KiB` (4.4x) | `25.73 ms` | `18.09 ms` | `5.39 ms` | **`3.09 ms`** | **`0.57x`（快 1.74x）** |
+| 中表 16 列 4 RG × 1,000 文件（256 KiB chunk，raw `8159.1 KiB`） | `1864.9 KiB` (4.4x) | `1859.0 KiB` (4.4x) | `30.32 ms` | `35.88 ms` | `14.94 ms` | **`9.25 ms`** | **`0.62x`（快 1.62x）** |
+| 宽表 64 列 8 RG × 200 文件（256 KiB chunk，raw `11597.2 KiB`） | `3337.0 KiB` (3.5x) | `3324.1 KiB` (3.5x) | `55.02 ms` | `59.55 ms` | `23.14 ms` | **`9.20 ms`** | **`0.40x`（快 2.52x）** |
+| 对照：中表 16 列 4 RG × 1,000 文件（单大 chunk，不切分） | `1671.5 KiB` (4.9x) | `1672.5 KiB` (4.9x) | `32.23 ms` | `33.56 ms` | `14.69 ms` | `32.43 ms` | `2.21x` |
+
+**选型结论**：
+- **压缩率持平**：跨行 ZSTD level 3（`values_per_frame = 8192`）下 Vortex 与 Parquet 压缩后体积基本一致（极小包固定头多约 `1 KiB`，中/宽表略小 `0.3%`–`0.4%`）。
+- **解码性能**：`< 1 MiB` 小包 Vortex 仅多 `0.1`–`1.0 ms` 调度开销（总耗时 `0.3`–`2.3 ms`，远小于省下的对象存储 RPC 延迟）；`>= 2 MiB` 宽表或多 chunk 场景下 Vortex 并行解压比 Parquet 顺序解码 **快 1.25x–2.52x**；`256 KiB` 切块相比单大块使 Vortex 解码提速 **3.5x**（`9.25 ms` vs `32.43 ms`）。
+
 ---
 
-## 4. 存储契约：Manifest v11 与 Parquet 容器
+## 4. 存储契约：Manifest v11 与 Vortex 容器
 
 ### 4.1 Manifest v11（Avro Schema 演进与路径归一化）
 
@@ -97,10 +131,12 @@ Zstd level 3 外层容器可将 1,000 × 100 列原始尾部字节（`43,478 KiB
 
 ```cpp
 struct FooterBundleInfo {
-  std::string path;       // 内存态为完整路径；落盘为 _metadata/ 下相对文件名
-  int64_t file_size = 0;  // 压缩后 bundle 字节数，供读端 0 HEAD 打开
-  std::string min_path;   // 分片内按 UTF-8 字节序最小的 ColumnGroupFile.path 原文
-  std::string max_path;   // 分片内按 UTF-8 字节序最大的 ColumnGroupFile.path 原文
+  std::string path;            // 内存态为完整路径；落盘为 _metadata/ 下相对文件名
+  int64_t file_size = 0;       // 压缩后 bundle 字节数，供读端 0 HEAD 打开
+  std::string min_path;        // 分片内按 UTF-8 字节序最小的 ColumnGroupFile.path 原文
+  std::string max_path;        // 分片内按 UTF-8 字节序最大的 ColumnGroupFile.path 原文
+  std::string format_version;  // bundle 格式版本（当前为 "1"），供读端 0 I/O 过滤
+  std::string encoding;        // footer_bytes 编码格式（当前为 "raw_tail_v1"），供读端 0 I/O 过滤
 };
 ```
 
@@ -118,7 +154,9 @@ struct FooterBundleInfo {
         {"name": "path", "type": "string"},
         {"name": "file_size", "type": "long", "default": 0},
         {"name": "min_path", "type": "string", "default": ""},
-        {"name": "max_path", "type": "string", "default": ""}
+        {"name": "max_path", "type": "string", "default": ""},
+        {"name": "format_version", "type": "string", "default": ""},
+        {"name": "encoding", "type": "string", "default": ""}
       ]
     }
   },
@@ -132,19 +170,19 @@ struct FooterBundleInfo {
 3. **路径归一化与脏条目过滤**：`Manifest::toRelativePaths` 与 `ToAbsolutePaths` 共用 `normalize_footer_bundles`，丢弃空路径、`file_size <= 0` 或空/倒置区间条目，按 `kMetadataPath`（`_metadata/`）执行相对/绝对路径转换，并按 `min_path` 稳定排序。
 4. **事务与双 FS 隔离**：`Transaction::get_latest_version` 忽略 `footers-` 前缀；`applyUpdates` 处理 `AppendFiles` 时深拷贝并合并重排 `footer_bundles`；外部数据文件走 `FilesystemCache::get(properties, file.path)`，bundle 读写按 `base_path` / `bundle.path` 路由（普通路径走主存储 `fs.*`，绝对 URI 匹配 `extfs.*`）。
 
-### 4.2 Parquet 容器 Schema 与写端流程
+### 4.2 Vortex 容器 Schema 与写端流程
 
-容器文件位于 `{base_path}/_metadata/footers-{uuid}.parquet`，**精简为 3 列**（全部非空 `nullable = false`）：
+容器文件位于 `{base_path}/_metadata/footers-{uuid}.vortex`，**精简为 3 列**（全部非空 `nullable = false`）：
 
-| 列序 | 列名 | Arrow / Parquet 类型 | 统计配置 | 说明 |
+| 列序 | 列名 | Arrow / Vortex 类型 | 压缩编码 | 说明 |
 |---|---|---|---|---|
-| 0 | `path` | `Utf8` / `BYTE_ARRAY (STRING)` | 仅本列开 Chunk 统计，禁用截断 | `ColumnGroupFile.path` 原文，按 UTF-8 字节序去重升序；RG `[min, max]` 供二期裁剪 |
-| 1 | `file_size` | `UInt64` / `INT64 (UINT_64)` | 关闭 | 外部数据文件物理总字节数，供读端免 `HEAD` 与一致性校验 |
-| 2 | `footer_bytes` | `Binary` / `BYTE_ARRAY` | 关闭 | 目标文件末尾 `[file_size - N, file_size)` 原始字节拷贝（Parquet 为 `[thrift][4B len]["PAR1"]`，长度即 `footer_size`） |
+| 0 | `path` | `Utf8` / `Utf8(NonNullable)` | 标准 Vortex Zstd level 3（跨行 `values_per_frame = 8192`） | `ColumnGroupFile.path` 原文，按 UTF-8 字节序去重升序 |
+| 1 | `file_size` | `UInt64` / `Primitive(U64, NonNullable)` | BtrBlocks 整型压缩（FoR / BitPacking / RLE 等） | 外部数据文件物理总字节数，供读端免 `HEAD` 与一致性校验 |
+| 2 | `footer_bytes` | `Binary` / `Binary(NonNullable)` | 标准 Vortex Zstd level 3（跨行 `values_per_frame = 8192`） | 目标文件末尾 `[file_size - N, file_size)` 原始字节拷贝（Parquet 为 `[thrift][4B len]["PAR1"]`，长度即 `footer_size`） |
 
-文件级 KV 元数据：
-- `milvus.footer_bundle.format_version = "1"`
-- `milvus.footer_bundle.encoding = "raw_tail_v1"`
+版本与编码标识持久化在 Manifest 的 `FooterBundleInfo` 中（读端在发 I/O 前直接校验过滤）：
+- `format_version = "1"`
+- `encoding = "raw_tail_v1"`
 
 **写端 `FooterBundleBuilder` 流程**（`cpp/src/format/footer_bundle_builder.cpp`）：
 1. 检查 `PROPERTY_SEGMENT_FOOTER_BUNDLE_ENABLE`；为 `false` 直接返回 `OK`。
@@ -152,8 +190,8 @@ struct FooterBundleInfo {
    - 按 `file.path` 原文去重升序排序（保留完整 URI，不剥离 scheme/bucket）；
    - 0 文件组跳过不写文件；合法 0 行文件正常入包；
    - 按 `options.parallelism`（默认 8，走 `ThreadPoolHolder::GetThreadPool(parallelism)`；`<= 1` 时串行）通过大小为 `parallelism` 的滑动窗口有界并发调用格式对应的非阻塞异步尾字节提取器并按排序顺序流式写入（Parquet `extract_footer_async` 尾读 `min(size, 64 KiB)` -> 检查末尾 4B 为 `"PAR1"` 且 `0 < len <= size - 12`、`len + 8 <= options.max_single_footer_bytes` -> 切片或精确补读 `len + 8` 字节，并通过 `parse_plaintext_footer` 校验明文无加密元数据、跳过加密文件；任一单文件失败记 Warning 跳过，不影响同组其它文件）；
-   - 专用 `::parquet::arrow::FileWriter` 写主存储 `fs.*`：`ZSTD` level 3、`disable_dictionary()`、`data_pagesize(max(options.row_group_bytes, 1 MiB))`、仅 `path` 开统计并设 `max_statistics_size(SIZE_MAX)`，累计未压缩 `footer_bytes` 每达 `options.row_group_bytes` 切 RG（每 RG 至少 1 行）；当 `options.max_shard_bytes > 0` 且每次 flush 后已写入压缩字节加上外层 footer 及下一个 RG 预算达到 `options.max_shard_bytes` 时关闭当前 shard 并滚动开启新 shard（按 `path` 严格有序互不重叠，保证滚动分片落盘不超过 `max_shard_bytes`）；写入失败时调用 `sink->Abort()` 避免 multipart 泄漏；写本地 FS 前确保 `_metadata/` 目录存在；
-   - 仅当组内全部 shard 的 `writer->Close()` 与 `sink->Close()` 成功时，将所有 `{path, size, min_path, max_path}` 写入 `group.footer_bundles`，并回填 `kPropertyFileSize` 与 `kPropertyFooterSize`。
+   - 通过 Rust bridge 的 `VortexBufferWriter` 分块压缩并在内存中组装标准 Vortex 文件：累计未压缩 `footer_bytes` 每达 `options.row_group_bytes` 推入一个 chunk（每 chunk 至少 1 行），同步采用跨行 ZSTD level 3（`values_per_frame = 8192`）压缩 `path`/`footer_bytes` 并通过 `TableStrategy + ChunkedLayoutStrategy + FlatLayoutStrategy` 输出标准 Vortex 字节流；当 `options.max_shard_bytes > 0` 且已压缩字节加上 Vortex footer、chunk 元数据及下一个 chunk 预算达到 `options.max_shard_bytes` 时关闭当前 shard 并滚动开启新 shard（按 `path` 严格有序互不重叠，保证滚动分片落盘不超过 `max_shard_bytes`）；每个完成的分片通过 `fs->OpenOutputStream` 写入主存储 `fs.*`，写入或 `Close()` 失败时调用 `sink->Abort()` 并清理同组已写出的孤儿分片；写本地 FS 前确保 `_metadata/` 目录存在；
+   - 仅当组内全部 shard 成功落盘并 `Close()` 时，将所有 `{path, file_size, min_path, max_path, format_version="1", encoding="raw_tail_v1"}` 写入 `group.footer_bundles`，并回填 `kPropertyFileSize` 与 `kPropertyFooterSize`。
 
 ---
 
@@ -201,7 +239,7 @@ class FooterBundleBuilder {
 | `segment.footer_bundle.enable` | `BOOL` | `false` | `loon_properties_segment_footer_bundle_enable` | 新建外部 Segment 写 Manifest 时启用 Footer 聚合 |
 | `reader.footer_bundle.enable` | `BOOL` | `true` | `loon_properties_reader_footer_bundle_enable` | 读端总开关（运维 kill-switch），设 `false` 强制 0 IO 回退原生读 |
 
-- **C ABI**：`LoonFooterBundleInfo { path, file_size, min_path, max_path }` 追加至 `LoonColumnGroup` 末尾（零初始化兼容）；导出 `loon_exttable_build_footer_bundle(base_path, in_cgs, properties, out_cgs)`，入口置 `*out_cgs = NULL`，失败不改写 `in_cgs`；`cpp/ffi_exports.map` 与 `cpp/ffi_exports_mac.map` 对称新增严格 3 个符号。
+- **C ABI**：`LoonFooterBundleInfo { path, file_size, min_path, max_path, format_version, encoding }` 追加至 `LoonColumnGroup` 末尾（零初始化兼容）；导出 `loon_exttable_build_footer_bundle(base_path, in_cgs, properties, out_cgs)`，入口置 `*out_cgs = NULL`，失败不改写 `in_cgs`；`cpp/ffi_exports.map` 与 `cpp/ffi_exports_mac.map` 对称新增严格 3 个符号。
 - **Python 绑定**：`python/milvus_storage/_ffi.py`、`manifest.py`、`__init__.py` 同步映射 `FooterBundleInfo` 与 `ColumnGroup.footer_bundles`。
 
 ---
@@ -227,7 +265,7 @@ class FooterBundleBuilder {
 4. **关缓存模式（`reader.metadata_cache.enable == false`）**：元数据缓存关闭时，同步跳过 bundle 直接走原生 `FormatReader::create{,_async}`，保持“关闭缓存 = 直读底层”的清晰语义。
 
 ### 6.2 分片路由与防死锁 Singleflight
-- **分片路由**：逆序扫描 `bundles` 并匹配 `!min_path.empty() && min_path <= path && path <= max_path`，不依赖调用方预排序，同时保留 `AppendFiles` 重叠区间的新分片优先语义并防御脏区间；`> 16 MiB` 大包 0 IO 跳过（预留 Phase 2 RG 裁剪）。
+- **分片路由**：逆序扫描 `bundles` 并匹配 `!min_path.empty() && min_path <= path && path <= max_path && format_version == "1" && encoding == "raw_tail_v1"`，不依赖调用方预排序，同时保留 `AppendFiles` 重叠区间的新分片优先语义、0 I/O 跳过不兼容版本/编码并防御脏区间；`> 16 MiB` 大包 0 IO 跳过（预留 Phase 2 分片内裁剪）。
 - **双层 `MetadataCache::State`（零全局缓存）**：
   - 第 1 层 `caches`：各格式已解码热元数据 `FormatReaderMetadataCache<ReaderT>`（`load_metadata_async` 先查热缓存短路，热命中零扫描零分配）；
   - 第 2 层 `footer_bundles`：`FooterBundleCache`，按 `(fs_key, bundle_path, bundle_size)` 索引已加载的 `FooterBundleShard` 与 in-flight 表，随 Segment `Reader` 析构彻底释放。
@@ -251,9 +289,9 @@ class FooterBundleBuilder {
 | `segment.footer_bundle.enable == false` / 非 `"parquet"` / 0 文件组 | 跳过建包，写端产物不变 |
 | 单文件加密（`"PARE"` 或明文列加密）、超 `max_single_footer_bytes` 或尾读失败 | 记 Warning 跳过该文件，同组其余文件正常入包 |
 | Bundle 写或 `Close()` 失败 | 不写 `footer_bundles`，不改 `file.properties` |
-| `reader.footer_bundle.enable == false` / `reader.metadata_cache.enable == false` / 旧版本 Manifest / 区间外 / 超 `16 MiB` | 0 IO 跳过 bundle，走原生单文件读 |
+| `reader.footer_bundle.enable == false` / `reader.metadata_cache.enable == false` / 旧版本 Manifest / `format_version` 或 `encoding` 不匹配 / 区间外 / 超 `16 MiB` | 0 IO 跳过 bundle，走原生单文件读 |
 | Bundle 缺失、读失败、短读或 `OutOfMemory` | 记 Warning 回退原生读；不缓存失败，后续可重试 |
-| Bundle 内容损坏（含 ZSTD/Thrift 解码失败）、KV 版本/编码不匹配、列类型或 null/重复校验失败 | 记 Warning 并负缓存 tombstone 分片，后续查询 `O(1)` 跳过并回退原生读 |
+| Bundle 内容损坏（含 Vortex/ZSTD 解码失败）、列类型或 null/重复校验失败 | 记 Warning 并负缓存 tombstone 分片，后续查询 `O(1)` 跳过并回退原生读 |
 | 单文件未命中、`file_size` 冲突、尾部校验/解码失败或含加密元数据 | 记 Warning，移除该条并仅该文件回退原生读 |
 
 ---

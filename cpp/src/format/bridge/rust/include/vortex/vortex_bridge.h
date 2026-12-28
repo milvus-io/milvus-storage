@@ -218,6 +218,32 @@ class VortexWriter {
   rust::Box<ffi::VortexWriter> impl_;
 };
 
+class VortexBufferWriter {
+  public:
+  static VortexBufferWriter Open();
+
+  /// Compress and append one struct batch. Returns compressed bytes for this batch.
+  arrow::Result<uint64_t> Push(ArrowSchema& in_schema, ArrowArray& in_array);
+  uint64_t CompressedBytes() const;
+  /// Finalize into a complete Vortex file buffer.
+  arrow::Result<rust::Vec<uint8_t>> Finish();
+
+  VortexBufferWriter(VortexBufferWriter&& other) noexcept = default;
+  VortexBufferWriter& operator=(VortexBufferWriter&& other) noexcept = default;
+  ~VortexBufferWriter() = default;
+
+  VortexBufferWriter(const VortexBufferWriter&) = delete;
+  VortexBufferWriter& operator=(const VortexBufferWriter&) = delete;
+
+  private:
+  explicit VortexBufferWriter(rust::Box<ffi::VortexBufferWriter> impl) : impl_(std::move(impl)) {}
+
+  rust::Box<ffi::VortexBufferWriter> impl_;
+};
+
+/// Decode an in-memory Vortex file buffer, validating its schema against expected_schema.
+arrow::Result<ArrowArrayStream> ReadVortexBuffer(const uint8_t* data, size_t size, ArrowSchema& expected_schema);
+
 class VortexFile {
   public:
   static arrow::Result<VortexFile> Open(uint8_t* fs_rawptr,

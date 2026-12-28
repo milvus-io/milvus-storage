@@ -55,6 +55,8 @@ class FooterBundleInfo:
     file_size: int
     min_path: str
     max_path: str
+    format_version: str = ""
+    encoding: str = ""
 
 
 def _read_footer_bundles(ffi, cg):
@@ -69,6 +71,8 @@ def _read_footer_bundles(ffi, cg):
                 b.file_size,
                 ffi.string(b.min_path).decode() if b.min_path != ffi.NULL else "",
                 ffi.string(b.max_path).decode() if b.max_path != ffi.NULL else "",
+                ffi.string(b.format_version).decode() if b.format_version != ffi.NULL else "",
+                ffi.string(b.encoding).decode() if b.encoding != ffi.NULL else "",
             )
         )
     return bundles
@@ -227,7 +231,7 @@ class ColumnGroups:
                     c_cg.num_of_footer_bundles = len(cg.footer_bundles)
                     for bundle, src in zip(bundles, cg.footer_bundles):
                         bundle.file_size = src.file_size
-                        for field in ("path", "min_path", "max_path"):
+                        for field in ("path", "min_path", "max_path", "format_version", "encoding"):
                             buf = ffi.new("char[]", getattr(src, field).encode())
                             buffers.append(buf)
                             setattr(bundle, field, buf)

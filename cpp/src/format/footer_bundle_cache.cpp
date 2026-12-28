@@ -15,12 +15,12 @@
 #include "footer_bundle_internal.h"
 
 #include <arrow/api.h>
-#include <arrow/io/memory.h>
-#include <parquet/arrow/reader.h>
+#include <arrow/c/bridge.h>
 
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/format_reader_cache.h"
 #include "milvus-storage/format/parquet/folly_arrow_executor.h"
+#include "vortex/vortex_bridge.h"
 
 namespace milvus_storage {
 
@@ -63,22 +63,15 @@ arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> open_shard_file(
 }
 
 ShardResult parse_shard_impl(const std::shared_ptr<arrow::Buffer>& bytes) {
-  std::unique_ptr<::parquet::arrow::FileReader> reader;
-  ARROW_RETURN_NOT_OK(::parquet::arrow::OpenFile(std::make_shared<arrow::io::BufferReader>(bytes),
-                                                 arrow::default_memory_pool(), &reader));
-  auto kv = reader->parquet_reader()->metadata()->key_value_metadata();
-  if (!kv || kv->Get(footer_bundle::kVersionKey).ValueOr("") != "1" ||
-      kv->Get(footer_bundle::kEncodingKey).ValueOr("") != footer_bundle::kEncoding) {
-    return arrow::Status::Invalid("Unsupported footer bundle version or encoding");
-  }
-  std::shared_ptr<arrow::Schema> schema;
-  ARROW_RETURN_NOT_OK(reader->GetSchema(&schema));
-  if (!schema->Equals(*footer_bundle::schema())) {
+  ArrowSchema expected_schema{};
+  ARROW_RETURN_NOT_OK(arrow::ExportSchema(*footer_bundle::schema(), &expected_schema));
+  ARROW_ASSIGN_OR_RAISE(auto c_stream,
+                        vortex::ReadVortexBuffer(bytes->data(), static_cast<size_t>(bytes->size()), expected_schema));
+  ARROW_ASSIGN_OR_RAISE(auto batches, arrow::ImportRecordBatchReader(&c_stream));
+  if (!batches->schema()->Equals(*footer_bundle::schema())) {
     return arrow::Status::Invalid("Unexpected footer bundle schema");
   }
   auto shard = std::make_shared<FooterBundleShard>();
-  std::unique_ptr<arrow::RecordBatchReader> batches;
-  ARROW_RETURN_NOT_OK(reader->GetRecordBatchReader(&batches));
   for (auto maybe_batch : *batches) {
     ARROW_ASSIGN_OR_RAISE(auto batch, std::move(maybe_batch));
     for (const auto& column : batch->columns()) {
@@ -168,7 +161,8 @@ std::vector<api::FooterBundleInfo> MetadataCache::matching_bundles(
   }
   for (auto it = bundles.rbegin(); it != bundles.rend(); ++it) {
     if (!it->path.empty() && !it->min_path.empty() && it->min_path <= path && path <= it->max_path &&
-        it->file_size > 0 && it->file_size <= footer_bundle::kMaxFullReadBytes) {
+        it->file_size > 0 && it->file_size <= footer_bundle::kMaxFullReadBytes &&
+        it->format_version == footer_bundle::kFormatVersion && it->encoding == footer_bundle::kEncoding) {
       result.push_back(*it);
     }
   }

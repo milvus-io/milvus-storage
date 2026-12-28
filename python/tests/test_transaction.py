@@ -399,16 +399,20 @@ def test_column_groups_footer_bundles_round_trip(temp_dir, properties):
     """Test FooterBundleInfo round-trip through ColumnGroups and Transaction Manifest."""
     bundles = [
         FooterBundleInfo(
-            path=f"{temp_dir}/_metadata/footers-z.parquet",
+            path=f"{temp_dir}/_metadata/footers-z.vortex",
             file_size=2048,
             min_path=f"{temp_dir}/_data/z.parquet",
             max_path=f"{temp_dir}/_data/zz.parquet",
+            format_version="1",
+            encoding="raw_tail_v1",
         ),
         FooterBundleInfo(
-            path=f"{temp_dir}/_metadata/footers-a.parquet",
+            path=f"{temp_dir}/_metadata/footers-a.vortex",
             file_size=1024,
             min_path=f"{temp_dir}/_data/a.parquet",
             max_path=f"{temp_dir}/_data/m.parquet",
+            format_version="1",
+            encoding="raw_tail_v1",
         ),
     ]
     cgs = ColumnGroups.from_list(

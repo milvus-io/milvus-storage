@@ -113,6 +113,8 @@ static void export_column_group(const ColumnGroup* cg, LoonColumnGroup* ccg) {
       dst.file_size = src.file_size;
       dst.min_path = copy_string(src.min_path);
       dst.max_path = copy_string(src.max_path);
+      dst.format_version = copy_string(src.format_version);
+      dst.encoding = copy_string(src.encoding);
     }
   }
 }
@@ -145,8 +147,9 @@ static arrow::Status import_column_group(const LoonColumnGroup* in_ccg, ColumnGr
   }
   for (size_t i = 0; i < in_ccg->num_of_footer_bundles; ++i) {
     const auto& b = in_ccg->footer_bundles[i];
-    cg->footer_bundles.push_back(
-        {b.path ? b.path : "", b.file_size, b.min_path ? b.min_path : "", b.max_path ? b.max_path : ""});
+    cg->footer_bundles.push_back({b.path ? b.path : "", b.file_size, b.min_path ? b.min_path : "",
+                                  b.max_path ? b.max_path : "", b.format_version ? b.format_version : "",
+                                  b.encoding ? b.encoding : ""});
   }
   return arrow::Status::OK();
 }

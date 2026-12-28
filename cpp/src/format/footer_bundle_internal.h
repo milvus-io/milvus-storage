@@ -35,8 +35,7 @@
 
 namespace milvus_storage::footer_bundle {
 
-inline constexpr char kVersionKey[] = "milvus.footer_bundle.format_version";
-inline constexpr char kEncodingKey[] = "milvus.footer_bundle.encoding";
+inline constexpr char kFormatVersion[] = "1";
 inline constexpr char kEncoding[] = "raw_tail_v1";
 inline constexpr int64_t kMaxFullReadBytes = 16 * 1024 * 1024;
 

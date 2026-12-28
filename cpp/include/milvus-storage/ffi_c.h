@@ -219,6 +219,8 @@ typedef struct LoonFooterBundleInfo {
   int64_t file_size;
   const char* min_path;
   const char* max_path;
+  const char* format_version;
+  const char* encoding;
 } LoonFooterBundleInfo;
 
 typedef struct LoonColumnGroup {
