@@ -726,6 +726,35 @@ TEST_F(ExternalFilesystemTest, StorageUriStandardWithPort) {
   EXPECT_EQ(result.ValueOrDie(), "s3://localhost:9000/my-bucket/data/file.parquet");
 }
 
+TEST_F(ExternalFilesystemTest, StorageUriRoundTripIPv6Endpoint) {
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"http://[::1]:9000", "[::1]:9000"},
+      {"https://[2001:db8::1]", "[2001:db8::1]"},
+      {"[::1]:9000", "[::1]:9000"},
+      {"http://127.0.0.1:9000", "127.0.0.1:9000"},
+  };
+  for (const auto& [endpoint, authority] : cases) {
+    SCOPED_TRACE(endpoint);
+    StorageUri uri{"s3", endpoint, "my-bucket", "data/table.lance"};
+    auto path = StorageUri::Make(uri);
+    ASSERT_TRUE(path.ok()) << path.status();
+    EXPECT_EQ(*path, "s3://" + authority + "/my-bucket/data/table.lance");
+    auto parsed = StorageUri::Parse(*path);
+    ASSERT_TRUE(parsed.ok()) << parsed.status();
+    EXPECT_EQ(parsed->address, authority);
+    EXPECT_EQ(parsed->bucket_name, uri.bucket_name);
+    EXPECT_EQ(parsed->key, uri.key);
+
+    auto props = std::make_shared<api::Properties>();
+    (*props)["extfs.source.address"] = endpoint;
+    (*props)["extfs.source.bucket_name"] = uri.bucket_name;
+    (*props)["extfs.source.storage_type"] = std::string("remote");
+    auto cfg = FilesystemCache::resolve_config(props, *path + "?fragment_id=5");
+    ASSERT_TRUE(cfg.ok()) << cfg.status();
+    EXPECT_EQ(cfg->alias, "source");
+  }
+}
+
 // Lance reader passes its uri (which may carry "?fragment_id=N") straight to
 // FilesystemCache::resolve_config. Verify the query component is ignored by URI
 // parsing, so extfs.<alias>.* still matches by address+bucket — across the

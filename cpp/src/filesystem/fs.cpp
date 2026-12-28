@@ -514,6 +514,27 @@ arrow::Status ArrowFileSystemConfig::create_file_system_config(
 
 namespace {
 
+// Arrow removes the brackets from IPv6 literals. Restore them before appending
+// the port so a manifest URI can be parsed and matched to the same endpoint.
+std::string FormatHostPort(const arrow::util::Uri& uri) {
+  auto host = uri.host();
+  if (host.find(':') != std::string::npos) {
+    host = "[" + host + "]";
+  }
+  if (auto port = uri.port(); port > 0) {
+    host += ":" + std::to_string(port);
+  }
+  return host;
+}
+
+std::string NormalizeStorageAddress(const std::string& address) {
+  arrow::util::Uri uri;
+  if (uri.Parse(address).ok() && (uri.scheme() == "http" || uri.scheme() == "https")) {
+    return FormatHostPort(uri);
+  }
+  return address;
+}
+
 /**
  * @brief Extract external filesystem properties from the properties map
  *
@@ -622,21 +643,8 @@ arrow::Result<ArrowFileSystemConfig> FilesystemCache::resolve_config(
 
         // Normalize extfs address to bare host:port for comparison with URI-parsed address.
         // extfs address may be "http://localhost:9000" while URI address is "localhost:9000".
-        std::string normalized_address;
-        if (address_result.ok()) {
-          normalized_address = address_result.ValueOrDie();
-          arrow::util::Uri addr_parsed;
-          auto addr_scheme = addr_parsed.Parse(normalized_address).ok() ? addr_parsed.scheme() : "";
-          if (addr_scheme == "http" || addr_scheme == "https") {
-            normalized_address = addr_parsed.host();
-            auto port = addr_parsed.port();
-            if (port > 0) {
-              normalized_address += ":" + std::to_string(port);
-            }
-          }
-        }
-
-        bool address_matches = uri.address.empty() || (address_result.ok() && normalized_address == uri.address);
+        bool address_matches =
+            uri.address.empty() || (address_result.ok() && NormalizeStorageAddress(*address_result) == uri.address);
         bool bucket_matches = bucket_result.ok() && bucket_result.ValueOrDie() == uri.bucket_name;
 
         if (address_matches && bucket_matches) {
@@ -678,12 +686,6 @@ arrow::Result<StorageUri> StorageUri::Parse(const std::string& uri, bool include
 
   result.scheme = parsed.scheme();
 
-  std::string host = parsed.host();
-  auto port = parsed.port();
-  if (port > 0) {
-    host += ":" + std::to_string(port);
-  }
-
   std::string path = parsed.path();
   if (path.empty()) {
     return arrow::Status::Invalid("Storage URI missing bucket and key: ", uri);
@@ -696,7 +698,7 @@ arrow::Result<StorageUri> StorageUri::Parse(const std::string& uri, bool include
   }
 
   if (include_address) {
-    result.address = host;
+    result.address = FormatHostPort(parsed);
     size_t slash_pos = path.find('/');
     if (slash_pos == std::string::npos) {
       return arrow::Status::Invalid("Missing path in storage URI: ", uri);
@@ -707,7 +709,7 @@ arrow::Result<StorageUri> StorageUri::Parse(const std::string& uri, bool include
     // Standard S3 format: s3://bucket/path/key
     // host IS the bucket, entire path is the key
     result.address = "";
-    result.bucket_name = host;
+    result.bucket_name = FormatHostPort(parsed);
     result.key = path;
   }
 
@@ -735,21 +737,7 @@ arrow::Result<std::string> StorageUri::Make(const StorageUri& uri, bool include_
   }
 
   // Milvus format: scheme://address/bucket_name/key
-  // Normalize address: if it's an HTTP URL (e.g., "http://localhost:9000"), extract host:port.
-  std::string resolved_address = uri.address;
-  if (!resolved_address.empty()) {
-    arrow::util::Uri addr_parsed;
-    auto scheme = addr_parsed.Parse(resolved_address).ok() ? addr_parsed.scheme() : "";
-    if (scheme == "http" || scheme == "https") {
-      resolved_address = addr_parsed.host();
-      auto port = addr_parsed.port();
-      if (port > 0) {
-        resolved_address += ":" + std::to_string(port);
-      }
-    }
-  }
-
-  return uri.scheme + "://" + resolved_address + "/" + uri.bucket_name + "/" + uri.key;
+  return uri.scheme + "://" + NormalizeStorageAddress(uri.address) + "/" + uri.bucket_name + "/" + uri.key;
 }
 
 std::string StorageUri::BuildEndpointUrl(const std::string& address, bool use_ssl) {
