@@ -106,13 +106,9 @@ class ContainerCredentialsProvider final : public HttpProvider {
       : HttpProvider(client), client_(client), token_file_(token_file) {}
 
   Aws::Auth::AWSCredentials GetAWSCredentials() override {
-    // A failed refresh leaves the SDK's cached credentials intact.
     const auto credentials = HttpProvider::GetAWSCredentials();
-    // The SDK also reports an omitted Expiration as an expired, unparsed timestamp.
-    if (credentials.GetExpiration().WasParseSuccessful() && credentials.IsExpired()) {
-      return {};
-    }
-    return credentials;
+    // GeneralHTTPCredentialsProvider retains its cache on failed refresh. Reject expired or unparseable timestamps.
+    return credentials.IsExpired() ? Aws::Auth::AWSCredentials{} : credentials;
   }
 
   private:
