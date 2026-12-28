@@ -330,7 +330,8 @@ arrow::Result<std::unique_ptr<LobColumnWriter>> CreateLobColumnWriter(std::share
                                                                       const LobColumnConfig& config) {
   ARROW_ASSIGN_OR_RAISE(bool enc_enable, api::GetValue<bool>(config.properties, PROPERTY_WRITER_ENC_ENABLE));
   if (enc_enable) {
-    return arrow::Status::NotImplemented("LobColumnWriter does not yet support encrypted writes");
+    // Validate writer.enc.* eagerly via VortexFileWriter::Open (lazy file creation; performs no I/O).
+    ARROW_RETURN_NOT_OK(vortex::VortexFileWriter::Open(fs, nullptr, "", config.properties).status());
   }
   return std::make_unique<LobColumnWriterImpl>(std::move(fs), config);
 }

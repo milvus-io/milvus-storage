@@ -345,7 +345,8 @@ class LobColumnReaderImpl : public LobColumnReader {
 
     // create and open reader
     auto reader = std::make_shared<vortex::VortexFormatReader>(fs_, schema, file_path, config_.properties,
-                                                               std::vector<std::string>{field_name});
+                                                               std::vector<std::string>{field_name}, /*file_size=*/0,
+                                                               /*footer_size=*/0, config_.key_retriever);
 
     ARROW_RETURN_NOT_OK(reader->open());
 
