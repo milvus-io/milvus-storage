@@ -56,7 +56,7 @@ class VortexCellGuard {
 class VortexTranslater : public milvus::cachinglayer::Translator<VortexCellGuard> {
   public:
   struct AsyncLoadOptions {
-    int64_t read_window_bytes;
+    int64_t read_window_bytes = 0;
     milvus::LoadSchedulingPriority priority = milvus::LoadSchedulingPriority::High;
     bool use_local_io_pool = false;
   };
