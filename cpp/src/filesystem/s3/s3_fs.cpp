@@ -20,7 +20,9 @@
 
 #include <curl/curl.h>
 #include <aws/core/auth/AWSCredentials.h>
+#include <aws/core/auth/GeneralHTTPCredentialsProvider.h>
 #include <aws/core/auth/STSCredentialsProvider.h>
+#include <aws/core/config/ConfigAndCredentialsCacheManager.h>
 #include <aws/core/platform/Environment.h>
 #include <aws/core/utils/StringUtils.h>
 #include <aws/core/utils/logging/ConsoleLogSystem.h>
@@ -51,12 +53,30 @@
 namespace milvus_storage {
 
 AwsCredentialsProviderChain::AwsCredentialsProviderChain() {
-  AddProvider(std::make_shared<Aws::Auth::EnvironmentAWSCredentialsProvider>());
-  AddProvider(std::make_shared<Aws::Auth::STSAssumeRoleWebIdentityCredentialsProvider>());
+  // Select the source once. The SDK chain can cache a fallback identity after a transient failure.
+  const auto profile = Aws::Config::GetCachedConfigProfile(Aws::Auth::GetConfigProfileName());
+  if (!Aws::Environment::GetEnv("AWS_WEB_IDENTITY_TOKEN_FILE").empty() ||
+      !profile.GetValue("web_identity_token_file").empty()) {
+    AddProvider(std::make_shared<Aws::Auth::STSAssumeRoleWebIdentityCredentialsProvider>());
+    return;
+  }
 
-  // Keep Node Role fallback opt-in: the SDK may cache it after an IRSA failure.
-  const auto metadata_enabled = Aws::Environment::GetEnv("AWS_EC2_METADATA_ENABLE");
-  if (Aws::Utils::StringUtils::ToLower(metadata_enabled.c_str()) == "true") {
+  using ContainerProvider = Aws::Auth::GeneralHTTPCredentialsProvider;
+  const auto relative_uri = Aws::Environment::GetEnv(ContainerProvider::AWS_CONTAINER_CREDENTIALS_RELATIVE_URI);
+  const auto full_uri = Aws::Environment::GetEnv(ContainerProvider::AWS_CONTAINER_CREDENTIALS_FULL_URI);
+  if (!relative_uri.empty() || !full_uri.empty()) {
+    const auto token = Aws::Environment::GetEnv(ContainerProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN);
+    const auto token_file = Aws::Environment::GetEnv(ContainerProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE);
+    // Match the SDK's default chain. The 1.11.352 header reverses the last two parameter names.
+    auto provider = std::make_shared<ContainerProvider>(relative_uri, full_uri, token, token_file);
+    if (provider->IsValid()) {
+      AddProvider(provider);
+    }
+    return;
+  }
+
+  const auto metadata_disabled = Aws::Environment::GetEnv("AWS_EC2_METADATA_DISABLED");
+  if (Aws::Utils::StringUtils::ToLower(metadata_disabled.c_str()) != "true") {
     AddProvider(std::make_shared<Aws::Auth::InstanceProfileCredentialsProvider>());
   }
 }
@@ -271,9 +291,12 @@ arrow::Result<S3Options> S3FileSystemProducer::CreateS3Options() {
       if (!provider) {
         return arrow::Status::Invalid("Unknown credentials provider, cloud provider: ", config_.cloud_provider);
       }
-      auto credentials = provider->GetAWSCredentials();
-      assert(!credentials.GetAWSAccessKeyId().empty() && "AWS Access Key ID is empty");
-      assert(!credentials.GetAWSSecretKey().empty() && "AWS Secret Key is empty");
+      // Tolerate initially unavailable AWS IAM credentials here so the chain can retry and refresh them.
+      if (config_.cloud_provider != "aws") {
+        auto credentials = provider->GetAWSCredentials();
+        assert(!credentials.GetAWSAccessKeyId().empty() && "AWS Access Key ID is empty");
+        assert(!credentials.GetAWSSecretKey().empty() && "AWS Secret Key is empty");
+      }
       options.credentials_provider = provider;
     }
   } else {
