@@ -25,14 +25,15 @@ extern "C" {
 #include "milvus-storage/ffi_c.h"
 
 /**
- * @brief Import external files into a dataset
+ * @brief Explore an external source and write a manifest describing its files.
  *
  * @param columns Array of column names
- * @param col_lens Array of column names sizes
- * @param format The file format type (currently only "parquet" is supported)
- * @param base_dir base directory path
- * @param dir_path directory path
- * @param properties Configuration properties for filesystem access (e.g., S3 credentials, Azure config)
+ * @param col_lens Number of column names
+ * @param format External file or table format
+ * @param base_dir Fresh manifest output directory for each attempt, separate from explore_dir.
+ *                 Reusing a directory appends files to the existing manifest.
+ * @param explore_dir Source directory or table metadata location
+ * @param properties Configuration properties for filesystem access and snapshot selection
  * @param out_num_of_files output number of files
  * @param out_column_groups_file_path output column groups file path, need call `loon_free_cstr` to free memory
  * @return LoonFFIResult

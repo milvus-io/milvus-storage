@@ -105,13 +105,10 @@ class ExternalTable:
         )
         check_result(result)
 
-        # Convert result
-        path_str = ffi.string(manifest_path[0]).decode("utf-8")
-
-        # Free the C string
-        lib.loon_free_cstr(manifest_path[0])
-
-        return num_files[0], path_str
+        try:
+            return num_files[0], ffi.string(manifest_path[0]).decode("utf-8")
+        finally:
+            lib.loon_free_cstr(manifest_path[0])
 
     @staticmethod
     def get_file_info(
