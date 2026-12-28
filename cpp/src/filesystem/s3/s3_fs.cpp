@@ -22,6 +22,7 @@
 
 #include <curl/curl.h>
 #include <aws/core/auth/AWSCredentials.h>
+#include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/core/auth/GeneralHTTPCredentialsProvider.h>
 #include <aws/core/auth/STSCredentialsProvider.h>
 #include <aws/core/client/ClientConfiguration.h>
@@ -62,21 +63,20 @@ namespace {
 
 using HttpProvider = Aws::Auth::GeneralHTTPCredentialsProvider;
 
-bool ProfileUsesWebIdentity() {
-  const auto profile_name = Aws::Auth::GetConfigProfileName();
-  if (!Aws::Config::GetCachedConfigProfile(profile_name).GetValue("web_identity_token_file").empty()) {
-    return true;
-  }
-  // The profile may have been mounted after Aws::InitAPI().
-  Aws::Config::ReloadCachedConfigFile();
-  return !Aws::Config::GetCachedConfigProfile(profile_name).GetValue("web_identity_token_file").empty();
-}
-
 bool IsAllowedContainerUri(const Aws::String& full_uri) {
   // The SDK defaults unknown schemes to HTTPS and accepts malformed authorities.
   arrow::util::Uri parsed;
-  if (!parsed.Parse(full_uri.c_str()).ok() || parsed.host().empty() || !parsed.username().empty() ||
-      !parsed.password().empty() || full_uri.find('#') != Aws::String::npos) {
+  if (!parsed.Parse(full_uri.c_str()).ok() || parsed.host().empty() || full_uri.find('#') != Aws::String::npos) {
+    return false;
+  }
+  // Parsed fields cannot distinguish absent userinfo and port from empty ones.
+  const auto separator = full_uri.find("://");
+  if (separator == Aws::String::npos) {
+    return false;
+  }
+  const auto start = separator + 3;
+  const auto authority = full_uri.substr(start, full_uri.find_first_of("/?#", start) - start);
+  if (authority.empty() || authority.find('@') != Aws::String::npos || authority.back() == ':') {
     return false;
   }
   const auto scheme = Aws::Utils::StringUtils::ToLower(parsed.scheme().c_str());
@@ -108,7 +108,11 @@ class ContainerCredentialsProvider final : public HttpProvider {
   Aws::Auth::AWSCredentials GetAWSCredentials() override {
     // A failed refresh leaves the SDK's cached credentials intact.
     const auto credentials = HttpProvider::GetAWSCredentials();
-    return credentials.IsExpired() ? Aws::Auth::AWSCredentials{} : credentials;
+    // The SDK also reports an omitted Expiration as an expired, unparsed timestamp.
+    if (credentials.GetExpiration().WasParseSuccessful() && credentials.IsExpired()) {
+      return {};
+    }
+    return credentials;
   }
 
   private:
@@ -163,7 +167,10 @@ std::shared_ptr<HttpProvider> MakeContainerProvider(const Aws::String& relative_
 
 AwsCredentialsProviderChain::AwsCredentialsProviderChain() {
   // Select the source once. The SDK chain can cache a fallback identity after a transient failure.
-  if (!Aws::Environment::GetEnv("AWS_WEB_IDENTITY_TOKEN_FILE").empty() || ProfileUsesWebIdentity()) {
+  if (!Aws::Environment::GetEnv("AWS_WEB_IDENTITY_TOKEN_FILE").empty() ||
+      !Aws::Config::GetCachedConfigProfile(Aws::Auth::GetConfigProfileName())
+           .GetValue("web_identity_token_file")
+           .empty()) {
     AddProvider(std::make_shared<Aws::Auth::STSAssumeRoleWebIdentityCredentialsProvider>());
     return;
   }
