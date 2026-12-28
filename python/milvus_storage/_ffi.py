@@ -362,7 +362,14 @@ _ffi.cdef(
                                   const LoonProperties* properties,
                                   LoonReaderHandle* out_handle);
 
-    void loon_reader_set_keyretriever(LoonReaderHandle reader, const char* (*key_retriever)(const char* metadata));
+    typedef struct LoonKeyRetriever {
+        void* ctx;
+        int (*retrieve)(void* ctx, const uint8_t* meta, size_t meta_len, uint8_t** out_key, size_t* out_len);
+        void (*free_key)(void* ctx, uint8_t* key, size_t len);
+        void (*release_ctx)(void* ctx);
+    } LoonKeyRetriever;
+
+    LoonFFIResult loon_reader_set_keyretriever(LoonReaderHandle reader, const LoonKeyRetriever* retriever);
 
     LoonFFIResult loon_get_record_batch_reader(LoonReaderHandle reader,
                                                const char* predicate,

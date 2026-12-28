@@ -726,16 +726,28 @@ static void test_reader_error_handling(void) {
 
 // Test key retriever callback - global variables to track callback invocation
 static int g_keyretriever_called = 0;
+static int g_keyretriever_released = 0;
 static char g_keyretriever_metadata[256] = {0};
 
-static const char* test_key_retriever_callback(const char* metadata) {
+static int test_key_retriever_callback(
+    void* ctx, const uint8_t* meta, size_t meta_len, uint8_t** out_key, size_t* out_len) {
+  (void)ctx;
   g_keyretriever_called++;
-  if (metadata != NULL) {
-    strncpy(g_keyretriever_metadata, metadata, sizeof(g_keyretriever_metadata) - 1);
-    g_keyretriever_metadata[sizeof(g_keyretriever_metadata) - 1] = '\0';
+  if (meta != NULL && meta_len > 0) {
+    size_t copy_len = meta_len < sizeof(g_keyretriever_metadata) - 1 ? meta_len : sizeof(g_keyretriever_metadata) - 1;
+    memcpy(g_keyretriever_metadata, meta, copy_len);
+    g_keyretriever_metadata[copy_len] = '\0';
   }
-  // Return the Base64 encoding of the key used for encryption.
-  return "Zm9vdGVyX2tleV8xNkJfXw==";
+  // Return the raw 16-byte key matching "Zm9vdGVyX2tleV8xNkJfXw==".
+  static uint8_t kTestKey[16] = {'f', 'o', 'o', 't', 'e', 'r', '_', 'k', 'e', 'y', '_', '1', '6', 'B', '_', '_'};
+  *out_key = kTestKey;
+  *out_len = sizeof(kTestKey);
+  return 0;
+}
+
+static void test_key_retriever_release_ctx(void* ctx) {
+  (void)ctx;
+  g_keyretriever_released++;
 }
 
 // Helper function to create encrypted test file
@@ -807,6 +819,7 @@ static void test_file_encryption(void) {
 
   // Reset global tracking variables
   g_keyretriever_called = 0;
+  g_keyretriever_released = 0;
   memset(g_keyretriever_metadata, 0, sizeof(g_keyretriever_metadata));
 
   // Create encrypted test file
@@ -819,7 +832,14 @@ static void test_file_encryption(void) {
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
   // Set key retriever callback before reading
-  loon_reader_set_keyretriever(reader_handle, test_key_retriever_callback);
+  LoonKeyRetriever key_retriever = {
+      .ctx = NULL,
+      .retrieve = test_key_retriever_callback,
+      .free_key = NULL,
+      .release_ctx = test_key_retriever_release_ctx,
+  };
+  rc = loon_reader_set_keyretriever(reader_handle, &key_retriever);
+  ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
   // Read data - this should trigger the key retriever callback
   rc = loon_get_record_batch_reader(reader_handle, NULL /*predicate*/, &arraystream);
@@ -847,6 +867,7 @@ static void test_file_encryption(void) {
   }
   loon_column_groups_destroy(out_cgs);
   loon_reader_destroy(reader_handle);
+  ck_assert_int_eq(g_keyretriever_released, 1);
   if (schema->release) {
     schema->release(schema);
   }

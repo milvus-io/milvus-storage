@@ -757,27 +757,34 @@ FFI_EXPORT LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
                                          LoonReaderHandle* out_handle);
 
 /**
- * @brief Registers a callback to retrieve decryption keys by metadata.
+ * @brief Lock-free, binary-safe key retriever with explicit buffer and context ownership.
  *
- * The callback receives NUL-terminated metadata (binary metadata with embedded
- * NUL bytes is truncated in the C API) and returns a borrowed
- * standard padded Base64 AES key (16, 24 or 32 raw bytes for Vortex and
- * C++ Parquet, 16 or 32 for Rust Parquet). Return NULL for an unavailable
- * key or callback error. Never throw across the C boundary. NULL, empty or
- * invalid keys fail decryption.
- *
- * Each registration serializes its callbacks, including reading the borrowed
- * result, which must remain valid until the next call for that registration.
- * Synchronize shared buffers across registrations. Never synchronously reenter
- * the same registration, even via a derived stream or chunk reader. Use a
- * bounded timeout and keep the callback alive until all associated handles
- * and streams have been released.
- *
- * This is a setup-only API and is not thread-safe with read operations. Call it
- * before creating record batch readers, chunk readers, or calling take.
+ * All callbacks must never throw across the C boundary.
+ * - retrieve: thread-safe, invoked concurrently with binary (meta, meta_len).
+ *   Returns 0 and sets (out_key, out_len) on success; non-zero on miss/error
+ *   (free_key is not called).
+ * - free_key (optional): thread-safe; invoked once per successful non-NULL
+ *   out_key after storage copies the bytes. If NULL, buffers must stay valid
+ *   until release_ctx.
+ * - release_ctx (optional): invoked at most once on an arbitrary thread
+ *   (including synchronously on destroy/set/stream release) when the last
+ *   reference drops. Must not re-enter the handle being destroyed/updated.
+ *   Never invoked if registration/open returns an error.
  */
-FFI_EXPORT void loon_reader_set_keyretriever(LoonReaderHandle reader,
-                                             const char* (*key_retriever)(const char* metadata));
+typedef struct LoonKeyRetriever {
+  void* ctx;
+  int (*retrieve)(void* ctx, const uint8_t* meta, size_t meta_len, uint8_t** out_key, size_t* out_len);
+  void (*free_key)(void* ctx, uint8_t* key, size_t len);
+  void (*release_ctx)(void* ctx);
+} LoonKeyRetriever;
+
+/**
+ * @brief Registers a lock-free, binary-safe key retriever (setup-only, not thread-safe with reads).
+ *
+ * Passing NULL clears any previous retriever. When non-NULL, retriever->retrieve
+ * must be non-NULL; on error, ctx ownership is not taken.
+ */
+FFI_EXPORT LoonFFIResult loon_reader_set_keyretriever(LoonReaderHandle reader, const LoonKeyRetriever* retriever);
 
 /**
  * @brief Performs a full table scan with optional filtering and buffering
@@ -1151,14 +1158,15 @@ FFI_EXPORT LoonFFIResult loon_segment_writer_new(struct ArrowSchema* schema,
 /**
  * @brief Creates a new SegmentWriter with a key retriever for historical LOBs in rewrite mode.
  *
- * Follows loon_reader_set_keyretriever callback rules. key_retriever may be
- * NULL. Keep a non-NULL key_retriever valid until the writer is closed or
- * destroyed.
+ * Follows LoonKeyRetriever ownership and concurrency rules. key_retriever may
+ * be NULL. When non-NULL, key_retriever->retrieve must be non-NULL; on error,
+ * storage does not take ownership of key_retriever->ctx and does not invoke
+ * key_retriever->release_ctx.
  */
 FFI_EXPORT LoonFFIResult loon_segment_writer_new_with_keyretriever(struct ArrowSchema* schema,
                                                                    const LoonSegmentWriterConfig* config,
                                                                    const LoonProperties* properties,
-                                                                   const char* (*key_retriever)(const char* metadata),
+                                                                   const LoonKeyRetriever* key_retriever,
                                                                    LoonSegmentWriterHandle* out_handle);
 
 /**
@@ -1251,11 +1259,12 @@ FFI_EXPORT LoonFFIResult loon_segment_reader_open(const char* segment_path,
 /**
  * @brief Opens a SegmentReader with a shared key retriever for the main table and LOBs.
  *
- * Follows loon_reader_set_keyretriever callback rules. key_retriever may be
- * NULL. Derived ArrowArrayStream instances must be released before
- * loon_segment_reader_destroy. Keep a non-NULL key_retriever valid until the
- * reader and all derived ArrowArrayStream and LoonChunkReaderHandle instances
- * are released.
+ * Follows LoonKeyRetriever ownership and concurrency rules. key_retriever may
+ * be NULL. When non-NULL, key_retriever->retrieve must be non-NULL; on error,
+ * storage does not take ownership of key_retriever->ctx and does not invoke
+ * key_retriever->release_ctx. Derived ArrowArrayStream instances (from both
+ * loon_segment_reader_get_stream and loon_segment_reader_get_filtered_stream)
+ * must still be released before loon_segment_reader_destroy.
  */
 FFI_EXPORT LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* segment_path,
                                                                     int64_t version,
@@ -1265,7 +1274,7 @@ FFI_EXPORT LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* 
                                                                     int64_t num_columns,
                                                                     const LoonSegmentReaderConfig* config,
                                                                     const LoonProperties* properties,
-                                                                    const char* (*key_retriever)(const char* metadata),
+                                                                    const LoonKeyRetriever* key_retriever,
                                                                     LoonSegmentReaderHandle* out_handle);
 
 /**
