@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -23,12 +24,14 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <aws/core/auth/GeneralHTTPCredentialsProvider.h>
 #include <aws/core/auth/STSCredentialsProvider.h>
 #include <aws/core/config/ConfigAndCredentialsCacheManager.h>
 #include <aws/core/http/standard/StandardHttpResponse.h>
+#include <aws/core/utils/DateTime.h>
 #include <unistd.h>
 
 #include "milvus-storage/filesystem/s3/s3_fs.h"
@@ -108,6 +111,10 @@ class CredentialHttpFactory : public Aws::Http::HttpClientFactory {
 constexpr char kPodUri[] = "http://169.254.170.23/v1/credentials";
 constexpr char kRole[] = "arn:aws:iam::123456789012:role/test-pod-role";
 
+std::string ExpiresIn(std::chrono::seconds lifetime) {
+  return (Aws::Utils::DateTime::Now() + lifetime).ToGmtString(Aws::Utils::DateFormat::ISO_8601).c_str();
+}
+
 std::string CredentialsJson(const std::string& key, const std::string& expiration = "2099-12-31T23:59:59Z") {
   return R"({"Code":"Success","AccessKeyId":")" + key +
          R"(","SecretAccessKey":"TEST_SK","Token":"TEST_SESSION_TOKEN","Expiration":")" + expiration + R"("})";
@@ -121,9 +128,24 @@ class S3ProviderTest : public ::testing::Test {
       GTEST_SKIP() << "S3 provider tests only run for AWS provider";
     }
 
+    // GoogleTest 1.13 has no public FlagSaver.
+    struct DeathTestStyleSaver {
+      const std::string previous = GTEST_FLAG_GET(death_test_style);
+      ~DeathTestStyleSaver() { GTEST_FLAG_SET(death_test_style, previous); }
+    } save_style;
     // The SDK has no way to restore a previous HTTP factory. Initialize it only in a fresh process.
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     ASSERT_EXIT(RunChild(test), ::testing::ExitedWithCode(0), "");
+  }
+
+  void ExpectNoProvider() {
+    const auto options = S3FileSystemProducer(config_).CreateS3Options();
+    ASSERT_TRUE(options.status().IsInvalid());
+    EXPECT_EQ(options.status().message(), "No valid AWS IAM credentials provider configured");
+    AwsCredentialsProviderChain chain;
+    EXPECT_TRUE(chain.GetProviders().empty());
+    EXPECT_TRUE(chain.GetAWSCredentials().IsEmpty());
+    EXPECT_TRUE(http_->requests.empty());
   }
 
   void RunChild(const std::function<void()>& test) {
@@ -143,10 +165,10 @@ class S3ProviderTest : public ::testing::Test {
   }
 
   void InitializeProvider() {
-    for (const auto* name :
-         {"AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME",
-          "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-          "AWS_CONTAINER_AUTHORIZATION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "AWS_EC2_METADATA_DISABLED"}) {
+    for (const auto* name : {"AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME",
+                             "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                             "AWS_CONTAINER_AUTHORIZATION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+                             "AWS_EC2_METADATA_DISABLED", "AWS_EC2_METADATA_ENABLE"}) {
       ASSERT_EQ(unsetenv(name), 0);
     }
     SetEnv("AWS_ACCESS_KEY_ID", "ENV_AK");
@@ -154,7 +176,7 @@ class S3ProviderTest : public ::testing::Test {
     SetEnv("AWS_SESSION_TOKEN", "ENV_TOKEN");
     SetEnv("AWS_PROFILE", "storage-test");
     SetEnv("AWS_DEFAULT_PROFILE", "storage-test");
-    SetEnv("AWS_CONFIG_FILE", "/dev/null");
+    SetEnv("AWS_CONFIG_FILE", config_path_);
     SetEnv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null");
     SetEnv("AWS_REGION", "us-east-1");
     SetEnv("AWS_DEFAULT_REGION", "us-east-1");
@@ -174,15 +196,35 @@ class S3ProviderTest : public ::testing::Test {
 
   std::shared_ptr<CredentialHttpClient> http_;
   ArrowFileSystemConfig config_;
+  std::string config_path_ = "/dev/null";
 };
+
+TEST_F(S3ProviderTest, WebIdentityDefersStsRequestUntilCredentialsAreNeeded) {
+  RunIsolated([&] {
+    TempFile token("synthetic-web-identity-token");
+    SetEnv("AWS_WEB_IDENTITY_TOKEN_FILE", token.path());
+    SetEnv("AWS_ROLE_ARN", kRole);
+
+    ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config_).CreateS3Options());
+    ASSERT_TRUE(http_->requests.empty());
+    EXPECT_TRUE(options.credentials_provider->GetAWSCredentials().IsEmpty());
+    ASSERT_FALSE(http_->requests.empty());
+    for (const auto& request : http_->requests) {
+      EXPECT_EQ(request->GetUri().GetAuthority(), "sts.us-east-1.amazonaws.com");
+    }
+  });
+}
 
 TEST_F(S3ProviderTest, FailedWebIdentityDoesNotFallBackToContainerOrNode) {
   RunIsolated([&] {
+    TempFile profile("[profile storage-test]\nregion = us-west-2\n");
+    SetEnv("AWS_CONFIG_FILE", profile.path());
     SetEnv("AWS_WEB_IDENTITY_TOKEN_FILE", "/dev/null/missing");
     SetEnv("AWS_ROLE_ARN", kRole);
     SetEnv("AWS_CONTAINER_CREDENTIALS_FULL_URI", kPodUri);
 
     ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config_).CreateS3Options());
+    EXPECT_FALSE(Aws::Config::HasCachedConfigProfile("storage-test"));
     const auto chain = std::dynamic_pointer_cast<AwsCredentialsProviderChain>(options.credentials_provider);
     ASSERT_NE(chain, nullptr);
     ASSERT_EQ(chain->GetProviders().size(), 1u);
@@ -200,7 +242,26 @@ TEST_F(S3ProviderTest, ProfileWebIdentityPrecedesContainerAndNode) {
         "[profile storage-test]\nweb_identity_token_file = /dev/null/missing\nrole_arn = " + std::string(kRole) + "\n");
     SetEnv("AWS_CONFIG_FILE", config.path());
     SetEnv("AWS_CONTAINER_CREDENTIALS_FULL_URI", kPodUri);
-    Aws::Config::ReloadCachedConfigFile();
+    ASSERT_FALSE(Aws::Config::HasCachedConfigProfile("storage-test"));
+
+    AwsCredentialsProviderChain chain;
+    ASSERT_EQ(chain.GetProviders().size(), 1u);
+    EXPECT_NE(
+        std::dynamic_pointer_cast<Aws::Auth::STSAssumeRoleWebIdentityCredentialsProvider>(chain.GetProviders()[0]),
+        nullptr);
+    EXPECT_TRUE(chain.GetAWSCredentials().IsEmpty());
+    EXPECT_TRUE(http_->requests.empty());
+  });
+}
+
+TEST_F(S3ProviderTest, CachedWebIdentitySurvivesMissingConfigFile) {
+  TempFile profile(
+      "[profile storage-test]\nweb_identity_token_file = /dev/null/missing\nrole_arn = " + std::string(kRole) + "\n");
+  config_path_ = profile.path();
+  RunIsolated([&] {
+    ASSERT_TRUE(Aws::Config::HasCachedConfigProfile("storage-test"));
+    ASSERT_EQ(std::remove(profile.path().c_str()), 0);
+    SetEnv("AWS_CONTAINER_CREDENTIALS_FULL_URI", kPodUri);
 
     AwsCredentialsProviderChain chain;
     ASSERT_EQ(chain.GetProviders().size(), 1u);
@@ -233,11 +294,15 @@ TEST_F(S3ProviderTest, EksPodIdentityIgnoresStaticKeysAndRefreshesTokenFile) {
     SetEnv("AWS_CONTAINER_CREDENTIALS_FULL_URI", kPodUri);
     SetEnv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", token.path());
     auto& response = http_->responses["169.254.170.23/v1/credentials"];
-    response = CredentialsJson("POD_AK_ONE", "2000-01-01T00:00:00Z");
+    // Within the SDK's five-second refresh window, the old credentials are still usable.
+    response = CredentialsJson("POD_AK_ONE", ExpiresIn(std::chrono::seconds(4)));
 
     ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config_).CreateS3Options());
     EXPECT_TRUE(http_->requests.empty());
     EXPECT_EQ(options.credentials_provider->GetAWSCredentials().GetAWSAccessKeyId(), "POD_AK_ONE");
+    std::ofstream(token.path()) << "";
+    EXPECT_EQ(options.credentials_provider->GetAWSCredentials().GetAWSAccessKeyId(), "POD_AK_ONE");
+    ASSERT_EQ(http_->requests.size(), 1u);
     std::ofstream(token.path()) << "pod-token-two";
     response = CredentialsJson("POD_AK_TWO");
     const auto refreshed = options.credentials_provider->GetAWSCredentials();
@@ -249,10 +314,44 @@ TEST_F(S3ProviderTest, EksPodIdentityIgnoresStaticKeysAndRefreshesTokenFile) {
   });
 }
 
+TEST_F(S3ProviderTest, ExpiredContainerCredentialsStayUnavailableUntilRefreshSucceeds) {
+  RunIsolated([&] {
+    TempFile token("pod-token-one");
+    SetEnv("AWS_CONTAINER_CREDENTIALS_FULL_URI", kPodUri);
+    SetEnv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", token.path());
+    AwsCredentialsProviderChain chain;
+    const auto endpoint = "169.254.170.23/v1/credentials";
+    http_->responses[endpoint] = CredentialsJson("POD_AK_ONE", ExpiresIn(std::chrono::seconds(2)));
+    const auto first = chain.GetAWSCredentials();
+    ASSERT_EQ(first.GetAWSAccessKeyId(), "POD_AK_ONE");
+    ASSERT_FALSE(first.IsExpired());
+
+    ASSERT_EQ(std::remove(token.path().c_str()), 0);
+    std::this_thread::sleep_until(first.GetExpiration().UnderlyingTimestamp());
+    ASSERT_TRUE(first.IsExpired());
+    EXPECT_TRUE(chain.GetAWSCredentials().IsEmpty());
+    ASSERT_EQ(http_->requests.size(), 1u);
+
+    std::ofstream(token.path()) << "pod-token-two";
+    http_->responses.erase(endpoint);
+    EXPECT_TRUE(chain.GetAWSCredentials().IsEmpty());
+    ASSERT_GT(http_->requests.size(), 1u);
+    EXPECT_EQ(http_->requests.back()->GetHeaderValue("authorization"), "pod-token-two");
+
+    http_->responses[endpoint] = CredentialsJson("POD_AK_TWO");
+    const auto recovered = chain.GetAWSCredentials();
+    EXPECT_EQ(recovered.GetAWSAccessKeyId(), "POD_AK_TWO");
+    EXPECT_FALSE(recovered.IsExpired());
+    for (const auto& request : http_->requests) {
+      EXPECT_EQ(request->GetUri().GetAuthority(), "169.254.170.23");
+    }
+  });
+}
+
 TEST_F(S3ProviderTest, EcsRelativeUriPrecedesFullUri) {
   RunIsolated([&] {
     SetEnv("AWS_EC2_METADATA_DISABLED", "true");
-    SetEnv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/task");
+    SetEnv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/task?version=2");
     SetEnv("AWS_CONTAINER_CREDENTIALS_FULL_URI", kPodUri);
     SetEnv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "ecs-token");
     http_->responses["169.254.170.2/v2/credentials/task"] = CredentialsJson("TASK_AK");
@@ -261,6 +360,7 @@ TEST_F(S3ProviderTest, EcsRelativeUriPrecedesFullUri) {
     EXPECT_EQ(chain.GetAWSCredentials().GetAWSAccessKeyId(), "TASK_AK");
     ASSERT_EQ(http_->requests.size(), 1u);
     EXPECT_EQ(http_->requests[0]->GetHeaderValue("authorization"), "ecs-token");
+    EXPECT_EQ(http_->requests[0]->GetUri().GetQueryString(), "?version=2");
   });
 }
 
@@ -284,30 +384,115 @@ TEST_F(S3ProviderTest, ContainerFailureDoesNotUseNodeRole) {
 
 TEST_F(S3ProviderTest, InvalidContainerEndpointDoesNotUseNodeRole) {
   RunIsolated([&] {
-    SetEnv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "missing-leading-slash");
-    ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config_).CreateS3Options());
-    const auto chain = std::dynamic_pointer_cast<AwsCredentialsProviderChain>(options.credentials_provider);
-    ASSERT_NE(chain, nullptr);
-    EXPECT_TRUE(chain->GetProviders().empty());
-    EXPECT_TRUE(chain->GetAWSCredentials().IsEmpty());
-    EXPECT_TRUE(http_->requests.empty());
+    for (const auto* uri :
+         {"https:///v1/credentials", "http://example.com/v1/credentials", "http://169.254.169.254/latest/meta-data/",
+          "   ", "file://127.0.0.1/creds", "https://bad host/creds", "http://127.0.0.256/creds",
+          "http://127.0.0.1.example.com/creds", "http://[fd00:ec2::23/creds", "https://example.com:invalid/creds"}) {
+      SCOPED_TRACE(uri);
+      SetEnv("AWS_CONTAINER_CREDENTIALS_FULL_URI", uri);
+      ExpectNoProvider();
+    }
+
+    SetEnv("AWS_CONTAINER_CREDENTIALS_FULL_URI", kPodUri);
+    for (const auto* relative : {"missing-leading-slash", "   "}) {
+      SetEnv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", relative);
+      ExpectNoProvider();
+    }
   });
 }
 
-TEST_F(S3ProviderTest, UnreadableContainerTokenFileDoesNotUseNodeRole) {
+TEST_F(S3ProviderTest, InvalidInlineTokenDoesNotUseNodeRole) {
   RunIsolated([&] {
     SetEnv("AWS_CONTAINER_CREDENTIALS_FULL_URI", kPodUri);
-    SetEnv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "/dev/null/missing");
+    for (const auto* token : {"a\rb", "a\nb", "a\r\nb", "   "}) {
+      SetEnv("AWS_CONTAINER_AUTHORIZATION_TOKEN", token);
+      ExpectNoProvider();
+    }
+  });
+}
+
+TEST_F(S3ProviderTest, ContainerTokenFileCanAppearAfterConstruction) {
+  RunIsolated([&] {
+    TempFile token("");
+    ASSERT_EQ(std::remove(token.path().c_str()), 0);
+    SetEnv("AWS_CONTAINER_CREDENTIALS_FULL_URI", kPodUri);
+    SetEnv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", token.path());
+    SetEnv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "ignored-inline-token");
+    http_->responses["169.254.170.23/v1/credentials"] = CredentialsJson("POD_AK");
+
+    ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config_).CreateS3Options());
+    const auto chain = std::dynamic_pointer_cast<AwsCredentialsProviderChain>(options.credentials_provider);
+    ASSERT_NE(chain, nullptr);
+    ASSERT_EQ(chain->GetProviders().size(), 1u);
+    EXPECT_TRUE(chain->GetAWSCredentials().IsEmpty());
+    for (const auto* content : {"", "   ", "invalid\r\ntoken", "pod-token\r\n", "line1\nline2", "pod-token\n\n"}) {
+      SCOPED_TRACE(content);
+      TempFile projected(content);
+      ASSERT_EQ(std::rename(projected.path().c_str(), token.path().c_str()), 0);
+      EXPECT_TRUE(chain->GetAWSCredentials().IsEmpty());
+    }
+    ASSERT_TRUE(http_->requests.empty());
+
+    std::ofstream(token.path()) << "pod-token-lf\n";
+    EXPECT_EQ(chain->GetAWSCredentials().GetAWSAccessKeyId(), "POD_AK");
+    ASSERT_EQ(http_->requests.size(), 1u);
+    EXPECT_EQ(http_->requests[0]->GetHeaderValue("authorization"), "pod-token-lf");
+  });
+}
+
+TEST_F(S3ProviderTest, EksIpv6PodIdentityDoesNotProbeImdsWithoutRegion) {
+  RunIsolated([&] {
+    ASSERT_EQ(unsetenv("AWS_REGION"), 0);
+    ASSERT_EQ(unsetenv("AWS_DEFAULT_REGION"), 0);
+    config_.region = "us-east-1";
+    TempFile token("ipv6-token");
+    SetEnv("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://[fd00:ec2::23]/v1/credentials");
+    SetEnv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", token.path());
+    http_->responses["[fd00:ec2::23]/v1/credentials"] = CredentialsJson("IPV6_AK");
+
     AwsCredentialsProviderChain chain;
-    EXPECT_TRUE(chain.GetProviders().empty());
-    EXPECT_TRUE(chain.GetAWSCredentials().IsEmpty());
+    ASSERT_EQ(chain.GetProviders().size(), 1u);
     EXPECT_TRUE(http_->requests.empty());
+    ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config_).CreateS3Options());
+    EXPECT_TRUE(http_->requests.empty());
+    EXPECT_EQ(options.credentials_provider->GetAWSCredentials().GetAWSAccessKeyId(), "IPV6_AK");
+    ASSERT_EQ(http_->requests.size(), 1u);
+    EXPECT_EQ(http_->requests[0]->GetUri().GetURIString(), "http://[fd00:ec2::23]/v1/credentials");
+    EXPECT_EQ(http_->requests[0]->GetHeaderValue("authorization"), "ipv6-token");
+  });
+}
+
+TEST_F(S3ProviderTest, ContainerFullUriPreservesPortAndQuery) {
+  RunIsolated([&] {
+    for (const auto* endpoint :
+         {"https://example.com", "http://127.1.2.3", "http://localhost", "http://[::1]", "http://169.254.170.2"}) {
+      const std::string uri = std::string(endpoint) + ":8080/creds?key=a%2Fb&version=1";
+      SCOPED_TRACE(uri);
+      SetEnv("AWS_CONTAINER_CREDENTIALS_FULL_URI", uri);
+      AwsCredentialsProviderChain chain;
+      ASSERT_EQ(chain.GetProviders().size(), 1u);
+      EXPECT_TRUE(chain.GetAWSCredentials().IsEmpty());
+      ASSERT_FALSE(http_->requests.empty());
+      EXPECT_EQ(http_->requests.back()->GetUri().GetURIString(), uri.c_str());
+      http_->requests.clear();
+    }
+  });
+}
+
+TEST_F(S3ProviderTest, LegacyMetadataEnableSwitchIsIgnored) {
+  RunIsolated([&] {
+    SetEnv("AWS_EC2_METADATA_ENABLE", "false");
+    AwsCredentialsProviderChain chain;
+    ASSERT_EQ(chain.GetProviders().size(), 1u);
+    EXPECT_NE(std::dynamic_pointer_cast<Aws::Auth::InstanceProfileCredentialsProvider>(chain.GetProviders()[0]),
+              nullptr);
   });
 }
 
 TEST_F(S3ProviderTest, NoWorkloadUsesInstanceProfileByDefaultAndIgnoresStaticKeys) {
   RunIsolated([&] {
     http_->responses["169.254.169.254/latest/api/token"] = "imds-token";
+    // The SDK's EC2InstanceProfileConfigLoader also requests the availability zone after loading credentials.
     http_->responses["169.254.169.254/latest/meta-data/placement/availability-zone"] = "us-east-1a";
     http_->responses["169.254.169.254/latest/meta-data/iam/security-credentials"] = "node-role";
     http_->responses["169.254.169.254/latest/meta-data/iam/security-credentials/node-role"] =
@@ -333,11 +518,7 @@ TEST_F(S3ProviderTest, MetadataDisabledIgnoresStaticEnvironmentAndProfileKeys) {
               "SHARED_AK");
     for (const auto* disabled : {"true", "TrUe"}) {
       SetEnv("AWS_EC2_METADATA_DISABLED", disabled);
-      ASSERT_AND_ASSIGN(auto options, S3FileSystemProducer(config_).CreateS3Options());
-      const auto chain = std::dynamic_pointer_cast<AwsCredentialsProviderChain>(options.credentials_provider);
-      ASSERT_NE(chain, nullptr);
-      EXPECT_TRUE(chain->GetProviders().empty());
-      EXPECT_TRUE(chain->GetAWSCredentials().IsEmpty());
+      ExpectNoProvider();
     }
     EXPECT_TRUE(http_->requests.empty());
 

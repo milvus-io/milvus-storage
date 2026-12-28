@@ -42,6 +42,8 @@ namespace milvus_storage {
 /// unless AWS_EC2_METADATA_DISABLED is "true" (case-insensitive).
 /// Invalid configuration or retrieval failure never enables a fallback to the
 /// node role. Static environment and profile credentials and SSO are ignored.
+/// An invalid endpoint or disabled metadata with no workload leaves the chain
+/// empty. A configured token file can become available after construction.
 /// Construct and destroy this provider within the initialized AWS SDK lifetime.
 class AwsCredentialsProviderChain final : public Aws::Auth::AWSCredentialsProviderChain {
   public:
