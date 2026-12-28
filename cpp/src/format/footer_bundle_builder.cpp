@@ -221,8 +221,35 @@ arrow::Status build_group(const std::string& base_path,
   });
 
   BundleRowGroup rows;
-  std::optional<BundleWriter> bundle;
   std::vector<api::FooterBundleInfo> built_bundles;
+  std::string active_bundle_path;
+  auto cleanup_built_bundles = folly::makeGuard([&]() noexcept {
+    if (built_bundles.empty() && active_bundle_path.empty()) {
+      return;
+    }
+    auto fs_res = FilesystemCache::getInstance().get(properties, base_path);
+    if (!fs_res.ok()) {
+      return;
+    }
+    auto& fs = *fs_res;
+    auto remove_path = [&](const std::string& path) {
+      auto uri_res = StorageUri::Parse(path);
+      if (!uri_res.ok()) {
+        return;
+      }
+      auto del_status = fs->DeleteFile(uri_res->key);
+      if (!del_status.ok()) {
+        LOG_STORAGE_WARNING_ << "Failed to clean up orphan footer bundle " << path << ": " << del_status;
+      }
+    };
+    for (const auto& info : built_bundles) {
+      remove_path(info.path);
+    }
+    if (!active_bundle_path.empty() && IsLocalFileSystem(fs)) {
+      remove_path(active_bundle_path);
+    }
+  });
+  std::optional<BundleWriter> bundle;
   auto close_bundle = [&](BundleWriter& current) -> arrow::Result<api::FooterBundleInfo> {
     if (rows.paths.length() > 0) {
       ARROW_RETURN_NOT_OK(rows.flush(*current.writer));
@@ -231,33 +258,35 @@ arrow::Status build_group(const std::string& base_path,
     ARROW_ASSIGN_OR_RAISE(current.info.file_size, current.sink->Tell());
     ARROW_RETURN_NOT_OK(current.sink->Close());
     current.finalized = true;
+    active_bundle_path.clear();
     return std::move(current.info);
   };
   for (size_t i = 0; i < entries.size(); ++i) {
     auto& entry = entries[i];
-    arrow::Result<FooterBytes> result = arrow::Status::UnknownError("Unpopulated footer result");
+    folly::Try<arrow::Result<FooterBytes>> outcome;
     if (parallelism <= 1) {
-      result = parquet::ParquetFormatReader::MetaTrait::extract_footer_async(
-                   entry.path, properties, options.max_single_footer_bytes, entry.file_size)
-                   .get();
+      outcome = parquet::ParquetFormatReader::MetaTrait::extract_footer_async(
+                    entry.path, properties, options.max_single_footer_bytes, entry.file_size)
+                    .getTry();
     } else {
       auto future = std::move(window.front());
       window.pop_front();
-      auto outcome = std::move(future).getTry();
+      outcome = std::move(future).getTry();
       if (next_launch < entries.size()) {
         window.push_back(launch(next_launch++));
       }
-      result = outcome.hasException()
-                   ? arrow::Result<FooterBytes>(arrow::Status::UnknownError("Exception extracting parquet footer: ",
-                                                                            outcome.exception().what().toStdString()))
-                   : std::move(outcome).value();
     }
+    auto result = outcome.hasException()
+                      ? arrow::Result<FooterBytes>(arrow::Status::UnknownError(
+                            "Exception extracting parquet footer: ", outcome.exception().what().toStdString()))
+                      : std::move(outcome).value();
     if (!result.ok()) {
       LOG_STORAGE_WARNING_ << "Skipping footer for " << entry.path << ": " << result.status();
       continue;
     }
     if (!bundle) {
       ARROW_ASSIGN_OR_RAISE(bundle, open_bundle_writer(base_path, entry.path, properties, options));
+      active_bundle_path = bundle->info.path;
     }
     ARROW_RETURN_NOT_OK(rows.append(entry.path, *result));
     entry.file_size = result->file_size;
@@ -293,6 +322,7 @@ arrow::Status build_group(const std::string& base_path,
     return arrow::Status::OK();
   }
 
+  cleanup_built_bundles.dismiss();
   group.footer_bundles = std::move(built_bundles);
   for (auto& file : group.files) {
     auto it = std::ranges::lower_bound(entries, file.path, {}, &FileEntry::path);

@@ -127,7 +127,7 @@ struct FooterBundleInfo {
 ```
 
 **Avro 兼容性要点**：
-1. **为什么一期写单文件也要定义成 `array` 而非 `["null", FooterBundleInfo]`**：Avro 采用无 tag 位置编码，Schema Resolution 要求读端 `array` 必须匹配写端 `array`，从 union `["null", T]` 改为 `array<T>` 在 Avro 中**不兼容**。一期即定为 `array` + `"default": []`，天然兼容 `AppendFiles` 合并与二期多分片。
+1. **使用 `array` 而非 `["null", FooterBundleInfo]`**：Avro 采用无 tag 位置编码，Schema Resolution 要求读端 `array` 必须匹配写端 `array`，从 union `["null", T]` 改为 `array<T>` 在 Avro 中**不兼容**。定义成 `array` + `"default": []`，天然支持多分片滚动（默认 `512 KiB`）与 `AppendFiles` 合并。
 2. **v10 <-> v11 双向兼容**：新代码读 v10 及更早版本或 Legacy `MILV` 自动补 `[]`；旧代码读 v11 自动忽略未知字段。
 3. **路径归一化与脏条目过滤**：`Manifest::toRelativePaths` 与 `ToAbsolutePaths` 共用 `normalize_footer_bundles`，丢弃空路径、`file_size <= 0` 或空/倒置区间条目，按 `kMetadataPath`（`_metadata/`）执行相对/绝对路径转换，并按 `min_path` 稳定排序。
 4. **事务与双 FS 隔离**：`Transaction::get_latest_version` 忽略 `footers-` 前缀；`applyUpdates` 处理 `AppendFiles` 时深拷贝并合并重排 `footer_bundles`；外部数据文件走 `FilesystemCache::get(properties, file.path)`，bundle 读写按 `base_path` / `bundle.path` 路由（普通路径走主存储 `fs.*`，绝对 URI 匹配 `extfs.*`）。
@@ -151,7 +151,7 @@ struct FooterBundleInfo {
 2. 遍历每个 `ColumnGroup`，清空其 `footer_bundles`，按组独立构建：
    - 按 `file.path` 原文去重升序排序（保留完整 URI，不剥离 scheme/bucket）；
    - 0 文件组跳过不写文件；合法 0 行文件正常入包；
-   - 按 `options.parallelism`（默认 8，走 `ThreadPoolHolder::GetThreadPool(parallelism)`；`<= 1` 时串行）通过大小为 `parallelism` 的滑动窗口有界并发调用格式对应的非阻塞异步尾字节提取器并按排序顺序流式写入（Parquet `extract_footer_async` 尾读 `min(size, 64 KiB)` -> 检查末尾 4B 为 `"PAR1"` 且 `0 < len <= size - 12`、`len + 8 <= options.max_single_footer_bytes` -> 切片或精确补读 `len + 8` 字节，**写端可选校验明文无加密元数据**或跳过加密文件；任一单文件失败记 Warning 跳过，不影响同组其它文件）；
+   - 按 `options.parallelism`（默认 8，走 `ThreadPoolHolder::GetThreadPool(parallelism)`；`<= 1` 时串行）通过大小为 `parallelism` 的滑动窗口有界并发调用格式对应的非阻塞异步尾字节提取器并按排序顺序流式写入（Parquet `extract_footer_async` 尾读 `min(size, 64 KiB)` -> 检查末尾 4B 为 `"PAR1"` 且 `0 < len <= size - 12`、`len + 8 <= options.max_single_footer_bytes` -> 切片或精确补读 `len + 8` 字节，并通过 `parse_plaintext_footer` 校验明文无加密元数据、跳过加密文件；任一单文件失败记 Warning 跳过，不影响同组其它文件）；
    - 专用 `::parquet::arrow::FileWriter` 写主存储 `fs.*`：`ZSTD` level 3、`disable_dictionary()`、`data_pagesize(max(options.row_group_bytes, 1 MiB))`、仅 `path` 开统计并设 `max_statistics_size(SIZE_MAX)`，累计未压缩 `footer_bytes` 每达 `options.row_group_bytes` 切 RG（每 RG 至少 1 行）；当 `options.max_shard_bytes > 0` 且每次 flush 后已写入压缩字节加上外层 footer 及下一个 RG 预算达到 `options.max_shard_bytes` 时关闭当前 shard 并滚动开启新 shard（按 `path` 严格有序互不重叠，保证滚动分片落盘不超过 `max_shard_bytes`）；写入失败时调用 `sink->Abort()` 避免 multipart 泄漏；写本地 FS 前确保 `_metadata/` 目录存在；
    - 仅当组内全部 shard 的 `writer->Close()` 与 `sink->Close()` 成功时，将所有 `{path, size, min_path, max_path}` 写入 `group.footer_bundles`，并回填 `kPropertyFileSize` 与 `kPropertyFooterSize`。
 
@@ -227,11 +227,11 @@ class FooterBundleBuilder {
 4. **关缓存模式（`reader.metadata_cache.enable == false`）**：元数据缓存关闭时，同步跳过 bundle 直接走原生 `FormatReader::create{,_async}`，保持“关闭缓存 = 直读底层”的清晰语义。
 
 ### 6.2 分片路由与防死锁 Singleflight
-- **分片路由**：`bundles` 按 `min_path` 升序排列，`std::upper_bound` 在 `O(log S)` 定位后向前扫描命中 `!min_path.empty() && path <= max_path`，兼容 `AppendFiles` 重叠区间并防御脏区间；`> 16 MiB` 大包 0 IO 跳过（预留 Phase 2 RG 裁剪）。
+- **分片路由**：逆序扫描 `bundles` 并匹配 `!min_path.empty() && min_path <= path && path <= max_path`，不依赖调用方预排序，同时保留 `AppendFiles` 重叠区间的新分片优先语义并防御脏区间；`> 16 MiB` 大包 0 IO 跳过（预留 Phase 2 RG 裁剪）。
 - **双层 `MetadataCache::State`（零全局缓存）**：
-  - 第 1 层 `caches`：各格式已解码热元数据 `FormatReaderMetadataCache<ReaderT>`；
+  - 第 1 层 `caches`：各格式已解码热元数据 `FormatReaderMetadataCache<ReaderT>`（`load_metadata_async` 先查热缓存短路，热命中零扫描零分配）；
   - 第 2 层 `footer_bundles`：`FooterBundleCache`，按 `(fs_key, bundle_path, bundle_size)` 索引已加载的 `FooterBundleShard` 与 in-flight 表，随 Segment `Reader` 析构彻底释放。
-- **防死锁 Singleflight**：与 `FormatReaderMetadataCache` 保持同一套无死锁策略（sync follower 只等待 sync leader，遇 async leader 独立加载；async follower 可合并 sync/async leader；失败不缓存，仅本轮并发共享失败；`Prefetch` / 异步加载惰性启动，丢弃/取消时清理 in-flight 防 follower 挂起）。
+- **防死锁 Singleflight 与负缓存**：与 `FormatReaderMetadataCache` 保持同一套无死锁策略（sync follower 只等待 sync leader，遇 async leader 独立加载；async follower 可合并 sync/async leader；异步加载惰性启动，丢弃/取消时清理 in-flight 防 follower 挂起）。对完整读入内存后的永久性解析/解压/校验失败（非 `OutOfMemory`），将错误记入空 tombstone `FooterBundleShard::permanent_error` 负缓存，后续同分片查询 `O(1)` 跳过并回退原生读；瞬时 I/O 错误、短读与 `OutOfMemory` 不缓存，保持可重试。
 
 ### 6.3 `ParquetFormatReader::MetaTrait::load_metadata_from_footer` 与 `key_retriever` 复用
 - **纯内存构造 `MetadataPtr`（不触碰 `open()` / `open_async()`）**：
@@ -252,7 +252,8 @@ class FooterBundleBuilder {
 | 单文件加密（`"PARE"` 或明文列加密）、超 `max_single_footer_bytes` 或尾读失败 | 记 Warning 跳过该文件，同组其余文件正常入包 |
 | Bundle 写或 `Close()` 失败 | 不写 `footer_bundles`，不改 `file.properties` |
 | `reader.footer_bundle.enable == false` / `reader.metadata_cache.enable == false` / 旧版本 Manifest / 区间外 / 超 `16 MiB` | 0 IO 跳过 bundle，走原生单文件读 |
-| Bundle 缺失、读失败、KV 版本/编码不匹配、列类型或 null 校验失败 | 记 Warning 回退原生读；不缓存失败 |
+| Bundle 缺失、读失败、短读或 `OutOfMemory` | 记 Warning 回退原生读；不缓存失败，后续可重试 |
+| Bundle 内容损坏（含 ZSTD/Thrift 解码失败）、KV 版本/编码不匹配、列类型或 null/重复校验失败 | 记 Warning 并负缓存 tombstone 分片，后续查询 `O(1)` 跳过并回退原生读 |
 | 单文件未命中、`file_size` 冲突、尾部校验/解码失败或含加密元数据 | 记 Warning，移除该条并仅该文件回退原生读 |
 
 ---

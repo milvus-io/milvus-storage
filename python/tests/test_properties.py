@@ -123,3 +123,8 @@ class TestPropertyKeys:
     def test_reader_exttable_snapshot_id(self):
         """Test the shared external-table snapshot property key is accessible."""
         assert PropertyKeys.READER_EXTTABLE_SNAPSHOT_ID == "reader.exttable.snapshot_id"
+
+    def test_footer_bundle_keys(self):
+        """Test footer bundle property keys are accessible."""
+        assert PropertyKeys.SEGMENT_FOOTER_BUNDLE_ENABLE == "segment.footer_bundle.enable"
+        assert PropertyKeys.READER_FOOTER_BUNDLE_ENABLE == "reader.footer_bundle.enable"

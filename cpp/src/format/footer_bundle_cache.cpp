@@ -14,17 +14,13 @@
 
 #include "footer_bundle_internal.h"
 
-#include <algorithm>
 #include <arrow/api.h>
 #include <arrow/io/memory.h>
-#include <folly/executors/InlineExecutor.h>
-#include <folly/futures/Promise.h>
 #include <parquet/arrow/reader.h>
 
-#include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/filesystem/fs.h"
-#include "milvus-storage/filesystem/talon/talon_file_system.h"
 #include "milvus-storage/format/format_reader_cache.h"
+#include "milvus-storage/format/parquet/folly_arrow_executor.h"
 
 namespace milvus_storage {
 
@@ -66,10 +62,7 @@ arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> open_shard_file(
   return fs->OpenInputFile(info);
 }
 
-ShardResult parse_shard_impl(const std::shared_ptr<arrow::Buffer>& bytes, int64_t expected_size) {
-  if (!bytes || bytes->size() != expected_size) {
-    return arrow::Status::IOError("Short footer bundle read");
-  }
+ShardResult parse_shard_impl(const std::shared_ptr<arrow::Buffer>& bytes) {
   std::unique_ptr<::parquet::arrow::FileReader> reader;
   ARROW_RETURN_NOT_OK(::parquet::arrow::OpenFile(std::make_shared<arrow::io::BufferReader>(bytes),
                                                  arrow::default_memory_pool(), &reader));
@@ -106,10 +99,14 @@ ShardResult parse_shard_impl(const std::shared_ptr<arrow::Buffer>& bytes, int64_
 }
 
 ShardResult parse_shard(const std::shared_ptr<arrow::Buffer>& bytes, int64_t expected_size) {
-  auto result = parse_shard_impl(bytes, expected_size);
-  if (!result.ok() && result.status().IsInvalid()) {
-    // Memoize permanent format/schema/corruption errors so subsequent lookups skip
-    // this shard in O(1) without re-downloading it, while transient IO errors remain retryable.
+  if (!bytes || bytes->size() != expected_size) {
+    return arrow::Status::IOError("Short footer bundle read");
+  }
+  auto result = parse_shard_impl(bytes);
+  if (!result.ok() && !result.status().IsOutOfMemory()) {
+    // bytes is completely in memory, so any non-OOM parse, decompression, or validation
+    // error is permanent. Memoize it on a tombstone shard so subsequent lookups skip this
+    // shard in O(1), while real transport/storage errors and short reads remain retryable.
     auto invalid_shard = std::make_shared<FooterBundleShard>();
     invalid_shard->permanent_error = result.status();
     return invalid_shard;
@@ -127,76 +124,28 @@ ShardResult read_shard(const api::FooterBundleInfo& bundle, const std::shared_pt
   return parse_shard(*bytes, bundle.file_size);
 }
 
-template <typename T>
-struct AsyncReadCompletion {
-  std::shared_ptr<arrow::io::RandomAccessFile> file;
-  std::shared_ptr<arrow::ResizableBuffer> buf;
-  arrow::Result<T> result;
-};
-
 folly::SemiFuture<ShardResult> read_shard_async(const api::FooterBundleInfo& bundle,
                                                 const std::shared_ptr<const api::Properties>& properties) {
   return folly::makeSemiFuture().deferExValue(
       [bundle, properties](folly::Executor::KeepAlive<> executor, folly::Unit) -> folly::SemiFuture<ShardResult> {
-        if (!executor || dynamic_cast<folly::InlineLikeExecutor*>(executor.get()) != nullptr) {
-          return folly::makeSemiFuture(
-              ShardResult(arrow::Status::Invalid("Footer bundle async reads require a non-inline Folly executor")));
+        auto arrow_executor_res = parquet::MakeFollyArrowExecutor(std::move(executor));
+        if (!arrow_executor_res.ok()) {
+          return folly::makeSemiFuture(ShardResult(arrow_executor_res.status()));
         }
+        auto arrow_executor = std::move(arrow_executor_res).ValueUnsafe();
         auto input = open_shard_file(bundle, properties);
         if (!input.ok()) {
           return folly::makeSemiFuture(ShardResult(input.status()));
         }
         auto file = std::move(input).ValueUnsafe();
-        if (auto* async_file = dynamic_cast<NonBlockingRandomAccessFile*>(file.get())) {
-          auto maybe_buf = arrow::AllocateResizableBuffer(bundle.file_size, file->io_context().pool());
-          if (!maybe_buf.ok()) {
-            (void)file->Close();
-            return folly::makeSemiFuture(ShardResult(maybe_buf.status()));
-          }
-          auto buf = std::shared_ptr<arrow::ResizableBuffer>(std::move(maybe_buf).ValueUnsafe());
-          auto* talon_file = dynamic_cast<talon::internal::TalonInputFile*>(async_file);
-          auto read_future = talon_file ? talon_file->ReadExactAtAsync(0, bundle.file_size, buf->mutable_data())
-                                        : async_file->ReadAtAsyncInto(0, bundle.file_size, buf->mutable_data());
-          using Completion = AsyncReadCompletion<int64_t>;
-          folly::Promise<Completion> promise;
-          auto future = promise.getSemiFuture();
-          read_future.AddCallback([promise = std::move(promise), file = std::move(file), buf = std::move(buf),
-                                   executor = std::move(executor)](const arrow::Result<int64_t>& result) mutable {
-            auto* exec = executor.get();
-            exec->add([promise = std::move(promise), file = std::move(file), buf = std::move(buf), result,
-                       keep_alive = std::move(executor)]() mutable {
-              promise.setValue(Completion{std::move(file), std::move(buf), std::move(result)});
-            });
-          });
-          return std::move(future).deferValue(
-              [expected_size = bundle.file_size](Completion completion) mutable -> ShardResult {
-                auto close_status = completion.file->Close();
-                ARROW_RETURN_NOT_OK(completion.result.status());
-                ARROW_RETURN_NOT_OK(close_status);
-                if (*completion.result != expected_size) {
-                  return arrow::Status::IOError("Short footer bundle read");
-                }
-                return parse_shard(completion.buf, expected_size);
-              });
-        }
-        using Completion = AsyncReadCompletion<std::shared_ptr<arrow::Buffer>>;
-        folly::Promise<Completion> promise;
-        auto future = promise.getSemiFuture();
-        auto read_future = file->ReadAsync(file->io_context(), 0, bundle.file_size);
-        read_future.AddCallback([promise = std::move(promise), file = std::move(file), executor = std::move(executor)](
-                                    const arrow::Result<std::shared_ptr<arrow::Buffer>>& result) mutable {
-          auto* exec = executor.get();
-          exec->add([promise = std::move(promise), file = std::move(file), result,
-                     keep_alive = std::move(executor)]() mutable {
-            promise.setValue(Completion{std::move(file), nullptr, std::move(result)});
-          });
-        });
-        return std::move(future).deferValue(
-            [expected_size = bundle.file_size](Completion completion) mutable -> ShardResult {
-              auto close_status = completion.file->Close();
-              ARROW_RETURN_NOT_OK(completion.result.status());
+        auto read_future = footer_bundle::read_range_async(file, 0, bundle.file_size, arrow_executor);
+        return footer_bundle::bridge_arrow_future(std::move(read_future), std::move(arrow_executor))
+            .deferValue([file = std::move(file), expected_size = bundle.file_size](
+                            arrow::Result<std::shared_ptr<arrow::Buffer>> bytes) mutable -> ShardResult {
+              auto close_status = file->Close();
+              ARROW_RETURN_NOT_OK(bytes.status());
               ARROW_RETURN_NOT_OK(close_status);
-              return parse_shard(*completion.result, expected_size);
+              return parse_shard(*bytes, expected_size);
             });
       });
 }
@@ -217,11 +166,9 @@ std::vector<api::FooterBundleInfo> MetadataCache::matching_bundles(
   if (bundles.empty() || !properties || !api::GetValueNoError<bool>(properties, PROPERTY_READER_FOOTER_BUNDLE_ENABLE)) {
     return result;
   }
-  auto it = std::ranges::upper_bound(bundles, path, {}, &api::FooterBundleInfo::min_path);
-  while (it != bundles.begin()) {
-    --it;
-    if (!it->path.empty() && !it->min_path.empty() && path <= it->max_path && it->file_size > 0 &&
-        it->file_size <= footer_bundle::kMaxFullReadBytes) {
+  for (auto it = bundles.rbegin(); it != bundles.rend(); ++it) {
+    if (!it->path.empty() && !it->min_path.empty() && it->min_path <= path && path <= it->max_path &&
+        it->file_size > 0 && it->file_size <= footer_bundle::kMaxFullReadBytes) {
       result.push_back(*it);
     }
   }

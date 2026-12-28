@@ -311,7 +311,9 @@ arrow::Result<std::shared_ptr<Manifest>> applyUpdates(const std::shared_ptr<Mani
 
   // Apply add column groups
   for (const auto& cg : updates.GetAddedColumnGroups()) {
-    cgs.push_back(cg);
+    auto copied = std::make_shared<ColumnGroup>(*cg);
+    std::ranges::stable_sort(copied->footer_bundles, {}, &FooterBundleInfo::min_path);
+    cgs.push_back(std::move(copied));
   }
 
   // Sum the resolved snapshot once, after replacements, drops and index invalidation.

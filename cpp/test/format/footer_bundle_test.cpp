@@ -44,6 +44,7 @@
 #include "milvus-storage/format/parquet/parquet_format_reader.h"
 #include "milvus-storage/manifest.h"
 #include "milvus-storage/reader.h"
+#include "milvus-storage/transaction/transaction.h"
 #include "test_env.h"
 
 namespace milvus_storage::test {
@@ -594,7 +595,7 @@ TEST_F(FooterBundleTest, SingleThreadAndAbandonment) {
   EXPECT_EQ(next->file_schema->num_fields(), 1);
 }
 
-TEST_F(FooterBundleTest, ManifestRoundTripAndV6Resolution) {
+TEST_F(FooterBundleTest, ManifestRoundTripAndV10Resolution) {
   const std::string path = "segment/_metadata/manifest-1.avro";
   group->footer_bundles = {{"segment/_metadata/z", 20, "z", "z"},
                            {"", 1, "a", "b"},
@@ -951,6 +952,289 @@ TEST_F(FooterBundleTest, PreValidatesNullColumnGroupBeforeWriting) {
   ASSERT_EQ(group->footer_bundles.size(), 1);
   EXPECT_EQ(group->footer_bundles[0].path, "keep");
   EXPECT_FALSE(std::filesystem::exists(root / "segment"));
+}
+
+TEST_F(FooterBundleTest, RejectingExecutorDoesNotTerminate) {
+  add("segment/_data/a.parquet", 42);
+  ASSERT_STATUS_OK(build());
+  ASSERT_EQ(group->footer_bundles.size(), 1);
+
+  class RejectOnceExecutor final : public folly::Executor {
+ public:
+    void add(folly::Func func) override {
+      if (reject_next_.exchange(false, std::memory_order_acq_rel)) {
+        throw std::runtime_error("intentional executor rejection");
+      }
+      executor_.add(std::move(func));
+    }
+    void reject_next_add() { reject_next_.store(true, std::memory_order_release); }
+
+ private:
+    std::atomic<bool> reject_next_{false};
+    folly::CPUThreadPoolExecutor executor_{1};
+  };
+
+  class TriggerRejectInput : public arrow::io::RandomAccessFile {
+ public:
+    TriggerRejectInput(std::shared_ptr<arrow::io::RandomAccessFile> in, RejectOnceExecutor* exec)
+        : in_(std::move(in)), exec_(exec) {}
+    arrow::Status Close() override { return in_->Close(); }
+    bool closed() const override { return in_->closed(); }
+    arrow::Result<int64_t> Tell() const override { return in_->Tell(); }
+    arrow::Status Seek(int64_t pos) override { return in_->Seek(pos); }
+    arrow::Result<int64_t> GetSize() override { return in_->GetSize(); }
+    arrow::Result<int64_t> Read(int64_t n, void* out) override { return in_->Read(n, out); }
+    arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t n) override { return in_->Read(n); }
+    arrow::Result<int64_t> ReadAt(int64_t pos, int64_t n, void* out) override { return in_->ReadAt(pos, n, out); }
+    arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t pos, int64_t n) override {
+      return in_->ReadAt(pos, n);
+    }
+    arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsync(const arrow::io::IOContext&,
+                                                            int64_t pos,
+                                                            int64_t nbytes) override {
+      auto res = in_->ReadAt(pos, nbytes);
+      exec_->reject_next_add();
+      return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(std::move(res));
+    }
+
+ protected:
+    std::shared_ptr<arrow::io::RandomAccessFile> in_;
+    RejectOnceExecutor* exec_;
+  };
+
+  class TriggerRejectNonBlockingInput final : public TriggerRejectInput, public NonBlockingRandomAccessFile {
+ public:
+    using TriggerRejectInput::TriggerRejectInput;
+    arrow::Future<int64_t> GetSizeAsync() override { return arrow::Future<int64_t>::MakeFinished(in_->GetSize()); }
+    arrow::Future<int64_t> ReadAtAsyncInto(int64_t pos, int64_t nbytes, uint8_t* out) override {
+      auto res = in_->ReadAt(pos, nbytes, out);
+      exec_->reject_next_add();
+      return arrow::Future<int64_t>::MakeFinished(std::move(res));
+    }
+  };
+
+  struct ClearWrap {
+    std::shared_ptr<CountingFs> fs;
+    ~ClearWrap() { fs->wrap_input = nullptr; }
+  } clear_wrap{counting};
+
+  for (bool non_blocking : {true, false}) {
+    RejectOnceExecutor exec;
+    counting->wrap_input =
+        [non_blocking, &exec](
+            const arrow::fs::FileInfo& info,
+            const std::shared_ptr<arrow::io::RandomAccessFile>& in) -> std::shared_ptr<arrow::io::RandomAccessFile> {
+      if (!CountingFs::is_bundle(info.path())) {
+        return nullptr;
+      }
+      if (non_blocking) {
+        return std::make_shared<TriggerRejectNonBlockingInput>(in, &exec);
+      }
+      return std::make_shared<TriggerRejectInput>(in, &exec);
+    };
+
+    MetadataCache cache;
+    auto tails_before = counting->counts.plaintext_tail_reads.load();
+    ASSERT_AND_ASSIGN(auto md, cache.load_metadata_async<PR>(*group, group->files[0], props, {}).via(&exec).get());
+    EXPECT_EQ(md->file_schema->num_fields(), 1);
+    EXPECT_GT(counting->counts.plaintext_tail_reads.load(), tails_before);
+  }
+}
+
+TEST_F(FooterBundleTest, UnsortedFooterBundlesRouteCorrectly) {
+  add("segment/_data/a.parquet", 1);
+  add("segment/_data/b.parquet", 2);
+  add("segment/_data/c.parquet", 3);
+  add("segment/_data/d.parquet", 4);
+  ASSERT_STATUS_OK(build({.row_group_bytes = 1, .max_shard_bytes = 1}));
+  ASSERT_EQ(group->footer_bundles.size(), 4);
+  for (auto& file : group->files) {
+    file.properties.clear();
+  }
+
+  // Reverse the bundle list to simulate an unsorted caller (e.g. C FFI / Python / AddColumnGroup).
+  std::reverse(group->footer_bundles.begin(), group->footer_bundles.end());
+
+  counting->counts.plaintext_tail_reads = 0;
+  auto r = reader();
+  ASSERT_AND_ASSIGN(auto chunks, r->get_chunk_reader(0));
+  EXPECT_EQ(chunks->total_number_of_chunks(), 4);
+  EXPECT_EQ(counting->counts.plaintext_tail_reads.load(), 0);
+
+  // Also verify Transaction::AddColumnGroup sorts unsorted footer_bundles without mutating caller input.
+  auto tx_res = api::transaction::Transaction::Open(fs, "segment-add-cg");
+  ASSERT_STATUS_OK(tx_res.status());
+  auto tx = std::move(tx_res).ValueOrDie();
+  tx->AddColumnGroup(group);
+  ASSERT_AND_ASSIGN(auto ver, tx->Commit());
+  EXPECT_EQ(ver, 1);
+  // Caller's group was not mutated in place.
+  EXPECT_EQ(group->footer_bundles.front().min_path, "segment/_data/d.parquet");
+  auto read_tx_res = api::transaction::Transaction::Open(fs, "segment-add-cg", ver);
+  ASSERT_STATUS_OK(read_tx_res.status());
+  ASSERT_AND_ASSIGN(auto manifest, (*read_tx_res)->GetManifest());
+  ASSERT_EQ(manifest->columnGroups().size(), 1);
+  const auto& committed = manifest->columnGroups()[0]->footer_bundles;
+  ASSERT_EQ(committed.size(), 4);
+  EXPECT_EQ(committed.front().min_path, "segment/_data/a.parquet");
+  EXPECT_EQ(committed.back().min_path, "segment/_data/d.parquet");
+}
+
+TEST_F(FooterBundleTest, CorruptZstdPageIsNegativeCached) {
+  for (int i = 0; i < 4; ++i) {
+    add(fmt::format("segment/_data/z-{:02}.parquet", i), i + 100);
+  }
+  ASSERT_STATUS_OK(build());
+  ASSERT_EQ(group->footer_bundles.size(), 1);
+
+  // Corrupt compressed ZSTD data-page bytes while keeping outer PAR1 magic and Parquet footer intact.
+  const auto bundle_disk = root / group->footer_bundles[0].path;
+  std::string raw;
+  {
+    std::ifstream in(bundle_disk, std::ios::binary);
+    raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  ASSERT_GT(raw.size(), 16U);
+  uint32_t footer_len = 0;
+  std::memcpy(&footer_len, raw.data() + raw.size() - 8, sizeof(footer_len));
+  ASSERT_GT(raw.size(), static_cast<size_t>(footer_len) + 16U);
+  const size_t data_end = raw.size() - 8 - footer_len;
+  for (size_t i = 4 + (data_end - 4) / 4; i < data_end; ++i) {
+    raw[i] = static_cast<char>(raw[i] ^ 0xFF);
+  }
+  {
+    std::ofstream out(bundle_disk, std::ios::binary | std::ios::trunc);
+    out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+  }
+
+  // ZSTD decompression returns Status::IOError from BufferReader; it must still be negative-cached (O(1) gets).
+  auto before = counting->counts.gets.load();
+  auto r = reader();
+  ASSERT_AND_ASSIGN(auto chunks, r->get_chunk_reader(0));
+  EXPECT_EQ(chunks->total_number_of_chunks(), 4);
+  EXPECT_EQ(counting->counts.gets.load(), before + 1);
+}
+
+TEST_F(FooterBundleTest, PartialMultiShardWriteFailureDeletesOrphans) {
+  add("segment/_data/a.parquet", 1);
+  add("segment/_data/b.parquet", 2);
+  add("segment/_data/c.parquet", 3);
+
+  class FailSecondShardStream final : public arrow::io::OutputStream {
+ public:
+    explicit FailSecondShardStream(std::shared_ptr<arrow::io::OutputStream> sink) : sink_(std::move(sink)) {}
+    arrow::Status Close() override { return sink_->Close(); }
+    arrow::Status Abort() override { return sink_->Abort(); }
+    bool closed() const override { return sink_->closed(); }
+    arrow::Result<int64_t> Tell() const override { return sink_->Tell(); }
+    arrow::Status Write(const void* data, int64_t n) override {
+      written_ += n;
+      if (written_ > 64) {
+        return arrow::Status::IOError("injected second-shard write failure");
+      }
+      return sink_->Write(data, n);
+    }
+
+ private:
+    std::shared_ptr<arrow::io::OutputStream> sink_;
+    int64_t written_ = 0;
+  };
+
+  std::atomic<int> opened_shards{0};
+  struct ClearOut {
+    std::shared_ptr<CountingFs> fs;
+    ~ClearOut() { fs->wrap_output = nullptr; }
+  } clear_out{counting};
+  counting->wrap_output =
+      [&opened_shards](
+          const std::string& path,
+          const std::shared_ptr<arrow::io::OutputStream>& sink) -> std::shared_ptr<arrow::io::OutputStream> {
+    if (!CountingFs::is_bundle(path)) {
+      return nullptr;
+    }
+    if (opened_shards.fetch_add(1) == 1) {
+      return std::make_shared<FailSecondShardStream>(sink);
+    }
+    return nullptr;
+  };
+
+  ASSERT_STATUS_OK(build({.row_group_bytes = 1, .max_shard_bytes = 1}));
+  EXPECT_GE(opened_shards.load(), 2);
+  EXPECT_TRUE(group->footer_bundles.empty());
+  const auto metadata_dir = root / "segment" / "_metadata";
+  int remaining_bundles = 0;
+  if (std::filesystem::exists(metadata_dir)) {
+    for (const auto& entry : std::filesystem::directory_iterator(metadata_dir)) {
+      if (CountingFs::is_bundle(entry.path().string())) {
+        ++remaining_bundles;
+      }
+    }
+  }
+  EXPECT_EQ(remaining_bundles, 0);
+}
+
+TEST_F(FooterBundleTest, OpenWithStatisticsFromBundleDoesNotOpenDataFiles) {
+  auto write_values = [&](const std::string& path, const std::vector<int32_t>& values) {
+    std::filesystem::create_directories((root / path).parent_path());
+    arrow::Int32Builder builder;
+    for (int32_t v : values) {
+      ASSERT_STATUS_OK(builder.Append(v));
+    }
+    ASSERT_AND_ASSIGN(auto array, builder.Finish());
+    auto table = arrow::Table::Make(schema, {array});
+    ASSERT_AND_ASSIGN(auto sink, fs->OpenOutputStream(path));
+    ASSERT_STATUS_OK(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, 1024,
+                                                  ::parquet::WriterProperties::Builder().build(),
+                                                  ::parquet::ArrowWriterProperties::Builder().store_schema()->build()));
+    ASSERT_STATUS_OK(sink->Close());
+    group->files.push_back({path, 0, static_cast<int64_t>(values.size())});
+  };
+  write_values("segment/_data/s1.parquet", {10, 20, 30});
+  write_values("segment/_data/s2.parquet", {100, 200});
+  ASSERT_STATUS_OK(build());
+  for (auto& file : group->files) {
+    file.properties.clear();
+  }
+
+  (*props)[PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC] = true;
+
+  std::atomic<int> data_file_opens{0};
+  struct ClearWrap {
+    std::shared_ptr<CountingFs> fs;
+    ~ClearWrap() { fs->wrap_input = nullptr; }
+  } clear_wrap{counting};
+  counting->wrap_input =
+      [&data_file_opens](
+          const arrow::fs::FileInfo& info,
+          const std::shared_ptr<arrow::io::RandomAccessFile>&) -> std::shared_ptr<arrow::io::RandomAccessFile> {
+    if (!CountingFs::is_bundle(info.path())) {
+      ++data_file_opens;
+    }
+    return nullptr;
+  };
+
+  MetadataCache cache;
+  counting->counts.plaintext_tail_reads = 0;
+  ASSERT_AND_ASSIGN(auto md0, cache.load_metadata<PR>(*group, group->files[0], props, {}));
+  ASSERT_AND_ASSIGN(auto md1, std::move(cache.load_metadata_async<PR>(*group, group->files[1], props, {})).get());
+  EXPECT_EQ(data_file_opens.load(), 0);
+  EXPECT_EQ(counting->counts.plaintext_tail_reads.load(), 0);
+
+  ASSERT_EQ(md0->row_group_infos.size(), 1);
+  ASSERT_NE(md0->row_group_infos[0].column_statistics, nullptr);
+  const auto& stat0 = md0->row_group_infos[0].column_statistics->at("id");
+  ASSERT_TRUE(stat0.min && stat0.max && stat0.null_count.has_value());
+  EXPECT_EQ(static_cast<const arrow::Int32Scalar&>(*stat0.min).value, 10);
+  EXPECT_EQ(static_cast<const arrow::Int32Scalar&>(*stat0.max).value, 30);
+  EXPECT_EQ(*stat0.null_count, 0U);
+
+  ASSERT_EQ(md1->row_group_infos.size(), 1);
+  ASSERT_NE(md1->row_group_infos[0].column_statistics, nullptr);
+  const auto& stat1 = md1->row_group_infos[0].column_statistics->at("id");
+  ASSERT_TRUE(stat1.min && stat1.max && stat1.null_count.has_value());
+  EXPECT_EQ(static_cast<const arrow::Int32Scalar&>(*stat1.min).value, 100);
+  EXPECT_EQ(static_cast<const arrow::Int32Scalar&>(*stat1.max).value, 200);
+  EXPECT_EQ(*stat1.null_count, 0U);
 }
 }  // namespace
 }  // namespace milvus_storage::test

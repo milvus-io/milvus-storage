@@ -350,6 +350,9 @@ folly::SemiFuture<arrow::Result<FormatReader::MetadataPtr<ReaderT>>> MetadataCac
   }
   auto cache = get<ReaderT>();
   auto key = ReaderT::MetaTrait::cache_key(file, properties);
+  if (auto cached = cache->get(key)) {
+    return folly::makeSemiFuture(Result(*cached));
+  }
   if constexpr (!FormatReaderWithFooterBundle<ReaderT>) {
     return cache->get_or_open_async(key, native);
   } else {
