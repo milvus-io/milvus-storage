@@ -56,6 +56,11 @@ class SegmentWriterImpl : public SegmentWriter {
   }
 
   arrow::Status Init() {
+    ARROW_ASSIGN_OR_RAISE(bool enc_enable, api::GetValue<bool>(config_.properties, PROPERTY_WRITER_ENC_ENABLE));
+    if (enc_enable) {
+      return arrow::Status::NotImplemented("SegmentWriter does not yet support encrypted writes");
+    }
+
     // create LobColumnWriters for each LOB column (TEXT or BINARY)
     for (int col_idx : lob_column_indices_) {
       auto field = original_schema_->field(col_idx);

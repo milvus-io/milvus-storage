@@ -839,6 +839,7 @@ impl Drop for ReaderHandle {
     }
 }
 
+#[derive(Clone)]
 pub struct ObjectStoreReadSourceCpp {
     data_read_supports_async: OnceLock<bool>,
     inner: ThreadSafePtr<std::ffi::c_void>,
@@ -905,6 +906,15 @@ impl ObjectStoreReadSourceCpp {
         self.data_read_supports_async.get_or_init(|| unsafe {
             loon_filesystem_reader_control_talon(self.reader.as_ptr(), false)
         });
+    }
+
+    /// Window views share the reader and copy its finalized data-read policy.
+    pub(crate) fn with_coalesce_config(&self, config: CoalesceConfig) -> Self {
+        debug_assert!(self.data_read_supports_async.get().is_some());
+        Self {
+            coalesce_config: Some(config),
+            ..self.clone()
+        }
     }
 }
 

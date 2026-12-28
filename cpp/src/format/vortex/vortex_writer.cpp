@@ -21,6 +21,7 @@
 
 #include "milvus-storage/properties.h"
 #include "milvus-storage/common/arrow_util.h"
+#include "milvus-storage/common/encryption_util.h"
 #include "milvus-storage/filesystem/fs.h"
 
 namespace milvus_storage::vortex {
@@ -33,13 +34,31 @@ arrow::Result<std::unique_ptr<VortexFileWriter>> VortexFileWriter::Open(
     const std::string& file_path,
     const api::Properties& properties) {
   auto fs_holder = std::make_unique<FileSystemWrapper>(fs);
+  ARROW_ASSIGN_OR_RAISE(bool enc_enable, GetValue<bool>(properties, PROPERTY_WRITER_ENC_ENABLE));
+  std::string raw_key;
+  std::string enc_meta;
+  std::string enc_algorithm;
+  if (enc_enable) {
+    ARROW_ASSIGN_OR_RAISE(enc_algorithm, GetValue<std::string>(properties, PROPERTY_WRITER_ENC_ALGORITHM));
+    if (enc_algorithm != ENCRYPTION_ALGORITHM_AES_GCM_V1 && enc_algorithm != ENCRYPTION_ALGORITHM_AES_GCM_CTR_V1) {
+      return arrow::Status::Invalid("Unsupported Vortex encryption algorithm: ", enc_algorithm);
+    }
+    ARROW_ASSIGN_OR_RAISE(auto encoded_key, GetValue<std::string>(properties, PROPERTY_WRITER_ENC_KEY));
+    auto key_result = DecodeBase64EncryptionKey(encoded_key);
+    if (!key_result.ok()) {
+      return arrow::Status::Invalid(PROPERTY_WRITER_ENC_KEY, ": ", key_result.status().message());
+    }
+    raw_key = std::move(key_result).ValueOrDie();
+    ARROW_ASSIGN_OR_RAISE(enc_meta, GetValue<std::string>(properties, PROPERTY_WRITER_ENC_META));
+  }
   ARROW_ASSIGN_OR_RAISE(
       auto vx_writer,
       VortexWriter::Open(
           reinterpret_cast<uint8_t*>(fs_holder.get()), file_path,
           GetValueNoError<bool>(properties, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS),
           static_cast<uint32_t>(GetValueNoError<uint64_t>(properties, PROPERTY_WRITER_VORTEX_FORMAT_VERSION)),
-          GetValueNoError<uint64_t>(properties, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE)));
+          GetValueNoError<uint64_t>(properties, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE), enc_enable, raw_key,
+          enc_meta, enc_algorithm));
   return std::unique_ptr<VortexFileWriter>(
       new VortexFileWriter(std::move(fs_holder), std::move(vx_writer), std::move(schema), file_path, properties));
 }

@@ -24,6 +24,8 @@
 #include <arrow/status.h>
 #include <arrow/type_fwd.h>
 
+#include "milvus-storage/format/format_reader.h"
+
 namespace milvus_storage::vortex {
 
 struct VortexFieldLayout;
@@ -34,7 +36,8 @@ class VortexFooterReader {
                      std::string sparse_path,
                      std::string path,
                      uint64_t file_size = 0,
-                     uint64_t footer_size = 0);
+                     uint64_t footer_size = 0,
+                     KeyRetriever key_retriever = nullptr);
   ~VortexFooterReader();
 
   // Opens the required Vortex footer once. When load_zonemap is true, also
