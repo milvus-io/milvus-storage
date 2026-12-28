@@ -663,12 +663,6 @@ pub mod paimon_ffi {
         type PaimonFileSystemWrapper = crate::lance_ffi::FileSystemWrapper;
     }
 
-    struct PaimonPlan {
-        files: Vec<PaimonFileInfo>,
-        snapshot_id: i64,
-        has_snapshot_id: bool,
-    }
-
     /// A single physical file or atomic DataSplit returned by Paimon planning.
     struct PaimonFileInfo {
         path: String,
@@ -686,7 +680,7 @@ pub mod paimon_ffi {
             scan_mode: &str,
             storage_options_keys: Vec<String>,
             storage_options_values: Vec<String>,
-        ) -> Result<PaimonPlan>;
+        ) -> Result<Vec<PaimonFileInfo>>;
 
         fn paimon_read_deletion_vector(
             filesystem: SharedPtr<PaimonFileSystemWrapper>,
@@ -941,12 +935,6 @@ pub mod iceberg_ffi {
         type IcebergFileSystemWrapper = crate::lance_ffi::FileSystemWrapper;
     }
 
-    struct IcebergPlan {
-        files: Vec<IcebergFileInfo>,
-        snapshot_id: i64,
-        has_snapshot_id: bool,
-    }
-
     /// Per-file info returned from plan_files.
     struct IcebergFileInfo {
         /// Absolute data file URI from Iceberg metadata
@@ -973,7 +961,7 @@ pub mod iceberg_ffi {
             snapshot_id: i64,
             read_option_keys: Vec<String>,
             read_option_values: Vec<String>,
-        ) -> Result<IcebergPlan>;
+        ) -> Result<Vec<IcebergFileInfo>>;
     }
 }
 

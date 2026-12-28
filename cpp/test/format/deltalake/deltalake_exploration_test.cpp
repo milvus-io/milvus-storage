@@ -207,7 +207,7 @@ class DeltaExplorationTest : public testing::Test {
     ASSERT_STATUS_OK(sink->Close());
   }
 
-  void Checkpoint(const std::string& table, const std::vector<Json>& actions, bool parsed_stats, int version = 0) {
+  void Checkpoint(const std::string& table, const std::vector<Json>& actions, bool parsed_stats) {
     const auto strings = arrow::map(arrow::utf8(), arrow::utf8());
     const auto protocol = arrow::struct_({arrow::field("minReaderVersion", arrow::int32()),
                                           arrow::field("minWriterVersion", arrow::int32()),
@@ -243,21 +243,19 @@ class DeltaExplorationTest : public testing::Test {
       columns.push_back(std::move(column));
     }
     auto batch = arrow::RecordBatch::Make(schema, actions.size(), std::move(columns));
-    std::ostringstream name;
-    name << table << "/_delta_log/" << std::setw(20) << std::setfill('0') << version << ".checkpoint.parquet";
-    ASSERT_AND_ASSIGN(auto sink, arrow::io::FileOutputStream::Open(name.str()));
+    ASSERT_AND_ASSIGN(auto sink,
+                      arrow::io::FileOutputStream::Open(table + "/_delta_log/00000000000000000000.checkpoint.parquet"));
     ASSERT_AND_ASSIGN(auto writer, ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink));
     ASSERT_STATUS_OK(writer->WriteRecordBatch(*batch));
     ASSERT_STATUS_OK(writer->Close());
     ASSERT_STATUS_OK(sink->Close());
     std::ofstream marker(table + "/_delta_log/_last_checkpoint");
-    marker << Json{{"version", version}, {"size", actions.size()}}.dump();
+    marker << Json{{"version", 0}, {"size", actions.size()}}.dump();
   }
 
   arrow::Result<std::vector<api::ColumnGroupFile>> Explore(const std::string& table) {
     ARROW_ASSIGN_OR_RAISE(auto* format, Format::get(LOON_FORMAT_DELTALAKE_TABLE));
-    ARROW_ASSIGN_OR_RAISE(auto result, format->explore(table, properties_));
-    return std::move(result.files);
+    return format->explore(table, properties_);
   }
 
   void SelectVersion(int64_t version) {
@@ -747,14 +745,10 @@ TEST_F(DeltaExplorationTest, ExplicitFileUrlCannotBeRebasedToRemoteStorage) {
 TEST_F(DeltaExplorationTest, EmptyAndMissingTablesAndStageBoundaries) {
   auto table = Table();
   Commit(table, 0, {Protocol(), Metadata(Schema())});
-  ASSERT_AND_ASSIGN(auto* format, Format::get(LOON_FORMAT_DELTALAKE_TABLE));
-  SelectVersion(-2);
-  EXPECT_TRUE(format->explore(table, properties_).status().IsInvalid());
-  SelectVersion(-1);
-  ASSERT_AND_ASSIGN(auto empty, format->explore(table, properties_));
-  EXPECT_TRUE(empty.files.empty());
-  EXPECT_EQ(empty.snapshot_id, 0);
+  ASSERT_AND_ASSIGN(auto files, Explore(table));
+  EXPECT_TRUE(files.empty());
   EXPECT_FALSE(Explore(root_ + "/missing").ok());
+  ASSERT_AND_ASSIGN(auto* format, Format::get(LOON_FORMAT_DELTALAKE_TABLE));
   EXPECT_TRUE(format->create_reader(nullptr, {}, properties_, {}, nullptr).status().IsInvalid());
   EXPECT_TRUE(format->create_writer(nullptr, nullptr, "", "", properties_).status().IsNotImplemented());
 }
@@ -971,16 +965,8 @@ TEST(DeltaRowMappingTest, EnumeratesLivePositionsAcrossDeletionPatterns) {
   }
 }
 
-TEST_F(DeltaReaderTest, ReadsKernelWrittenTable) {
-  ASSERT_AND_ASSIGN(auto table, MakeKernelTable(deltalake::ffi::DeltaTestTableKind::Basic));
-  ASSERT_AND_ASSIGN(auto files, Explore(table));
-  ASSERT_EQ(files.size(), 1);
-  CheckKernelInitialFile(files.front());
-}
-
-TEST_F(DeltaReaderTest, ManagedReadPreservesVersionZeroAcrossAppend) {
+TEST_F(DeltaReaderTest, FingerprintStableAcrossAppend) {
   const auto table = Table();
-  auto schema = arrow::schema({arrow::field("id", arrow::int64())});
   WriteData(table + "/first.parquet");
   WriteData(table + "/second.parquet");
   const auto initial = Add(table, "first.parquet", 4);
@@ -991,97 +977,19 @@ TEST_F(DeltaReaderTest, ManagedReadPreservesVersionZeroAcrossAppend) {
   ASSERT_AND_ASSIGN(auto latest, format->explore(table, properties_));
   SelectVersion(0);
   ASSERT_AND_ASSIGN(auto first, format->explore(table, properties_));
-  ASSERT_EQ(first.snapshot_id, 0);
-  ASSERT_EQ(latest.snapshot_id, 1);
-  ASSERT_EQ(first.files.size(), 1);
-  ASSERT_EQ(latest.files.size(), 2);
-  const auto fingerprint = first.files[0].Get<std::string>(api::kPropertyFingerprint);
+  ASSERT_EQ(first.size(), 1);
+  ASSERT_EQ(latest.size(), 2);
+  const auto fingerprint = first[0].Get<std::string>(api::kPropertyFingerprint);
   ASSERT_FALSE(fingerprint.empty());
-  EXPECT_EQ(latest.files[0].Get<std::string>(api::kPropertyFingerprint), fingerprint);
-  EXPECT_NE(latest.files[1].Get<std::string>(api::kPropertyFingerprint), fingerprint);
-  auto make_groups = [&](ExploreResult& plan) {
-    return std::make_shared<api::ColumnGroups>(api::ColumnGroups{std::make_shared<api::ColumnGroup>(
-        api::ColumnGroup{schema->field_names(), LOON_FORMAT_DELTALAKE_TABLE, std::move(plan.files)})});
-  };
-  auto groups = make_groups(first);
-  const auto& original = groups->at(0)->files.at(0);
-  auto props = [&](int64_t version, bool cache_enabled = true) {
-    auto values = std::make_shared<api::Properties>(*properties_);
-    (*values)[PROPERTY_READER_METADATA_CACHE_ENABLE] = cache_enabled;
-    (*values)[PROPERTY_READER_EXTTABLE_SNAPSHOT_ID] = version;
-    return values;
-  };
-  auto open = [&](int64_t version, bool cache_enabled = true) {
-    return api::Reader::create(groups, schema, nullptr, props(version, cache_enabled));
-  };
-  {
-    // A warm entry for the manifest version must not satisfy a different or invalid selector.
-    using Reader = deltalake::DeltaLakeFormatReader;
-    MetadataCache cache(true);
-    for (auto version : {0, 1}) {
-      auto selected = props(version);
-      ASSERT_STATUS_OK(
-          api::ColumnGroupReader::create(schema, groups->at(0), {"id"}, selected, nullptr, "", cache).status());
-      const auto key = Reader::MetaTrait::cache_key(original, selected);
-      ASSERT_TRUE(cache.get<Reader>()->get(key).has_value());
-    }
-    EXPECT_NE(Reader::MetaTrait::cache_key(original, props(0)), Reader::MetaTrait::cache_key(original, props(1)));
-    auto invalid = props(-2);
-    EXPECT_FALSE(api::ColumnGroupReader::create(schema, groups->at(0), {"id"}, invalid, nullptr, "", cache).ok());
-    auto rejected = api::ColumnGroupReader::create_async(schema, groups->at(0), {"id"}, invalid, nullptr, "", cache);
-    EXPECT_FALSE(std::move(rejected).get().ok());
-  }
-  // A retained v0 entry pinned to v1 must reuse the metadata loaded from the v1 manifest.
-  auto current_group = std::make_shared<api::ColumnGroup>(
-      api::ColumnGroup{schema->field_names(), LOON_FORMAT_DELTALAKE_TABLE, {latest.files[0]}});
-  auto defaults = props(-1);
-  defaults->erase(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID);
-  auto selected = props(*latest.snapshot_id);
-  using Trait = deltalake::DeltaLakeFormatReader::MetaTrait;
-  ASSERT_EQ(Trait::cache_key(latest.files[0], defaults), Trait::cache_key(original, selected));
-  for (bool override_first : {false, true}) {
-    MetadataCache cache(true);
-    auto open_group = [&](bool use_override) {
-      auto group = use_override ? groups->at(0) : current_group;
-      auto request = use_override ? selected : defaults;
-      return api::ColumnGroupReader::create(schema, group, {"id"}, request, nullptr, "", cache);
-    };
-    ASSERT_AND_ASSIGN(auto warm, open_group(override_first));
-    ASSERT_AND_ASSIGN(auto hit, open_group(!override_first));
-    ASSERT_AND_ASSIGN(auto expected, warm->get_chunk(0));
-    ASSERT_AND_ASSIGN(auto actual, hit->get_chunk(0));
-    EXPECT_TRUE(expected->Equals(*actual));
-  }
-  auto historical = open(*first.snapshot_id);
-  auto pending = historical->take_async({0, 2, 3}, 2);
-  auto current = open(*latest.snapshot_id);
-  ASSERT_AND_ASSIGN(auto taken, current->take({0, 2, 3}, 2));
-  ASSERT_AND_ASSIGN(auto old, std::move(pending).get());
-  EXPECT_TRUE(old->Equals(*taken));
-  ASSERT_AND_ASSIGN(auto warm, std::move(current->take_async({0, 2, 3}, 2)).get());
-  EXPECT_TRUE(old->Equals(*warm));
+  EXPECT_EQ(latest[0].Get<std::string>(api::kPropertyFingerprint), fingerprint);
+  EXPECT_NE(latest[1].Get<std::string>(api::kPropertyFingerprint), fingerprint);
+}
 
-  current.reset();
-  historical.reset();
-  Checkpoint(table, {Protocol(), Metadata(Schema()), initial, appended}, false, 1);
-  ASSERT_TRUE(std::filesystem::remove(table + "/_delta_log/00000000000000000000.json"));
-  FilesystemCache::getInstance().clean();
-  EXPECT_FALSE(Explore(table).ok());
-  EXPECT_FALSE(open(-1)->take({0}, 1).ok());
-  EXPECT_FALSE(open(0)->take({0}, 1).ok());
-  // A zero override must select expired version 0 even on a valid version 1 manifest.
-  auto newer_groups = make_groups(latest);
-  ASSERT_STATUS_OK(api::Reader::create(newer_groups, schema, nullptr, props(-1))->take({0}, 1).status());
-  EXPECT_FALSE(api::Reader::create(newer_groups, schema, nullptr, props(0))->take({0}, 1).ok());
-  for (bool cache_enabled : {false, true}) {
-    auto reloaded = open(*latest.snapshot_id, cache_enabled);
-    ASSERT_AND_ASSIGN(auto after_expiry, reloaded->take({0, 2, 3}, 2));
-    ASSERT_AND_ASSIGN(auto async_rows, std::move(reloaded->take_async({0, 2, 3}, 2)).get());
-    EXPECT_TRUE(old->Equals(*after_expiry));
-    EXPECT_TRUE(old->Equals(*async_rows));
-  }
-  ASSERT_AND_ASSIGN(auto unchanged, deltalake::SnapshotDescriptor::Parse(original));
-  EXPECT_EQ(unchanged.snapshot_version, 0);
+TEST_F(DeltaReaderTest, ReadsKernelWrittenTable) {
+  ASSERT_AND_ASSIGN(auto table, MakeKernelTable(deltalake::ffi::DeltaTestTableKind::Basic));
+  ASSERT_AND_ASSIGN(auto files, Explore(table));
+  ASSERT_EQ(files.size(), 1);
+  CheckKernelInitialFile(files.front());
 }
 
 TEST_F(DeltaReaderTest, ReadsKernelWrittenAppendAndHistoricalSnapshot) {
@@ -1812,7 +1720,13 @@ TEST_F(DeltaReaderTest, FileMetadataFollowsItsOwnerWhileSnapshotIsShared) {
   EXPECT_EQ(first, reused);
   EXPECT_EQ(loads, 2);
   reused.reset();
-  EXPECT_TRUE(Trait::create_from_metadata(nullptr, files[0], nullptr, {}, "").status().IsInvalid());
+  EXPECT_TRUE(Trait::create_from_metadata(first, files[1], nullptr, {}, "").status().IsInvalid());
+  auto wrong_size = files[0];
+  wrong_size.Set(api::kPropertyFileSize, files[0].Get<uint64_t>(api::kPropertyFileSize) + 1);
+  EXPECT_TRUE(Trait::create_from_metadata(first, wrong_size, nullptr, {}, "").status().IsInvalid());
+  auto wrong_rows = files[0];
+  ++wrong_rows.end_index;
+  EXPECT_TRUE(Trait::create_from_metadata(first, wrong_rows, nullptr, {}, "").status().IsInvalid());
   ASSERT_AND_ASSIGN(auto clone, reader->clone_reader());
   ASSERT_AND_ASSIGN(auto range, reader->read_with_range(0, 3));
 
@@ -1947,33 +1861,21 @@ TEST_F(DeltaReaderTest, DescriptorValidationAndSnapshotIsolation) {
   ASSERT_AND_ASSIGN(auto reader1, Open(latest[0]));
   EXPECT_EQ(reader0->get_schema()->num_fields(), 1);
   EXPECT_EQ(reader1->get_schema()->num_fields(), 2);
-  MetadataCache cache(true);
-  ASSERT_STATUS_OK(OpenCached(old[0], cache).status());
-  auto expect_rejected = [&](const api::ColumnGroupFile& file) {
-    EXPECT_FALSE(Open(file).ok());
-    EXPECT_FALSE(OpenCached(file, cache).ok());
-  };
   for (auto metadata : {Json{{"version", 2}, {"table_uri", "file:///"}, {"snapshot_version", 0}},
                         Json{{"version", 1}, {"table_uri", "file:///"}, {"snapshot_version", -1}}, Json::object()}) {
     auto bad = old[0];
     bad.Set(api::kPropertyMetadata, metadata.dump());
-    expect_rejected(bad);
+    EXPECT_FALSE(Open(bad).ok());
   }
   auto bad = old[0];
   ++bad.end_index;
-  expect_rejected(bad);
+  EXPECT_FALSE(Open(bad).ok());
   bad = old[0];
   bad.Set(api::kPropertyFileSize, uint64_t{1});
-  expect_rejected(bad);
+  EXPECT_FALSE(Open(bad).ok());
   bad = old[0];
   bad.path += ".not-active";
-  expect_rejected(bad);
-  bad = old[0];
-  ASSERT_AND_ASSIGN(auto descriptor, deltalake::SnapshotDescriptor::Parse(bad));
-  descriptor.table_uri += "other/";
-  bad.Set(api::kPropertyMetadata, descriptor.Serialize());
-  expect_rejected(bad);
-  ASSERT_STATUS_OK(OpenCached(old[0], cache).status());
+  EXPECT_FALSE(Open(bad).ok());
 }
 
 TEST_F(DeltaReaderTest, RejectsOutOfBoundsDeletionPositions) {
