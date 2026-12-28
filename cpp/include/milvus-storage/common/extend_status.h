@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <exception>
 #include <memory>
 #include <optional>
 #include <string>
@@ -103,6 +104,9 @@ bool DefaultRetryableForExtendStatusCode(ExtendStatusCode code);
 arrow::Status MakeExtendError(ExtendStatusCode code, std::string message, std::string extra_info = "");
 
 arrow::Status WrapExtendError(ExtendStatusCode code, std::string message, const arrow::Status& cause);
+
+// Convert a caught exception or an exceptional Folly completion to an Arrow error.
+arrow::Status StatusFromException(const std::exception_ptr& error);
 
 milvus::ErrorCode ToSegcoreErrorCode(ExtendStatusCode code);
 

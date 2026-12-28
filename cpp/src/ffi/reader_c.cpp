@@ -13,7 +13,7 @@
 // limitations under the License.
 
 #include "milvus-storage/ffi_c.h"
-#include "milvus-storage/common/encryption_util.h"
+#include "ffi/key_retriever.h"
 
 #include <cstring>
 #include <memory>
@@ -416,22 +416,9 @@ LoonFFIResult loon_reader_new(const LoonColumnGroups* column_groups,
 }
 
 void loon_reader_set_keyretriever(LoonReaderHandle reader, const char* (*key_retriever)(const char* metadata)) {
-  assert(reader && key_retriever);
-
+  assert(reader);
   auto* cpp_reader = reinterpret_cast<Reader*>(reader);
-  cpp_reader->set_keyretriever([key_retriever](const std::string& metadata) -> std::string {
-    const char* result = key_retriever(metadata.c_str());
-    if (!result) {
-      return std::string();
-    }
-    auto key = DecodeBase64EncryptionKey(result);
-    // The callback interface represents an unavailable key with an empty
-    // string. Invalid encoding must fail decryption through that same path.
-    if (!key.ok()) {
-      return std::string();
-    }
-    return std::move(key).ValueOrDie();
-  });
+  cpp_reader->set_keyretriever(WrapCKeyRetriever(key_retriever));
 }
 
 LoonFFIResult loon_get_record_batch_reader(LoonReaderHandle reader,

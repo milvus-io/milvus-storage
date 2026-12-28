@@ -84,8 +84,7 @@ static arrow::Result<std::shared_ptr<::parquet::WriterProperties>> convert_write
     } else if (enc_algorithm == ENCRYPTION_ALGORITHM_AES_GCM_CTR_V1) {
       file_encryption_builder.algorithm(::parquet::ParquetCipher::AES_GCM_CTR_V1);
     } else {
-      // impossible case
-      assert(false);
+      return arrow::Status::Invalid("Unsupported Parquet encryption algorithm");
     }
 
     builder.encryption(file_encryption_builder.build());
