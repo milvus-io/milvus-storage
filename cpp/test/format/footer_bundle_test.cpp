@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <thread>
@@ -157,6 +158,9 @@ class CountingFs : public arrow::fs::SubTreeFileSystem {
   }
   arrow::Result<std::shared_ptr<arrow::io::OutputStream>> OpenOutputStream(
       const std::string& path, const std::shared_ptr<const arrow::KeyValueMetadata>& kv) override {
+    if (fail_open_output && is_bundle(path)) {
+      ARROW_RETURN_NOT_OK(fail_open_output(path));
+    }
     ARROW_ASSIGN_OR_RAISE(auto sink, base_fs()->OpenOutputStream(path, kv));
     if (wrap_output) {
       if (auto wrapped = wrap_output(path, sink)) {
@@ -167,11 +171,21 @@ class CountingFs : public arrow::fs::SubTreeFileSystem {
       return std::make_shared<CloseFailure>(sink);
     return sink;
   }
+  arrow::Status DeleteFile(const std::string& path) override {
+    if (is_bundle(path)) {
+      std::lock_guard<std::mutex> lock(deleted_mu);
+      deleted_bundles.push_back(path);
+    }
+    return base_fs()->DeleteFile(path);
+  }
   static bool is_bundle(const std::string& path) {
     return std::filesystem::path(path).filename().string().starts_with("footers-");
   }
   Counts counts;
   bool fail_close = false;
+  std::mutex deleted_mu;
+  std::vector<std::string> deleted_bundles;
+  std::function<arrow::Status(const std::string&)> fail_open_output;
   std::function<std::shared_ptr<arrow::io::RandomAccessFile>(const arrow::fs::FileInfo&,
                                                              const std::shared_ptr<arrow::io::RandomAccessFile>&)>
       wrap_input;
@@ -1413,6 +1427,147 @@ TEST_F(FooterBundleTest, RustBackendStatisticsAndFallback) {
   EXPECT_FALSE(
       PRR::MetaTrait::load_metadata_from_footer(group->files[0], FooterBytes{plain_size, corrupt_tail}, props, {})
           .ok());
+}
+
+TEST_F(FooterBundleTest, MalformedVortexBundlePanicReturnsErrorAndNegativeCaches) {
+  constexpr int kNumFiles = 4;
+  for (int i = 0; i < kNumFiles; ++i) {
+    add(fmt::format("segment/_data/vp-{:02}.parquet", i), i + 200);
+  }
+  // Force multiple chunks within one shard so Vortex emits ChunkedLayout nodes in the footer.
+  ASSERT_STATUS_OK(build({.row_group_bytes = 1, .max_shard_bytes = 1024 * 1024}));
+  ASSERT_EQ(group->footer_bundles.size(), 1);
+
+  const auto bundle_disk = root / group->footer_bundles[0].path;
+  std::string raw;
+  {
+    std::ifstream in(bundle_disk, std::ios::binary);
+    raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  ASSERT_GT(raw.size(), 32U);
+
+  auto bundle_schema =
+      arrow::schema({arrow::field("path", arrow::utf8(), false), arrow::field("file_size", arrow::uint64(), false),
+                     arrow::field("footer_bytes", arrow::binary(), false)});
+
+  // Mutate a ChunkedLayout / child FlatLayout row_count in the Vortex footer flatbuffer so
+  // Vortex's ChunkedLayout::new assert_eq!("Row count mismatch") panics inside open_buffer.
+  const uint64_t expected_rows = kNumFiles;
+  const uint64_t mutated_rows = kNumFiles + 1;
+  std::string needle(sizeof(expected_rows), '\0');
+  std::string replacement(sizeof(mutated_rows), '\0');
+  std::memcpy(needle.data(), &expected_rows, sizeof(expected_rows));
+  std::memcpy(replacement.data(), &mutated_rows, sizeof(mutated_rows));
+
+  std::string panicking_bundle;
+  std::ostringstream diag;
+  for (size_t pos = raw.size() - 8 - needle.size(); pos > 4; --pos) {
+    if (std::memcmp(raw.data() + pos, needle.data(), needle.size()) != 0) {
+      continue;
+    }
+    std::string candidate = raw;
+    std::memcpy(candidate.data() + pos, replacement.data(), replacement.size());
+
+    ArrowSchema c_schema{};
+    ASSERT_STATUS_OK(arrow::ExportSchema(*bundle_schema, &c_schema));
+    auto res = vortex::ReadVortexBuffer(reinterpret_cast<const uint8_t*>(candidate.data()), candidate.size(), c_schema);
+    diag << "pos=" << pos << " status=" << (res.ok() ? "OK" : res.status().ToString()) << "\n";
+    if (!res.ok() && res.status().message().find("read_vortex_buffer panicked") != std::string::npos) {
+      panicking_bundle = std::move(candidate);
+      break;
+    }
+    if (res.ok() && res->release) {
+      res->release(&*res);
+    }
+  }
+  ASSERT_FALSE(panicking_bundle.empty()) << "Failed to construct a Vortex buffer that triggers ChunkedLayout panic:\n"
+                                         << diag.str();
+
+  // Also verify an out-of-bounds postscript with valid VTXF EOF returns an error without aborting.
+  {
+    std::string oob_postscript(32, '\0');
+    const uint16_t version = 1;
+    const uint16_t ps_len = 0xFFFF;
+    std::memcpy(oob_postscript.data() + 24, &version, sizeof(version));
+    std::memcpy(oob_postscript.data() + 26, &ps_len, sizeof(ps_len));
+    std::memcpy(oob_postscript.data() + 28, "VTXF", 4);
+    ArrowSchema c_schema{};
+    ASSERT_STATUS_OK(arrow::ExportSchema(*bundle_schema, &c_schema));
+    auto res = vortex::ReadVortexBuffer(reinterpret_cast<const uint8_t*>(oob_postscript.data()), oob_postscript.size(),
+                                        c_schema);
+    EXPECT_FALSE(res.ok());
+  }
+
+  // Write the panic-triggering bundle to disk and verify Reader negative-caches it and falls back cleanly.
+  {
+    std::ofstream out(bundle_disk, std::ios::binary | std::ios::trunc);
+    out.write(panicking_bundle.data(), static_cast<std::streamsize>(panicking_bundle.size()));
+  }
+  const auto before_gets = counting->counts.gets.load();
+  auto r = reader();
+  ASSERT_AND_ASSIGN(auto chunks, r->get_chunk_reader(0));
+  EXPECT_EQ(chunks->total_number_of_chunks(), kNumFiles);
+  EXPECT_EQ(counting->counts.gets.load(), before_gets + 1);
+  ASSERT_AND_ASSIGN(auto batch, chunks->get_chunk(0));
+  EXPECT_EQ(batch->num_rows(), 1);
+}
+
+TEST_F(FooterBundleTest, OpenOutputStreamFailureDoesNotDeleteUncreatedShard) {
+  add("segment/_data/o1.parquet", 1);
+  add("segment/_data/o2.parquet", 2);
+  add("segment/_data/o3.parquet", 3);
+
+  struct ClearFailOpen {
+    std::shared_ptr<CountingFs> fs;
+    ~ClearFailOpen() { fs->fail_open_output = nullptr; }
+  } clear_fail_open{counting};
+
+  // Case 1: first shard fails in OpenOutputStream before creating any file -> zero DeleteFile calls.
+  counting->deleted_bundles.clear();
+  counting->fail_open_output = [](const std::string&) {
+    return arrow::Status::IOError("injected first-shard open failure");
+  };
+  ASSERT_STATUS_OK(build());
+  EXPECT_TRUE(group->footer_bundles.empty());
+  EXPECT_TRUE(counting->deleted_bundles.empty());
+
+  // Case 2: multi-shard build where shard 1 succeeds and shard 2 fails in OpenOutputStream ->
+  // only shard 1 is deleted, never the uncreated shard 2 path.
+  counting->deleted_bundles.clear();
+  std::string first_shard_path;
+  std::string failed_second_shard_path;
+  std::atomic<int> open_attempts{0};
+  counting->fail_open_output = [&](const std::string& path) {
+    int attempt = open_attempts.fetch_add(1);
+    if (attempt == 0) {
+      first_shard_path = path;
+      return arrow::Status::OK();
+    }
+    if (attempt == 1) {
+      failed_second_shard_path = path;
+      return arrow::Status::IOError("injected second-shard open failure");
+    }
+    return arrow::Status::OK();
+  };
+  ASSERT_STATUS_OK(build({.row_group_bytes = 1, .max_shard_bytes = 1}));
+  EXPECT_GE(open_attempts.load(), 2);
+  EXPECT_TRUE(group->footer_bundles.empty());
+  EXPECT_FALSE(first_shard_path.empty());
+  EXPECT_FALSE(failed_second_shard_path.empty());
+  ASSERT_EQ(counting->deleted_bundles.size(), 1U);
+  EXPECT_EQ(counting->deleted_bundles[0], first_shard_path);
+  EXPECT_NE(counting->deleted_bundles[0], failed_second_shard_path);
+
+  const auto metadata_dir = root / "segment" / "_metadata";
+  int remaining_bundles = 0;
+  if (std::filesystem::exists(metadata_dir)) {
+    for (const auto& entry : std::filesystem::directory_iterator(metadata_dir)) {
+      if (CountingFs::is_bundle(entry.path().string())) {
+        ++remaining_bundles;
+      }
+    }
+  }
+  EXPECT_EQ(remaining_bundles, 0);
 }
 }  // namespace
 }  // namespace milvus_storage::test

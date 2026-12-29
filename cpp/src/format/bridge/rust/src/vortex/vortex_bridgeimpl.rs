@@ -66,6 +66,7 @@ use crate::VORTEX_RT;
 use crate::VORTEX_SESSION;
 use crate::filesystem_c::*;
 use crate::key_retriever_ffi::{FfiKeyRetrieverCore, KEY_NOT_FOUND};
+use crate::parquet_io::catch_ffi_panic;
 use crate::vortex_ffi as ffi;
 use crate::vortex_layout_strategy_v2::{LAYOUT_ID, build_row_group_strategy};
 
@@ -1201,43 +1202,46 @@ pub(crate) fn open_buffer_writer() -> Box<VortexBufferWriter> {
 
 impl VortexBufferWriter {
     pub(crate) unsafe fn push(&mut self, in_schema: *mut u8, in_array: *mut u8) -> Result<u64> {
-        let ffi_array = unsafe { FFI_ArrowArray::from_raw(in_array as *mut FFI_ArrowArray) };
-        let ffi_schema = unsafe { FFI_ArrowSchema::from_raw(in_schema as *mut FFI_ArrowSchema) };
-        let arrow_schema = Schema::try_from(&ffi_schema)?;
-        let arrow_struct = StructArray::from(
-            unsafe { arrow_array::ffi::from_ffi(ffi_array, &ffi_schema) }
-                .map_err(VortexError::from)?,
-        );
-        let vortex_schema = RustDType::from_arrow(&arrow_schema);
-        match &self.dtype {
-            Some(existing) if existing != &vortex_schema => {
-                bail!("VortexBufferWriter schema mismatch");
+        catch_ffi_panic("VortexBufferWriter::push", || {
+            let ffi_array = unsafe { FFI_ArrowArray::from_raw(in_array as *mut FFI_ArrowArray) };
+            let ffi_schema =
+                unsafe { FFI_ArrowSchema::from_raw(in_schema as *mut FFI_ArrowSchema) };
+            let arrow_schema = Schema::try_from(&ffi_schema)?;
+            let arrow_struct = StructArray::from(
+                unsafe { arrow_array::ffi::from_ffi(ffi_array, &ffi_schema) }
+                    .map_err(VortexError::from)?,
+            );
+            let vortex_schema = RustDType::from_arrow(&arrow_schema);
+            match &self.dtype {
+                Some(existing) if existing != &vortex_schema => {
+                    bail!("VortexBufferWriter schema mismatch");
+                }
+                None => self.dtype = Some(vortex_schema),
+                _ => {}
             }
-            None => self.dtype = Some(vortex_schema),
-            _ => {}
-        }
-        if arrow_struct.len() == 0 {
-            return Ok(0);
-        }
+            if arrow_struct.len() == 0 {
+                return Ok(0);
+            }
 
-        let mut exec_ctx = VORTEX_SESSION.create_execution_ctx();
-        let vortex_array = ArrayRef::from_arrow(&arrow_struct, false)?;
-        let struct_array = vortex_array.execute::<VortexStructArray>(&mut exec_ctx)?;
-        let names = struct_array.names().clone();
-        let len = struct_array.len();
-        let mut compressed_fields = Vec::with_capacity(names.len());
-        let mut chunk_bytes = 0u64;
-        for field in struct_array.iter_unmasked_fields() {
-            let compressed = self.compressor.compress(field, &mut exec_ctx)?;
-            chunk_bytes = chunk_bytes.saturating_add(compressed.nbytes() as u64);
-            compressed_fields.push(compressed);
-        }
-        let compressed_struct =
-            VortexStructArray::try_new(names, compressed_fields, len, Validity::NonNullable)?
-                .into_array();
-        self.chunks.push(compressed_struct);
-        self.compressed_bytes = self.compressed_bytes.saturating_add(chunk_bytes);
-        Ok(chunk_bytes)
+            let mut exec_ctx = VORTEX_SESSION.create_execution_ctx();
+            let vortex_array = ArrayRef::from_arrow(&arrow_struct, false)?;
+            let struct_array = vortex_array.execute::<VortexStructArray>(&mut exec_ctx)?;
+            let names = struct_array.names().clone();
+            let len = struct_array.len();
+            let mut compressed_fields = Vec::with_capacity(names.len());
+            let mut chunk_bytes = 0u64;
+            for field in struct_array.iter_unmasked_fields() {
+                let compressed = self.compressor.compress(field, &mut exec_ctx)?;
+                chunk_bytes = chunk_bytes.saturating_add(compressed.nbytes() as u64);
+                compressed_fields.push(compressed);
+            }
+            let compressed_struct =
+                VortexStructArray::try_new(names, compressed_fields, len, Validity::NonNullable)?
+                    .into_array();
+            self.chunks.push(compressed_struct);
+            self.compressed_bytes = self.compressed_bytes.saturating_add(chunk_bytes);
+            Ok(chunk_bytes)
+        })
     }
 
     pub(crate) fn compressed_bytes(&self) -> u64 {
@@ -1245,33 +1249,35 @@ impl VortexBufferWriter {
     }
 
     pub(crate) fn finish(&mut self) -> Result<Vec<u8>> {
-        let dtype = self
-            .dtype
-            .take()
-            .ok_or_else(|| anyhow!("Cannot finish empty VortexBufferWriter"))?;
-        let chunks = std::mem::take(&mut self.chunks);
-        let estimated = self.compressed_bytes as usize;
-        self.compressed_bytes = 0;
+        catch_ffi_panic("VortexBufferWriter::finish", || {
+            let dtype = self
+                .dtype
+                .take()
+                .ok_or_else(|| anyhow!("Cannot finish empty VortexBufferWriter"))?;
+            let chunks = std::mem::take(&mut self.chunks);
+            let estimated = self.compressed_bytes as usize;
+            self.compressed_bytes = 0;
 
-        ensure_not_in_tokio_runtime("VortexBufferWriter::finish")?;
-        let flat = FlatLayoutStrategy::default();
-        let chunked = Arc::new(ChunkedLayoutStrategy::new(flat.clone()));
-        let validity = Arc::new(CollectStrategy::new(flat));
-        let strategy = Arc::new(TableStrategy::new(validity, chunked));
+            ensure_not_in_tokio_runtime("VortexBufferWriter::finish")?;
+            let flat = FlatLayoutStrategy::default();
+            let chunked = Arc::new(ChunkedLayoutStrategy::new(flat.clone()));
+            let validity = Arc::new(CollectStrategy::new(flat));
+            let strategy = Arc::new(TableStrategy::new(validity, chunked));
 
-        let mut out = Vec::with_capacity(estimated.saturating_add(4096));
-        let stream =
-            ArrayStreamAdapter::new(dtype, futures::stream::iter(chunks.into_iter().map(Ok)));
-        VORTEX_RT
-            .block_on(
-                VORTEX_SESSION
-                    .write_options()
-                    .with_strategy(strategy)
-                    .with_file_statistics(vec![])
-                    .write(&mut out, stream),
-            )
-            .map_err(VortexError::from)?;
-        Ok(out)
+            let mut out = Vec::with_capacity(estimated.saturating_add(4096));
+            let stream =
+                ArrayStreamAdapter::new(dtype, futures::stream::iter(chunks.into_iter().map(Ok)));
+            VORTEX_RT
+                .block_on(
+                    VORTEX_SESSION
+                        .write_options()
+                        .with_strategy(strategy)
+                        .with_file_statistics(vec![])
+                        .write(&mut out, stream),
+                )
+                .map_err(VortexError::from)?;
+            Ok(out)
+        })
     }
 }
 
@@ -1280,46 +1286,49 @@ pub(crate) unsafe fn read_vortex_buffer(
     expected_schema: *mut u8,
     out_stream: *mut u8,
 ) -> Result<()> {
-    let ffi_schema = unsafe { FFI_ArrowSchema::from_raw(expected_schema as *mut FFI_ArrowSchema) };
-    let arrow_schema = Schema::try_from(&ffi_schema)?;
-    let expected_dtype = RustDType::from_arrow(&arrow_schema);
+    catch_ffi_panic("read_vortex_buffer", || {
+        let ffi_schema =
+            unsafe { FFI_ArrowSchema::from_raw(expected_schema as *mut FFI_ArrowSchema) };
+        let arrow_schema = Schema::try_from(&ffi_schema)?;
+        let expected_dtype = RustDType::from_arrow(&arrow_schema);
 
-    let file = VORTEX_SESSION
-        .open_options()
-        .open_buffer(ByteBuffer::copy_from(bytes))
-        .map_err(VortexError::from)?;
-    if file.dtype() != &expected_dtype {
-        bail!(
-            "Unexpected vortex buffer schema: expected {:?}, got {:?}",
-            expected_dtype,
-            file.dtype()
-        );
-    }
+        let file = VORTEX_SESSION
+            .open_options()
+            .open_buffer(ByteBuffer::copy_from(bytes))
+            .map_err(VortexError::from)?;
+        if file.dtype() != &expected_dtype {
+            bail!(
+                "Unexpected vortex buffer schema: expected {:?}, got {:?}",
+                expected_dtype,
+                file.dtype()
+            );
+        }
 
-    ensure_not_in_tokio_runtime("read_vortex_buffer")?;
-    let data_type = DataType::Struct(arrow_schema.fields().clone());
-    let scan = file
-        .scan()?
-        .map(move |chunk| {
-            let target = Field::new("", data_type.clone(), chunk.dtype().is_nullable());
-            let mut ctx = VORTEX_SESSION.create_execution_ctx();
-            let arrow = VORTEX_SESSION
-                .arrow()
-                .execute_arrow(chunk, Some(&target), &mut ctx)?;
-            Ok(RecordBatch::from(arrow.as_struct().clone()))
-        })
-        .prepare()?;
-    let mut batches = Vec::new();
-    for batch in VORTEX_RT.block_on_stream(scan.execute_stream(None)?) {
-        batches.push(batch.map_err(VortexError::from)?);
-    }
-    let reader: Box<dyn RecordBatchReader + Send> = Box::new(VecBatchReader {
-        schema: Arc::new(arrow_schema),
-        batches: batches.into_iter(),
-    });
-    let stream = FFI_ArrowArrayStream::new(reader);
-    unsafe { std::ptr::write(out_stream as *mut FFI_ArrowArrayStream, stream) };
-    Ok(())
+        ensure_not_in_tokio_runtime("read_vortex_buffer")?;
+        let data_type = DataType::Struct(arrow_schema.fields().clone());
+        let scan = file
+            .scan()?
+            .map(move |chunk| {
+                let target = Field::new("", data_type.clone(), chunk.dtype().is_nullable());
+                let mut ctx = VORTEX_SESSION.create_execution_ctx();
+                let arrow = VORTEX_SESSION
+                    .arrow()
+                    .execute_arrow(chunk, Some(&target), &mut ctx)?;
+                Ok(RecordBatch::from(arrow.as_struct().clone()))
+            })
+            .prepare()?;
+        let mut batches = Vec::new();
+        for batch in VORTEX_RT.block_on_stream(scan.execute_stream(None)?) {
+            batches.push(batch.map_err(VortexError::from)?);
+        }
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(VecBatchReader {
+            schema: Arc::new(arrow_schema),
+            batches: batches.into_iter(),
+        });
+        let stream = FFI_ArrowArrayStream::new(reader);
+        unsafe { std::ptr::write(out_stream as *mut FFI_ArrowArrayStream, stream) };
+        Ok(())
+    })
 }
 
 pub(crate) struct VortexWriter {
@@ -2915,5 +2924,169 @@ pub fn row_group_zone_map_pruning_stats_ffi() -> crate::vortex_ffi::RowGroupZone
     crate::vortex_ffi::RowGroupZoneMapPruningStats {
         prune_eval_count,
         pruned_row_group_count,
+    }
+}
+
+#[cfg(test)]
+mod buffer_codec_tests {
+    use super::*;
+    use arrow_array::{BinaryArray, Int64Array, StringArray};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn make_test_bundle(num_rows: usize) -> (Arc<Schema>, Vec<u8>) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("path", DataType::Utf8, false),
+            Field::new("file_size", DataType::Int64, false),
+            Field::new("footer_bytes", DataType::Binary, false),
+        ]));
+        let mut writer = open_buffer_writer();
+        let split = if num_rows >= 2 {
+            num_rows / 2
+        } else {
+            num_rows
+        };
+        let ranges = if split < num_rows {
+            vec![0..split, split..num_rows]
+        } else {
+            vec![0..num_rows]
+        };
+        for range in ranges {
+            let paths: Vec<String> = range
+                .clone()
+                .map(|i| format!("seg/f-{i:02}.parquet"))
+                .collect();
+            let sizes: Vec<i64> = range.clone().map(|i| 1000 + i as i64).collect();
+            let footers: Vec<Vec<u8>> = range
+                .map(|i| vec![b'P', b'A', b'R', b'1', i as u8, b'P', b'A', b'R', b'1'])
+                .collect();
+
+            let struct_array = StructArray::from(vec![
+                (
+                    Arc::new(Field::new("path", DataType::Utf8, false)),
+                    Arc::new(StringArray::from(paths)) as ArrowArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("file_size", DataType::Int64, false)),
+                    Arc::new(Int64Array::from(sizes)) as ArrowArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("footer_bytes", DataType::Binary, false)),
+                    Arc::new(BinaryArray::from_iter_values(footers)) as ArrowArrayRef,
+                ),
+            ]);
+            let (mut ffi_array, mut ffi_schema) =
+                arrow_array::ffi::to_ffi(&struct_array.into_data()).unwrap();
+            unsafe {
+                writer
+                    .push(
+                        (&mut ffi_schema as *mut FFI_ArrowSchema).cast::<u8>(),
+                        (&mut ffi_array as *mut FFI_ArrowArray).cast::<u8>(),
+                    )
+                    .unwrap();
+            }
+        }
+        let bytes = writer.finish().unwrap();
+        (schema, bytes)
+    }
+
+    #[test]
+    fn read_vortex_buffer_catches_layout_row_count_panic_and_releases_schema() {
+        let num_rows = 5usize;
+        let (schema, valid_bytes) = make_test_bundle(num_rows);
+        let file = VORTEX_SESSION
+            .open_options()
+            .open_buffer(ByteBuffer::copy_from(&valid_bytes))
+            .unwrap();
+        let footer_start =
+            footer_start_from_segments(file.footer().segment_map()).unwrap() as usize;
+        let needle = (num_rows as u64).to_le_bytes();
+        let replacement = ((num_rows + 1) as u64).to_le_bytes();
+
+        let mut caught_panic_err = None;
+        for pos in footer_start..valid_bytes.len().saturating_sub(8 + needle.len()) {
+            if valid_bytes[pos..pos + needle.len()] != needle {
+                continue;
+            }
+            let mut mutated = valid_bytes.clone();
+            mutated[pos..pos + needle.len()].copy_from_slice(&replacement);
+
+            let mut expected_schema = FFI_ArrowSchema::try_from(schema.as_ref()).unwrap();
+            let mut out_stream = FFI_ArrowArrayStream::empty();
+            let res = unsafe {
+                read_vortex_buffer(
+                    &mutated,
+                    (&mut expected_schema as *mut FFI_ArrowSchema).cast::<u8>(),
+                    (&mut out_stream as *mut FFI_ArrowArrayStream).cast::<u8>(),
+                )
+            };
+            if let Err(err) = res {
+                let msg = err.to_string();
+                if msg.contains("read_vortex_buffer panicked") && msg.contains("Row count mismatch")
+                {
+                    assert!(
+                        expected_schema.release.is_none(),
+                        "expected_schema must be released on panic unwind"
+                    );
+                    assert!(
+                        out_stream.release.is_none(),
+                        "out_stream must remain unwritten on error"
+                    );
+                    caught_panic_err = Some(msg);
+                    break;
+                }
+            }
+        }
+        assert!(
+            caught_panic_err.is_some(),
+            "expected to trigger and catch a ChunkedLayout Row count mismatch panic"
+        );
+    }
+
+    #[test]
+    fn read_vortex_buffer_rejects_out_of_bounds_postscript() {
+        let (schema, _) = make_test_bundle(1);
+        // Valid VTXF EOF with out-of-bounds postscript length (0xFFFF).
+        let mut malformed = vec![0u8; 32];
+        let eof_start = malformed.len() - 8;
+        malformed[eof_start..eof_start + 2].copy_from_slice(&1u16.to_le_bytes());
+        malformed[eof_start + 2..eof_start + 4].copy_from_slice(&u16::MAX.to_le_bytes());
+        malformed[eof_start + 4..].copy_from_slice(b"VTXF");
+
+        let mut expected_schema = FFI_ArrowSchema::try_from(schema.as_ref()).unwrap();
+        let mut out_stream = FFI_ArrowArrayStream::empty();
+        let res = unsafe {
+            read_vortex_buffer(
+                &malformed,
+                (&mut expected_schema as *mut FFI_ArrowSchema).cast::<u8>(),
+                (&mut out_stream as *mut FFI_ArrowArrayStream).cast::<u8>(),
+            )
+        };
+        assert!(res.is_err());
+        assert!(expected_schema.release.is_none());
+        assert!(out_stream.release.is_none());
+    }
+
+    #[test]
+    fn catch_ffi_panic_drops_owned_arrow_structs_on_unwind() {
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let guard = DropCounter(drops.clone());
+        let err = catch_ffi_panic::<()>("VortexBufferWriter::push", move || {
+            let _owned = guard;
+            panic!("synthetic unwind");
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("VortexBufferWriter::push panicked")
+        );
+        assert!(err.to_string().contains("synthetic unwind"));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }

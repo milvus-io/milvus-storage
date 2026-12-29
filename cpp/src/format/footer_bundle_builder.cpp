@@ -197,8 +197,8 @@ arrow::Status build_group(const std::string& base_path,
       ARROW_RETURN_NOT_OK(rows.flush(current.writer).status());
     }
     ARROW_ASSIGN_OR_RAISE(auto bytes, current.writer.Finish());
-    active_bundle_path = current.info.path;
     ARROW_ASSIGN_OR_RAISE(auto sink, current.fs->OpenOutputStream(current.key));
+    active_bundle_path = current.info.path;
     auto abort_sink = folly::makeGuard([&]() noexcept {
       if (sink && !sink->closed()) {
         (void)sink->Abort();
