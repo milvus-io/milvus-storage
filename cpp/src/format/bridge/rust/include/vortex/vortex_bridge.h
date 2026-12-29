@@ -225,12 +225,14 @@ class VortexFile {
                                         uint64_t file_size = 0,
                                         uint64_t footer_size = 0,
                                         KeyRetriever key_retriever = nullptr);
-  static arrow::Result<std::unique_ptr<VortexFile>> OpenUnique(uint8_t* fs_rawptr,
-                                                               const std::string& path,
-                                                               uint64_t file_size = 0,
-                                                               uint64_t footer_size = 0,
-                                                               bool cache_initial_read = true,
-                                                               KeyRetriever key_retriever = nullptr);
+  static arrow::Result<std::unique_ptr<VortexFile>> OpenUnique(
+      uint8_t* fs_rawptr,
+      const std::string& path,
+      uint64_t file_size = 0,
+      uint64_t footer_size = 0,
+      bool cache_initial_read = true,
+      KeyRetriever key_retriever = nullptr,
+      ffi::BufferReference reference = ffi::BufferReference::Off);
   /// Adopt the owned raw handle returned by vortex_open_file_async().
   /// On success the returned VortexFile becomes responsible for destroying it.
   static arrow::Result<std::unique_ptr<VortexFile>> FromRawHandle(uintptr_t handle);
@@ -382,6 +384,7 @@ void vortex_open_file_async(uint8_t* fs_rawptr,
                             uint64_t file_size,
                             uint64_t footer_size,
                             bool cache_initial_read,
+                            ffi::BufferReference reference,
                             size_t key_retriever_ctx,
                             size_t key_retrieve_fn,
                             size_t key_free_fn,
@@ -409,8 +412,8 @@ inline void vortex_open_file_async(uint8_t* fs_rawptr,
                                    bool cache_initial_read,
                                    VortexOpenAsyncCallback callback,
                                    void* ctx) {
-  vortex_open_file_async(fs_rawptr, path, path_len, file_size, footer_size, cache_initial_read, 0, 0, 0, 0, callback,
-                         ctx);
+  vortex_open_file_async(fs_rawptr, path, path_len, file_size, footer_size, cache_initial_read,
+                         ffi::BufferReference::Off, 0, 0, 0, 0, callback, ctx);
 }
 
 /// IO trace: enable tracing and reset state

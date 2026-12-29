@@ -815,6 +815,13 @@ static std::unordered_map<std::string, PropertyInfo> property_infos = {
                       "call when the call starts, so the ranges are fetched concurrently on the Arrow IO pool.",
                       true,
                       ValidatePropertyType()),
+    REGISTER_PROPERTY(PROPERTY_READER_VORTEX_BUFFER_REFERENCE,
+                      PropertyType::STRING,
+                      "Read Vortex data from immutable, owner-backed filesystem buffers. "
+                      "off uses normal reads, exact borrows only requested ranges, coalesced requires "
+                      "the filesystem to keep entire merged ranges including gaps immutable.",
+                      "off",
+                      ValidatePropertyType() + ValidatePropertyEnum<std::string>("off", "exact", "coalesced")),
     REGISTER_PROPERTY(PROPERTY_READER_VORTEX_CACHE_INITIAL_READ,
                       PropertyType::BOOL,
                       "Cache data segments read alongside the Vortex footer. Disable for sparse files "

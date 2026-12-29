@@ -992,7 +992,7 @@ impl ObjectStoreReadSourceCpp {
         fs_rawptr: *mut std::ffi::c_void,
         path: &str,
         file_size: u64,
-        coalesce_config: CoalesceConfig,
+        coalesce_config: Option<CoalesceConfig>,
         handle: Handle,
     ) -> VortexResult<Self> {
         let mut reader_raw: *mut c_void = std::ptr::null_mut();
@@ -1034,22 +1034,28 @@ impl ObjectStoreReadSourceCpp {
             }),
             path: path.to_string(),
             uri: vortex_read_source_uri(path),
-            coalesce_config: Some(coalesce_config),
+            coalesce_config,
             handle,
         })
     }
 
-    pub(crate) fn start_data_reads(&self) {
-        self.data_read_mode.get_or_init(|| unsafe {
-            let reader = self.reader.as_ptr();
-            if loon_filesystem_reader_control_talon(reader, false) {
-                DataReadMode::Async
-            } else if loon_filesystem_reader_supports_buffer_reference(reader) {
-                DataReadMode::Reference
-            } else {
-                DataReadMode::Copy
+    pub(crate) fn start_data_reads(&self, reference: bool) -> VortexResult<()> {
+        let reader = self.reader.as_ptr();
+        let mode = if reference {
+            if !unsafe { loon_filesystem_reader_supports_buffer_reference(reader) } {
+                return Err(vortex_err!(
+                    "Vortex buffer references require a zero-copy input file"
+                ));
             }
-        });
+            DataReadMode::Reference
+        } else if unsafe { loon_filesystem_reader_control_talon(reader, false) } {
+            DataReadMode::Async
+        } else {
+            DataReadMode::Copy
+        };
+        self.data_read_mode
+            .set(mode)
+            .map_err(|_| vortex_err!("Vortex data reads already started"))
     }
 
     /// Window views share the reader and copy its finalized data-read policy.

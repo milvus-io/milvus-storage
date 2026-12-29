@@ -249,7 +249,8 @@ arrow::Result<std::unique_ptr<VortexFile>> VortexFile::OpenUnique(uint8_t* fs_ra
                                                                   uint64_t file_size,
                                                                   uint64_t footer_size,
                                                                   bool cache_initial_read,
-                                                                  KeyRetriever key_retriever) {
+                                                                  KeyRetriever key_retriever,
+                                                                  ffi::BufferReference reference) {
   try {
     rust::Str rust_path(path);
     std::unique_ptr<CppKeyRetrieverContext> key_ctx;
@@ -259,7 +260,7 @@ arrow::Result<std::unique_ptr<VortexFile>> VortexFile::OpenUnique(uint8_t* fs_ra
           CppKeyRetrieverContext{std::move(key_retriever), /*include_diagnostic=*/true});
     }
     auto keys = ReleaseKeyRetriever(std::move(key_ctx));
-    auto file = ffi::open_file(fs_rawptr, rust_path, file_size, footer_size, cache_initial_read, keys.ctx,
+    auto file = ffi::open_file(fs_rawptr, rust_path, file_size, footer_size, cache_initial_read, reference, keys.ctx,
                                keys.retrieve_fn, keys.free_fn, keys.drop_ctx_fn);
     return std::unique_ptr<VortexFile>(new VortexFile(std::move(file)));
   } catch (const std::invalid_argument& e) {
