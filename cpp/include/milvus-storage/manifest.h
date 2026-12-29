@@ -44,7 +44,8 @@ namespace milvus_storage::api {
 // - Version 8: Added optional VOE groups
 // - Version 9: Added file_size, memory_size and properties to delta logs
 // - Version 10: Added stats sizes, VOE group file sizes, manifest byte totals and missing size masks
-constexpr int32_t MANIFEST_VERSION = 10;
+// - Version 11: Added per-column-group footer bundle descriptors
+constexpr int32_t MANIFEST_VERSION = 11;
 
 // Persisted bit assignments shared with the LOON_MANIFEST_FILE_* constants in the C API.
 enum ManifestFileType : uint32_t {

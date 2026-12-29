@@ -63,7 +63,8 @@ mod parquet_reader_impl;
 mod parquet_writer_impl;
 use parquet_reader_impl::{
     RustParquetMetadata, RustParquetReader, open_parquet_reader, open_parquet_reader_async,
-    open_parquet_reader_with_metadata, take_parquet_reader_handle,
+    open_parquet_reader_with_metadata, parse_parquet_metadata_from_footer,
+    take_parquet_reader_handle,
 };
 use parquet_writer_impl::{RustParquetWriter, open_parquet_writer};
 
@@ -229,6 +230,10 @@ pub mod parquet_ffi {
             context: usize,
         ) -> Result<()>;
         unsafe fn take_parquet_reader_handle(handle: u64) -> Box<RustParquetReader>;
+        fn parse_parquet_metadata_from_footer(
+            footer_bytes: &[u8],
+            file_size: u64,
+        ) -> Result<Box<RustParquetMetadata>>;
 
         fn metadata(self: &RustParquetReader) -> Box<RustParquetMetadata>;
         unsafe fn read_row_groups(
@@ -831,6 +836,22 @@ pub mod vortex_ffi {
         ) -> Result<()>;
         unsafe fn flush(self: &mut VortexWriter) -> Result<()>;
         unsafe fn close(self: &mut VortexWriter) -> Result<VortexWriteSummary>;
+
+        // in-memory buffer codec (for footer bundles)
+        type VortexBufferWriter;
+        fn open_buffer_writer() -> Box<VortexBufferWriter>;
+        unsafe fn push(
+            self: &mut VortexBufferWriter,
+            in_schema: *mut u8,
+            in_array: *mut u8,
+        ) -> Result<u64>;
+        fn compressed_bytes(self: &VortexBufferWriter) -> u64;
+        fn finish(self: &mut VortexBufferWriter) -> Result<Vec<u8>>;
+        unsafe fn read_vortex_buffer(
+            bytes: &[u8],
+            expected_schema: *mut u8,
+            out_stream: *mut u8,
+        ) -> Result<()>;
 
         // reader
         type VortexFile;
