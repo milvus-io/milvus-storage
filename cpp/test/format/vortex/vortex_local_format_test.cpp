@@ -35,6 +35,7 @@
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/interfaces.h>
 #include <arrow/record_batch.h>
+#include <arrow/util/base64.h>
 #include <arrow/util/io_util.h>
 
 #include <boost/filesystem/operations.hpp>
@@ -591,18 +592,30 @@ TEST_F(VortexLocalFormatTest, TalonFooterReaderUsesOrdinaryRoutingForZoneMaps) {
   }
   ASSERT_AND_ASSIGN(auto file, writer->Close());
   const auto file_size = file.Get<uint64_t>(api::kPropertyFileSize);
-  constexpr uint64_t kProbeSize = 256 * 1024;
-  ASSERT_GT(file_size, kProbeSize);
+  const auto probe_size = std::min<uint64_t>(file_size, 256 * 1024);
   auto sparse_fs = std::make_shared<InMemoryVortexRangeFileSystem>();
-  VortexFooterReader reader(sparse_fs, "sparse.vx", test_file_name_, file_size);
+  VortexFooterReader probe_reader(sparse_fs, "probe.vx", test_file_name_, file_size);
+  ASSERT_STATUS_OK(probe_reader.Open(fs, /*load_zonemap=*/false));
+  const auto probe_reads = server.Reads();
+  ASSERT_FALSE(probe_reads.empty());
+  EXPECT_EQ(probe_reads.front().msg_type, 12);  // GetExactRange.
+  EXPECT_EQ(probe_reads.front().offset, file_size - probe_size);
+  EXPECT_EQ(probe_reads.front().length, probe_size);
+
+  // The speculative tail can already cover the zonemaps. Use the physical footer
+  // size to exercise separate zonemap reads when reopening the file.
+  ASSERT_GT(probe_reader.footer_size(), 0);
+  VortexFooterReader reader(sparse_fs, "sparse.vx", test_file_name_, file_size, probe_reader.footer_size());
   ASSERT_STATUS_OK(reader.Open(fs, /*load_zonemap=*/true));
   EXPECT_EQ(reader.rows(), recordBatchsRows());
   const auto reads = server.Reads();
-  ASSERT_GT(reads.size(), 1);
-  EXPECT_EQ(reads.front().msg_type, 12);  // GetExactRange.
-  EXPECT_EQ(reads.front().offset, file_size - kProbeSize);
-  EXPECT_EQ(reads.front().length, kProbeSize);
-  for (size_t i = 1; i < reads.size(); ++i) {
+  const auto first_footer_read = probe_reads.size();
+  ASSERT_GT(reads.size(), first_footer_read + 1);
+  EXPECT_EQ(reads[first_footer_read].msg_type, 12);  // GetExactRange.
+  const auto footer_tail_size = probe_reader.footer_size() + VortexEofSize();
+  EXPECT_EQ(reads[first_footer_read].offset, file_size - footer_tail_size);
+  EXPECT_EQ(reads[first_footer_read].length, footer_tail_size);
+  for (size_t i = first_footer_read + 1; i < reads.size(); ++i) {
     EXPECT_EQ(reads[i].msg_type, 10);  // GetVersionedRange.
     EXPECT_LT(reads[i].length, talon::TalonMaxExactReadBytes());
   }
@@ -815,6 +828,55 @@ TEST_F(VortexLocalFormatTest, TestTranslaterRejectsInvalidInputs) {
   auto local_fs = std::make_shared<arrow::fs::LocalFileSystem>();
   ASSERT_STATUS_NOT_OK(
       VortexTranslater::Make(cell_metas, file_system_, test_file_name_, local_fs, "test-file.vx.sparse").status());
+}
+
+TEST_F(VortexLocalFormatTest, TestEncryptedFooterReaderAndTranslater) {
+  const std::string key(24, '\x22');
+  api::SetValue(properties_, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS, "true");
+  api::SetValue(properties_, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, "131072");
+  properties_[PROPERTY_WRITER_ENC_ENABLE] = true;
+  properties_[PROPERTY_WRITER_ENC_KEY] = arrow::util::base64_encode(key);
+  properties_[PROPERTY_WRITER_ENC_META] = std::string("sparse-key");
+
+  for (const char* alg : {ENCRYPTION_ALGORITHM_AES_GCM_V1, ENCRYPTION_ALGORITHM_AES_GCM_CTR_V1}) {
+    SCOPED_TRACE(alg);
+    properties_[PROPERTY_WRITER_ENC_ALGORITHM] = std::string(alg);
+    ASSERT_AND_ASSIGN(auto cgfile, WriteVortexFile());
+    const auto file_size = cgfile.Get<uint64_t>(api::kPropertyFileSize);
+    const auto footer_size = cgfile.Get<uint64_t>(api::kPropertyFooterSize);
+
+    auto sparse_fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+    KeyRetriever kr = [key](const std::string& m) {
+      EXPECT_EQ(m, "sparse-key");
+      return key;
+    };
+    auto fr =
+        std::make_shared<VortexFooterReader>(sparse_fs, "enc.sparse", test_file_name_, file_size, footer_size, kr);
+    ASSERT_STATUS_OK(fr->Open(file_system_, true));
+    ASSERT_AND_ASSIGN(auto pruned, fr->PruneRowGroups("id >= 1000000", {0}));
+    EXPECT_TRUE(pruned.empty());
+
+    ASSERT_AND_ASSIGN(auto metas, BuildVortexCellMetas(fr, "id"));
+    ASSERT_AND_ASSIGN(auto planner, VortexPlanner::Make(fr, "id", metas));
+    ASSERT_AND_ASSIGN(auto plan, planner->PlanForRowRange(0, recordBatchsRows()));
+    ASSERT_AND_ASSIGN(auto translater,
+                      VortexTranslater::Make(metas, file_system_, test_file_name_, sparse_fs, "enc.sparse"));
+    std::vector<milvus::cachinglayer::cid_t> cids(metas->size());
+    for (size_t i = 0; i < metas->size(); ++i) cids[i] = static_cast<milvus::cachinglayer::cid_t>(i);
+    auto guards = translater->get_cells(nullptr, cids);
+    auto reader =
+        std::make_shared<VortexFormatReader>(sparse_fs, arrow::schema({schema_->field(0)}), "enc.sparse", properties_,
+                                             std::vector<std::string>{"id"}, file_size, fr->footer_size(), kr);
+    ASSERT_STATUS_OK(reader->open());
+    ASSERT_AND_ASSIGN(auto stream, reader->read_with_plan(plan.read_plan));
+    ASSERT_AND_ASSIGN(auto chunked, arrow::ImportChunkedArray(&stream));
+    ASSERT_EQ(chunked->length(), static_cast<int64_t>(recordBatchsRows()));
+    ASSERT_AND_ASSIGN(auto decrypted_rb, ChunkedArrayToRecordBatch(chunked));
+    arrow::ArrayVector expected_ids;
+    for (const auto& rb : record_batches_) expected_ids.push_back(rb->column(0));
+    ASSERT_AND_ASSIGN(auto expected_id_array, arrow::Concatenate(expected_ids));
+    EXPECT_TRUE(decrypted_rb->column(0)->Equals(*expected_id_array));
+  }
 }
 
 }  // namespace milvus_storage

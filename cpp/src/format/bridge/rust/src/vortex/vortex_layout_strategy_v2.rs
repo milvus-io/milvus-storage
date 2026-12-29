@@ -580,6 +580,7 @@ pub(crate) fn prune_row_groups(
     expr: &Expression,
     candidate_row_group_ids: &[u64],
 ) -> VortexResult<Vec<u64>> {
+    let layout = crate::vortex_bridgeimpl::unwrap_data_layout(layout)?;
     let Some(layout) = layout.as_opt::<RowGroupZoneMap>() else {
         return Ok(candidate_row_group_ids.to_vec());
     };

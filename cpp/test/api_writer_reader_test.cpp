@@ -2270,8 +2270,8 @@ TEST_P(APIWriterReaderTest, GetChucksTest) {
 }
 
 TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
-  if (format != LOON_FORMAT_PARQUET) {
-    GTEST_SKIP() << "CMEK test is only applicable for Parquet format currently.";
+  if (format != LOON_FORMAT_PARQUET && format != LOON_FORMAT_VORTEX) {
+    GTEST_SKIP() << "CMEK test is only applicable for Parquet and Vortex formats.";
   }
 
   // Test CMEK integrationfile_reader.cc:304
@@ -2330,11 +2330,36 @@ TEST_P(APIWriterReaderTest, EnrypytionWriterReaderTest) {
   ASSERT_TRUE(chunk_result.ValueOrDie()->Equals(*test_batch_));
   ASSERT_GE(called_keyretriever, 1);
   EXPECT_EQ(GetValueNoError<std::string>(properties, PROPERTY_WRITER_ENC_KEY), encoded_key);
+
+  if (format == LOON_FORMAT_VORTEX) {
+    ASSERT_EQ(SetValue(properties, PROPERTY_READER_METADATA_CACHE_ENABLE, "true"), std::nullopt);
+    auto cached_reader = Reader::create(cgs, schema_, nullptr, properties);
+    std::atomic<int> lookups{0};
+    cached_reader->set_keyretriever([&](const std::string&) {
+      ++lookups;
+      return key;
+    });
+    folly::CPUThreadPoolExecutor executor(2);
+    auto open = cached_reader->get_chunk_reader_async(0).via(&executor);
+    auto take = cached_reader->take_async({0}, 1).via(&executor);
+    ASSERT_AND_ASSIGN(auto original, std::move(open).get());
+    ASSERT_AND_ASSIGN(auto row, std::move(take).get());
+    EXPECT_EQ(row->num_rows(), 1);
+    EXPECT_EQ(lookups, 1);
+
+    // A new registration gets a fresh cache. Existing readers keep the original metadata.
+    cached_reader->set_keyretriever([](const std::string&) { return std::string(32, 'x'); });
+    EXPECT_FALSE(cached_reader->get_chunk_reader_async(0).via(&executor).get().ok());
+    cached_reader->set_keyretriever(nullptr);
+    EXPECT_FALSE(cached_reader->get_chunk_reader(0).ok());
+    ASSERT_AND_ASSIGN(auto original_chunk, original->get_chunk(0));
+    EXPECT_TRUE(original_chunk->Equals(*test_batch_));
+  }
 }
 
 TEST_P(APIWriterReaderTest, DisabledMetadataCacheReopensEncryptedParquetMetadata) {
-  if (format != LOON_FORMAT_PARQUET) {
-    GTEST_SKIP() << "CMEK metadata cache test is only applicable for Parquet format currently.";
+  if (format != LOON_FORMAT_PARQUET && format != LOON_FORMAT_VORTEX) {
+    GTEST_SKIP() << "CMEK metadata cache test is only applicable for Parquet and Vortex formats.";
   }
 
   ASSERT_AND_ASSIGN(auto policy, CreateSinglePolicy(format, schema_));
