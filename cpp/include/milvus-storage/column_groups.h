@@ -70,6 +70,15 @@ struct ColumnGroupFile {
   }
 };
 
+struct FooterBundleInfo {
+  std::string path;
+  int64_t file_size = 0;
+  std::string min_path;
+  std::string max_path;
+  std::string format_version;
+  std::string encoding;
+};
+
 /**
  * @brief Metadata about a column group in the dataset
  *
@@ -81,6 +90,7 @@ struct ColumnGroup {
   std::vector<std::string> columns;    ///< Names of columns stored in this group
   std::string format;                  ///< Storage format (parquet, lance, vortex, binary)
   std::vector<ColumnGroupFile> files;  ///< Physical file paths and metadata for each file
+  std::vector<FooterBundleInfo> footer_bundles;
 };
 
 /**

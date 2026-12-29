@@ -238,6 +238,28 @@ arrow::Result<ffi::VortexWriteSummary> VortexWriter::Close() {
   return CatchRustResult<ffi::VortexWriteSummary>([&]() { return impl_->close(); });
 }
 
+VortexBufferWriter VortexBufferWriter::Open() { return VortexBufferWriter(ffi::open_buffer_writer()); }
+
+arrow::Result<uint64_t> VortexBufferWriter::Push(ArrowSchema& in_schema, ArrowArray& in_array) {
+  return CatchRustResult<uint64_t>(
+      [&]() { return impl_->push(reinterpret_cast<uint8_t*>(&in_schema), reinterpret_cast<uint8_t*>(&in_array)); });
+}
+
+uint64_t VortexBufferWriter::CompressedBytes() const { return impl_->compressed_bytes(); }
+
+arrow::Result<rust::Vec<uint8_t>> VortexBufferWriter::Finish() {
+  return CatchRustResult<rust::Vec<uint8_t>>([&]() { return impl_->finish(); });
+}
+
+arrow::Result<ArrowArrayStream> ReadVortexBuffer(const uint8_t* data, size_t size, ArrowSchema& expected_schema) {
+  ArrowArrayStream stream{};
+  ARROW_RETURN_NOT_OK(CatchRustStatus([&]() {
+    ffi::read_vortex_buffer(rust::Slice<const uint8_t>(data, size), reinterpret_cast<uint8_t*>(&expected_schema),
+                            reinterpret_cast<uint8_t*>(&stream));
+  }));
+  return stream;
+}
+
 arrow::Result<VortexFile> VortexFile::Open(
     uint8_t* fs_rawptr, const std::string& path, uint64_t file_size, uint64_t footer_size, KeyRetriever key_retriever) {
   ARROW_ASSIGN_OR_RAISE(auto file, OpenUnique(fs_rawptr, path, file_size, footer_size, true, std::move(key_retriever)));
