@@ -20,7 +20,9 @@
 #include <chrono>
 #include <filesystem>
 #include <set>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <fmt/format.h>
 
 #include <arrow/status.h>
@@ -40,10 +42,15 @@ namespace milvus_storage::api::transaction {
 Updates::Updates() = default;
 Updates::~Updates() = default;
 
+void Updates::UpdateFileProperties(ColumnGroup group) { file_property_updates_.push_back(std::move(group)); }
+
+const std::vector<ColumnGroup>& Updates::GetFilePropertyUpdates() const { return file_property_updates_; }
+
 bool Updates::hasChanges() const {
   return !dropped_columns_.empty() || !added_column_groups_.empty() || !appended_files_.empty() ||
          !added_delta_logs_.empty() || !added_stats_.empty() || !added_indexes_.empty() || !dropped_indexes_.empty() ||
-         !added_lob_files_.empty() || !added_voe_groups_.empty() || !dropped_voe_fields_.empty();
+         !added_lob_files_.empty() || !added_voe_groups_.empty() || !dropped_voe_fields_.empty() ||
+         !file_property_updates_.empty();
 }
 
 void Updates::DropColumn(const std::string& column_name) { dropped_columns_.push_back(column_name); }
@@ -88,12 +95,66 @@ const std::vector<VoeGroup>& Updates::GetAddedVoeGroups() const { return added_v
 
 // ==================== Helper Functions ====================
 
+// Only the private manifest copy is mutated. A failure discards the entire batch.
+static arrow::Status ReplaceFileProperties(ColumnGroups& groups, const std::vector<ColumnGroup>& updates) {
+  // Mark ambiguous names instead of selecting the first group containing them.
+  std::unordered_map<std::string_view, ColumnGroup*> owners;
+  for (const auto& group : groups) {
+    if (!group) {
+      return arrow::Status::Invalid("Null column group in manifest");
+    }
+    for (const auto& name : group->columns) {
+      auto [it, inserted] = owners.emplace(name, group.get());
+      if (!inserted) {
+        it->second = nullptr;
+      }
+    }
+  }
+
+  for (const auto& update : updates) {
+    ColumnGroup* target = nullptr;
+    for (const auto& name : update.columns) {
+      const auto it = owners.find(name);
+      if (name.empty() || it == owners.end() || !it->second || (target && target != it->second)) {
+        return arrow::Status::Invalid("Missing, ambiguous or repeated column in file property update: ", name);
+      }
+      target = it->second;
+      // Consume each name once across the batch, rejecting duplicate columns and repeated groups.
+      owners.erase(it);
+    }
+    if (!target || update.format.empty() || target->format != update.format ||
+        target->columns.size() != update.columns.size()) {
+      return arrow::Status::Invalid("File property update must match one complete column group and format");
+    }
+    if (target->files.size() != update.files.size()) {
+      return arrow::Status::Invalid("File count mismatch in file property update");
+    }
+    for (size_t i = 0; i < update.files.size(); ++i) {
+      auto& file = target->files[i];
+      const auto& replacement = update.files[i];
+      if (replacement.path.empty() || file.path != replacement.path || file.start_index != replacement.start_index ||
+          file.end_index != replacement.end_index) {
+        return arrow::Status::Invalid("File path or range mismatch at ordinal ", i);
+      }
+      if (replacement.properties.contains("")) {
+        return arrow::Status::Invalid("Empty file property key at ordinal ", i);
+      }
+      file.properties = replacement.properties;
+    }
+  }
+  return arrow::Status::OK();
+}
+
 arrow::Result<std::shared_ptr<Manifest>> applyUpdates(const std::shared_ptr<Manifest>& manifest,
                                                       const Updates& updates) {
   // Deep copy the entire manifest to avoid mutating the (potentially cached) original
   auto base = std::make_shared<Manifest>(*manifest);
 
   auto& cgs = base->columnGroups();
+  // Match the original file layout before drops, appends or additions change it.
+  if (!updates.GetFilePropertyUpdates().empty()) {
+    ARROW_RETURN_NOT_OK(ReplaceFileProperties(cgs, updates.GetFilePropertyUpdates()));
+  }
   auto& delta_logs = base->deltaLogs();
   auto& stats = base->stats();
   auto& indexes = base->indexes();
@@ -555,6 +616,11 @@ Transaction& Transaction::DropColumn(const std::string& column_name) {
 
 Transaction& Transaction::AddColumnGroup(const std::shared_ptr<ColumnGroup>& cg) {
   updates_.AddColumnGroup(cg);
+  return *this;
+}
+
+Transaction& Transaction::UpdateFileProperties(ColumnGroup group) {
+  updates_.UpdateFileProperties(std::move(group));
   return *this;
 }
 

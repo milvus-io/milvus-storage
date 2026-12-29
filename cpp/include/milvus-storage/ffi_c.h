@@ -1008,6 +1008,18 @@ FFI_EXPORT LoonFFIResult loon_transaction_add_column_group(LoonTransactionHandle
                                                            const LoonColumnGroup* column_group);
 
 /**
+ * @brief Queue complete file property maps for one existing column group.
+ *
+ * All inputs are borrowed for this call and copied. Omitted keys are removed.
+ * Commit checks the complete column set, format and ordered file paths and
+ * ranges before applying other mutations. This update alone preserves indexes
+ * and statistics. The caller must ensure their validity and consistency with
+ * other mutations. On any call error discard the transaction.
+ */
+FFI_EXPORT LoonFFIResult loon_transaction_update_file_properties(LoonTransactionHandle handle,
+                                                                 const LoonColumnGroup* column_group);
+
+/**
  * @brief Append files to existing column groups in the transaction updates
  *
  * Groups with new files invalidate indexes whose decimal field_id matches a

@@ -105,6 +105,225 @@ class TransactionTest : public ::testing::Test {
   std::string base_path_;
 };
 
+TEST_F(TransactionTest, FilePropertyUpdatesPreserveLayoutAndIndexes) {
+  auto first = std::make_shared<ColumnGroup>(ColumnGroup{
+      {"100", "101"},
+      "lance-table",
+      {{"same", 0, 2, {{"dataset_version", "2"}, {"obsolete", "yes"}}}, {"same", 0, 2, {{"dataset_version", "2"}}}}});
+  auto second =
+      std::make_shared<ColumnGroup>(ColumnGroup{{"102"}, "deltalake-table", {{"part", 0, 4, {{"metadata", "old"}}}}});
+  auto other = std::make_shared<ColumnGroup>(ColumnGroup{{"103"}, "parquet", {{"extra", 0, 4, {{"custom", "keep"}}}}});
+  Index index;
+  index.column_name = "id";
+  index.field_id = 100;
+  index.index_id = 7;
+  index.path = "idx";
+  index.index_type = "bitmap";
+  index.index_file_keys = {"a", "b"};
+  ASSERT_AND_ASSIGN(auto seed, Transaction::Open(fs_, base_path_));
+  seed->AppendFiles({first, second, other}).AddIndexInfo(index).UpdateStat("bloom", Statistics{{"stat"}, 4, 5});
+  ASSERT_AND_ASSIGN(auto v1, seed->Commit());
+  ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_, LATEST));
+  ASSERT_EQ(txn->GetReadVersion(), v1);
+  ASSERT_AND_ASSIGN(auto old, txn->GetManifest());
+  {
+    auto a = *old->columnGroups()[0];
+    std::swap(a.columns[0], a.columns[1]);
+    a.files[0].properties = {{"dataset_version", "1"}};
+    a.files[1].properties.clear();
+    auto b = *old->columnGroups()[1];
+    b.files[0].properties = {{"metadata", "zero"}};
+    txn->UpdateFileProperties(a).UpdateFileProperties(b);
+    a.files.clear();
+    b.columns.clear();
+  }
+  ASSERT_AND_ASSIGN(auto v2, txn->Commit());
+  ASSERT_GT(v2, v1);
+  EXPECT_EQ(old->columnGroups()[0]->files[0].properties.at("obsolete"), "yes");
+  EXPECT_EQ(old->columnGroups()[1]->files[0].properties.at("metadata"), "old");
+  for (bool cold : {false, true}) {
+    if (cold)
+      Manifest::CleanCache();
+    ASSERT_AND_ASSIGN(auto read, Transaction::Open(fs_, base_path_, v2));
+    ASSERT_AND_ASSIGN(auto current, read->GetManifest());
+    const auto& groups = current->columnGroups();
+    ASSERT_EQ(groups.size(), 3);
+    EXPECT_EQ(groups[0]->columns, first->columns);
+    ASSERT_EQ(groups[0]->files.size(), 2);
+    EXPECT_EQ(groups[0]->files[0].properties.size(), 1);
+    EXPECT_EQ(groups[0]->files[0].properties.at("dataset_version"), "1");
+    EXPECT_TRUE(groups[0]->files[1].properties.empty());
+    EXPECT_EQ(groups[1]->files[0].properties.at("metadata"), "zero");
+    EXPECT_EQ(groups[2]->files[0].properties, other->files[0].properties);
+    ASSERT_EQ(current->indexes().size(), 1);
+    EXPECT_EQ(current->indexes()[0].index_file_keys, index.index_file_keys);
+    EXPECT_EQ(current->stats().at("bloom").file_size, 4);
+  }
+}
+
+TEST_F(TransactionTest, FilePropertyUpdatesRejectInvalidBatchAtomically) {
+  auto a = std::make_shared<ColumnGroup>(ColumnGroup{{"a"}, "parquet", {{"one", 0, 4, {}}}});
+  auto b = std::make_shared<ColumnGroup>(ColumnGroup{{"b", "c"}, "parquet", {{"two", 0, 2, {}}, {"three", 1, 3, {}}}});
+  ASSERT_AND_ASSIGN(auto seed, Transaction::Open(fs_, base_path_));
+  ASSERT_AND_ASSIGN(auto version, seed->AppendFiles({a, b}).Commit());
+  ASSERT_AND_ASSIGN(auto base, Transaction::Open(fs_, base_path_, version));
+  ASSERT_AND_ASSIGN(auto old, base->GetManifest());
+  auto valid = *old->columnGroups()[0];
+  valid.files[0].properties = {{"new", "value"}};
+  const auto& second = *old->columnGroups()[1];
+  auto reject = [&](auto change) {
+    auto bad = second;
+    change(bad);
+    ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_, version));
+    txn->UpdateFileProperties(valid).UpdateFileProperties(bad);
+    EXPECT_TRUE(txn->Commit().status().IsInvalid());
+  };
+  reject([&](auto& g) { g = valid; });
+  reject([](auto& g) { g.columns.clear(); });
+  reject([](auto& g) { g.columns = {"missing"}; });
+  reject([](auto& g) { g.columns = {"b", "b"}; });
+  reject([](auto& g) { g.columns = {"a", "b"}; });
+  reject([](auto& g) { g.columns = {"b"}; });
+  reject([](auto& g) { g.format = "vortex"; });
+  reject([](auto& g) { g.files.pop_back(); });
+  reject([](auto& g) { g.files.push_back(g.files.front()); });
+  reject([](auto& g) { std::swap(g.files[0], g.files[1]); });
+  reject([](auto& g) { g.files[1].path += "x"; });
+  reject([](auto& g) { ++g.files[1].start_index; });
+  reject([](auto& g) { ++g.files[1].end_index; });
+  reject([](auto& g) { g.files[1].properties[""] = "invalid"; });
+
+  auto ambiguous = std::make_shared<Manifest>(*old);
+  ambiguous->columnGroups().push_back(std::make_shared<ColumnGroup>(valid));
+  Updates updates;
+  updates.UpdateFileProperties(valid);
+  EXPECT_TRUE(applyUpdates(ambiguous, updates).status().IsInvalid());
+  ASSERT_AND_ASSIGN(auto empty, Transaction::Open(fs_, base_path_, 0, -1, OverwriteResolver));
+  EXPECT_TRUE(empty->UpdateFileProperties(valid).Commit().status().IsInvalid());
+
+  // A later invalid mutation must discard even a valid property update.
+  ASSERT_AND_ASSIGN(auto mixed, Transaction::Open(fs_, base_path_, version));
+  EXPECT_TRUE(mixed->UpdateFileProperties(valid).AddColumnGroup(a).Commit().status().IsInvalid());
+  ASSERT_AND_ASSIGN(auto latest, Transaction::Open(fs_, base_path_));
+  EXPECT_EQ(latest->GetReadVersion(), version);
+  EXPECT_TRUE(old->columnGroups()[0]->files[0].properties.empty());
+}
+
+TEST_F(TransactionTest, FilePropertyUpdatesComposeWithAppendInEitherOrder) {
+  auto group = std::make_shared<ColumnGroup>(ColumnGroup{{"100"}, "parquet", {{"one", 0, 4, {}}}});
+  auto append = std::make_shared<ColumnGroup>(ColumnGroup{{"100"}, "parquet", {{"two", 0, 2, {{"file_size", "5"}}}}});
+  Index index;
+  index.field_id = 100;
+  index.index_id = 7;
+  index.path = "idx";
+  ASSERT_AND_ASSIGN(auto seed, Transaction::Open(fs_, base_path_));
+  ASSERT_AND_ASSIGN(auto version, seed->AddColumnGroup(group).AddIndexInfo(index).Commit());
+  for (bool append_first : {false, true}) {
+    ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_, version, -1, OverwriteResolver));
+    ASSERT_AND_ASSIGN(auto old, txn->GetManifest());
+    auto update = *old->columnGroups().at(0);
+    update.files[0].properties = {{"file_size", "10"}};
+    if (append_first)
+      txn->AppendFiles({append});
+    txn->UpdateFileProperties(update);
+    if (!append_first)
+      txn->AppendFiles({append});
+    ASSERT_AND_ASSIGN(auto revision, txn->Commit());
+    ASSERT_AND_ASSIGN(auto read, Transaction::Open(fs_, base_path_, revision));
+    ASSERT_AND_ASSIGN(auto current, read->GetManifest());
+    const auto& files = current->columnGroups().at(0)->files;
+    ASSERT_EQ(files.size(), 2);
+    EXPECT_EQ(files[0].properties.at("file_size"), "10");
+    EXPECT_EQ(files[1].properties.at("file_size"), "5");
+    EXPECT_EQ(current->summary().file_size, 15);
+    EXPECT_TRUE(current->indexes().empty());
+    EXPECT_EQ(old->indexes().size(), 1);
+    EXPECT_EQ(old->columnGroups().at(0)->files.size(), 1);
+  }
+}
+
+TEST_F(TransactionTest, FilePropertyUpdatesUseCustomResolverBase) {
+  class RebaseResolver final : public Resolver {
+ public:
+    bool requireLatest() const override { return true; }
+    arrow::Result<std::shared_ptr<Manifest>> resolve(const std::shared_ptr<Manifest>&,
+                                                     int64_t,
+                                                     const std::shared_ptr<Manifest>& latest,
+                                                     int64_t,
+                                                     const Updates& updates) const override {
+      return applyUpdates(latest, updates);
+    }
+  } resolver;
+  auto group = std::make_shared<ColumnGroup>(ColumnGroup{{"a"}, "parquet", {{"one", 0, 4, {}}}});
+  ASSERT_AND_ASSIGN(auto seed, Transaction::Open(fs_, base_path_));
+  ASSERT_AND_ASSIGN(auto version, seed->AddColumnGroup(group).Commit());
+  ASSERT_AND_ASSIGN(auto custom, Transaction::Open(fs_, base_path_, version, -1, resolver));
+  ASSERT_AND_ASSIGN(auto old, custom->GetManifest());
+  auto update = *old->columnGroups().at(0);
+  update.files[0].properties = {{"key", "new"}};
+  custom->UpdateFileProperties(update);
+  ASSERT_AND_ASSIGN(auto writer, Transaction::Open(fs_, base_path_, version));
+  ASSERT_STATUS_OK(writer->UpdateStat("concurrent", Statistics{}).Commit().status());
+  ASSERT_AND_ASSIGN(auto revision, custom->Commit());
+  ASSERT_AND_ASSIGN(auto read, Transaction::Open(fs_, base_path_, revision));
+  ASSERT_AND_ASSIGN(auto current, read->GetManifest());
+  EXPECT_TRUE(current->stats().contains("concurrent"));
+  EXPECT_EQ(current->columnGroups().at(0)->files[0].properties.at("key"), "new");
+}
+
+TEST_F(TransactionTest, FilePropertyUpdatesCompeteFromExactBase) {
+  if (IsCloudEnv())
+    GTEST_SKIP() << "Uses the local conditional write fixture";
+  auto group = std::make_shared<ColumnGroup>(ColumnGroup{{"id"}, "parquet", {{"file", 0, 1, {}}}});
+  ASSERT_AND_ASSIGN(auto seed, Transaction::Open(fs_, base_path_));
+  ASSERT_AND_ASSIGN(auto version, seed->AddColumnGroup(group).Commit());
+  ASSERT_AND_ASSIGN(auto stale, Transaction::Open(fs_, base_path_, version));
+  ASSERT_AND_ASSIGN(auto manifest, stale->GetManifest());
+  const auto& original = *manifest->columnGroups().at(0);
+  stale->UpdateFileProperties(original);
+  ASSERT_AND_ASSIGN(auto latest, Transaction::Open(fs_, base_path_, LATEST, -1, OverwriteResolver, 3));
+  ASSERT_EQ(latest->GetReadVersion(), version);
+  ASSERT_AND_ASSIGN(auto orphan, Transaction::Open(fs_, base_path_, version));
+  ASSERT_AND_ASSIGN(auto orphan_version, orphan->UpdateStat("orphan", Statistics{}).Commit());
+  EXPECT_FALSE(stale->Commit().ok());
+
+  // LATEST selects the read manifest once, even if a newer revision exists at commit.
+  ASSERT_AND_ASSIGN(auto updated, latest->UpdateFileProperties(original).Commit());
+  ASSERT_AND_ASSIGN(auto reopened, Transaction::Open(fs_, base_path_, updated));
+  ASSERT_AND_ASSIGN(auto selected, reopened->GetManifest());
+  EXPECT_TRUE(selected->stats().empty());
+
+  // Destroy the promise before joining workers if setup exits early.
+  std::vector<std::future<arrow::Result<int64_t>>> commits;
+  std::promise<void> start;
+  auto signal = start.get_future().share();
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_, version, -1, OverwriteResolver, 3));
+    auto candidate = original;
+    candidate.files[0].properties["candidate"] = std::to_string(i);
+    txn->UpdateFileProperties(candidate);
+    commits.push_back(std::async(std::launch::async, [signal, txn = std::move(txn)] {
+      signal.get();
+      return txn->Commit();
+    }));
+  }
+  start.set_value();
+  std::vector<int64_t> revisions;
+  for (auto& result : commits) {
+    ASSERT_AND_ASSIGN(auto revision, result.get());
+    EXPECT_GT(revision, orphan_version);
+    revisions.push_back(revision);
+  }
+  EXPECT_NE(revisions[0], revisions[1]);
+  Manifest::CleanCache();
+  for (size_t i = 0; i < revisions.size(); ++i) {
+    ASSERT_AND_ASSIGN(auto read, Transaction::Open(fs_, base_path_, revisions[i]));
+    ASSERT_AND_ASSIGN(auto candidate, read->GetManifest());
+    EXPECT_TRUE(candidate->stats().empty());
+    EXPECT_EQ(candidate->columnGroups()[0]->files[0].properties.at("candidate"), std::to_string(i));
+  }
+}
+
 TEST_F(TransactionTest, FooterBundleAppendCopiesAndSorts) {
   auto group = std::make_shared<ColumnGroup>(ColumnGroup{{"id"}, LOON_FORMAT_PARQUET, {{"data", 0, 1}}});
   group->footer_bundles = {{"later", 23, "m", "z"}, {"first", 17, "a", "m"}};
