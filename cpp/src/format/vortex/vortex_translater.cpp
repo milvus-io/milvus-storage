@@ -233,8 +233,11 @@ folly::coro::Task<VortexTranslater::CellResults> VortexTranslater::LoadCells(
   }
 
   auto& admission = cache::LoadAdmissionController::GetInstance();
-  const auto priority = admission.ResolvePriority(ctx, async_load_->priority);
-  const auto sequence = ctx ? ctx->sequence_id : 0;
+  // Preserve the caller's scheduling order when moving windows to the shared load pool.
+  const auto* current = co_await folly::coro::co_current_executor;
+  const auto priority =
+      cache::ResolveLoadSchedulingPriority(current, admission.ResolvePriority(ctx, async_load_->priority));
+  const auto sequence = ctx ? ctx->sequence_id : cache::GetLoadSequence(current);
   auto executor = cache::ResolveLoadExecutor({}, priority, sequence);
   folly::CancellationSource stop;
   const auto token = folly::cancellation_token_merge(caller, stop.getToken());
@@ -329,6 +332,7 @@ folly::coro::Task<VortexTranslater::CellResults> VortexTranslater::LoadCells(
   }
   // Never punch partially written ranges while another window can still fill them.
   co_await scope.joinAsync();
+  // Match Raw: only caller cancellation takes precedence over the first window failure.
   check_status();
   if (failure) {
     std::rethrow_exception(failure);

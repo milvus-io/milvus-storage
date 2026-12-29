@@ -49,8 +49,10 @@
 #include <boost/filesystem/operations.hpp>
 #include <folly/ScopeGuard.h>
 #include <folly/coro/BlockingWait.h>
+#include <folly/executors/ManualExecutor.h>
 
 #include "cachinglayer/LoadAdmissionController.h"
+#include "cachinglayer/LoadScheduling.h"
 #include "common/OpContext.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/filesystem/fs.h"
@@ -390,6 +392,38 @@ TEST(VortexTranslaterResourceTest, AsyncWindowsHoldAdmissionUntilReadDrains) {
     EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::MemAllocateFailed);
   }
   EXPECT_EQ(attempts.load(), 1);
+}
+
+TEST(VortexTranslaterResourceTest, AsyncWindowInheritsUrgentSequenceWithoutContext) {
+  using milvus::LoadSchedulingPriority;
+  auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  ASSERT_AND_ASSIGN(auto source, fs->GetInMemoryFile("source"));
+  ASSERT_STATUS_OK(source->WriteAt(0, arrow::Buffer::FromString("data")));
+  auto cells = std::make_shared<VortexCellMetas>(1);
+  cells->front().flat_segment_ranges = {{0, 4}};
+  ASSERT_AND_ASSIGN(auto loader, VortexTranslater::Make(cells, fs, "source", fs, "sparse",
+                                                        CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                                                        VortexTranslater::AsyncLoadOptions{.read_window_bytes = 4}));
+
+  auto& admission = milvus::cachinglayer::LoadAdmissionController::GetInstance();
+  const auto slots = admission.CapacitySlots();
+  auto restore = folly::makeGuard([&] { admission.SetCapacitySlots(slots); });
+  admission.SetCapacitySlots(1);
+  auto held = folly::coro::blockingWait(admission.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
+  folly::ManualExecutor driver;
+  auto urgent =
+      milvus::cachinglayer::ResolveLoadExecutor(folly::getKeepAliveToken(&driver), LoadSchedulingPriority::Urgent, 1);
+  const std::vector<milvus::cachinglayer::cid_t> ids{0};
+  auto load =
+      folly::coro::co_withExecutor(std::move(urgent), loader->get_cells_async(nullptr, ids)).start().via(&driver);
+  driver.drain();
+
+  // A zero-cost probe fits, but cannot pass an earlier request in the same priority queue.
+  auto later = admission.AcquireAsync({0, 0}, LoadSchedulingPriority::Urgent, {}, 2);
+  EXPECT_FALSE(later.isReady());
+  held.Release();
+  EXPECT_EQ(std::move(load).getVia(&driver).size(), 1);
+  EXPECT_TRUE(later.isReady());
 }
 
 TEST(VortexTranslaterResourceTest, AsyncLoadCleansUpBeforeRetry) {
