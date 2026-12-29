@@ -18,7 +18,6 @@
 #include <exception>
 #include <mutex>
 #include <memory>
-#include <numeric>
 #include <algorithm>
 #include <tuple>
 #include <unordered_map>
@@ -1571,17 +1570,15 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::Table>>>> Rea
   // collectAll waits for every submitted format future, including after cancellation,
   // and returns results in submission order even when reads finish out of order.
   return folly::collectAll(std::move(futures))
-      .deferValue([num_rows = row_indices.size(), lazy_readers, ranges = std::move(ranges),
-                   cancellation = std::move(cancellation)](
+      .deferValue([lazy_readers, ranges = std::move(ranges), cancellation = std::move(cancellation)](
                       auto&& all_results) -> arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> {
         ARROW_RETURN_NOT_OK(CheckAsyncResults(all_results));
         ARROW_RETURN_IF_CANCELLED(cancellation);
-        struct GroupResult {
-          std::vector<std::shared_ptr<arrow::Table>> tables;
-          std::vector<int64_t> reorder;
-          int64_t rows = 0;
+        struct TableSlice {
+          size_t first;
+          std::shared_ptr<arrow::Table> table;
         };
-        std::vector<GroupResult> groups(lazy_readers->size());
+        std::vector<std::vector<TableSlice>> groups(lazy_readers->size());
         for (size_t i = 0; i < all_results.size(); ++i) {
           ARROW_ASSIGN_OR_RAISE(auto table, std::move(all_results[i].value()));
           const auto& range = ranges[i];
@@ -1589,24 +1586,31 @@ folly::SemiFuture<arrow::Result<std::vector<std::shared_ptr<arrow::Table>>>> Rea
             return arrow::Status::Invalid("Async take returned ", table->num_rows(), " rows for ", range.count,
                                           " requested positions");
           }
-          auto& group = groups[range.column_group];
-          if (group.tables.empty()) {
-            group.reorder.resize(num_rows);
-          }
-          auto begin = group.reorder.begin() + range.first;
-          std::iota(begin, begin + range.count, group.rows);
-          group.rows += table->num_rows();
-          group.tables.push_back(std::move(table));
+          groups[range.column_group].push_back({range.first, std::move(table)});
         }
 
         std::vector<std::shared_ptr<arrow::Table>> tables;
-        for (auto& group : groups) {
-          if (group.tables.empty()) {
+        tables.reserve(groups.size());
+        for (auto& slices : groups) {
+          if (slices.empty()) {
             continue;
           }
-          ARROW_ASSIGN_OR_RAISE(auto concatenated, arrow::ConcatenateTables(group.tables));
-          ARROW_ASSIGN_OR_RAISE(auto reordered, CopySelectedRows(concatenated, group.reorder));
-          tables.push_back(std::move(reordered));
+          if (slices.size() == 1) {
+            tables.push_back(std::move(slices.front().table));
+            continue;
+          }
+          // Each task returns rows in ascending request order for a disjoint
+          // contiguous slice [first, first + count). Sort by original position
+          // and concatenate zero-copy instead of copying the whole table.
+          std::sort(slices.begin(), slices.end(),
+                    [](const TableSlice& a, const TableSlice& b) { return a.first < b.first; });
+          std::vector<std::shared_ptr<arrow::Table>> ordered_tables;
+          ordered_tables.reserve(slices.size());
+          for (auto& slice : slices) {
+            ordered_tables.push_back(std::move(slice.table));
+          }
+          ARROW_ASSIGN_OR_RAISE(auto concatenated, arrow::ConcatenateTables(ordered_tables));
+          tables.push_back(std::move(concatenated));
         }
         ARROW_RETURN_IF_CANCELLED(cancellation);
         return tables;
