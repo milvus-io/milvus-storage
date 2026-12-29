@@ -1278,7 +1278,139 @@ static void test_index_invalidation_by_field_id(void) {
   loon_properties_free(&pp);
 }
 
+// The test runner returns from the enclosing function on failure.
+#define REQUIRE_PROPERTY_SUCCESS(call)                                                  \
+  do {                                                                                  \
+    LoonFFIResult property_result = (call);                                             \
+    if (!loon_ffi_is_success(&property_result)) {                                       \
+      fprintf(stderr, "%s failed: %s\n", #call, loon_ffi_get_errmsg(&property_result)); \
+      loon_ffi_free_result(&property_result);                                           \
+    }                                                                                   \
+    ck_assert_int_eq(property_result.err_code, LOON_SUCCESS);                           \
+  } while (0)
+
+static void expect_invalid_properties(LoonTransactionHandle txn, const LoonColumnGroup* group) {
+  LoonFFIResult rc = loon_transaction_update_file_properties(txn, group);
+  ck_assert_int_eq(rc.err_code, LOON_INVALID_ARGS);
+  loon_ffi_free_result(&rc);
+}
+
+static void test_update_file_properties(void) {
+  LoonProperties props;
+  create_test_pp(&props);
+  FileSystemHandle fs = get_fs(&props);
+  recreate_dir(fs, TEST_BASE_PATH);
+  LoonTransactionHandle txn = 0;
+  int64_t base = 0;
+  const char* columns[] = {"100"};
+  const char* keys[] = {"dataset_version", "removed"};
+  const char* values[] = {"2", "old"};
+  LoonColumnGroupFile file = {"frag", 0, 4, keys, values, 2};
+  LoonColumnGroup group = {columns, 1, "lance-table", &file, 1};
+  REQUIRE_PROPERTY_SUCCESS(
+      loon_transaction_open(TEST_BASE_PATH, &props, 0, -1, LOON_TRANSACTION_RESOLVE_OVERWRITE, 1, &txn));
+  REQUIRE_PROPERTY_SUCCESS(loon_transaction_add_column_group(txn, &group));
+  REQUIRE_PROPERTY_SUCCESS(loon_transaction_commit(txn, &base, NULL));
+  loon_transaction_destroy(txn);
+  REQUIRE_PROPERTY_SUCCESS(
+      loon_transaction_open(TEST_BASE_PATH, &props, base, -1, LOON_TRANSACTION_RESOLVE_OVERWRITE, 1, &txn));
+  expect_invalid_properties(0, &group);
+  expect_invalid_properties(txn, NULL);
+  LoonColumnGroup invalid = group;
+  invalid.num_of_columns = 0;
+  expect_invalid_properties(txn, &invalid);
+  invalid = group;
+  invalid.columns = NULL;
+  expect_invalid_properties(txn, &invalid);
+  invalid = group;
+  invalid.files = NULL;
+  expect_invalid_properties(txn, &invalid);
+  invalid = group;
+  invalid.format = NULL;
+  expect_invalid_properties(txn, &invalid);
+  columns[0] = NULL;
+  expect_invalid_properties(txn, &group);
+  columns[0] = "100";
+  file.path = NULL;
+  expect_invalid_properties(txn, &group);
+  file.path = "frag";
+  file.property_keys = NULL;
+  expect_invalid_properties(txn, &group);
+  file.property_keys = keys;
+  file.property_values = NULL;
+  expect_invalid_properties(txn, &group);
+  file.property_values = values;
+  keys[1] = keys[0];
+  expect_invalid_properties(txn, &group);
+  keys[1] = "";
+  expect_invalid_properties(txn, &group);
+  keys[1] = NULL;
+  expect_invalid_properties(txn, &group);
+  keys[1] = "removed";
+  values[1] = NULL;
+  expect_invalid_properties(txn, &group);
+  int64_t revision = -1;
+  LoonFFIResult rc = loon_transaction_commit(txn, &revision, NULL);
+  ck_assert(!loon_ffi_is_success(&rc));
+  loon_ffi_free_result(&rc);
+  loon_transaction_destroy(txn);
+
+  // Exported paths include the manifest base. Release all inputs before commit.
+  for (int invalid_batch = 1; invalid_batch >= 0; --invalid_batch) {
+    REQUIRE_PROPERTY_SUCCESS(
+        loon_transaction_open(TEST_BASE_PATH, &props, base, -1, LOON_TRANSACTION_RESOLVE_OVERWRITE, 1, &txn));
+    LoonManifest* manifest = NULL;
+    REQUIRE_PROPERTY_SUCCESS(loon_transaction_get_manifest(txn, &manifest));
+    LoonColumnGroup update = manifest->column_groups.column_group_array[0];
+    LoonColumnGroupFile replacement = update.files[0];
+    update.files = &replacement;
+    char version[] = "1";
+    values[0] = version;
+    replacement.property_keys = keys;
+    replacement.property_values = values;
+    replacement.num_properties = 1;
+    REQUIRE_PROPERTY_SUCCESS(loon_transaction_update_file_properties(txn, &update));
+    const char* stats[] = {"bloom.bin"};
+    REQUIRE_PROPERTY_SUCCESS(loon_transaction_update_stat(txn, "bloom", stats, 1, 4, 5, NULL, NULL, 0));
+    if (invalid_batch) {
+      REQUIRE_PROPERTY_SUCCESS(loon_transaction_update_file_properties(txn, &update));
+    }
+    version[0] = '9';
+    loon_manifest_destroy(manifest);
+    rc = loon_transaction_commit(txn, &revision, NULL);
+    if (invalid_batch) {
+      ck_assert(!loon_ffi_is_success(&rc));
+      ck_assert(revision == -1);
+      loon_ffi_free_result(&rc);
+    } else {
+      REQUIRE_PROPERTY_SUCCESS(rc);
+      ck_assert(revision == base + 1);
+    }
+    loon_transaction_destroy(txn);
+  }
+  loon_reset_context();
+  REQUIRE_PROPERTY_SUCCESS(
+      loon_transaction_open(TEST_BASE_PATH, &props, revision, -1, LOON_TRANSACTION_RESOLVE_FAIL, 1, &txn));
+  LoonManifest* result = NULL;
+  REQUIRE_PROPERTY_SUCCESS(loon_transaction_get_manifest(txn, &result));
+  const LoonColumnGroupFile* saved = result->column_groups.column_group_array[0].files;
+  ck_assert(result->stats.num_stats == 1);
+  ck_assert_str_eq(result->stats.stat_keys[0], "bloom");
+  ck_assert(saved[0].num_properties == 1);
+  ck_assert_str_eq(saved[0].property_keys[0], "dataset_version");
+  ck_assert_str_eq(saved[0].property_values[0], "1");
+  loon_manifest_destroy(result);
+  loon_transaction_destroy(txn);
+  clean_test_dir(fs, TEST_BASE_PATH);
+  loon_filesystem_destroy(fs);
+  loon_properties_free(&props);
+}
+
+#undef REQUIRE_PROPERTY_SUCCESS
+
 void run_manifest_suite(void) {
+  RUN_TEST(test_update_file_properties);
+  loon_reset_context();
   RUN_TEST(test_index_invalidation_by_field_id);
   loon_reset_context();
   RUN_TEST(test_manifest_serialization_round_trip);
