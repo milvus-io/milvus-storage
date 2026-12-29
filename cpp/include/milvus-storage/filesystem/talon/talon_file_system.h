@@ -64,6 +64,9 @@ class TalonInputFile : public arrow::io::RandomAccessFile, public NonBlockingRan
 /// Each read captures the routing flag when it starts.
 bool ControlTalonForFile(arrow::io::RandomAccessFile* file, bool enable);
 
+/// Reports whether data reads on `fs` are routed through Talon.
+bool IsTalonDataReadEnabled(const arrow::fs::FileSystem* fs);
+
 /// Creates a Talon read decorator around `origin_fs`.
 ///
 /// No concrete filesystem type is required. `bucket` is the normalized,
