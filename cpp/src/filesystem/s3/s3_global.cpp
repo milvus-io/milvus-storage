@@ -32,6 +32,7 @@
 #include <aws/core/utils/logging/FormattedLogSystem.h>
 
 #include "milvus-storage/common/arrow_util.h"
+#include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/s3/s3_internal.h"
 #include "milvus-storage/filesystem/s3/s3_client.h"
 #ifdef WITH_CRT
@@ -140,6 +141,10 @@ struct AwsInstance {
         ARROW_UNUSED(leaked_shared_ptr);
         return;
       }
+      // Cached filesystems also own credential providers (and their STS clients),
+      // which are not tracked by the S3 client finalizers. Release them before
+      // ShutdownAPI waits for the CRT bootstrap's remaining references.
+      FilesystemCache::getInstance().clean();
 #ifdef WITH_CRT
       // This waits until every holder-owned CRT client has finished its
       // synchronous destructor. No CRT client may outlive ShutdownAPI().
@@ -155,6 +160,10 @@ struct AwsInstance {
 
   private:
   void DoInitialize(const S3GlobalOptions& options) {
+    // Exit handlers run in reverse registration order. Construct the cache before
+    // InitS3 registers its atexit finalizer, so that finalizer can safely clear it
+    // before the cache's static destructor runs (also when S3 is initialized first).
+    FilesystemCache::getInstance();
     Aws::Utils::Logging::LogLevel aws_log_level;
 
 #define LOG_LEVEL_CASE(level_name)                             \
