@@ -13,7 +13,7 @@ s3-crt-async = []
 talon = ["dep:talon", "s3-crt-async"]
 
 [dependencies]
-talon = { package = "talon-rust-client", git = "https://github.com/milvus-io/talon.git", rev = "e9ceaf494f44478f3a40d94953acae1d179d5de1", optional = true }
+talon = { package = "talon-rust-client", git = "https://github.com/milvus-io/talon.git", rev = "803f41c494bdaf41c94324249053d66dff9aa031", optional = true }
 
 # common dependencies
 anyhow = "1.0.99"
