@@ -5,7 +5,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 results="${PWD%/*}/benchmark-results"
 mkdir -p "$results"
 # A failed build must not publish an earlier job's samples or report.
-rm -f "$results"/{summary.json,summary.html,registrations.txt,system-info.txt,run-{1,2,3}.{json,log}}
+rm -f "$results"/{summary.json,summary.html,summary.feishu.json,registrations.txt,system-info.txt,run-{1,2,3}.{json,log}}
 
 if [[ -f "$HOME/.venv-conan2/bin/activate" ]]; then
     source "$HOME/.venv-conan2/bin/activate"

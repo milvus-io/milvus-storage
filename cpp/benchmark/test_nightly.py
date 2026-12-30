@@ -107,6 +107,40 @@ class NightlyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             nightly.summarize(runs[:2], {})
 
+    def test_feishu_latency_and_variation_are_independent(self):
+        report = {
+            "commit": "current",
+            "build": "7",
+            "status": "passed",
+            "runs": 3,
+            "baseline_commit": "0123456789abcdef",
+            "cases": {},
+        }
+        for delta, marker in (
+            (20, "🔴 +20.0%"),
+            (-12, "🟢 -12.0%"),
+            (1, "🔴 +1.0%"),
+            (-1, "🟢 -1.0%"),
+            (0.5, "⚪ +0.5%"),
+            (-0.2, "⚪ -0.2%"),
+            (0, "⚪ +0.0%"),
+            (None, "无基线"),
+        ):
+            with self.subTest(delta=delta):
+                report["cases"]["Typical/Take/1000"] = {
+                    "median_ms": 7.3,
+                    "change_pct": delta,
+                    "cv_pct": 11,
+                    "warning": True,
+                }
+                payload = nightly.render_feishu(report)
+                self.assertEqual(set(payload), {"commit", "build", "status", "lines"})
+                self.assertEqual(payload["build"], "7")
+                self.assertEqual(payload["commit"], "current")
+                self.assertIn("1 项波动告警", payload["lines"][0])
+                self.assertIn("0123456789ab", payload["lines"][1])
+                self.assertEqual(payload["lines"][2], f"Typical/Take/1000\n7.300 ms · {marker} · CV 11.0% ⚠️")
+
     @patch.dict("os.environ", {"BENCHMARK_BASELINE": ""})
     @patch("nightly.subprocess.check_output")
     @patch("nightly.subprocess.run")
@@ -124,6 +158,11 @@ class NightlyTest(unittest.TestCase):
             self.assertEqual(run.call_count, 3)
             self.assertEqual(len(list(output.glob("run-*.json"))), 3)
             self.assertIn(f"{len(self.names)} cases", (output / "summary.html").read_text())
+            self.assertIn("<th>Latency vs baseline</th>", (output / "summary.html").read_text())
+            feishu = output / "summary.feishu.json"
+            first = json.loads(feishu.read_text())
+            self.assertEqual(first["status"], "passed")
+            self.assertEqual(sum("无基线" in line for line in first["lines"]), len(self.records))
 
             # The previous suite can have renamed or retired cases.
             last = output / "last-success.json"
@@ -142,12 +181,21 @@ class NightlyTest(unittest.TestCase):
             self.assertEqual(current["expected_cases"], len(self.records))
             self.assertEqual(current["cases"][self.names[0]]["change_pct"], 0)
             self.assertIn("New&lt;workload&gt;", (output / "summary.html").read_text())
+            self.assertIn("⚪ +0.0%", (output / "summary.html").read_text())
+            lines = json.loads(feishu.read_text())["lines"]
+            self.assertTrue(any(self.names[0] in line and "⚪ +0.0%" in line for line in lines))
+            self.assertTrue(any(added in line and "无基线" in line for line in lines))
+            self.assertFalse(any(retired in line for line in lines))
 
             self.records[0].update(error_occurred=True, error_message="cleanup failed <test>")
             with self.assertRaisesRegex(SystemExit, "cleanup failed"):
                 nightly.main(output)
             self.assertIn("&lt;test&gt;", (output / "summary.html").read_text())
             self.assertEqual(last.read_text(), saved)
+            failed = json.loads(feishu.read_text())
+            self.assertEqual(failed["status"], "failed")
+            self.assertNotIn("cleanup failed", feishu.read_text())
+            self.assertNotIn(self.names[0], feishu.read_text())
 
             registrations.return_value = ""
             with self.assertRaisesRegex(SystemExit, "registration"):

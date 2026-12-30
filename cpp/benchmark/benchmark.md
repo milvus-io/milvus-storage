@@ -171,12 +171,21 @@ each process's JSON and log, and the HTML and JSON summaries. The report shows
 median latency, throughput and reader memory. Real-time CV is the sample
 standard deviation divided by the mean. A CV above 10% produces a warning.
 
+`summary.feishu.json` contains `commit`, `build`, `status` and plain-text `lines`.
+The first line summarizes the run. On success, the remaining lines show the
+baseline commit when available and the full name, median latency, signed
+change and CV of each case. A failed run produces a short notice. The sender
+checks the build and commit and supplies its own recipients and links.
+
 The first successful run saves `last-success.json`. A reused workspace compares
 the next run with this file. For a clean workspace, set `BENCHMARK_BASELINE`
 to the absolute path of a previous successful `summary.json` outside the output
 directory. Only matching cases are compared. New cases have no previous time,
 and retired cases do not block a run. Positive latency changes indicate a
 slowdown. Failed runs leave the last successful baseline intact.
+HTML and Feishu mark changes under 1% in magnitude with ⚪, decreases of at
+least 1% with 🟢 and increases of at least 1% with 🔴. Cases without a baseline
+show `—` in HTML and `无基线` in Feishu.
 
 ### Daily cases
 

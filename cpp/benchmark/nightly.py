@@ -158,6 +158,31 @@ def summarize(runs, previous):
     return cases
 
 
+def latency_change(delta):
+    if delta is None:
+        return None
+    icon = "⚪" if abs(delta) < 1 else "🟢" if delta < 0 else "🔴"
+    return f"{icon} {delta:+.1f}%"
+
+
+def render_feishu(report):
+    # Only produce text. The sender owns credentials, links and recipient selection.
+    payload = {key: report[key] for key in ("commit", "build", "status")}
+    if report["status"] != "passed":
+        return {**payload, "lines": ["测试失败，请查看完整报告中的失败阶段和用例。"]}
+
+    cases = report["cases"]
+    warnings = sum(case["warning"] for case in cases.values())
+    lines = [f"{len(cases)} 项通过 · {report['runs']} 轮 · {warnings} 项波动告警"]
+    if report.get("baseline_commit"):
+        lines.append(f"耗时基线 {report['baseline_commit'][:12]}（负值更快，正值更慢）")
+    for name, case in cases.items():
+        change = latency_change(case.get("change_pct")) or "无基线"
+        warning = " ⚠️" if case["warning"] else ""
+        lines.append(f"{name}\n{case['median_ms']:.3f} ms · {change} · CV {case['cv_pct']:.1f}%{warning}")
+    return {**payload, "lines": lines}
+
+
 def render(report):
     def number(value, spec=",.2f"):
         return "—" if value is None else format(value, spec)
@@ -187,19 +212,18 @@ pre{color:#992d2d;white-space:pre-wrap}
         if baseline:
             lines.append(
                 f"<p>Compared with {escape(baseline[:12])} · {escape(report['baseline_utc'])}. "
-                "Positive changes mean higher latency.</p>"
+                "Positive values mean higher latency.</p>"
             )
         else:
             lines.append("<p>First measurement. No previous successful run available.</p>")
         lines.append("""<section><table><thead><tr><th>Workload</th><th>Format</th><th>Median ms</th>
-<th>Previous ms</th><th>Change</th><th>CV</th><th>Rows/s</th><th>MiB/s</th><th>Reader RSS Δ MiB</th>
+<th>Previous ms</th><th>Latency vs baseline</th><th>CV</th><th>Rows/s</th><th>MiB/s</th><th>Reader RSS Δ MiB</th>
 </tr></thead><tbody>""")
         for name, case in sorted(cases.items(), key=lambda item: (item[1]["operation"], item[1]["format"])):
             cv = f'{case["cv_pct"]:.1f}%'
             if case["warning"]:
                 cv = f'<b class="warn">WARN {cv}</b>'
-            delta = case["change_pct"]
-            change = "—" if delta is None else f"{delta:+.1f}%"
+            change = latency_change(case["change_pct"]) or "—"
             lines.append(
                 f'<tr><td title="{escape(name)}">{escape(case["operation"])}</td><td>{escape(case["format"])}</td>'
                 f'<td>{case["median_ms"]:.3f}</td><td>{number(case["previous_ms"], ".3f")}</td><td>{change}</td>'
@@ -264,6 +288,9 @@ def main(output):
     summary = json.dumps(report, indent=2, allow_nan=False) + "\n"
     (output / "summary.json").write_text(summary)
     (output / "summary.html").write_text(render(report), encoding="utf-8")
+    (output / "summary.feishu.json").write_text(
+        json.dumps(render_feishu(report), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     if "error" in report:
         sys.exit(report["error"])
     for name, case in report["cases"].items():
