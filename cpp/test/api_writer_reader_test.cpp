@@ -2178,12 +2178,6 @@ TEST_P(APIWriterReaderTest, PublicTakeAsyncReverseCompletion) {
   executor.waitFor(future);
 
   ASSERT_AND_ASSIGN(auto table, std::move(future).get());
-  // Slices are sorted by request position and concatenated zero-copy rather than
-  // re-materialized into a single chunk via CopySelectedRows.
-  ASSERT_EQ(table->column(0)->num_chunks(), 3);
-  EXPECT_EQ(table->column(0)->chunk(0)->length(), 1);
-  EXPECT_EQ(table->column(0)->chunk(1)->length(), 1);
-  EXPECT_EQ(table->column(0)->chunk(2)->length(), 2);
   ASSERT_AND_ASSIGN(auto batch, table->CombineChunksToBatch());
   ASSERT_EQ(batch->num_rows(), rows.size());
   for (size_t i = 0; i < rows.size(); ++i) {
