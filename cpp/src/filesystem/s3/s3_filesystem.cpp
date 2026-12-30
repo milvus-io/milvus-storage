@@ -414,11 +414,10 @@ class StringViewStream : Aws::Utils::Stream::PreallocatedStreamBuf, public std::
         std::iostream(this) {}
 };
 
-// Successful range responses fit in the caller's buffer and are written there
-// directly, without an intermediate buffer. CRT also rewinds this stream to
-// write error XML, which can exceed the requested range size. This stream does
-// not inspect HTTP status: it allocates overflow storage only when a write no
-// longer fits, so a small error response can still use the caller's buffer.
+// For ranged GETs, aws-c-s3 bounds each successful part to its requested size
+// before invoking the body callback. The CRT client also rewinds this stream
+// to write error XML, which can exceed the caller's buffer. Allow the stream
+// to grow in that case so the SDK can parse the full service error.
 class S3ReadStream final : private std::streambuf, public std::iostream {
   using Traits = std::char_traits<char>;
   using Position = std::streampos;
@@ -576,19 +575,28 @@ arrow::Result<S3Model::GetObjectResult> GetObjectRange(
   req.SetBucket(ToAwsString(path.bucket));
   req.SetKey(ToAwsString(path.key));
   req.SetRange(ToAwsString(FormatRange(start, length)));
-  req.SetResponseStreamFactory(AwsWriteableStreamFactory(out, length));
-  req.SetHeadersReceivedEventHandler([](const Aws::Http::HttpRequest*, Aws::Http::HttpResponse* response) {
-    if (static_cast<int>(response->GetResponseCode()) >= 300) {
-      // Error XML is unrelated to the requested range size. Switch streams
-      // before receiving it so the SDK can parse the complete service error.
+  // Bound successful responses to the caller's buffer even if the server ignores Range.
+  req.SetResponseStreamFactory([out, length] { return Aws::New<StringViewStream>("", out, length); });
+  req.SetHeadersReceivedEventHandler([redirected = false](const Aws::Http::HttpRequest* request,
+                                                          Aws::Http::HttpResponse* response) mutable {
+    const auto status = static_cast<int>(response->GetResponseCode());
+    if (status >= 300) {
+      // Error XML can be larger than the requested range.
+      redirected = status < 400;
       response->SwapResponseStreamOwnership() =
           Aws::Utils::Stream::ResponseStream(Aws::Utils::Stream::DefaultResponseStreamFactoryMethod);
+    } else if (redirected) {
+      // libcurl reuses the response across redirects. Restore the bounded stream for the final body.
+      response->SwapResponseStreamOwnership() = Aws::Utils::Stream::ResponseStream(request->GetResponseStreamFactory());
     }
   });
   auto outcome = client->GetObject(req);
   if (!outcome.IsSuccess()) {
     return ErrorToStatus("GetObject", outcome.GetError());
   }
+  // This stream starts at zero. Content-Length may be missing or retained from a redirect.
+  auto& result = outcome.GetResult();
+  result.SetContentLength(static_cast<int64_t>(result.GetBody().tellp()));
   return outcome.GetResultWithOwnership();
 }
 
@@ -683,11 +691,8 @@ class ObjectInputFile final : public arrow::io::RandomAccessFile {
     ARROW_ASSIGN_OR_RAISE(S3Model::GetObjectResult result,
                           GetObjectRange(client_lock.get(), path_, position, nbytes, out));
 
-    // The response body has already been written into the caller-provided
-    // PreallocatedStreamBuf. If the requested range extends past EOF, the
-    // buffer capacity is still `nbytes`, but the server returns a shorter 206
-    // body. Use the response Content-Length as the actual bytes read instead
-    // of consuming the stream and trusting gcount().
+    // GetObjectRange reports the bytes written to the caller's buffer, which can be
+    // fewer than requested when a range extends past EOF.
     const auto response_content_length = result.GetContentLength();
     if (response_content_length < 0 || response_content_length > nbytes) {
       return arrow::Status::IOError("Unexpected GetObject Content-Length ", response_content_length,
