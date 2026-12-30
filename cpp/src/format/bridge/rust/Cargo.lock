@@ -8543,8 +8543,8 @@ checksum = "f764005d11ee5f36500a149ace24e00e3da98b0158b3e2d53a7495660d3f4d60"
 
 [[package]]
 name = "talon-backend"
-version = "0.4.1"
-source = "git+https://github.com/milvus-io/talon.git?rev=e9ceaf494f44478f3a40d94953acae1d179d5de1#e9ceaf494f44478f3a40d94953acae1d179d5de1"
+version = "0.4.4"
+source = "git+https://github.com/milvus-io/talon.git?rev=803f41c494bdaf41c94324249053d66dff9aa031#803f41c494bdaf41c94324249053d66dff9aa031"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -8572,8 +8572,8 @@ dependencies = [
 
 [[package]]
 name = "talon-cache-client"
-version = "0.4.1"
-source = "git+https://github.com/milvus-io/talon.git?rev=e9ceaf494f44478f3a40d94953acae1d179d5de1#e9ceaf494f44478f3a40d94953acae1d179d5de1"
+version = "0.4.4"
+source = "git+https://github.com/milvus-io/talon.git?rev=803f41c494bdaf41c94324249053d66dff9aa031#803f41c494bdaf41c94324249053d66dff9aa031"
 dependencies = [
  "bytes",
  "futures",
@@ -8588,8 +8588,8 @@ dependencies = [
 
 [[package]]
 name = "talon-core"
-version = "0.4.1"
-source = "git+https://github.com/milvus-io/talon.git?rev=e9ceaf494f44478f3a40d94953acae1d179d5de1#e9ceaf494f44478f3a40d94953acae1d179d5de1"
+version = "0.4.4"
+source = "git+https://github.com/milvus-io/talon.git?rev=803f41c494bdaf41c94324249053d66dff9aa031#803f41c494bdaf41c94324249053d66dff9aa031"
 dependencies = [
  "async-trait",
  "bytes",
@@ -8608,8 +8608,8 @@ dependencies = [
 
 [[package]]
 name = "talon-rust-client"
-version = "0.4.1"
-source = "git+https://github.com/milvus-io/talon.git?rev=e9ceaf494f44478f3a40d94953acae1d179d5de1#e9ceaf494f44478f3a40d94953acae1d179d5de1"
+version = "0.4.4"
+source = "git+https://github.com/milvus-io/talon.git?rev=803f41c494bdaf41c94324249053d66dff9aa031#803f41c494bdaf41c94324249053d66dff9aa031"
 dependencies = [
  "futures",
  "talon-backend",
@@ -8624,8 +8624,8 @@ dependencies = [
 
 [[package]]
 name = "talon-telemetry"
-version = "0.4.1"
-source = "git+https://github.com/milvus-io/talon.git?rev=e9ceaf494f44478f3a40d94953acae1d179d5de1#e9ceaf494f44478f3a40d94953acae1d179d5de1"
+version = "0.4.4"
+source = "git+https://github.com/milvus-io/talon.git?rev=803f41c494bdaf41c94324249053d66dff9aa031#803f41c494bdaf41c94324249053d66dff9aa031"
 dependencies = [
  "pin-project-lite",
  "scoped-tls",
@@ -8635,8 +8635,8 @@ dependencies = [
 
 [[package]]
 name = "talon-transport"
-version = "0.4.1"
-source = "git+https://github.com/milvus-io/talon.git?rev=e9ceaf494f44478f3a40d94953acae1d179d5de1#e9ceaf494f44478f3a40d94953acae1d179d5de1"
+version = "0.4.4"
+source = "git+https://github.com/milvus-io/talon.git?rev=803f41c494bdaf41c94324249053d66dff9aa031#803f41c494bdaf41c94324249053d66dff9aa031"
 dependencies = [
  "anyhow",
  "bincode",
