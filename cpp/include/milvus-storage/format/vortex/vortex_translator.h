@@ -47,6 +47,8 @@ class VortexCellGuard {
   milvus::cachinglayer::ResourceUsage CellByteSize() const;
 
   private:
+  friend class VortexTranslator;
+
   VortexCellMetasPtr cell_metas_;
   uint64_t cell_id_ = 0;
   std::shared_ptr<VortexRangeFile> range_file_;

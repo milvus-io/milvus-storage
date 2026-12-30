@@ -15,6 +15,7 @@
 #include "milvus-storage/format/vortex/vortex_translator.h"
 
 #include <algorithm>
+#include <deque>
 #include <exception>
 #include <limits>
 #include <mutex>
@@ -215,7 +216,7 @@ folly::coro::Task<VortexTranslator::CellResults> VortexTranslator::LoadCells(
     CheckCellId(cid, cell_metas_->size());
     range_count += (*cell_metas_)[cid].flat_segment_ranges.size();
   }
-  // Validate the whole request before creating guards: their destructors punch the ranges.
+  // Sync guards own the ranges immediately. Async guards take ownership only after all writes succeed.
   CellResults cells;
   cells.reserve(cids.size());
   std::vector<ByteRange> ranges;
@@ -223,7 +224,8 @@ folly::coro::Task<VortexTranslator::CellResults> VortexTranslator::LoadCells(
   for (const auto cid : cids) {
     const auto& segments = (*cell_metas_)[cid].flat_segment_ranges;
     ranges.insert(ranges.end(), segments.begin(), segments.end());
-    cells.emplace_back(cid, std::make_unique<VortexCellGuard>(cell_metas_, static_cast<uint64_t>(cid), range_file_));
+    cells.emplace_back(cid, std::make_unique<VortexCellGuard>(cell_metas_, static_cast<uint64_t>(cid),
+                                                              async_load_ ? nullptr : range_file_));
   }
   ranges = MergeByteRanges(std::move(ranges));
   check_status();
@@ -250,7 +252,10 @@ folly::coro::Task<VortexTranslator::CellResults> VortexTranslator::LoadCells(
     std::call_once(first, [&] { failure = std::current_exception(); });
     stop.requestCancellation();
   };
-  auto read_window = [&](int64_t offset, int64_t length, cache::LoadAdmissionLease lease) -> folly::coro::Task<void> {
+  // Appending windows keeps references stable. Each worker marks only its own slot.
+  std::deque<ByteRange> attempted_writes;
+  auto read_window = [&](int64_t offset, int64_t length, cache::LoadAdmissionLease lease,
+                         ByteRange& attempted) -> folly::coro::Task<void> {
     // The lease must cover the remote buffer until the local write completes.
     (void)lease;
     try {
@@ -297,6 +302,8 @@ folly::coro::Task<VortexTranslator::CellResults> VortexTranslator::LoadCells(
         if (token.isCancellationRequested()) {
           return;
         }
+        // A failed WriteAt may already have modified part of this window.
+        attempted = {static_cast<uint64_t>(offset), static_cast<uint64_t>(length)};
         check_status(range_file_->WriteAt(offset, data));
       };
       if (async_load_->use_local_io_pool) {
@@ -323,7 +330,9 @@ folly::coro::Task<VortexTranslator::CellResults> VortexTranslator::LoadCells(
         if (token.isCancellationRequested()) {
           break;
         }
-        scope.add(folly::coro::co_withExecutor(executor.copy(), read_window(offset, length, std::move(lease))));
+        auto& attempted = attempted_writes.emplace_back();
+        scope.add(
+            folly::coro::co_withExecutor(executor.copy(), read_window(offset, length, std::move(lease), attempted)));
         offset += length;
       }
       if (token.isCancellationRequested()) {
@@ -335,6 +344,17 @@ folly::coro::Task<VortexTranslator::CellResults> VortexTranslator::LoadCells(
   }
   // Never punch partially written ranges while another window can still fill them.
   co_await scope.joinAsync();
+  if (failure || caller.isCancellationRequested()) {
+    for (const auto& range : attempted_writes) {
+      if (range.length != 0) {
+        range_file_->Punch(range.offset, range.length);
+      }
+    }
+  } else {
+    for (auto& [_, guard] : cells) {
+      guard->range_file_ = range_file_;
+    }
+  }
   // Match Raw: only caller cancellation takes precedence over the first window failure.
   check_status();
   if (failure) {
