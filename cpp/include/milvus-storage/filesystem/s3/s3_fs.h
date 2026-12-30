@@ -36,11 +36,12 @@ namespace milvus_storage {
 /// Shared AWS credential-source policy for storage filesystems and external
 /// callers such as Milvus ChunkManager.
 ///
-/// Initial lookup order: environment AK/SK (with an optional session token),
-/// then STS Web Identity (IRSA). EC2 instance-profile credentials are added last
-/// only when AWS_EC2_METADATA_ENABLE equals "true", ignoring case, at construction.
-/// No profile, SSO, or container credential providers are added. With EC2 enabled,
-/// an IRSA failure can fall back to the Node Role, which the SDK chain may cache.
+/// IAM mode selects one source at construction in AWS SDK order: environment
+/// keys, shared credentials file, credential process, Web Identity (IRSA),
+/// SSO, container (EKS Pod Identity or ECS task role), then the EC2 instance
+/// profile unless AWS_EC2_METADATA_DISABLED is "true" (case-insensitive).
+/// Credential retrieval failures never select a different source.
+/// An invalid selected container endpoint leaves the chain empty.
 /// Construct and destroy this provider within the initialized AWS SDK lifetime.
 class AwsCredentialsProviderChain final : public Aws::Auth::AWSCredentialsProviderChain {
   public:

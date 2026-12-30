@@ -14,13 +14,23 @@
 
 #include "milvus-storage/filesystem/s3/s3_fs.h"
 
+#include <arpa/inet.h>
 #include <cstdlib>
+#include <fstream>
 #include <mutex>
 #include <sstream>
 
 #include <curl/curl.h>
 #include <aws/core/auth/AWSCredentials.h>
+#include <aws/core/auth/AWSCredentialsProvider.h>
+#include <aws/core/auth/GeneralHTTPCredentialsProvider.h>
+#include <aws/core/auth/SSOCredentialsProvider.h>
 #include <aws/core/auth/STSCredentialsProvider.h>
+#include <aws/core/client/ClientConfiguration.h>
+#include <aws/core/client/DefaultRetryStrategy.h>
+#include <aws/core/config/ConfigAndCredentialsCacheManager.h>
+#include <aws/core/http/URI.h>
+#include <aws/core/internal/AWSHttpResourceClient.h>
 #include <aws/core/platform/Environment.h>
 #include <aws/core/utils/StringUtils.h>
 #include <aws/core/utils/logging/ConsoleLogSystem.h>
@@ -34,6 +44,7 @@
 #include <aws/s3/model/PutObjectRequest.h>
 
 #include <arrow/status.h>
+#include <arrow/util/logging.h>
 #include <arrow/util/uri.h>
 
 #include "milvus-storage/common/constants.h"
@@ -50,13 +61,167 @@
 
 namespace milvus_storage {
 
-AwsCredentialsProviderChain::AwsCredentialsProviderChain() {
-  AddProvider(std::make_shared<Aws::Auth::EnvironmentAWSCredentialsProvider>());
-  AddProvider(std::make_shared<Aws::Auth::STSAssumeRoleWebIdentityCredentialsProvider>());
+namespace {
 
-  // Keep Node Role fallback opt-in: the SDK may cache it after an IRSA failure.
-  const auto metadata_enabled = Aws::Environment::GetEnv("AWS_EC2_METADATA_ENABLE");
-  if (Aws::Utils::StringUtils::ToLower(metadata_enabled.c_str()) == "true") {
+using HttpProvider = Aws::Auth::GeneralHTTPCredentialsProvider;
+
+bool IsAllowedContainerUri(const Aws::String& full_uri) {
+  // The SDK defaults unknown schemes to HTTPS and accepts malformed authorities.
+  arrow::util::Uri parsed;
+  if (!parsed.Parse(full_uri.c_str()).ok() || parsed.host().empty() || full_uri.find('#') != Aws::String::npos) {
+    return false;
+  }
+  // Parsed fields cannot distinguish absent userinfo and port from empty ones.
+  const auto separator = full_uri.find("://");
+  if (separator == Aws::String::npos) {
+    return false;
+  }
+  const auto start = separator + 3;
+  const auto authority = full_uri.substr(start, full_uri.find_first_of("/?#", start) - start);
+  if (authority.empty() || authority.find('@') != Aws::String::npos || authority.back() == ':') {
+    return false;
+  }
+  const auto scheme = Aws::Utils::StringUtils::ToLower(parsed.scheme().c_str());
+  const Aws::Http::URI uri(full_uri);
+  const auto host = Aws::Utils::StringUtils::ToLower(uri.GetAuthority().c_str());
+  if (scheme == "https") {
+    return !host.empty();
+  }
+  if (scheme != "http") {
+    return false;
+  }
+  // Validate the literal authority used by the HTTP client without resolving arbitrary hostnames.
+  in_addr address{};
+  return host == HttpProvider::AWS_ECS_CONTAINER_HOST || host == HttpProvider::AWS_EKS_CONTAINER_HOST ||
+         host == "[fd00:ec2::23]" || host == "localhost" || host == "[::1]" || host == "[0:0:0:0:0:0:0:1]" ||
+         (inet_pton(AF_INET, host.c_str(), &address) == 1 && (ntohl(address.s_addr) >> 24) == 127);
+}
+
+bool IsValidContainerToken(const Aws::String& token) {
+  return token.find_first_of("\r\n") == Aws::String::npos && !Aws::Utils::StringUtils::Trim(token.c_str()).empty();
+}
+
+class ContainerCredentialsProvider final : public HttpProvider {
+  public:
+  ContainerCredentialsProvider(const std::shared_ptr<Aws::Internal::ECSCredentialsClient>& client,
+                               const Aws::String& token_file)
+      : HttpProvider(client), client_(client), token_file_(token_file) {}
+
+  Aws::Auth::AWSCredentials GetAWSCredentials() override {
+    const auto credentials = HttpProvider::GetAWSCredentials();
+    // GeneralHTTPCredentialsProvider retains its cache on failed refresh. Reject expired or unparseable timestamps.
+    return credentials.IsExpired() ? Aws::Auth::AWSCredentials{} : credentials;
+  }
+
+  private:
+  void Reload() override {
+    // The SDK holds m_reloadLock exclusively here. A projected token may appear or rotate between refreshes.
+    if (!token_file_.empty()) {
+      std::ifstream input(token_file_.c_str(), std::ios::binary);
+      Aws::String token;
+      std::getline(input, token, '\0');
+      if (!token.empty() && token.back() == '\n') {
+        token.pop_back();
+      }
+      if (!input.eof() || !IsValidContainerToken(token)) {
+        return;
+      }
+      client_->SetToken(std::move(token));
+    }
+    HttpProvider::Reload();
+  }
+
+  const std::shared_ptr<Aws::Internal::ECSCredentialsClient> client_;
+  const Aws::String token_file_;
+};
+
+std::shared_ptr<HttpProvider> MakeContainerProvider(const Aws::String& relative_uri, const Aws::String& full_uri) {
+  if (relative_uri.empty() ? !IsAllowedContainerUri(full_uri) : relative_uri.front() != '/') {
+    return nullptr;
+  }
+  const auto token_file = Aws::Environment::GetEnv(HttpProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE);
+  Aws::String token;
+  if (token_file.empty()) {
+    token = Aws::Environment::GetEnv(HttpProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN);
+    if (!token.empty() && !IsValidContainerToken(token)) {
+      return nullptr;
+    }
+  }
+
+  // Match the SDK resource client's timeouts and retry budget, but disable IMDS before region discovery.
+  Aws::Client::ClientConfiguration config(Aws::Client::ClientConfigurationInitValues{/*shouldDisableIMDS=*/true});
+  config.maxConnections = 2;
+  config.connectTimeoutMs = 1000;
+  config.requestTimeoutMs = 1000;
+  config.retryStrategy = std::make_shared<Aws::Client::DefaultRetryStrategy>(1, 1000);
+  // ECSCredentialsClient concatenates endpoint and resource verbatim, including the query string.
+  const char* endpoint = relative_uri.empty() ? full_uri.c_str() : "http://169.254.170.2";
+  auto client =
+      std::make_shared<Aws::Internal::ECSCredentialsClient>(config, relative_uri.c_str(), endpoint, token.c_str());
+  return std::make_shared<ContainerCredentialsProvider>(client, token_file);
+}
+
+}  // namespace
+
+AwsCredentialsProviderChain::AwsCredentialsProviderChain() {
+  // Select the first configured source. A temporary failure must not switch the SDK to another identity.
+  //
+  //   Environment AK/SK? -------- yes --> Environment
+  //           | no
+  //   Shared profile AK/SK? ----- yes --> Shared credentials file
+  //           | no
+  //   credential_process? ------- yes --> Credential process
+  //           | no
+  //   Web identity token file? -- yes --> IRSA
+  //           | no
+  //   SSO session or start URL? - yes --> SSO
+  //           | no
+  //   Container URI? ------------ yes --> ECS / EKS (invalid configuration stops here)
+  //           | no
+  //   EC2 metadata disabled? ---- yes --> No provider
+  //           | no
+  //   EC2 instance profile
+  if (!Aws::Environment::GetEnv("AWS_ACCESS_KEY_ID").empty() &&
+      !Aws::Environment::GetEnv("AWS_SECRET_ACCESS_KEY").empty()) {
+    AddProvider(std::make_shared<Aws::Auth::EnvironmentAWSCredentialsProvider>());
+    return;
+  }
+
+  const auto profile_name = Aws::Auth::GetConfigProfileName();
+  const auto credentials = Aws::Config::GetCachedCredentials(profile_name);
+  if (!credentials.GetAWSAccessKeyId().empty() && !credentials.GetAWSSecretKey().empty()) {
+    AddProvider(std::make_shared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>(profile_name.c_str()));
+    return;
+  }
+
+  const auto profile = Aws::Config::GetCachedConfigProfile(profile_name);
+  if (!profile.GetCredentialProcess().empty()) {
+    AddProvider(std::make_shared<Aws::Auth::ProcessCredentialsProvider>(profile_name));
+    return;
+  }
+
+  if (!Aws::Environment::GetEnv("AWS_WEB_IDENTITY_TOKEN_FILE").empty() ||
+      !profile.GetValue("web_identity_token_file").empty()) {
+    AddProvider(std::make_shared<Aws::Auth::STSAssumeRoleWebIdentityCredentialsProvider>());
+    return;
+  }
+
+  if (profile.IsSsoSessionSet() || !profile.GetSsoStartUrl().empty()) {
+    AddProvider(std::make_shared<Aws::Auth::SSOCredentialsProvider>(profile_name));
+    return;
+  }
+
+  const auto relative_uri = Aws::Environment::GetEnv(HttpProvider::AWS_CONTAINER_CREDENTIALS_RELATIVE_URI);
+  const auto full_uri = Aws::Environment::GetEnv(HttpProvider::AWS_CONTAINER_CREDENTIALS_FULL_URI);
+  if (!relative_uri.empty() || !full_uri.empty()) {
+    if (auto provider = MakeContainerProvider(relative_uri, full_uri)) {
+      AddProvider(provider);
+    }
+    return;
+  }
+
+  const auto metadata_disabled = Aws::Environment::GetEnv("AWS_EC2_METADATA_DISABLED");
+  if (Aws::Utils::StringUtils::ToLower(metadata_disabled.c_str()) != "true") {
     AddProvider(std::make_shared<Aws::Auth::InstanceProfileCredentialsProvider>());
   }
 }
@@ -225,7 +390,6 @@ void S3FileSystemProducer::InitS3() {
 
 arrow::Result<S3Options> S3FileSystemProducer::CreateS3Options() {
   S3Options options;
-  arrow::util::Uri uri_parser;
 
   // Three cases:
   // 1. no ssl, verifySSL=false
@@ -271,9 +435,18 @@ arrow::Result<S3Options> S3FileSystemProducer::CreateS3Options() {
       if (!provider) {
         return arrow::Status::Invalid("Unknown credentials provider, cloud provider: ", config_.cloud_provider);
       }
-      auto credentials = provider->GetAWSCredentials();
-      assert(!credentials.GetAWSAccessKeyId().empty() && "AWS Access Key ID is empty");
-      assert(!credentials.GetAWSSecretKey().empty() && "AWS Secret Key is empty");
+      if (config_.cloud_provider == "aws") {
+        // Reject a permanently empty chain. A configured source can retry transient failures on first use.
+        if (std::static_pointer_cast<AwsCredentialsProviderChain>(provider)->GetProviders().empty()) {
+          ARROW_LOG(WARNING) << "AWS IAM credential chain is empty. Check the container credential settings and "
+                                "AWS_EC2_METADATA_DISABLED.";
+          return arrow::Status::Invalid("No valid AWS IAM credentials provider configured");
+        }
+      } else {
+        auto credentials = provider->GetAWSCredentials();
+        assert(!credentials.GetAWSAccessKeyId().empty() && "AWS Access Key ID is empty");
+        assert(!credentials.GetAWSSecretKey().empty() && "AWS Secret Key is empty");
+      }
       options.credentials_provider = provider;
     }
   } else {
