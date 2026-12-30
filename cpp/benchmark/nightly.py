@@ -8,6 +8,7 @@ import re
 import statistics
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from datetime import datetime, timezone
 from html import escape
@@ -15,7 +16,8 @@ from pathlib import Path
 
 RUNS = 3
 WARN_CV = 10
-BENCHMARK = ["./build/Release/benchmark/benchmark", "--benchmark_filter=^Typical/"]
+BENCHMARK = "./build/Release/benchmark/benchmark"
+RSS_PREFIX = "Typical/OpenManyFormatReadersRSS_"
 
 
 def registrations(output):
@@ -260,24 +262,46 @@ def main(output):
             report["baseline_utc"] = previous["started_utc"]
 
         stage = "registration"
-        listing = subprocess.check_output(BENCHMARK + ["--benchmark_list_tests=true"], text=True)
+        listing = subprocess.check_output(
+            [BENCHMARK, "--benchmark_filter=^Typical/", "--benchmark_list_tests=true"], text=True
+        )
         (output / "registrations.txt").write_text(listing)
         names = registrations(listing)
         report["expected_cases"] = len(names)
+        # Each RSS sample needs a fresh allocator, including within a single round.
+        ordinary = [name for name in names if not name.startswith(RSS_PREFIX)]
+        groups = [ordinary] if ordinary else []
+        groups.extend([name] for name in names if name.startswith(RSS_PREFIX))
         runs = []
         for i in range(1, RUNS + 1):
             stage = f"run-{i}"
-            raw = output / f"{stage}.json"
             print(f"Running {len(names)} Typical cases ({i}/{RUNS})", flush=True)
-            # A fresh allocator in each process keeps earlier RSS samples from warming up later ones.
-            with (output / f"{stage}.log").open("w") as log:
-                subprocess.run(
-                    BENCHMARK + ["--benchmark_repetitions=1", "--benchmark_out_format=json", f"--benchmark_out={raw}"],
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    check=True,
-                )
-            runs.append(measurements(json.loads(raw.read_text())["benchmarks"], names))
+            run = {}
+            records = {}
+            with tempfile.TemporaryDirectory(dir=output) as tmp, (output / f"{stage}.log").open("w") as log:
+                for index, group in enumerate(groups):
+                    pattern = "^(" + "|".join(map(re.escape, group)) + ")$"
+                    raw = Path(tmp) / f"{index}.json"
+                    subprocess.run(
+                        [
+                            BENCHMARK,
+                            f"--benchmark_filter={pattern}",
+                            "--benchmark_repetitions=1",
+                            "--benchmark_out_format=json",
+                            f"--benchmark_out={raw}",
+                        ],
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        check=True,
+                    )
+                    part = json.loads(raw.read_text())
+                    if index == 0:
+                        merged = part
+                    run.update(measurements(part["benchmarks"], group))
+                    records.update((record["name"], record) for record in part["benchmarks"])
+            merged["benchmarks"] = [records[name] for name in names]
+            (output / f"{stage}.json").write_text(json.dumps(merged, indent=2) + "\n")
+            runs.append({name: run[name] for name in names})
             report["runs"] = len(runs)
         stage = "summary"
         report["cases"] = summarize(runs, previous.get("cases", {}))

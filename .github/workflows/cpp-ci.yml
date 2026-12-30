@@ -25,6 +25,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test nightly benchmark harness
+        run: python3 -m unittest discover -s cpp/benchmark -p 'test_nightly.py'
+
       - name: Install dependencies
         uses: aminya/setup-cpp@v1
         with:

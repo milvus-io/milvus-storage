@@ -157,17 +157,19 @@ and Python bindings off and records the actual values in `system-info.txt`
 because a reused CMake cache can retain earlier settings.
 The script discovers `^Typical/` cases once with `--benchmark_list_tests`
 and saves the list in `registrations.txt`. Add or remove cases in C++ only.
-An empty or duplicate registration list fails the job. Three separate
-processes must each return exactly the discovered names once, with valid
-timings and no errors or skips. For workloads that emit `expected_rows`,
-the script also validates rows per iteration and throughput.
+An empty or duplicate registration list fails the job. Each of the three
+rounds runs the non-RSS cases together and each `OpenManyFormatReadersRSS_*`
+case in its own process. Each process must return its assigned cases exactly
+once, with valid timings and no errors or skips. For workloads that emit
+`expected_rows`, the script also validates rows per iteration and throughput.
 The script ignores `CUSTOM_SEGMENT_PATH` and uses repeatable synthetic inputs.
 
 ### Jenkins artifacts
 
 Archive `benchmark-results/` from the repository root, including on failure.
-The directory contains build and system information, the registration list,
-each process's JSON and log, and the HTML and JSON summaries. The report shows
+Each round produces one log and one JSON file with the first process's
+context and all records in registration order. The directory also contains
+build and system information, the registration list and summaries showing
 median latency, throughput and reader memory. Real-time CV is the sample
 standard deviation divided by the mean. A CV above 10% produces a warning.
 

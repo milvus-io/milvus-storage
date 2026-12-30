@@ -1,6 +1,7 @@
 """Regression tests for the nightly benchmark checks, without a storage server."""
 
 import json
+import re
 import tempfile
 import unittest
 from copy import deepcopy
@@ -27,6 +28,12 @@ class NightlyTest(unittest.TestCase):
                 expected_rows=100,
                 readers=4,
                 **{"rows/s": 50000, "throughput(MB/s)": 1},
+            ),
+            dict(
+                timing,
+                name="Typical/OpenManyFormatReadersRSS_Vortex/1/50/iterations:1/real_time",
+                reader_count=50,
+                **{"rss_reader_delta(KB)": 2048},
             ),
             dict(
                 timing,
@@ -145,9 +152,14 @@ class NightlyTest(unittest.TestCase):
     @patch("nightly.subprocess.check_output")
     @patch("nightly.subprocess.run")
     def test_publish_and_preserve_last_success(self, run, registrations):
+        groups = []
+
         def produce(args, **kwargs):
+            (pattern,) = [arg.split("=", 1)[1] for arg in args if arg.startswith("--benchmark_filter=")]
+            records = [r for r in self.records if re.search(pattern, r["name"])]
+            groups.append([r["name"] for r in records])
             path = Path(args[-1].split("=", 1)[1])
-            path.write_text(json.dumps({"benchmarks": self.records}))
+            path.write_text(json.dumps({"context": {"num_cpus": 8}, "benchmarks": records}))
 
         run.side_effect = produce
         registrations.return_value = "\n".join(self.names)
@@ -155,8 +167,13 @@ class NightlyTest(unittest.TestCase):
             output = Path(directory)
             (output / "system-info.txt").write_text("first\n")
             nightly.main(output)
-            self.assertEqual(run.call_count, 3)
+            scan, parquet_rss, read, vortex_rss, take = self.names
+            self.assertEqual(groups, [[scan, read, take], [parquet_rss], [vortex_rss]] * 3)
             self.assertEqual(len(list(output.glob("run-*.json"))), 3)
+            for i in range(1, 4):
+                data = json.loads((output / f"run-{i}.json").read_text())
+                self.assertEqual(data["context"]["num_cpus"], 8)
+                self.assertEqual(data["benchmarks"], self.records)
             self.assertIn(f"{len(self.names)} cases", (output / "summary.html").read_text())
             self.assertIn("<th>Latency vs baseline</th>", (output / "summary.html").read_text())
             feishu = output / "summary.feishu.json"
@@ -167,7 +184,7 @@ class NightlyTest(unittest.TestCase):
             # The previous suite can have renamed or retired cases.
             last = output / "last-success.json"
             retired = self.records.pop()["name"]
-            added = "Typical/New<workload>/size:99/real_time"
+            added = "Typical/New<workload>+/size:99/real_time"
             self.records.append(dict(name=added, run_type="iteration", time_unit="ms", real_time=1, iterations=1))
             self.records.pop(1)
             registrations.return_value = "\n".join(r["name"] for r in self.records)
@@ -198,9 +215,10 @@ class NightlyTest(unittest.TestCase):
             self.assertNotIn(self.names[0], feishu.read_text())
 
             registrations.return_value = ""
+            run.reset_mock()
             with self.assertRaisesRegex(SystemExit, "registration"):
                 nightly.main(output)
-            self.assertEqual(run.call_count, 7)
+            run.assert_not_called()
             self.assertEqual(last.read_text(), saved)
 
 
