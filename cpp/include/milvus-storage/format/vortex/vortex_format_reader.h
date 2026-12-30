@@ -86,10 +86,9 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
                                                                   const api::ColumnGroupFile& file);
   };
 
-  // reader.vortex.buffer_reference defaults to off. Both opt-in modes require
-  // supports_zero_copy() and immutable ReadAt buffers through the last slice,
-  // even after Close or release on another thread. Use exact when the file
-  // cannot also guarantee immutability of gaps in coalesced reads.
+  // Enabling reader.vortex.buffer_reference disables I/O coalescing. The file
+  // must support zero-copy reads and keep each requested range immutable
+  // through the last slice, even after Close or release on another thread.
   VortexFormatReader(const std::shared_ptr<arrow::fs::FileSystem>& fs,
                      const std::shared_ptr<arrow::Schema>& schema,
                      const std::string& path,

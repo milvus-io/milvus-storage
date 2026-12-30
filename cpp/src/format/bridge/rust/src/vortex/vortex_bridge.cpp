@@ -250,7 +250,7 @@ arrow::Result<std::unique_ptr<VortexFile>> VortexFile::OpenUnique(uint8_t* fs_ra
                                                                   uint64_t footer_size,
                                                                   bool cache_initial_read,
                                                                   KeyRetriever key_retriever,
-                                                                  ffi::BufferReference reference) {
+                                                                  bool reference) {
   try {
     rust::Str rust_path(path);
     std::unique_ptr<CppKeyRetrieverContext> key_ctx;

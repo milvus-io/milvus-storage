@@ -1017,24 +1017,23 @@ TEST_F(VortexLocalFormatTest, ReferenceOwnedBuffersOnlyForDataReads) {
   ASSERT_AND_ASSIGN(auto cells, BuildVortexGroupCellMetas(footer, data_columns()));
   ASSERT_FALSE(cells->empty());
   const auto ordinary = VortexFormatReader::MetaTrait::cache_key(file);
-  for (const std::string mode : {"off", "exact", "coalesced"}) {
-    SCOPED_TRACE(mode);
+  for (bool reference : {false, true}) {
+    SCOPED_TRACE(reference);
     auto props = std::make_shared<api::Properties>(properties_);
-    if (mode != "off") {
-      ASSERT_EQ(api::SetValue(*props, PROPERTY_READER_VORTEX_BUFFER_REFERENCE, mode.c_str()), std::nullopt);
-    }
-    EXPECT_EQ(VortexFormatReader::MetaTrait::cache_key(file, props) == ordinary, mode == "off");
-    // Reference modes must ignore data cached with the footer.
-    if (mode == "off") {
+    if (reference) {
+      ASSERT_EQ(api::SetValue(*props, PROPERTY_READER_VORTEX_BUFFER_REFERENCE, "true"), std::nullopt);
+    } else {
+      // Reference reads must bypass the footer cache even with the default setting.
       ASSERT_EQ(api::SetValue(*props, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ, "false"), std::nullopt);
     }
+    EXPECT_EQ(VortexFormatReader::MetaTrait::cache_key(file, props) == ordinary, !reference);
     for (bool async : {false, true}) {
       SCOPED_TRACE(async);
       auto source_fs = std::make_shared<InMemoryVortexRangeFileSystem>();
       ASSERT_AND_ASSIGN(auto input, source_fs->GetInMemoryFile(test_file_name_));
       ASSERT_STATUS_OK(input->WriteAt(0, data));
       input->backing = data;
-      if (mode == "exact") {
+      if (reference) {
         for (const auto& cell : *cells) {
           input->allowed_segments.insert(input->allowed_segments.end(), cell.flat_segment_ranges.begin(),
                                          cell.flat_segment_ranges.end());
@@ -1049,16 +1048,21 @@ TEST_F(VortexLocalFormatTest, ReferenceOwnedBuffersOnlyForDataReads) {
       const std::vector<int64_t> indices{0, 1};
       ASSERT_AND_ASSIGN(auto taken, async ? reader->take_async(indices).get() : reader->take(indices));
       EXPECT_TRUE(taken->column(0)->Equals(arrow::ChunkedArray(record_batches_[0]->column(0)->Slice(0, 2))));
-      EXPECT_EQ(input->buffer_reads.exchange(0) > 0, mode != "off");
+      EXPECT_EQ(input->buffer_reads.exchange(0) > 0, reference);
 
       VortexReadPlan plan;
       plan.op = VortexReadPlan::RangeScan{.ranges = {{0, static_cast<uint64_t>(recordBatchsRows())}}};
       ASSERT_AND_ASSIGN(auto stream, reader->read_with_plan(plan));
       ASSERT_AND_ASSIGN(auto array, arrow::ImportChunkedArray(&stream));
       EXPECT_EQ(array->length(), recordBatchsRows());
-      EXPECT_EQ(input->buffer_reads.load() > 0, mode != "off");
+      EXPECT_EQ(input->buffer_reads.exchange(0) > 0, reference);
 
-      if (mode != "off") {
+      // get_chunk requests a larger I/O window. It must still respect segment boundaries.
+      ASSERT_AND_ASSIGN(auto chunk, reader->get_chunk(0));
+      ASSERT_GT(chunk->num_rows(), 0);
+      EXPECT_EQ(input->buffer_reads.load() > 0, reference);
+
+      if (reference) {
         input->short_read = true;
         EXPECT_FALSE(reader->take({2}).ok());
       }
@@ -1075,8 +1079,8 @@ TEST_F(VortexLocalFormatTest, ExplicitReferencesRequireCapableInput) {
   ASSERT_AND_ASSIGN(auto input, fs->GetInMemoryFile(test_file_name_));
   ASSERT_STATUS_OK(input->WriteAt(0, data));
   auto props = std::make_shared<api::Properties>(properties_);
-  ASSERT_TRUE(api::SetValue(*props, PROPERTY_READER_VORTEX_BUFFER_REFERENCE, "bad").has_value());
-  ASSERT_EQ(api::SetValue(*props, PROPERTY_READER_VORTEX_BUFFER_REFERENCE, "exact"), std::nullopt);
+  ASSERT_TRUE(api::SetValue(*props, PROPERTY_READER_VORTEX_BUFFER_REFERENCE, "coalesced").has_value());
+  ASSERT_EQ(api::SetValue(*props, PROPERTY_READER_VORTEX_BUFFER_REFERENCE, "true"), std::nullopt);
   for (bool async : {false, true}) {
     auto reader = std::make_shared<VortexFormatReader>(fs, schema_, test_file_name_, props, data_columns(), size,
                                                        file.Get<uint64_t>(api::kPropertyFooterSize));

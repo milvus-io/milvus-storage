@@ -816,12 +816,10 @@ static std::unordered_map<std::string, PropertyInfo> property_infos = {
                       true,
                       ValidatePropertyType()),
     REGISTER_PROPERTY(PROPERTY_READER_VORTEX_BUFFER_REFERENCE,
-                      PropertyType::STRING,
-                      "Read Vortex data from immutable, owner-backed filesystem buffers. "
-                      "off uses normal reads, exact borrows only requested ranges, coalesced requires "
-                      "the filesystem to keep entire merged ranges including gaps immutable.",
-                      "off",
-                      ValidatePropertyType() + ValidatePropertyEnum<std::string>("off", "exact", "coalesced")),
+                      PropertyType::BOOL,
+                      "Borrow immutable, owner-backed buffers for Vortex data reads without I/O coalescing.",
+                      false,
+                      ValidatePropertyType()),
     REGISTER_PROPERTY(PROPERTY_READER_VORTEX_CACHE_INITIAL_READ,
                       PropertyType::BOOL,
                       "Cache data segments read alongside the Vortex footer. Disable for sparse files "

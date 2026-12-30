@@ -749,14 +749,6 @@ pub mod vortex_ffi {
         footer_size: u64,
     }
 
-    #[repr(u8)]
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum BufferReference {
-        Off,
-        Exact,
-        Coalesced,
-    }
-
     struct CoalescingWindow {
         distance: u64,
         max_size: u64,
@@ -887,7 +879,7 @@ pub mod vortex_ffi {
             file_size: u64,
             footer_size: u64,
             cache_initial_read: bool,
-            reference: BufferReference,
+            reference: bool,
             key_retriever_ctx: usize,
             key_retrieve_fn: usize,
             key_free_fn: usize,

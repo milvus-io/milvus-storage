@@ -430,17 +430,6 @@ static void vortex_open_async_callback(void* ctx_raw, uintptr_t handle, const ch
   }
 }
 
-arrow::Result<ffi::BufferReference> buffer_reference(const std::shared_ptr<const api::Properties>& properties) {
-  ARROW_ASSIGN_OR_RAISE(auto mode, api::GetValue<std::string>(properties, PROPERTY_READER_VORTEX_BUFFER_REFERENCE));
-  if (mode == "off")
-    return ffi::BufferReference::Off;
-  if (mode == "exact")
-    return ffi::BufferReference::Exact;
-  if (mode == "coalesced")
-    return ffi::BufferReference::Coalesced;
-  return arrow::Status::Invalid("Unknown Vortex buffer reference mode: ", mode);
-}
-
 }  // namespace
 
 std::string VortexFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file,
@@ -450,10 +439,11 @@ std::string VortexFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile&
                   file.Get<uint64_t>(api::kPropertyFooterSize));
   // Cached metadata owns the open file and its read policy.
   if (properties) {
-    const auto mode =
-        api::GetValue<std::string>(properties, PROPERTY_READER_VORTEX_BUFFER_REFERENCE).ValueOr("invalid");
-    if (mode != "off") {
-      key += fmt::format(";reference={}", mode);
+    const auto reference = api::GetValue<bool>(properties, PROPERTY_READER_VORTEX_BUFFER_REFERENCE);
+    if (!reference.ok()) {
+      key += ";reference=invalid";
+    } else if (*reference) {
+      key += ";reference=true";
     }
   }
   auto metadata = file.properties.find(api::kPropertyMetadata);
@@ -625,7 +615,8 @@ arrow::Status VortexFormatReader::open() {
   }
   ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
                         api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
-  ARROW_ASSIGN_OR_RAISE(const auto reference, buffer_reference(properties_));
+  ARROW_ASSIGN_OR_RAISE(const bool reference,
+                        api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_BUFFER_REFERENCE));
   auto vxfile = VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_, file_size_, footer_size_,
                                        cache_initial_read, key_retriever_, reference);
   if (!vxfile.ok()) {
@@ -682,7 +673,8 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
 
   FOLLY_ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
                               api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
-  FOLLY_ARROW_ASSIGN_OR_RAISE(const auto reference, buffer_reference(properties_));
+  FOLLY_ARROW_ASSIGN_OR_RAISE(const bool reference,
+                              api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_BUFFER_REFERENCE));
   auto ctx = std::make_unique<VortexOpenAsyncContext>();
   auto semi_future = ctx->promise.getSemiFuture();
   // The callback imports the owned Rust handle and publishes reader state only

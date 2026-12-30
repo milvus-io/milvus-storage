@@ -1999,7 +1999,7 @@ async fn open_file_impl(
     file_size: u64,
     footer_size: u64,
     cache_initial_read: bool,
-    reference: ffi::BufferReference,
+    reference: bool,
     key_retriever: Option<FfiKeyRetrieverCore>,
 ) -> Result<Box<VortexFile>> {
     let default_window = default_ffi_coalescing_window();
@@ -2007,15 +2007,14 @@ async fn open_file_impl(
         fswrapper_addr as *mut c_void,
         &path,
         file_size,
-        // None also prevents alignment from expanding the start into an unpinned range.
-        (reference != ffi::BufferReference::Exact)
-            .then(|| to_vortex_coalesce_window(&default_window)),
+        // A borrowed slice must never include mutable gaps or alignment padding.
+        (!reference).then(|| to_vortex_coalesce_window(&default_window)),
         VORTEX_RT.handle(),
     )
     .map_err(VortexError::from)?;
     let mut open_options = VORTEX_SESSION
         .open_options()
-        .with_initial_read_cache(cache_initial_read && reference == ffi::BufferReference::Off);
+        .with_initial_read_cache(cache_initial_read && !reference);
     if file_size > 0 {
         // Use pre-known file size to skip the S3 HEAD request that size() would trigger.
         open_options = open_options.with_file_size(file_size);
@@ -2043,7 +2042,7 @@ async fn open_file_impl(
         .map_err(VortexError::from)?;
 
     let resolved_key = tracker.and_then(|retriever| retriever.resolved.get().cloned());
-    read_source.start_data_reads(reference != ffi::BufferReference::Off)?;
+    read_source.start_data_reads(reference)?;
 
     Ok(Box::new(VortexFile {
         inner: file,
@@ -2064,7 +2063,7 @@ pub(crate) unsafe fn open_file(
     file_size: u64,
     footer_size: u64,
     cache_initial_read: bool,
-    reference: ffi::BufferReference,
+    reference: bool,
     key_retriever_ctx: usize,
     key_retrieve_fn: usize,
     key_free_fn: usize,
@@ -2121,7 +2120,7 @@ pub unsafe extern "C" fn vortex_open_file_async(
     file_size: u64,
     footer_size: u64,
     cache_initial_read: bool,
-    reference: ffi::BufferReference,
+    reference: bool,
     key_retriever_ctx: usize,
     key_retrieve_fn: usize,
     key_free_fn: usize,
