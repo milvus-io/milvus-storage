@@ -44,6 +44,7 @@
 #include <aws/s3/model/PutObjectRequest.h>
 
 #include <arrow/status.h>
+#include <arrow/util/logging.h>
 #include <arrow/util/uri.h>
 
 #include "milvus-storage/common/constants.h"
@@ -437,6 +438,8 @@ arrow::Result<S3Options> S3FileSystemProducer::CreateS3Options() {
       if (config_.cloud_provider == "aws") {
         // Reject a permanently empty chain. A configured source can retry transient failures on first use.
         if (std::static_pointer_cast<AwsCredentialsProviderChain>(provider)->GetProviders().empty()) {
+          ARROW_LOG(WARNING) << "AWS IAM credential chain is empty. Check the container credential settings and "
+                                "AWS_EC2_METADATA_DISABLED.";
           return arrow::Status::Invalid("No valid AWS IAM credentials provider configured");
         }
       } else {
