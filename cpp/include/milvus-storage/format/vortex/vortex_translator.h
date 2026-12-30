@@ -53,7 +53,7 @@ class VortexCellGuard {
   uint64_t pinned_bytes_ = 0;
 };
 
-class VortexTranslater : public milvus::cachinglayer::Translator<VortexCellGuard> {
+class VortexTranslator : public milvus::cachinglayer::Translator<VortexCellGuard> {
   public:
   struct AsyncLoadOptions {
     int64_t read_window_bytes = 0;
@@ -63,7 +63,7 @@ class VortexTranslater : public milvus::cachinglayer::Translator<VortexCellGuard
 
   using CellResults = std::vector<std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<VortexCellGuard>>>;
 
-  static arrow::Result<std::unique_ptr<VortexTranslater>> Make(
+  static arrow::Result<std::unique_ptr<VortexTranslator>> Make(
       VortexCellMetasPtr cell_metas,
       std::shared_ptr<arrow::fs::FileSystem> source_fs,
       std::string source_path,
@@ -72,8 +72,8 @@ class VortexTranslater : public milvus::cachinglayer::Translator<VortexCellGuard
       CacheWarmupPolicy cache_warmup_policy = CacheWarmupPolicy::CacheWarmupPolicy_Disable,
       std::optional<AsyncLoadOptions> async_load = std::nullopt);
 
-  VortexTranslater(const VortexTranslater&) = delete;
-  VortexTranslater& operator=(const VortexTranslater&) = delete;
+  VortexTranslator(const VortexTranslator&) = delete;
+  VortexTranslator& operator=(const VortexTranslator&) = delete;
 
   size_t num_cells() const override { return cell_metas_ ? cell_metas_->size() : 0; }
 
@@ -96,7 +96,7 @@ class VortexTranslater : public milvus::cachinglayer::Translator<VortexCellGuard
   }
 
   private:
-  VortexTranslater(VortexCellMetasPtr cell_metas,
+  VortexTranslator(VortexCellMetasPtr cell_metas,
                    std::shared_ptr<arrow::io::RandomAccessFile> input_file,
                    std::shared_ptr<VortexRangeFile> range_file,
                    std::string key,

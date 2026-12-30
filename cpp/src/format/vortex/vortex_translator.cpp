@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "milvus-storage/format/vortex/vortex_translater.h"
+#include "milvus-storage/format/vortex/vortex_translator.h"
 
 #include <algorithm>
 #include <exception>
@@ -101,7 +101,7 @@ milvus::cachinglayer::ResourceUsage VortexCellGuard::CellByteSize() const {
   return {ToResourceBytes(bytes, "Vortex cell byte size"), 0};
 }
 
-arrow::Result<std::unique_ptr<VortexTranslater>> VortexTranslater::Make(
+arrow::Result<std::unique_ptr<VortexTranslator>> VortexTranslator::Make(
     VortexCellMetasPtr cell_metas,
     std::shared_ptr<arrow::fs::FileSystem> source_fs,
     std::string source_path,
@@ -113,27 +113,27 @@ arrow::Result<std::unique_ptr<VortexTranslater>> VortexTranslater::Make(
     return arrow::Status::Invalid("Vortex async read window must be positive");
   }
   if (!source_fs) {
-    return arrow::Status::Invalid("VortexTranslater requires a non-null source filesystem");
+    return arrow::Status::Invalid("VortexTranslator requires a non-null source filesystem");
   }
   if (!sparse_fs) {
-    return arrow::Status::Invalid("VortexTranslater requires a non-null range filesystem");
+    return arrow::Status::Invalid("VortexTranslator requires a non-null range filesystem");
   }
   if (!cell_metas) {
-    return arrow::Status::Invalid("VortexTranslater requires non-null cell metas");
+    return arrow::Status::Invalid("VortexTranslator requires non-null cell metas");
   }
   ARROW_ASSIGN_OR_RAISE(auto range_file, GetVortexRangeFile(sparse_fs, sparse_path));
   if (!range_file) {
-    return arrow::Status::Invalid("VortexTranslater requires a non-null range file");
+    return arrow::Status::Invalid("VortexTranslator requires a non-null range file");
   }
 
   ARROW_ASSIGN_OR_RAISE(auto input_file, source_fs->OpenInputFile(source_path));
 
-  return std::unique_ptr<VortexTranslater>(new VortexTranslater(std::move(cell_metas), std::move(input_file),
+  return std::unique_ptr<VortexTranslator>(new VortexTranslator(std::move(cell_metas), std::move(input_file),
                                                                 std::move(range_file), std::move(source_path),
                                                                 cache_warmup_policy, std::move(async_load)));
 }
 
-VortexTranslater::VortexTranslater(VortexCellMetasPtr cell_metas,
+VortexTranslator::VortexTranslator(VortexCellMetasPtr cell_metas,
                                    std::shared_ptr<arrow::io::RandomAccessFile> input_file,
                                    std::shared_ptr<VortexRangeFile> range_file,
                                    std::string key,
@@ -162,9 +162,9 @@ VortexTranslater::VortexTranslater(VortexCellMetasPtr cell_metas,
   }
 }
 
-milvus::cachinglayer::cid_t VortexTranslater::cell_id_of(milvus::cachinglayer::uid_t uid) const { return uid; }
+milvus::cachinglayer::cid_t VortexTranslator::cell_id_of(milvus::cachinglayer::uid_t uid) const { return uid; }
 
-milvus::cachinglayer::LoadingResourceUsage VortexTranslater::estimated_loading_usage(
+milvus::cachinglayer::LoadingResourceUsage VortexTranslator::estimated_loading_usage(
     const std::vector<milvus::cachinglayer::cid_t>& cids) const {
   uint64_t total = 0;
   const auto& cell_metas = *cell_metas_;
@@ -180,7 +180,7 @@ milvus::cachinglayer::LoadingResourceUsage VortexTranslater::estimated_loading_u
   return {{bytes, 0}, {bytes, 0}, {0, 0}};
 }
 
-int64_t VortexTranslater::cells_storage_bytes(const std::vector<milvus::cachinglayer::cid_t>& cids) const {
+int64_t VortexTranslator::cells_storage_bytes(const std::vector<milvus::cachinglayer::cid_t>& cids) const {
   uint64_t total = 0;
   const auto& cell_metas = *cell_metas_;
   for (auto cid : cids) {
@@ -190,12 +190,12 @@ int64_t VortexTranslater::cells_storage_bytes(const std::vector<milvus::cachingl
   return ToResourceBytes(total, "Vortex cells storage byte size");
 }
 
-VortexTranslater::CellResults VortexTranslater::get_cells(milvus::OpContext* ctx,
+VortexTranslator::CellResults VortexTranslator::get_cells(milvus::OpContext* ctx,
                                                           const std::vector<milvus::cachinglayer::cid_t>& cids) {
   return folly::coro::blockingWait(LoadCells(ctx, cids));
 }
 
-folly::coro::Task<VortexTranslater::CellResults> VortexTranslater::LoadCells(
+folly::coro::Task<VortexTranslator::CellResults> VortexTranslator::LoadCells(
     const milvus::OpContext* ctx, const std::vector<milvus::cachinglayer::cid_t>& cids) const try {
   auto caller = co_await folly::coro::co_current_cancellation_token;
   if (ctx) {
