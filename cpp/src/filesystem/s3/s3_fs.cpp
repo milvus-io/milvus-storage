@@ -24,6 +24,7 @@
 #include <aws/core/auth/AWSCredentials.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/core/auth/GeneralHTTPCredentialsProvider.h>
+#include <aws/core/auth/SSOCredentialsProvider.h>
 #include <aws/core/auth/STSCredentialsProvider.h>
 #include <aws/core/client/ClientConfiguration.h>
 #include <aws/core/client/DefaultRetryStrategy.h>
@@ -162,12 +163,50 @@ std::shared_ptr<HttpProvider> MakeContainerProvider(const Aws::String& relative_
 }  // namespace
 
 AwsCredentialsProviderChain::AwsCredentialsProviderChain() {
-  // Select the source once. The SDK chain can cache a fallback identity after a transient failure.
+  // Select the first configured source. A temporary failure must not switch the SDK to another identity.
+  //
+  //   Environment AK/SK? -------- yes --> Environment
+  //           | no
+  //   Shared profile AK/SK? ----- yes --> Shared credentials file
+  //           | no
+  //   credential_process? ------- yes --> Credential process
+  //           | no
+  //   Web identity token file? -- yes --> IRSA
+  //           | no
+  //   SSO session or start URL? - yes --> SSO
+  //           | no
+  //   Container URI? ------------ yes --> ECS / EKS (invalid configuration stops here)
+  //           | no
+  //   EC2 metadata disabled? ---- yes --> No provider
+  //           | no
+  //   EC2 instance profile
+  if (!Aws::Environment::GetEnv("AWS_ACCESS_KEY_ID").empty() &&
+      !Aws::Environment::GetEnv("AWS_SECRET_ACCESS_KEY").empty()) {
+    AddProvider(std::make_shared<Aws::Auth::EnvironmentAWSCredentialsProvider>());
+    return;
+  }
+
+  const auto profile_name = Aws::Auth::GetConfigProfileName();
+  const auto credentials = Aws::Config::GetCachedCredentials(profile_name);
+  if (!credentials.GetAWSAccessKeyId().empty() && !credentials.GetAWSSecretKey().empty()) {
+    AddProvider(std::make_shared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>(profile_name.c_str()));
+    return;
+  }
+
+  const auto profile = Aws::Config::GetCachedConfigProfile(profile_name);
+  if (!profile.GetCredentialProcess().empty()) {
+    AddProvider(std::make_shared<Aws::Auth::ProcessCredentialsProvider>(profile_name));
+    return;
+  }
+
   if (!Aws::Environment::GetEnv("AWS_WEB_IDENTITY_TOKEN_FILE").empty() ||
-      !Aws::Config::GetCachedConfigProfile(Aws::Auth::GetConfigProfileName())
-           .GetValue("web_identity_token_file")
-           .empty()) {
+      !profile.GetValue("web_identity_token_file").empty()) {
     AddProvider(std::make_shared<Aws::Auth::STSAssumeRoleWebIdentityCredentialsProvider>());
+    return;
+  }
+
+  if (profile.IsSsoSessionSet() || !profile.GetSsoStartUrl().empty()) {
+    AddProvider(std::make_shared<Aws::Auth::SSOCredentialsProvider>(profile_name));
     return;
   }
 
