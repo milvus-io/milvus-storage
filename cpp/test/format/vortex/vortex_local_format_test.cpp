@@ -45,6 +45,7 @@
 #include <arrow/util/base64.h>
 #include <arrow/util/io_util.h>
 #include <arrow/util/future.h>
+#include <arrow/util/thread_pool.h>
 
 #include <boost/filesystem/operations.hpp>
 #include <folly/ScopeGuard.h>
@@ -76,6 +77,9 @@ namespace {
 class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::RandomAccessFile {
   public:
   std::function<arrow::Result<int64_t>()> on_read;
+  arrow::io::IOContext io;
+
+  const arrow::io::IOContext& io_context() const override { return io; }
 
   void Resize(uint64_t size) override {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -424,6 +428,41 @@ TEST(VortexTranslaterResourceTest, AsyncWindowInheritsUrgentSequenceWithoutConte
   held.Release();
   EXPECT_EQ(std::move(load).getVia(&driver).size(), 1);
   EXPECT_TRUE(later.isReady());
+}
+
+TEST(VortexTranslaterResourceTest, CancelledBlockingReadSkipsSourceIO) {
+  // Cancel after SubmitIO accepts the task, just before its worker runs it.
+  struct CancelOnDispatch final : arrow::internal::Executor {
+    folly::CancellationSource stop;
+    int GetCapacity() override { return 1; }
+    arrow::Status SpawnReal(arrow::internal::TaskHints,
+                            arrow::internal::FnOnce<void()> task,
+                            arrow::StopToken,
+                            StopCallback&&) override {
+      stop.requestCancellation();
+      std::move(task)();
+      return arrow::Status::OK();
+    }
+  } executor;
+  auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  ASSERT_AND_ASSIGN(auto source, fs->GetInMemoryFile("source"));
+  source->io = arrow::io::IOContext(&executor);
+  source->on_read = [] {
+    ADD_FAILURE() << "cancelled window reached ReadAt";
+    return 4;
+  };
+  auto cells = std::make_shared<VortexCellMetas>(1);
+  cells->front().flat_segment_ranges = {{0, 4}};
+  ASSERT_AND_ASSIGN(auto loader, VortexTranslater::Make(cells, fs, "source", fs, "sparse",
+                                                        CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                                                        VortexTranslater::AsyncLoadOptions{.read_window_bytes = 4}));
+  milvus::OpContext ctx(executor.stop.getToken());
+  try {
+    (void)loader->get_cells(&ctx, {0});
+    FAIL() << "expected cancellation";
+  } catch (const milvus::SegcoreError& error) {
+    EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
+  }
 }
 
 TEST(VortexTranslaterResourceTest, AsyncLoadCleansUpBeforeRetry) {

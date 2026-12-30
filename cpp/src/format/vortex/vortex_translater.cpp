@@ -37,6 +37,7 @@
 #include "cachinglayer/LocalFileIOPool.h"
 #include "cachinglayer/Manager.h"
 #include "common/OpContext.h"
+#include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/extend_status.h"
 
 #include "milvus-storage/filesystem/talon/talon_file_system.h"
@@ -225,6 +226,7 @@ folly::coro::Task<VortexTranslater::CellResults> VortexTranslater::LoadCells(
     cells.emplace_back(cid, std::make_unique<VortexCellGuard>(cell_metas_, static_cast<uint64_t>(cid), range_file_));
   }
   ranges = MergeByteRanges(std::move(ranges));
+  check_status();
   if (!async_load_ || ranges.empty()) {
     for (const auto& range : ranges) {
       check_status(FillVortexRangeFile(input_file_, range_file_, range.offset, range.length));
@@ -262,8 +264,9 @@ folly::coro::Task<VortexTranslater::CellResults> VortexTranslater::LoadCells(
       auto* out = data->mutable_data();
       auto [promise, future] = folly::coro::makePromiseContract<void>();
       // Arrow's default ReadAsync does not catch exceptions thrown on its I/O worker.
-      auto blocking_read = [this, offset, length, out]() -> arrow::Result<int64_t> {
+      auto blocking_read = [this, offset, length, out, token]() -> arrow::Result<int64_t> {
         try {
+          ARROW_RETURN_IF_CANCELLED(token);
           return input_file_->ReadAt(offset, length, out);
         } catch (...) {
           return StatusFromException(std::current_exception());
