@@ -160,10 +160,9 @@ TEST_F(CloudFsMetricsTest, TestBatchingBelowUploadSize) {
 
   ASSERT_AND_ASSIGN(metrics, observable->GetMetrics(kOriginMetricsSource));
   ASSERT_NE(metrics, nullptr);
-  // SDK S3 uses PutObject below part_size; CRT streams and Azure use multipart.
+  // Both S3 paths use PutObject below part_size.
   ASSERT_AND_ASSIGN(const auto config, GetFileSystemConfig(properties_));
-  bool uses_multipart = config.cloud_provider == kCloudProviderAzure;
-  uses_multipart |= config.s3_use_crt && config.cloud_provider != kCloudProviderGCP;
+  const bool uses_multipart = config.cloud_provider == kCloudProviderAzure;
   EXPECT_EQ(uses_multipart ? 1 : 0, metrics->GetMultiPartUploadCreated());
   EXPECT_EQ(uses_multipart ? 1 : 0, metrics->GetMultiPartUploadFinished());
   // 9 x 1MB = 9MB < 10MB upload_size, all buffered and flushed as 1 upload

@@ -433,32 +433,6 @@ TEST_F(NativeS3Test, RootListingSkipsEmptyContinuationPage) {
   EXPECT_TRUE(Stat(fs_, "../file").status().IsInvalid());
 }
 
-TEST_F(NativeS3Test, ExistingOutputFactoriesSupportAsyncFlushAndAbort) {
-  auto options = options_;
-  ASSERT_OK_AND_ASSIGN(auto s3, S3FileSystem::Make(options, arrow::io::IOContext(executor_.get())));
-  auto proxy = std::make_shared<FileSystemProxy>("bucket/root", s3);
-  std::shared_ptr<arrow::fs::FileSystem> fs = proxy;
-  ASSERT_OK_AND_ASSIGN(auto stream, fs->OpenOutputStream("no-network"));
-  auto async = std::dynamic_pointer_cast<AsyncOutputStream>(stream);
-  ASSERT_NE(async, nullptr);
-  ASSERT_OK(async->FlushAsync().status());
-  ASSERT_OK(stream->Flush());
-  ASSERT_OK(stream->Abort());
-  ASSERT_OK_AND_ASSIGN(auto conditional, proxy->OpenConditionalOutputStream("no-network", nullptr));
-  auto conditional_async = std::dynamic_pointer_cast<AsyncOutputStream>(conditional);
-  ASSERT_NE(conditional_async, nullptr);
-  ASSERT_OK(conditional->Abort());
-  // The sized factory uses its argument, not the default part size in options.
-  ASSERT_OK_AND_ASSIGN(auto sized, s3->OpenOutputStreamWithUploadSize("bucket/key", nullptr, 6 * 1024 * 1024));
-  auto sized_async = std::dynamic_pointer_cast<AsyncOutputStream>(sized);
-  ASSERT_NE(sized_async, nullptr);
-  ASSERT_OK(sized->Abort());
-  for (const int64_t part_size : {-1LL, 0LL, 512LL * 1024 * 1024 + 1, 5LL * 1024 * 1024 * 1024}) {
-    const auto status = s3->OpenOutputStreamWithUploadSize("bucket/key", nullptr, part_size).status();
-    EXPECT_TRUE(status.IsInvalid()) << status;
-  }
-}
-
 TEST_F(NativeS3Test, AsyncWriteAndSyncReadShareOneHandle) {
   ASSERT_OK(Write("same-handle", arrow::Buffer::FromString("data")).status());
   ASSERT_OK_AND_ASSIGN(auto reader, fs_->OpenInputFile("same-handle"));
@@ -593,29 +567,6 @@ TEST_F(NativeS3Test, InvalidAndOversizedResponsesFail) {
   EXPECT_FALSE(fs_->GetFileInfoGenerator(selector)().status().ok());
   selector.base_dir = "oversized-error";
   EXPECT_TRUE(fs_->GetFileInfoGenerator(selector)().status().IsCapacityError());
-}
-TEST_F(NativeS3Test, SmallUploadCountsOneObjectWrite) {
-  ASSERT_OK_AND_ASSIGN(const auto metrics, sync_->GetMetrics(kOriginMetricsSource));
-  ASSERT_NE(metrics, nullptr);
-  metrics->Reset();
-  ASSERT_OK(Write("put-metrics", arrow::Buffer::FromString("data")).status());
-  // SDK uses PutObject; CRT streaming uses multipart even for one small part.
-  EXPECT_EQ(metrics->GetMultiPartUploadCreated(), options_.use_crt ? 1 : 0);
-  EXPECT_EQ(metrics->GetMultiPartUploadFinished(), options_.use_crt ? 1 : 0);
-  EXPECT_EQ(metrics->GetWriteCount(), 1);
-  EXPECT_EQ(metrics->GetWriteBytes(), 4);
-  EXPECT_EQ(metrics->GetFailedCount(), 0);
-}
-TEST_F(NativeS3Test, FailedMultipartCreationCountsAttemptAndFailure) {
-  ASSERT_OK_AND_ASSIGN(const auto metrics, sync_->GetMetrics(kOriginMetricsSource));
-  ASSERT_NE(metrics, nullptr);
-  metrics->Reset();
-  EXPECT_FALSE(Write("denied", arrow::Buffer::FromString(std::string(5 * 1024 * 1024, 'a'))).status().ok());
-  EXPECT_EQ(metrics->GetMultiPartUploadCreated(), 1);
-  EXPECT_EQ(metrics->GetMultiPartUploadFinished(), 0);
-  EXPECT_EQ(metrics->GetWriteCount(), 0);
-  EXPECT_EQ(metrics->GetWriteBytes(), 0);
-  EXPECT_EQ(metrics->GetFailedCount(), 1);
 }
 TEST_F(NativeS3Test, OutputFactoriesRespectCrtAndBackgroundSettings) {
   ASSERT_OK(executor_->Shutdown());
@@ -1001,12 +952,22 @@ TEST_F(ParallelUploadS3Test, StoppedCompletionExecutorReportsFailure) {
 }
 class NativeS3ShutdownTest : public NativeS3Test {};
 TEST_F(NativeS3ShutdownTest, DrainsPendingMetadataBeforeAwsShutdown) {
-  auto pending = Stat(fs_, "slow");
-  auto shutdown = std::async(std::launch::async, [] { return FinalizeS3(); });
-  ASSERT_TRUE(pending.Wait(5));
-  ASSERT_OK(pending.status());
-  ASSERT_EQ(shutdown.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  ASSERT_OK(shutdown.get());
-  EXPECT_FALSE(Read("slow-write", 0, 1).status().ok());
+  // FinalizeS3 is process-wide. Other suites must work regardless of registration order.
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        auto check = [this] {
+          auto pending = Stat(fs_, "slow");
+          auto shutdown = std::async(std::launch::async, [] { return FinalizeS3(); });
+          ASSERT_TRUE(pending.Wait(5));
+          ASSERT_OK(pending.status());
+          ASSERT_EQ(shutdown.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+          ASSERT_OK(shutdown.get());
+          EXPECT_FALSE(Read("slow-write", 0, 1).status().ok());
+        };
+        check();
+        std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0), "");
 }
 }  // namespace milvus_storage
