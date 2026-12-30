@@ -260,4 +260,69 @@ TEST(S3ReadStreamTest, RewindHidesPreviousResponseTail) {
   EXPECT_EQ(std::string(std::istreambuf_iterator<char>(stream), {}), "<Error/>");
 }
 
+TEST(S3RetryStrategyTest, IsConnectErrorThrottling) {
+  // SlowDown codes the SDK may report as non-retryable
+  for (const char* name : {"SlowDown", "SlowDownWrite"}) {
+    Aws::Client::AWSError<Aws::Client::CoreErrors> error(
+        Aws::Client::CoreErrors::UNKNOWN, Aws::Client::RetryableType::NOT_RETRYABLE, name, "rate limited");
+    EXPECT_TRUE(fs::internal::IsConnectError(error)) << name;
+  }
+  // HTTP 429 with a code the SDK does not know
+  {
+    Aws::Client::AWSError<Aws::Client::CoreErrors> error(Aws::Client::CoreErrors::UNKNOWN,
+                                                         Aws::Client::RetryableType::NOT_RETRYABLE, "TooManyRequest",
+                                                         "Too Many Requests");
+    error.SetResponseCode(Aws::Http::HttpResponseCode::TOO_MANY_REQUESTS);
+    EXPECT_TRUE(fs::internal::IsConnectError(error));
+  }
+  // Aliyun OSS throttling code
+  {
+    Aws::Client::AWSError<Aws::Client::CoreErrors> error(Aws::Client::CoreErrors::UNKNOWN,
+                                                         Aws::Client::RetryableType::NOT_RETRYABLE, "QpsLimitExceeded",
+                                                         "rate limited");
+    EXPECT_TRUE(fs::internal::IsConnectError(error));
+  }
+  // Non-retryable error
+  {
+    Aws::Client::AWSError<Aws::Client::CoreErrors> error(
+        Aws::Client::CoreErrors::ACCESS_DENIED, Aws::Client::RetryableType::NOT_RETRYABLE, "AccessDenied", "forbidden");
+    EXPECT_FALSE(fs::internal::IsConnectError(error));
+  }
+}
+
+TEST(S3RetryStrategyTest, ConnectRetryStrategyThrottling) {
+  using fs::internal::ConnectRetryStrategy;
+  ConnectRetryStrategy strategy;
+  const int64_t interval = ConnectRetryStrategy::kDefaultRetryInterval;
+  Aws::Client::AWSError<Aws::Client::CoreErrors> throttled(Aws::Client::CoreErrors::UNKNOWN,
+                                                           Aws::Client::RetryableType::NOT_RETRYABLE, "TooManyRequest",
+                                                           "Too Many Requests");
+  throttled.SetResponseCode(Aws::Http::HttpResponseCode::TOO_MANY_REQUESTS);
+
+  // Throttling is retried a bounded number of times.
+  EXPECT_TRUE(strategy.ShouldRetry(throttled, 0));
+  EXPECT_TRUE(strategy.ShouldRetry(throttled, ConnectRetryStrategy::kMaxThrottlingRetries - 1));
+  EXPECT_FALSE(strategy.ShouldRetry(throttled, ConnectRetryStrategy::kMaxThrottlingRetries));
+
+  // Throttling backs off exponentially with jitter, capped at kMaxThrottlingDelay.
+  for (int i = 0; i < 100; ++i) {
+    auto first = strategy.CalculateDelayBeforeNextRetry(throttled, 0);
+    EXPECT_GE(first, interval / 2);
+    EXPECT_LE(first, interval);
+    auto last = strategy.CalculateDelayBeforeNextRetry(throttled, ConnectRetryStrategy::kMaxThrottlingRetries - 1);
+    EXPECT_GE(last, ConnectRetryStrategy::kMaxThrottlingDelay / 2);
+    EXPECT_LE(last, ConnectRetryStrategy::kMaxThrottlingDelay);
+  }
+
+  // Connect errors keep the fixed interval.
+  Aws::Client::AWSError<Aws::Client::CoreErrors> network(Aws::Client::CoreErrors::NETWORK_CONNECTION, true);
+  EXPECT_TRUE(strategy.ShouldRetry(network, 0));
+  EXPECT_EQ(strategy.CalculateDelayBeforeNextRetry(network, 3), interval);
+
+  // Non-retryable errors are not retried.
+  Aws::Client::AWSError<Aws::Client::CoreErrors> denied(
+      Aws::Client::CoreErrors::ACCESS_DENIED, Aws::Client::RetryableType::NOT_RETRYABLE, "AccessDenied", "forbidden");
+  EXPECT_FALSE(strategy.ShouldRetry(denied, 0));
+}
+
 }  // namespace milvus_storage
