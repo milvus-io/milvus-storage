@@ -153,20 +153,18 @@ TEST_P(S3ShutdownDeathTest, ReleasesCachedCredentialsBeforeSdkShutdown) {
           properties[PROPERTY_FS_USE_IAM] = true;
           const auto config = std::make_shared<const api::Properties>(std::move(properties));
 
-          // Isolate credentials in this child, while preserving the configured
-          // endpoint, bucket, TLS and S3 backend from test_env.h. The IAM chain
-          // creates a real WebIdentity provider and CRT HTTP pool; dummy
-          // environment credentials satisfy lookups without STS or S3 requests.
+          // Select Web Identity so the cached filesystem owns a real CRT HTTP pool.
+          // No S3 operations are issued, so the projected token need not exist.
           ASSERT_EQ(::setenv("AWS_EC2_METADATA_DISABLED", "true", 1), 0);
           ASSERT_EQ(::setenv("AWS_CONFIG_FILE", "/dev/null", 1), 0);
           ASSERT_EQ(::setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null", 1), 0);
           ASSERT_EQ(::setenv("AWS_REGION", region.c_str(), 1), 0);
           ASSERT_EQ(::setenv("AWS_DEFAULT_REGION", region.c_str(), 1), 0);
           ASSERT_EQ(::setenv("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/test-irsa", 1), 0);
-          ASSERT_EQ(::setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/dev/null", 1), 0);
-          ASSERT_EQ(::setenv("AWS_ACCESS_KEY_ID", "test-access-key", 1), 0);
-          ASSERT_EQ(::setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key", 1), 0);
-          ASSERT_EQ(::setenv("AWS_SESSION_TOKEN", "", 1), 0);
+          ASSERT_EQ(::setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/dev/null/missing", 1), 0);
+          ASSERT_EQ(::unsetenv("AWS_ACCESS_KEY_ID"), 0);
+          ASSERT_EQ(::unsetenv("AWS_SECRET_ACCESS_KEY"), 0);
+          ASSERT_EQ(::unsetenv("AWS_SESSION_TOKEN"), 0);
 
           if (s3_first) {
             ASSERT_AND_ASSIGN(auto fs_config, GetFileSystemConfig(config));
