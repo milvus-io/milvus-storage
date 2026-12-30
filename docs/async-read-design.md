@@ -279,8 +279,8 @@ ReaderImpl::take_async(row_indices, parallelism, needed_columns)
   -> SplitAsyncTasks(...)
   -> ColumnGroupLazyReader::take_async(std::move(task)) for every task
   -> folly::collectAll(...)
-  -> sort slices per column group by task input position
-  -> concatenate multi-slice column groups zero-copy
+  -> concatenate results per column group
+  -> reorder each column group by task input range
   -> align projected columns and build the final table
 ```
 
@@ -780,9 +780,8 @@ before submission, so `collectAll()` preserves the order needed by each group.
 Take planning groups rows by column group and file, and splitting appends new tasks
 to the task list. Completion order therefore cannot be used as output order.
 Each task carries its first input position and the offsets for its rows. After `collectAll()`,
-each column group passes through a single slice directly, or sorts its slices by
-original input position and concatenates them zero-copy with
-`arrow::ConcatenateTables()` before columns are combined into the final table.
+each column group's tables are concatenated and reordered with
+`CopySelectedRows()` before columns are combined into the final table.
 
 ## Error Handling and Lifetime
 
