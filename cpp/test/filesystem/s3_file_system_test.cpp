@@ -30,6 +30,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <type_traits>
@@ -56,6 +57,7 @@
 #include <aws/s3/model/CompleteMultipartUploadRequest.h>
 
 #include "milvus-storage/thread_pool.h"
+#include "milvus-storage/ffi_internal/result.h"
 #include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/filesystem/upload_conditional.h"
 #include "milvus-storage/filesystem/upload_sizable.h"
@@ -735,6 +737,64 @@ TEST_F(S3UnitTest, UploadErrorsPreserveServiceDetails) {
   }
 }
 
+TEST_F(S3UnitTest, SegcoreRetryDependsOnFailedUploadStage) {
+  namespace http = boost::beast::http;
+  using Response = http::response<http::string_body>;
+  // CRT runs Create, UploadPart and Complete under a single PutObject meta request.
+  Response create{http::status::ok, 11};
+  create.body() = "<InitiateMultipartUploadResult><UploadId>test</UploadId></InitiateMultipartUploadResult>";
+  Response part{http::status::ok, 11};
+  part.set(http::field::etag, "\"etag\"");
+  const Response abort{http::status::no_content, 11};
+  const Response timeout{http::status::request_timeout, 11};
+  const Response throttle{http::status::too_many_requests, 11};
+  Response incomplete{http::status::bad_request, 11};
+  incomplete.body() = "<Error><Code>IncompleteBody</Code><Message>short body</Message></Error>";
+  struct Case {
+    bool crt;
+    bool conditional;
+    std::vector<Response> responses;
+    milvus::ErrorCode expected;
+    int64_t part_size = DEFAULT_MULTIPART_UPLOAD_PART_SIZE;
+  };
+  const Case cases[] = {
+      {false, false, {incomplete}, milvus::StorageTransientError},
+      {false, true, {incomplete}, milvus::StorageError},
+      // Force the four-byte test payload through the SDK multipart path.
+      {false, false, {create, incomplete}, milvus::StorageTransientError, 4},
+      {false, true, {create, incomplete}, milvus::StorageError, 4},
+      {true, false, {create, incomplete, abort}, milvus::StorageTransientError},
+      {true, false, {create, timeout, abort}, milvus::StorageTransientError},
+      {true, false, {create, throttle, abort}, milvus::StorageTransientError},
+      {true, true, {create, throttle, abort}, milvus::StorageError},
+      {true, false, {timeout}, milvus::StorageError},
+      {true, false, {create, part, throttle, abort}, milvus::StorageError},
+      {true, false, {create, part, incomplete, abort}, milvus::StorageError},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(::testing::Message() << "crt=" << c.crt << " conditional=" << c.conditional
+                                      << " requests=" << c.responses.size());
+    S3ResponseServer server(c.responses);
+    auto options = S3Options::FromAccessKey("ak", "sk");
+    options.cloud_provider = kCloudProviderAWS;
+    options.region = "us-east-1";
+    options.scheme = "http";
+    options.endpoint_override = server.endpoint();
+    options.use_crt = c.crt;
+    options.multi_part_upload_size = c.part_size;
+    options.request_timeout = 5;
+    ASSERT_AND_ASSIGN(auto fs, S3FileSystem::Make(options));
+    ASSERT_AND_ASSIGN(auto stream, c.conditional ? fs->OpenConditionalOutputStream("bucket/key", nullptr)
+                                                 : fs->OpenOutputStream("bucket/key", nullptr));
+    ASSERT_STATUS_OK(stream->Write(arrow::Buffer::FromString("data")));
+    const auto status = stream->CloseAsync().status();
+    EXPECT_TRUE(status.IsIOError()) << status;
+    EXPECT_EQ(ToSegcoreError(status).get_error_code(), c.expected) << status;
+    EXPECT_EQ(FFIErrorCodeFromExtendStatus(status), LOON_ARROW_ERROR);
+    EXPECT_EQ(server.requests(), c.responses.size());
+  }
+}
+
 TEST_F(S3UnitTest, TruncatedUploadResponseIsNotSuccess) {
   namespace http = boost::beast::http;
   http::response<http::string_body> response{http::status::ok, 11};
@@ -1332,6 +1392,47 @@ TEST_F(S3UnitTest, TestErrorToStatus) {
       EXPECT_FALSE(detail->retryable());
     }
   };
+
+  // Only the Segcore boundary should offer replay for these unmodeled S3 errors.
+  for (const auto* name :
+       {"IncompleteBody", "RequestLimitExceeded", "BandwidthLimitExceeded", "TooManyRequestsException"}) {
+    SCOPED_TRACE(name);
+    Aws::Client::AWSError<Aws::S3::S3Errors> error(
+        Aws::S3::S3Errors::UNKNOWN, Aws::Client::RetryableType::NOT_RETRYABLE, name, "original diagnostic");
+    error.SetResponseCode(Aws::Http::HttpResponseCode::BAD_REQUEST);
+    error.SetRequestId("test-request");
+    for (const auto* operation : {"PutObject", "UploadPart", "GetObject", "HeadObject", "HeadBucket", "ListObjectsV2",
+                                  "ListBuckets", "CreateMultipartUpload", "CompleteMultipartUpload",
+                                  "AbortMultipartUpload", "CopyObject", "DeleteObject", "S3Upload"}) {
+      SCOPED_TRACE(operation);
+      const std::string_view op(operation);
+      const bool write = op == "PutObject" || op == "UploadPart";
+      const bool read =
+          op == "GetObject" || op == "HeadObject" || op == "HeadBucket" || op == "ListObjectsV2" || op == "ListBuckets";
+      const auto expected = write || (read && std::string_view(name) != "IncompleteBody")
+                                ? milvus::StorageTransientError
+                                : milvus::StorageError;
+      const auto status = fs::internal::ErrorToStatus("context: ", operation, error);
+      EXPECT_TRUE(status.IsIOError());
+      EXPECT_EQ(ExtendStatusDetail::UnwrapStatus(status), nullptr);
+      EXPECT_EQ(FFIErrorCodeFromExtendStatus(status), LOON_ARROW_ERROR);
+      EXPECT_EQ(ToSegcoreError(status).get_error_code(), expected);
+      const auto wrapped = WrapExtendError(ExtendStatusCode::PackedStorageIO, "packed", status);
+      EXPECT_EQ(FFIErrorCodeFromExtendStatus(wrapped), static_cast<int>(ExtendStatusCode::PackedStorageIO));
+      const auto result = ToSegcoreError(wrapped);
+      EXPECT_EQ(result.get_error_code(), expected);
+      EXPECT_NE(std::string(result.what()).find("original diagnostic"), std::string::npos);
+      EXPECT_NE(std::string(result.what()).find("test-request"), std::string::npos);
+    }
+    error.SetResponseCode(Aws::Http::HttpResponseCode::FORBIDDEN);
+    EXPECT_EQ(ToSegcoreError(fs::internal::ErrorToStatus("PutObject", error)).get_error_code(), milvus::StorageError);
+  }
+  for (const auto* name : {"ExpiredToken", "BadDigest", "InvalidPart", "Other"}) {
+    Aws::Client::AWSError<Aws::S3::S3Errors> error(Aws::S3::S3Errors::UNKNOWN,
+                                                   Aws::Client::RetryableType::NOT_RETRYABLE, name, "IncompleteBody");
+    error.SetResponseCode(Aws::Http::HttpResponseCode::BAD_REQUEST);
+    EXPECT_EQ(ToSegcoreError(fs::internal::ErrorToStatus("PutObject", error)).get_error_code(), milvus::StorageError);
+  }
 
   // NO_SUCH_UPLOAD
   {
