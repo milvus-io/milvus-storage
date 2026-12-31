@@ -1,4 +1,4 @@
-set( MILVUS_COMMON_VERSION 60f998e4494ad1630ef5ce58a06cc26565ed5bc1 )
+set( MILVUS_COMMON_VERSION d93700152ca89453c8011919c79d95c834880b2b )
 set( GIT_REPOSITORY "https://github.com/zilliztech/milvus-common.git" )
 
 message(STATUS "milvus-common repo: ${GIT_REPOSITORY}")

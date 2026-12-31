@@ -14,16 +14,18 @@
 
 #pragma once
 
-#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <arrow/filesystem/filesystem.h>
 #include <arrow/result.h>
 
+#include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/format/vortex/vortex_types.h"
 #include "cachinglayer/Translator.h"
+#include "common/LoadSchedulingPriority.h"
 
 namespace milvus_storage::vortex {
 
@@ -45,26 +47,35 @@ class VortexCellGuard {
   milvus::cachinglayer::ResourceUsage CellByteSize() const;
 
   private:
+  friend class VortexTranslator;
+
   VortexCellMetasPtr cell_metas_;
   uint64_t cell_id_ = 0;
   std::shared_ptr<VortexRangeFile> range_file_;
   uint64_t pinned_bytes_ = 0;
 };
 
-class VortexTranslater : public milvus::cachinglayer::Translator<VortexCellGuard> {
+class VortexTranslator : public milvus::cachinglayer::Translator<VortexCellGuard> {
   public:
-  using CellLoader = std::function<arrow::Status(const std::vector<milvus::cachinglayer::cid_t>&)>;
+  struct AsyncLoadOptions {
+    int64_t read_window_bytes = 0;
+    milvus::LoadSchedulingPriority priority = milvus::LoadSchedulingPriority::High;
+    bool use_local_io_pool = false;
+  };
 
-  static arrow::Result<std::unique_ptr<VortexTranslater>> Make(
+  using CellResults = std::vector<std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<VortexCellGuard>>>;
+
+  static arrow::Result<std::unique_ptr<VortexTranslator>> Make(
       VortexCellMetasPtr cell_metas,
       std::shared_ptr<arrow::fs::FileSystem> source_fs,
       std::string source_path,
       std::shared_ptr<arrow::fs::FileSystem> sparse_fs,
       std::string sparse_path,
-      CacheWarmupPolicy cache_warmup_policy = CacheWarmupPolicy::CacheWarmupPolicy_Disable);
+      CacheWarmupPolicy cache_warmup_policy = CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+      std::optional<AsyncLoadOptions> async_load = std::nullopt);
 
-  VortexTranslater(const VortexTranslater&) = delete;
-  VortexTranslater& operator=(const VortexTranslater&) = delete;
+  VortexTranslator(const VortexTranslator&) = delete;
+  VortexTranslator& operator=(const VortexTranslator&) = delete;
 
   size_t num_cells() const override { return cell_metas_ ? cell_metas_->size() : 0; }
 
@@ -79,18 +90,28 @@ class VortexTranslater : public milvus::cachinglayer::Translator<VortexCellGuard
 
   int64_t cells_storage_bytes(const std::vector<milvus::cachinglayer::cid_t>& cids) const override;
 
-  std::vector<std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<VortexCellGuard>>> get_cells(
-      milvus::OpContext* ctx, const std::vector<milvus::cachinglayer::cid_t>& cids) override;
+  CellResults get_cells(milvus::OpContext* ctx, const std::vector<milvus::cachinglayer::cid_t>& cids) override;
+
+  folly::coro::Task<CellResults> get_cells_async(milvus::OpContext* ctx,
+                                                 const std::vector<milvus::cachinglayer::cid_t>& cids) override {
+    return LoadCells(ctx, cids);
+  }
 
   private:
-  VortexTranslater(VortexCellMetasPtr cell_metas,
-                   CellLoader cell_loader,
+  VortexTranslator(VortexCellMetasPtr cell_metas,
+                   std::shared_ptr<arrow::io::RandomAccessFile> input_file,
                    std::shared_ptr<VortexRangeFile> range_file,
                    std::string key,
-                   CacheWarmupPolicy cache_warmup_policy);
+                   CacheWarmupPolicy cache_warmup_policy,
+                   std::optional<AsyncLoadOptions> async_load);
+
+  folly::coro::Task<CellResults> LoadCells(const milvus::OpContext* ctx,
+                                           const std::vector<milvus::cachinglayer::cid_t>& cids) const;
 
   VortexCellMetasPtr cell_metas_;
-  CellLoader cell_loader_;
+  std::shared_ptr<arrow::io::RandomAccessFile> input_file_;
+  NonBlockingRandomAccessFile* async_file_ = nullptr;  // Borrowed from input_file_.
+  std::optional<AsyncLoadOptions> async_load_;
   std::shared_ptr<VortexRangeFile> range_file_;
   std::string key_;
   milvus::cachinglayer::Meta meta_;

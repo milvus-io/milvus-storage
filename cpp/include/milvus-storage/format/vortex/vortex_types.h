@@ -84,7 +84,7 @@ class VortexRangeFile {
 
 // The concrete sparse/range file is owned by the caller-provided filesystem.
 // Storage only depends on this provider contract when VortexFooterReader or
-// VortexTranslater needs to read, fill, or punch byte ranges.
+// VortexTranslator needs to read, fill, or punch byte ranges.
 class VortexRangeFileProvider {
   public:
   virtual ~VortexRangeFileProvider() = default;
