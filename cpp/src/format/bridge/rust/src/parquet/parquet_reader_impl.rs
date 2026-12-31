@@ -13,12 +13,15 @@ use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{FutureExt, TryFutureExt, TryStreamExt};
+use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder};
-use parquet::encryption::decrypt::FileDecryptionProperties;
-use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
+use parquet::encryption::decrypt::{FileDecryptionProperties, KeyRetriever};
+use parquet::file::metadata::{
+    PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder, RowGroupMetaData,
+};
 use parquet_arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema, to_ffi};
 use parquet_arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use parquet_arrow_array::{
@@ -826,6 +829,72 @@ pub unsafe fn take_parquet_reader_handle(handle: u64) -> Box<RustParquetReader> 
     unsafe { Box::from_raw(handle as *mut RustParquetReader) }
 }
 
+struct RejectEncryptedKeyRetriever;
+
+impl KeyRetriever for RejectEncryptedKeyRetriever {
+    fn retrieve_key(&self, _key_metadata: &[u8]) -> parquet::errors::Result<Vec<u8>> {
+        Err(parquet::errors::ParquetError::General(
+            "Encrypted Parquet footer or column chunk is not supported in footer bundle".into(),
+        ))
+    }
+}
+
+pub fn parse_parquet_metadata_from_footer(
+    footer_bytes: &[u8],
+    file_size: u64,
+) -> Result<Box<RustParquetMetadata>> {
+    catch_ffi_panic("parse Rust Parquet footer metadata", || {
+        if footer_bytes.len() < 8
+            || !footer_bytes.ends_with(b"PAR1")
+            || file_size > i64::MAX as u64
+            || file_size < (footer_bytes.len() as u64).saturating_add(4)
+        {
+            bail!("Invalid plaintext Parquet footer trailer or file size");
+        }
+        let len_offset = footer_bytes.len() - 8;
+        let declared_len = u32::from_le_bytes(
+            footer_bytes[len_offset..len_offset + 4]
+                .try_into()
+                .expect("4-byte footer length slice"),
+        ) as usize;
+        if declared_len == 0 || declared_len != len_offset {
+            bail!("Invalid Parquet metadata length");
+        }
+
+        // Reject any signed plaintext footer (encryption_algorithm set) or encrypted column chunk
+        // by supplying a decryption policy whose key retriever always fails while allowing plaintext files.
+        let decryption_props =
+            FileDecryptionProperties::with_key_retriever(Arc::new(RejectEncryptedKeyRetriever))
+                .build()?;
+        let mut decoder = ParquetMetaDataPushDecoder::try_new(file_size)?
+            .with_page_index_policy(PageIndexPolicy::Skip)
+            .with_file_decryption_properties(Some(decryption_props));
+        let footer_start = file_size - footer_bytes.len() as u64;
+        decoder.push_ranges(
+            vec![footer_start..file_size],
+            vec![Bytes::copy_from_slice(footer_bytes)],
+        )?;
+        let parquet_metadata = match decoder.try_decode()? {
+            DecodeResult::Data(metadata) => metadata,
+            DecodeResult::NeedsData(_) | DecodeResult::Finished => {
+                bail!("Incomplete Parquet footer metadata");
+            }
+        };
+        for row_group in parquet_metadata.row_groups() {
+            for column in row_group.columns() {
+                if column.crypto_metadata().is_some() {
+                    bail!("Encrypted Parquet column chunk");
+                }
+            }
+        }
+        let arrow_metadata =
+            ArrowReaderMetadata::try_new(Arc::new(parquet_metadata), ArrowReaderOptions::new())?;
+        Ok(Box::new(RustParquetMetadata {
+            metadata: Arc::new(arrow_metadata),
+        }))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1424,6 +1493,63 @@ mod tests {
             let batches = read_two_row_groups(&reader, &[2, 0])?;
             assert_eq!(int64_values(&batches, 0), expected_c2);
             assert_eq!(int64_values(&batches, 1), expected_c0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_parquet_metadata_from_footer_plaintext_and_rejects_encrypted() -> Result<()> {
+        use parquet::encryption::encrypt::FileEncryptionProperties;
+
+        let (data, _, _) = make_wide_non_adjacent_parquet_bytes(false);
+        let file_size = data.len() as u64;
+        let len_offset = data.len() - 8;
+        let declared_len =
+            u32::from_le_bytes(data[len_offset..len_offset + 4].try_into().unwrap()) as usize;
+        let footer = &data[data.len() - declared_len - 8..];
+
+        let parsed = parse_parquet_metadata_from_footer(footer, file_size)?;
+        assert_eq!(parsed.num_row_groups(), 2);
+        assert_eq!(parsed.num_leaf_columns(), 4);
+
+        // Reject invalid trailer, mismatched length, too-small file_size, and corrupt Thrift bytes.
+        assert!(parse_parquet_metadata_from_footer(b"short", file_size).is_err());
+        assert!(parse_parquet_metadata_from_footer(footer, footer.len() as u64 + 3).is_err());
+        let mut bad_magic = footer.to_vec();
+        *bad_magic.last_mut().unwrap() = b'E';
+        assert!(parse_parquet_metadata_from_footer(&bad_magic, file_size).is_err());
+        let mut corrupt_thrift = footer.to_vec();
+        corrupt_thrift[0] ^= 0xFF;
+        assert!(parse_parquet_metadata_from_footer(&corrupt_thrift, file_size).is_err());
+
+        // Reject signed plaintext footer (with encrypted columns) and encrypted footer ("PARE").
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef],
+        )?;
+        let key = b"0123456789012345".to_vec();
+        for plaintext_footer in [true, false] {
+            let enc_props = FileEncryptionProperties::builder(key.clone())
+                .with_plaintext_footer(plaintext_footer)
+                .build()?;
+            let writer_props = WriterProperties::builder()
+                .with_file_encryption_properties(enc_props)
+                .build();
+            let mut enc_buf = Vec::new();
+            let mut writer =
+                ArrowWriter::try_new(&mut enc_buf, schema.clone(), Some(writer_props))?;
+            writer.write(&batch)?;
+            writer.close()?;
+            let enc_len_off = enc_buf.len() - 8;
+            let enc_len =
+                u32::from_le_bytes(enc_buf[enc_len_off..enc_len_off + 4].try_into().unwrap())
+                    as usize;
+            let enc_footer = &enc_buf[enc_buf.len() - enc_len - 8..];
+            assert!(
+                parse_parquet_metadata_from_footer(enc_footer, enc_buf.len() as u64).is_err(),
+                "expected error for encrypted file with plaintext_footer={plaintext_footer}"
+            );
         }
         Ok(())
     }

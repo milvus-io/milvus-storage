@@ -25,6 +25,7 @@
 #include <arrow/table.h>
 #include <arrow/type.h>
 
+#include "milvus-storage/format/footer_bundle.h"
 #include "milvus-storage/format/format_reader.h"
 #include "milvus-storage/properties.h"
 
@@ -42,6 +43,7 @@ class ParquetRustFormatReader final : public FormatReader,
       std::shared_ptr<RustParquetMetadataHandle> rust_metadata;
       std::shared_ptr<const api::Properties> properties;
       milvus_storage::KeyRetriever key_retriever;
+      uint64_t file_size = 0;
     };
 
     using Metadata = FormatReaderMetadata<Payload>;
@@ -49,6 +51,11 @@ class ParquetRustFormatReader final : public FormatReader,
 
     static std::string cache_key(const api::ColumnGroupFile& file,
                                  const std::shared_ptr<const api::Properties>& properties = nullptr);
+    static arrow::Result<MetadataPtr> load_metadata_from_footer(
+        const api::ColumnGroupFile& file,
+        const FooterBytes& footer,
+        const std::shared_ptr<const api::Properties>& properties,
+        const milvus_storage::KeyRetriever& key_retriever);
     static arrow::Result<MetadataPtr> load_metadata(const api::ColumnGroupFile& file,
                                                     const std::shared_ptr<const api::Properties>& properties,
                                                     const milvus_storage::KeyRetriever& key_retriever);

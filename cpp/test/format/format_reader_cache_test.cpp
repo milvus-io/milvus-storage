@@ -273,8 +273,7 @@ arrow::Result<DeltaCacheFixture> WriteDeltaCacheFixture(const std::string& table
   if (!output.good())
     return arrow::Status::IOError("Cannot write Delta cache fixture log");
   ARROW_ASSIGN_OR_RAISE(auto* format, Format::get(LOON_FORMAT_DELTALAKE_TABLE));
-  ARROW_ASSIGN_OR_RAISE(auto exploration, format->explore(table_path, properties));
-  auto& files = exploration.files;
+  ARROW_ASSIGN_OR_RAISE(auto files, format->explore(table_path, properties));
   std::vector<std::shared_ptr<arrow::RecordBatch>> expected;
   for (const auto& file : files) {
     const auto found = live_batches.find(file.path);
@@ -899,9 +898,8 @@ class FormatReaderMetadataCacheStressTest : public ::testing::TestWithParam<std:
     ARROW_ASSIGN_OR_RAISE(auto storage_options, iceberg::ToWriterOptions(fs_config_));
     ARROW_ASSIGN_OR_RAISE(auto table_info,
                           iceberg::CreateTestTable(table_uri, kExpectedRows, false, {}, storage_options));
-    ARROW_ASSIGN_OR_RAISE(auto plan, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
-                                                        iceberg::ToReaderOptions(fs_config_)));
-    auto& file_infos = plan.files;
+    ARROW_ASSIGN_OR_RAISE(auto file_infos, iceberg::PlanFiles(table_info.metadata_location, table_info.snapshot_id, fs_,
+                                                              iceberg::ToReaderOptions(fs_config_)));
 
     if (file_infos.empty()) {
       return arrow::Status::Invalid("Iceberg PlanFiles returned no files");
@@ -1376,18 +1374,15 @@ TEST_P(FormatReaderMetadataCacheIOTest, ProjectedReadersLoadEachFileFooterOnce) 
       ASSERT_EQ(fragment_ids.size(), 1);
     } else if (format == LOON_FORMAT_ICEBERG_TABLE) {
       ASSERT_AND_ASSIGN(auto table, iceberg::CreateTestTable(path, kRowsPerFile, false, {}));
-      ASSERT_AND_ASSIGN(auto plan, iceberg::PlanFiles(table.metadata_location, table.snapshot_id, fs_,
-                                                      iceberg::ToReaderOptions(fs_config_)));
-      auto& files = plan.files;
+      ASSERT_AND_ASSIGN(auto files, iceberg::PlanFiles(table.metadata_location, table.snapshot_id, fs_,
+                                                       iceberg::ToReaderOptions(fs_config_)));
       ASSERT_EQ(files.size(), 1);
       column_group->files.emplace_back(
           api::ColumnGroupFile{files[0].data_file_path, 0, static_cast<int64_t>(files[0].record_count), {}});
     } else if (format == LOON_FORMAT_PAIMON_TABLE) {
       ASSERT_STATUS_OK(paimon::CreateTestTableInfo(path, kRowsPerFile, "append").status());
       ASSERT_AND_ASSIGN(auto* format_impl, Format::get(format));
-      ASSERT_AND_ASSIGN(auto exploration,
-                        format_impl->explore(path, std::make_shared<const api::Properties>(properties_)));
-      auto& files = exploration.files;
+      ASSERT_AND_ASSIGN(auto files, format_impl->explore(path, std::make_shared<const api::Properties>(properties_)));
       ASSERT_EQ(files.size(), 1);
       column_group->files.push_back(std::move(files[0]));
     } else {
@@ -1412,9 +1407,8 @@ TEST_P(FormatReaderMetadataCacheIOTest, ProjectedReadersLoadEachFileFooterOnce) 
     // Discover after publishing deletions and external row IDs so both fragments
     // are pinned to the same snapshot.
     ASSERT_AND_ASSIGN(auto* format_impl, Format::get(format));
-    ASSERT_AND_ASSIGN(auto exploration,
+    ASSERT_AND_ASSIGN(column_group->files,
                       format_impl->explore(lance_dataset_path, std::make_shared<const api::Properties>(properties_)));
-    column_group->files = std::move(exploration.files);
   }
   ASSERT_GE(column_group->columns.size(), 2);
   ASSERT_EQ(column_group->files.size(), kFiles);

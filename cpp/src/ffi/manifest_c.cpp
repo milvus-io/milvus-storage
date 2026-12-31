@@ -286,6 +286,45 @@ LoonFFIResult loon_transaction_add_column_group(LoonTransactionHandle handle, co
   RETURN_UNREACHABLE();
 }
 
+LoonFFIResult loon_transaction_update_file_properties(LoonTransactionHandle handle,
+                                                      const LoonColumnGroup* column_group) {
+  if (!handle || !column_group || !column_group->format || !*column_group->format || !column_group->num_of_columns ||
+      !column_group->columns || (column_group->num_of_files && !column_group->files)) {
+    RETURN_ERROR(LOON_INVALID_ARGS, "Invalid column group for file property update");
+  }
+  try {
+    ColumnGroup group;
+    group.format = column_group->format;
+    for (size_t i = 0; i < column_group->num_of_columns; ++i) {
+      const auto* name = column_group->columns[i];
+      if (!name || !*name) {
+        RETURN_ERROR(LOON_INVALID_ARGS, "Missing column name");
+      }
+      group.columns.emplace_back(name);
+    }
+    for (size_t i = 0; i < column_group->num_of_files; ++i) {
+      const auto& input = column_group->files[i];
+      if (!input.path || !*input.path || (input.num_properties && (!input.property_keys || !input.property_values))) {
+        RETURN_ERROR(LOON_INVALID_ARGS, "Invalid file or property arrays");
+      }
+      ColumnGroupFile file{input.path, input.start_index, input.end_index, {}};
+      for (size_t j = 0; j < input.num_properties; ++j) {
+        const auto* key = input.property_keys[j];
+        const auto* value = input.property_values[j];
+        if (!key || !*key || !value || !file.properties.emplace(key, value).second) {
+          RETURN_ERROR(LOON_INVALID_ARGS, "Missing or duplicate file property");
+        }
+      }
+      group.files.push_back(std::move(file));
+    }
+    reinterpret_cast<Transaction*>(handle)->UpdateFileProperties(std::move(group));
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  }
+  RETURN_UNREACHABLE();
+}
+
 LoonFFIResult loon_transaction_append_files(LoonTransactionHandle handle, const LoonColumnGroups* column_groups) {
   if (!handle) {
     RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments: handle must not be null");

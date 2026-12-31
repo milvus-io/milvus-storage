@@ -323,29 +323,4 @@ BENCHMARK_DEFINE_F(V2V3BenchFixture, V3_Writer)(::benchmark::State& st) {
 
 BENCHMARK_REGISTER_F(V2V3BenchFixture, V3_Writer)->Unit(::benchmark::kMillisecond)->UseRealTime();
 
-//=============================================================================
-// Typical Benchmarks
-// Run with: --benchmark_filter="Typical/"
-//=============================================================================
-
-BENCHMARK_REGISTER_F(V2V3BenchFixture, V2_PackedRecordBatchReader)
-    ->Name("Typical/V2_Reader")
-    ->Unit(::benchmark::kMillisecond)
-    ->UseRealTime();
-
-BENCHMARK_REGISTER_F(V2V3BenchFixture, V3_RecordBatchReader)
-    ->Name("Typical/V3_Reader")
-    ->Unit(::benchmark::kMillisecond)
-    ->UseRealTime();
-
-BENCHMARK_REGISTER_F(V2V3BenchFixture, V2_PackedRecordBatchWriter)
-    ->Name("Typical/V2_Writer")
-    ->Unit(::benchmark::kMillisecond)
-    ->UseRealTime();
-
-BENCHMARK_REGISTER_F(V2V3BenchFixture, V3_Writer)
-    ->Name("Typical/V3_Writer")
-    ->Unit(::benchmark::kMillisecond)
-    ->UseRealTime();
-
 }  // namespace milvus_storage::benchmark

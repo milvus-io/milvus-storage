@@ -149,9 +149,12 @@ make test
 # Test with MinIO, RustFS, and Azurite
 make test-all
 
-# Run benchmarks
-./build/Release/benchmark/benchmark --benchmark_filter="Typical/"
+# Build, run and report the daily suite using the configured MinIO test bucket
+./scripts/nightly-benchmark.sh
 ```
+
+See [Typical benchmarks](cpp/benchmark/benchmark.md#typical-benchmarks) for the
+Jenkins entry point, storage settings and comparison reports.
 
 ### Integration Tests (Python)
 
@@ -221,8 +224,6 @@ Use `ExternalTable.explore` to write a manifest referencing existing files or ta
 | Delta Lake | `deltalake-table` | Table root containing `_delta_log` |
 
 Set `reader.exttable.snapshot_id` during exploration to select a Lance, Iceberg, Paimon, or Delta Lake snapshot. The default `-1` selects the current snapshot. Delta Lake version `0` selects the first commit. See the [Delta Lake reader details](cpp/src/format/deltalake/README.md).
-
-For reads, omit the key or use `-1` to keep the manifest selection. Lance zero also preserves it. Positive Lance versions and all nonnegative Delta versions override the recorded version for that read. Set an override only after verifying that the stored files can be reused in that snapshot. Keep reader properties separate from Explore inputs. Iceberg and Paimon keep their physical plans.
 
 For Parquet and Vortex, use `ExternalTable.get_file_info` to resolve row counts and set each file's row range before reading. See [external table integration examples](tests/integration/external_table/).
 

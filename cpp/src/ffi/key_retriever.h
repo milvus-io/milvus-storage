@@ -14,30 +14,83 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
-#include <mutex>
 
-#include "milvus-storage/common/encryption_util.h"
+#include "milvus-storage/ffi_c.h"
 #include "milvus-storage/format/format_reader.h"
 
 namespace milvus_storage {
 
-// Serialize the callback and the copy of its borrowed result across all
-// readers derived from one registration.
-template <typename Mutex = std::mutex>
-inline KeyRetriever WrapCKeyRetriever(const char* (*cb)(const char*)) {
-  if (!cb) {
+struct CKeyRetrieverContext {
+  void* ctx = nullptr;
+  void (*release_ctx)(void*) = nullptr;
+
+  ~CKeyRetrieverContext() {
+    if (release_ctx) {
+      release_ctx(ctx);
+    }
+  }
+};
+
+// Keeps a reference to CKeyRetrieverContext across a fallible FFI registration
+// and disarms release_ctx on any early error return or exception so storage
+// never takes ownership of ctx when an FFI entry point fails.
+struct CKeyRetrieverGuard {
+  std::shared_ptr<CKeyRetrieverContext> holder;
+  bool committed = false;
+
+  ~CKeyRetrieverGuard() {
+    if (!committed && holder) {
+      holder->release_ctx = nullptr;
+    }
+  }
+};
+
+// Lock-free, binary-safe wrapper with shared ownership of ctx across the handle
+// and all derived streams, chunk readers, and async tasks.
+// Arms release_ctx before returning (after all fallible allocations succeed).
+// When out_holder is provided, callers can disarm holder->release_ctx via
+// CKeyRetrieverGuard before unwinding if subsequent registration fails.
+inline KeyRetriever WrapCKeyRetriever(const LoonKeyRetriever& retriever,
+                                      std::shared_ptr<CKeyRetrieverContext>* out_holder = nullptr) {
+  if (!retriever.retrieve) {
     return {};
   }
-  return [cb, mutex = std::make_shared<Mutex>()](const std::string& metadata) -> std::string {
-    std::lock_guard lock(*mutex);
-    const char* result = cb(metadata.c_str());
-    if (!result) {
+  auto holder = std::make_shared<CKeyRetrieverContext>();
+  holder->ctx = retriever.ctx;
+  auto retrieve = retriever.retrieve;
+  auto free_key = retriever.free_key;
+  KeyRetriever wrapped = [holder, retrieve, free_key](const std::string& metadata) -> std::string {
+    uint8_t* out_key = nullptr;
+    size_t out_len = 0;
+    const int rc =
+        retrieve(holder->ctx, reinterpret_cast<const uint8_t*>(metadata.data()), metadata.size(), &out_key, &out_len);
+    if (rc != 0) {
       return {};
     }
-    auto key = DecodeBase64EncryptionKey(result);
-    return key.ok() ? std::move(key).ValueOrDie() : std::string{};
+    struct KeyGuard {
+      void* ctx;
+      void (*free_fn)(void*, uint8_t*, size_t);
+      uint8_t* key;
+      size_t len;
+      ~KeyGuard() {
+        if (free_fn && key) {
+          free_fn(ctx, key, len);
+        }
+      }
+    } guard{holder->ctx, free_key, out_key, out_len};
+    if (!out_key || out_len == 0) {
+      return {};
+    }
+    return std::string(reinterpret_cast<const char*>(out_key), out_len);
   };
+  holder->release_ctx = retriever.release_ctx;
+  if (out_holder) {
+    *out_holder = std::move(holder);
+  }
+  return wrapped;
 }
 
 }  // namespace milvus_storage

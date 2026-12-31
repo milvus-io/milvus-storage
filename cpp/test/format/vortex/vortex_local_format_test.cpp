@@ -17,11 +17,15 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -40,16 +44,24 @@
 #include <arrow/record_batch.h>
 #include <arrow/util/base64.h>
 #include <arrow/util/io_util.h>
+#include <arrow/util/future.h>
+#include <arrow/util/thread_pool.h>
 
 #include <boost/filesystem/operations.hpp>
+#include <folly/ScopeGuard.h>
+#include <folly/coro/BlockingWait.h>
+#include <folly/executors/ManualExecutor.h>
 
+#include "cachinglayer/LoadAdmissionController.h"
+#include "cachinglayer/LoadScheduling.h"
+#include "common/OpContext.h"
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/talon/talon_file_system_producer.h"
 #include "milvus-storage/format/vortex/vortex_footer_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_planner.h"
-#include "milvus-storage/format/vortex/vortex_translater.h"
+#include "milvus-storage/format/vortex/vortex_translator.h"
 #include "milvus-storage/format/vortex/vortex_types.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "talon/talon_bridge.h"
@@ -64,6 +76,12 @@ namespace {
 
 class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::RandomAccessFile {
   public:
+  std::function<arrow::Result<int64_t>()> on_read;
+  std::atomic<int> punch_count{0};
+  arrow::io::IOContext io;
+
+  const arrow::io::IOContext& io_context() const override { return io; }
+
   // Optional immutable backing for testing the two ReadAt overloads independently.
   std::shared_ptr<arrow::Buffer> backing;
   mutable std::atomic<int> buffer_reads{0};
@@ -109,6 +127,9 @@ class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::Random
   }
 
   arrow::Result<int64_t> ReadAt(int64_t position, int64_t nbytes, void* out) const override {
+    if (on_read) {
+      return on_read();
+    }
     if (position < 0 || nbytes < 0) {
       return arrow::Status::Invalid("InMemoryVortexRangeFile::ReadAt requires non-negative position and size");
     }
@@ -185,6 +206,7 @@ class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::Random
   arrow::Result<int64_t> GetSize() override { return static_cast<int64_t>(Size()); }
 
   void Punch(uint64_t offset, uint64_t length) override {
+    ++punch_count;
     std::lock_guard<std::mutex> lock(mutex_);
     if (offset >= data_.size() || length == 0) {
       return;
@@ -220,8 +242,21 @@ class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::Random
   bool throw_write_failure_ = false;
 };
 
+class AsyncRangeFile : public InMemoryVortexRangeFile, public NonBlockingRandomAccessFile {
+  public:
+  using ReadFuture = arrow::Future<int64_t>;
+  std::function<ReadFuture(int64_t, int64_t, uint8_t*)> on_read_async;
+
+  ReadFuture ReadAtAsyncInto(int64_t offset, int64_t length, uint8_t* out) override {
+    return on_read_async(offset, length, out);
+  }
+  ReadFuture GetSizeAsync() override { return ReadFuture::MakeFinished(GetSize()); }
+};
+
 class InMemoryVortexRangeFileSystem : public arrow::fs::LocalFileSystem, public VortexRangeFileProvider {
   public:
+  std::shared_ptr<AsyncRangeFile> async_source;
+
   arrow::Result<std::shared_ptr<VortexRangeFile>> GetVortexRangeFile(const std::string& path) const override {
     return GetOrCreateFile(path);
   }
@@ -231,6 +266,9 @@ class InMemoryVortexRangeFileSystem : public arrow::fs::LocalFileSystem, public 
   }
 
   arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenInputFile(const std::string& path) override {
+    if (async_source) {
+      return async_source;
+    }
     ARROW_ASSIGN_OR_RAISE(auto file, GetOrCreateFile(path));
     return std::static_pointer_cast<arrow::io::RandomAccessFile>(file);
   }
@@ -266,7 +304,7 @@ void AssertLoadableEmptyCellMetas(const VortexCellMetasPtr& cell_metas) {
 
 }  // namespace
 
-TEST(VortexTranslaterResourceTest, EstimatesRequestedCellsAndKeepsScratchPrivate) {
+TEST(VortexTranslatorResourceTest, EstimatesRequestedCellsAndKeepsScratchPrivate) {
   auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
   auto cell_metas = std::make_shared<VortexCellMetas>(3);
   (*cell_metas)[0].storage_bytes = 8;
@@ -275,32 +313,262 @@ TEST(VortexTranslaterResourceTest, EstimatesRequestedCellsAndKeepsScratchPrivate
   (*cell_metas)[1].flat_segment_ranges = {{8, 8}};
   (*cell_metas)[2].storage_bytes = 16;
   (*cell_metas)[2].flat_segment_ranges = {{64, 16}};
-  ASSERT_AND_ASSIGN(auto translater, VortexTranslater::Make(cell_metas, fs, "source", fs, "sparse"));
+  ASSERT_AND_ASSIGN(auto translator, VortexTranslator::Make(cell_metas, fs, "source", fs, "sparse"));
 
   using milvus::cachinglayer::ResourceUsage;
-  auto usage = translater->estimated_loading_usage({0});
+  auto usage = translator->estimated_loading_usage({0});
   EXPECT_EQ(usage.resident, (ResourceUsage{12, 0}));
   EXPECT_EQ(usage.private_overhead, usage.resident);
   EXPECT_EQ(usage.shared_overhead, (ResourceUsage{0, 0}));
 
-  usage = translater->estimated_loading_usage({0, 1});
+  usage = translator->estimated_loading_usage({0, 1});
   // Overlapping cells are still charged independently after loading.
   EXPECT_EQ(usage.resident, (ResourceUsage{32, 0}));
   EXPECT_EQ(usage.private_overhead, usage.resident);
   EXPECT_EQ(usage.shared_overhead, (ResourceUsage{0, 0}));
 
-  usage = translater->estimated_loading_usage({2, 0});
+  usage = translator->estimated_loading_usage({2, 0});
   EXPECT_EQ(usage.resident, (ResourceUsage{28, 0}));
   EXPECT_EQ(usage.private_overhead, usage.resident);
   EXPECT_EQ(usage.shared_overhead, (ResourceUsage{0, 0}));
 
-  usage = translater->estimated_loading_usage({});
+  usage = translator->estimated_loading_usage({});
   EXPECT_EQ(usage.resident, (ResourceUsage{0, 0}));
   EXPECT_EQ(usage.private_overhead, (ResourceUsage{0, 0}));
   EXPECT_EQ(usage.shared_overhead, (ResourceUsage{0, 0}));
 }
 
-TEST(VortexTranslaterResourceTest, OpenOnlyPolicyDisablesDataHandleBeforeCellLoadsAndReloads) {
+TEST(VortexTranslatorResourceTest, AsyncWindowsHoldAdmissionUntilReadDrains) {
+  auto& admission = milvus::cachinglayer::LoadAdmissionController::GetInstance();
+  const auto bytes = admission.CapacityBytes();
+  const auto slots = admission.CapacitySlots();
+  auto restore = folly::makeGuard([&] {
+    admission.SetCapacityBytes(bytes);
+    admission.SetCapacitySlots(slots);
+  });
+  admission.SetCapacityBytes(8);
+  admission.SetCapacitySlots(2);
+  auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  auto source = std::make_shared<AsyncRangeFile>();
+  fs->async_source = source;
+  ASSERT_AND_ASSIGN(auto sparse, fs->GetInMemoryFile("sparse"));
+  auto cells = std::make_shared<VortexCellMetas>(1);
+  cells->front().flat_segment_ranges = {{4, 4}, {0, 5}, {10, 1}};
+  ASSERT_AND_ASSIGN(auto loader, VortexTranslator::Make(cells, fs, "source", fs, "sparse",
+                                                        CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                                                        VortexTranslator::AsyncLoadOptions{.read_window_bytes = 4}));
+  const auto usage = loader->estimated_loading_usage({0});
+  EXPECT_EQ(usage.shared_overhead.memory_bytes, 9);
+  EXPECT_EQ(usage.private_overhead.memory_bytes, 0);
+
+  using ReadFuture = AsyncRangeFile::ReadFuture;
+  std::array<ReadFuture, 2> reads{ReadFuture::Make(), ReadFuture::Make()};
+  std::array<std::promise<void>, 2> issued;
+  std::atomic<int> attempts{0};
+  source->on_read_async = [&](int64_t offset, int64_t length, uint8_t*) {
+    ++attempts;
+    if ((offset != 0 && offset != 4) || length != 4) {
+      return ReadFuture::MakeFinished(arrow::Status::IOError("unexpected window"));
+    }
+    issued[offset / 4].set_value();
+    return reads[offset / 4];
+  };
+
+  folly::CancellationSource stop;
+  milvus::OpContext ctx(stop.getToken());
+  const std::vector<milvus::cachinglayer::cid_t> ids{0};
+  auto pending =
+      std::async(std::launch::async, [&] { return folly::coro::blockingWait(loader->get_cells_async(&ctx, ids)); });
+  for (auto& signal : issued) {
+    EXPECT_EQ(signal.get_future().wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  }
+  stop.requestCancellation();
+  EXPECT_EQ(pending.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  EXPECT_EQ(sparse->punch_count.load(), 0);
+  const milvus::cachinglayer::LoadAdmissionRequest spare{1, 1};
+  if (admission.TryAcquire(spare, milvus::LoadSchedulingPriority::High)) {
+    admission.Release(spare);
+    ADD_FAILURE() << "pending reads released admission before completing";
+  }
+  for (auto& read : reads) {
+    read.MarkFinished(4);
+  }
+  try {
+    (void)pending.get();
+    FAIL() << "expected cancellation";
+  } catch (const milvus::SegcoreError& error) {
+    EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
+  }
+  EXPECT_EQ(attempts.load(), 2);
+  EXPECT_TRUE(sparse->WriteRanges().empty());
+  // Both adjacent windows were submitted, even though neither reached WriteAt.
+  EXPECT_EQ(sparse->punch_count.load(), 1);
+  const milvus::cachinglayer::LoadAdmissionRequest request{8, 2};
+  ASSERT_TRUE(admission.TryAcquire(request, milvus::LoadSchedulingPriority::High));
+  admission.Release(request);
+
+  // With one slot, cancelling the next window must not mask the failed read.
+  admission.SetCapacitySlots(1);
+  attempts = 0;
+  source->on_read_async = [&](int64_t, int64_t, uint8_t*) {
+    ++attempts;
+    return ReadFuture::MakeFinished(arrow::Status::OutOfMemory("first window"));
+  };
+  try {
+    (void)folly::coro::blockingWait(loader->get_cells_async(nullptr, ids));
+    FAIL() << "expected the first window failure";
+  } catch (const milvus::SegcoreError& error) {
+    EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::MemAllocateFailed);
+  }
+  EXPECT_EQ(attempts.load(), 1);
+}
+
+TEST(VortexTranslatorResourceTest, AsyncWindowInheritsUrgentSequenceWithoutContext) {
+  using milvus::LoadSchedulingPriority;
+  auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  ASSERT_AND_ASSIGN(auto source, fs->GetInMemoryFile("source"));
+  ASSERT_STATUS_OK(source->WriteAt(0, arrow::Buffer::FromString("data")));
+  auto cells = std::make_shared<VortexCellMetas>(1);
+  cells->front().flat_segment_ranges = {{0, 4}};
+  ASSERT_AND_ASSIGN(auto loader, VortexTranslator::Make(cells, fs, "source", fs, "sparse",
+                                                        CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                                                        VortexTranslator::AsyncLoadOptions{.read_window_bytes = 4}));
+
+  auto& admission = milvus::cachinglayer::LoadAdmissionController::GetInstance();
+  const auto slots = admission.CapacitySlots();
+  auto restore = folly::makeGuard([&] { admission.SetCapacitySlots(slots); });
+  admission.SetCapacitySlots(1);
+  auto held = folly::coro::blockingWait(admission.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
+  folly::ManualExecutor driver;
+  auto urgent =
+      milvus::cachinglayer::ResolveLoadExecutor(folly::getKeepAliveToken(&driver), LoadSchedulingPriority::Urgent, 1);
+  const std::vector<milvus::cachinglayer::cid_t> ids{0};
+  auto load =
+      folly::coro::co_withExecutor(std::move(urgent), loader->get_cells_async(nullptr, ids)).start().via(&driver);
+  driver.drain();
+
+  // A zero-cost probe fits, but cannot pass an earlier request in the same priority queue.
+  auto later = admission.AcquireAsync({0, 0}, LoadSchedulingPriority::Urgent, {}, 2);
+  EXPECT_FALSE(later.isReady());
+  held.Release();
+  EXPECT_EQ(std::move(load).getVia(&driver).size(), 1);
+  EXPECT_TRUE(later.isReady());
+}
+
+TEST(VortexTranslatorResourceTest, CancelledBlockingReadSkipsSourceIO) {
+  // Cancel after SubmitIO accepts the task, just before its worker runs it.
+  struct CancelOnDispatch final : arrow::internal::Executor {
+    folly::CancellationSource stop;
+    int GetCapacity() override { return 1; }
+    arrow::Status SpawnReal(arrow::internal::TaskHints,
+                            arrow::internal::FnOnce<void()> task,
+                            arrow::StopToken,
+                            StopCallback&&) override {
+      stop.requestCancellation();
+      std::move(task)();
+      return arrow::Status::OK();
+    }
+  } executor;
+  auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  ASSERT_AND_ASSIGN(auto source, fs->GetInMemoryFile("source"));
+  source->io = arrow::io::IOContext(&executor);
+  source->on_read = [] {
+    ADD_FAILURE() << "cancelled window reached ReadAt";
+    return 4;
+  };
+  auto cells = std::make_shared<VortexCellMetas>(1);
+  cells->front().flat_segment_ranges = {{0, 4}};
+  ASSERT_AND_ASSIGN(auto loader, VortexTranslator::Make(cells, fs, "source", fs, "sparse",
+                                                        CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                                                        VortexTranslator::AsyncLoadOptions{.read_window_bytes = 4}));
+  milvus::OpContext ctx(executor.stop.getToken());
+  try {
+    (void)loader->get_cells(&ctx, {0});
+    FAIL() << "expected cancellation";
+  } catch (const milvus::SegcoreError& error) {
+    EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
+  }
+}
+
+TEST(VortexTranslatorResourceTest, AsyncRollbackPunchesSubmittedRanges) {
+  auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  ASSERT_AND_ASSIGN(auto source, fs->GetInMemoryFile("source"));
+  ASSERT_STATUS_OK(source->WriteAt(0, arrow::Buffer::FromString("abcdefghijklmnopqrst")));
+  ASSERT_AND_ASSIGN(auto sparse, fs->GetInMemoryFile("sparse"));
+  auto cells = std::make_shared<VortexCellMetas>(1);
+  cells->front().flat_segment_ranges = {{0, 4}, {8, 12}};
+  ASSERT_AND_ASSIGN(auto loader, VortexTranslator::Make(cells, fs, "source", fs, "sparse",
+                                                        CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                                                        VortexTranslator::AsyncLoadOptions{.read_window_bytes = 4}));
+  auto& admission = milvus::cachinglayer::LoadAdmissionController::GetInstance();
+  const auto slots = admission.CapacitySlots();
+  auto restore = folly::makeGuard([&] { admission.SetCapacitySlots(slots); });
+  admission.SetCapacitySlots(1);
+  auto held = folly::coro::blockingWait(admission.AcquireAsync({0, 1}, milvus::LoadSchedulingPriority::High));
+  folly::ManualExecutor driver;
+  folly::CancellationSource stop;
+  milvus::OpContext ctx(stop.getToken());
+  const std::vector<milvus::cachinglayer::cid_t> ids{0};
+  auto load = folly::coro::co_withExecutor(&driver, loader->get_cells_async(&ctx, ids)).start().via(&driver);
+  driver.drain();
+  EXPECT_FALSE(load.isReady());
+  stop.requestCancellation();
+  held.Release();
+  EXPECT_THROW((void)std::move(load).getVia(&driver), milvus::SegcoreError);
+  EXPECT_TRUE(sparse->WriteRanges().empty());
+  EXPECT_EQ(sparse->punch_count.load(), 0);
+
+  // With one slot, the failure at 12 prevents submission of [16, 20).
+  ASSERT_STATUS_OK(sparse->WriteAt(0, arrow::Buffer::FromString("xxxxgap!xxxxxxxxkeep")));
+  sparse->FailWriteAt(12, true);
+  EXPECT_THROW((void)loader->get_cells(nullptr, ids), std::runtime_error);
+  EXPECT_EQ(sparse->punch_count.load(), 2);
+  ASSERT_AND_ASSIGN(auto data, sparse->ReadAt(0, 20));
+  EXPECT_EQ(data->ToString(), std::string(4, '\0') + "gap!" + std::string(8, '\0') + "keep");
+}
+
+TEST(VortexTranslatorResourceTest, AsyncLoadCleansUpBeforeRetry) {
+  auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+  ASSERT_AND_ASSIGN(auto source, fs->GetInMemoryFile("source"));
+  ASSERT_STATUS_OK(source->WriteAt(0, arrow::Buffer::FromString("abcdefgh")));
+  ASSERT_AND_ASSIGN(auto sparse, fs->GetInMemoryFile("sparse"));
+  auto cells = std::make_shared<VortexCellMetas>(1);
+  cells->front().flat_segment_ranges = {{0, 8}};
+  for (const bool local_io : {false, true}) {
+    VortexTranslator::AsyncLoadOptions options{.read_window_bytes = 4, .use_local_io_pool = local_io};
+    ASSERT_AND_ASSIGN(auto loader, VortexTranslator::Make(cells, fs, "source", fs, "sparse",
+                                                          CacheWarmupPolicy::CacheWarmupPolicy_Disable, options));
+    // This throws on the blocking file's I/O worker, not where the read is submitted.
+    source->on_read = []() -> arrow::Result<int64_t> { throw std::bad_alloc(); };
+    try {
+      (void)loader->get_cells(nullptr, {0});
+      FAIL() << "expected native allocation failure";
+    } catch (const milvus::SegcoreError& error) {
+      EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::MemAllocateFailed);
+    }
+    source->on_read = [] { return 3; };
+    EXPECT_THROW((void)loader->get_cells(nullptr, {0}), milvus::SegcoreError);
+    source->on_read = {};
+    sparse->FailWriteAt(4);
+    try {
+      (void)loader->get_cells(nullptr, {0});
+      FAIL() << "expected partial write failure";
+    } catch (const milvus::SegcoreError& error) {
+      EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::StorageError);
+    }
+    ASSERT_AND_ASSIGN(auto cleared, sparse->ReadAt(0, 8));
+    EXPECT_EQ(cleared->ToString(), std::string(8, '\0'));
+    sparse->FailWriteAt(-1);
+    auto pinned = loader->get_cells(nullptr, {0});
+    ASSERT_AND_ASSIGN(auto data, sparse->ReadAt(0, 8));
+    EXPECT_EQ(data->ToString(), "abcdefgh");
+    pinned.clear();
+    ASSERT_AND_ASSIGN(auto evicted, sparse->ReadAt(0, 8));
+    EXPECT_EQ(evicted->ToString(), std::string(8, '\0'));
+  }
+}
+
+TEST(VortexTranslatorResourceTest, OpenOnlyPolicyDisablesDataHandleBeforeCellLoadsAndReloads) {
   auto origin = std::make_shared<InMemoryVortexRangeFileSystem>();
   ASSERT_AND_ASSIGN(auto source, origin->GetInMemoryFile("test-bucket/source"));
   ASSERT_STATUS_OK(source->WriteAt(0, arrow::Buffer::FromString("cell-data")));
@@ -316,7 +584,7 @@ TEST(VortexTranslaterResourceTest, OpenOnlyPolicyDisablesDataHandleBeforeCellLoa
   (*cells)[0].storage_bytes = 9;
   (*cells)[0].flat_segment_ranges = {{0, 9}};
   auto sparse = std::make_shared<InMemoryVortexRangeFileSystem>();
-  ASSERT_AND_ASSIGN(auto translator, VortexTranslater::Make(cells, fs, "test-bucket/source", sparse, "sparse",
+  ASSERT_AND_ASSIGN(auto translator, VortexTranslator::Make(cells, fs, "test-bucket/source", sparse, "sparse",
                                                             CacheWarmupPolicy::CacheWarmupPolicy_Disable));
   ASSERT_AND_ASSIGN(auto output, sparse->GetInMemoryFile("sparse"));
   for (int reload = 0; reload < 2; ++reload) {
@@ -332,23 +600,23 @@ TEST(VortexTranslaterResourceTest, OpenOnlyPolicyDisablesDataHandleBeforeCellLoa
   EXPECT_EQ(metrics->GetReadCount(), 0);
 }
 
-TEST(VortexTranslaterResourceTest, RejectsInvalidCellsAndOverflowingBatches) {
+TEST(VortexTranslatorResourceTest, RejectsInvalidCellsAndOverflowingBatches) {
   auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
   auto cell_metas = std::make_shared<VortexCellMetas>(3);
   (*cell_metas)[0].storage_bytes = std::numeric_limits<int64_t>::max();
   (*cell_metas)[1].storage_bytes = 1;
   (*cell_metas)[2].storage_bytes = std::numeric_limits<uint64_t>::max();
-  ASSERT_AND_ASSIGN(auto translater, VortexTranslater::Make(cell_metas, fs, "source", fs, "sparse"));
+  ASSERT_AND_ASSIGN(auto translator, VortexTranslator::Make(cell_metas, fs, "source", fs, "sparse"));
 
-  EXPECT_EQ(translater->estimated_loading_usage({0}).resident.memory_bytes, std::numeric_limits<int64_t>::max());
-  EXPECT_THROW((void)translater->estimated_loading_usage({-1}), std::out_of_range);
-  EXPECT_THROW((void)translater->estimated_loading_usage({0, 3}), std::out_of_range);
-  EXPECT_THROW((void)translater->estimated_loading_usage({0, 1}), std::overflow_error);
-  EXPECT_THROW((void)translater->estimated_loading_usage({2}), std::overflow_error);
-  EXPECT_THROW((void)translater->estimated_loading_usage({2, 1}), std::overflow_error);
+  EXPECT_EQ(translator->estimated_loading_usage({0}).resident.memory_bytes, std::numeric_limits<int64_t>::max());
+  EXPECT_THROW((void)translator->estimated_loading_usage({-1}), std::out_of_range);
+  EXPECT_THROW((void)translator->estimated_loading_usage({0, 3}), std::out_of_range);
+  EXPECT_THROW((void)translator->estimated_loading_usage({0, 1}), std::overflow_error);
+  EXPECT_THROW((void)translator->estimated_loading_usage({2}), std::overflow_error);
+  EXPECT_THROW((void)translator->estimated_loading_usage({2, 1}), std::overflow_error);
 }
 
-TEST(VortexTranslaterResourceTest, FailedLoadsReleaseRequestedRangesAndCanRetry) {
+TEST(VortexTranslatorResourceTest, FailedLoadsReleaseRequestedRangesAndCanRetry) {
   enum class Failure { Read, PartialWrite, WriteException };
   for (const auto failure : {Failure::Read, Failure::PartialWrite, Failure::WriteException}) {
     SCOPED_TRACE(static_cast<int>(failure));
@@ -364,12 +632,12 @@ TEST(VortexTranslaterResourceTest, FailedLoadsReleaseRequestedRangesAndCanRetry)
       (*cell_metas)[i].storage_bytes = 8;
       (*cell_metas)[i].flat_segment_ranges = {{i * 16, 8}};
     }
-    ASSERT_AND_ASSIGN(auto translater, VortexTranslater::Make(cell_metas, fs, "source", fs, "sparse"));
-    auto retained = translater->get_cells(nullptr, {2});
+    ASSERT_AND_ASSIGN(auto translator, VortexTranslator::Make(cell_metas, fs, "source", fs, "sparse"));
+    auto retained = translator->get_cells(nullptr, {2});
     const auto writes_before = sparse->WriteRanges().size();
 
     // Validate the complete request before creating cleanup owners.
-    EXPECT_THROW((void)translater->get_cells(nullptr, {2, -1}), std::out_of_range);
+    EXPECT_THROW((void)translator->get_cells(nullptr, {2, -1}), std::out_of_range);
     EXPECT_EQ(sparse->WriteRanges().size(), writes_before);
 
     if (failure == Failure::Read) {
@@ -377,7 +645,7 @@ TEST(VortexTranslaterResourceTest, FailedLoadsReleaseRequestedRangesAndCanRetry)
     } else {
       sparse->FailWriteAt(16, failure == Failure::WriteException);
     }
-    EXPECT_THROW((void)translater->get_cells(nullptr, {0, 1}), std::runtime_error);
+    EXPECT_THROW((void)translator->get_cells(nullptr, {0, 1}), std::runtime_error);
     const auto writes = sparse->WriteRanges();
     ASSERT_GT(writes.size(), writes_before);
     EXPECT_EQ(writes[writes_before].offset, 0u);
@@ -398,7 +666,7 @@ TEST(VortexTranslaterResourceTest, FailedLoadsReleaseRequestedRangesAndCanRetry)
     source->FailReadAt(-1);
     sparse->FailWriteAt(-1);
     {
-      auto retried = translater->get_cells(nullptr, {0, 1});
+      auto retried = translator->get_cells(nullptr, {0, 1});
       ASSERT_EQ(retried.size(), 2u);
       for (const auto offset : {0, 16}) {
         ASSERT_AND_ASSIGN(auto data, sparse->ReadAt(offset, 8));
@@ -983,8 +1251,8 @@ TEST_F(VortexLocalFormatTest, ReuseReaderOpenedBeforeSparseCellIsLoaded) {
     ASSERT_GT(range.length, 0u);
     ASSERT_AND_ASSIGN(auto planner, VortexPlanner::Make(footer, "id", metas));
     ASSERT_AND_ASSIGN(auto plan, planner->PlanForRowRange(0, kRows));
-    ASSERT_AND_ASSIGN(auto translater,
-                      VortexTranslater::Make(metas, file_system_, test_file_name_, sparse_fs, kSparsePath));
+    ASSERT_AND_ASSIGN(auto translator,
+                      VortexTranslator::Make(metas, file_system_, test_file_name_, sparse_fs, kSparsePath));
     ASSERT_AND_ASSIGN(auto sparse_file, sparse_fs->GetInMemoryFile(kSparsePath));
     auto reader =
         std::make_shared<VortexFormatReader>(sparse_fs, schema, kSparsePath, properties, std::vector<std::string>{"id"},
@@ -995,7 +1263,7 @@ TEST_F(VortexLocalFormatTest, ReuseReaderOpenedBeforeSparseCellIsLoaded) {
       SCOPED_TRACE(load);
       ASSERT_AND_ASSIGN(auto hole, sparse_file->ReadAt(range.offset, range.length));
       ASSERT_TRUE(std::all_of(hole->data(), hole->data() + hole->size(), [](uint8_t b) { return b == 0; }));
-      auto cells = translater->get_cells(nullptr, {0});
+      auto cells = translator->get_cells(nullptr, {0});
       ASSERT_EQ(cells.size(), 1u);
       ASSERT_AND_ASSIGN(auto stream, reader->read_with_plan(plan.read_plan));
       ASSERT_AND_ASSIGN(auto array, arrow::ImportChunkedArray(&stream));
@@ -1091,7 +1359,7 @@ TEST_F(VortexLocalFormatTest, ExplicitReferencesRequireCapableInput) {
   EXPECT_EQ(input->buffer_reads.load(), 0);
 }
 
-TEST_F(VortexLocalFormatTest, TestTranslaterLoadsAndReleasesCellRanges) {
+TEST_F(VortexLocalFormatTest, TestTranslatorLoadsAndReleasesCellRanges) {
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS, "true");
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, std::to_string(128 * 1024).c_str());
   ASSERT_AND_ASSIGN(auto cgfile, WriteVortexFile());
@@ -1103,19 +1371,19 @@ TEST_F(VortexLocalFormatTest, TestTranslaterLoadsAndReleasesCellRanges) {
   ASSERT_GT(cell_metas->size(), 1u);
 
   constexpr const char* kSparsePath = "test-file.vx.sparse";
-  ASSERT_AND_ASSIGN(auto translater,
-                    VortexTranslater::Make(cell_metas, file_system_, test_file_name_, sparse_fs, kSparsePath));
-  ASSERT_EQ(translater->num_cells(), cell_metas->size());
-  ASSERT_EQ(translater->key(), test_file_name_);
-  ASSERT_EQ(translater->cell_id_of(1), 1);
-  ASSERT_EQ(translater->cells_storage_bytes({0, 1}),
+  ASSERT_AND_ASSIGN(auto translator,
+                    VortexTranslator::Make(cell_metas, file_system_, test_file_name_, sparse_fs, kSparsePath));
+  ASSERT_EQ(translator->num_cells(), cell_metas->size());
+  ASSERT_EQ(translator->key(), test_file_name_);
+  ASSERT_EQ(translator->cell_id_of(1), 1);
+  ASSERT_EQ(translator->cells_storage_bytes({0, 1}),
             static_cast<int64_t>((*cell_metas)[0].storage_bytes + (*cell_metas)[1].storage_bytes));
 
   uint64_t expected_pinned_bytes = 0;
   for (const auto& range : MergeByteRanges((*cell_metas)[0].flat_segment_ranges)) {
     expected_pinned_bytes += range.length;
   }
-  const auto usage = translater->estimated_loading_usage({0});
+  const auto usage = translator->estimated_loading_usage({0});
   ASSERT_GT(usage.resident.memory_bytes, 0);
   ASSERT_EQ(usage.resident, usage.private_overhead);
   ASSERT_EQ(usage.shared_overhead, (milvus::cachinglayer::ResourceUsage{0, 0}));
@@ -1124,7 +1392,7 @@ TEST_F(VortexLocalFormatTest, TestTranslaterLoadsAndReleasesCellRanges) {
   ASSERT_EQ(sparse_file->Size(), cgfile.Get<uint64_t>(api::kPropertyFileSize));
 
   {
-    auto cells = translater->get_cells(nullptr, {0});
+    auto cells = translator->get_cells(nullptr, {0});
     ASSERT_EQ(cells.size(), 1u);
     ASSERT_EQ(cells[0].first, 0);
     ASSERT_EQ(cells[0].second->meta().cell_id, 0u);
@@ -1145,31 +1413,31 @@ TEST_F(VortexLocalFormatTest, TestTranslaterLoadsAndReleasesCellRanges) {
   ASSERT_EQ(punched_data->data()[0], 0);
 
   EXPECT_THROW(
-      (void)translater->estimated_loading_usage({static_cast<milvus::cachinglayer::cid_t>(translater->num_cells())}),
+      (void)translator->estimated_loading_usage({static_cast<milvus::cachinglayer::cid_t>(translator->num_cells())}),
       std::out_of_range);
   EXPECT_THROW(
-      (void)translater->cells_storage_bytes({static_cast<milvus::cachinglayer::cid_t>(translater->num_cells())}),
+      (void)translator->cells_storage_bytes({static_cast<milvus::cachinglayer::cid_t>(translator->num_cells())}),
       std::out_of_range);
-  EXPECT_THROW((void)translater->get_cells(nullptr, {-1}), std::out_of_range);
+  EXPECT_THROW((void)translator->get_cells(nullptr, {-1}), std::out_of_range);
 }
 
-TEST_F(VortexLocalFormatTest, TestTranslaterRejectsInvalidInputs) {
+TEST_F(VortexLocalFormatTest, TestTranslatorRejectsInvalidInputs) {
   auto sparse_fs = std::make_shared<InMemoryVortexRangeFileSystem>();
   auto cell_metas = std::make_shared<const VortexCellMetas>();
 
   ASSERT_STATUS_NOT_OK(
-      VortexTranslater::Make(cell_metas, nullptr, test_file_name_, sparse_fs, "test-file.vx.sparse").status());
+      VortexTranslator::Make(cell_metas, nullptr, test_file_name_, sparse_fs, "test-file.vx.sparse").status());
   ASSERT_STATUS_NOT_OK(
-      VortexTranslater::Make(cell_metas, file_system_, test_file_name_, nullptr, "test-file.vx.sparse").status());
+      VortexTranslator::Make(cell_metas, file_system_, test_file_name_, nullptr, "test-file.vx.sparse").status());
   ASSERT_STATUS_NOT_OK(
-      VortexTranslater::Make(nullptr, file_system_, test_file_name_, sparse_fs, "test-file.vx.sparse").status());
+      VortexTranslator::Make(nullptr, file_system_, test_file_name_, sparse_fs, "test-file.vx.sparse").status());
 
   auto local_fs = std::make_shared<arrow::fs::LocalFileSystem>();
   ASSERT_STATUS_NOT_OK(
-      VortexTranslater::Make(cell_metas, file_system_, test_file_name_, local_fs, "test-file.vx.sparse").status());
+      VortexTranslator::Make(cell_metas, file_system_, test_file_name_, local_fs, "test-file.vx.sparse").status());
 }
 
-TEST_F(VortexLocalFormatTest, TestEncryptedFooterReaderAndTranslater) {
+TEST_F(VortexLocalFormatTest, TestEncryptedFooterReaderAndTranslator) {
   const std::string key(24, '\x22');
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_ENABLE_STATISTICS, "true");
   api::SetValue(properties_, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, "131072");
@@ -1198,8 +1466,8 @@ TEST_F(VortexLocalFormatTest, TestEncryptedFooterReaderAndTranslater) {
     ASSERT_AND_ASSIGN(auto metas, BuildVortexCellMetas(fr, "id"));
     ASSERT_AND_ASSIGN(auto planner, VortexPlanner::Make(fr, "id", metas));
     ASSERT_AND_ASSIGN(auto plan, planner->PlanForRowRange(0, recordBatchsRows()));
-    ASSERT_AND_ASSIGN(auto translater,
-                      VortexTranslater::Make(metas, file_system_, test_file_name_, sparse_fs, "enc.sparse"));
+    ASSERT_AND_ASSIGN(auto translator,
+                      VortexTranslator::Make(metas, file_system_, test_file_name_, sparse_fs, "enc.sparse"));
     auto sparse_props = properties_;
     sparse_props[PROPERTY_READER_VORTEX_CACHE_INITIAL_READ] = false;
     auto reader =
@@ -1209,7 +1477,7 @@ TEST_F(VortexLocalFormatTest, TestEncryptedFooterReaderAndTranslater) {
     ASSERT_STATUS_OK(reader->open());
     std::vector<milvus::cachinglayer::cid_t> cids(metas->size());
     for (size_t i = 0; i < metas->size(); ++i) cids[i] = static_cast<milvus::cachinglayer::cid_t>(i);
-    auto guards = translater->get_cells(nullptr, cids);
+    auto guards = translator->get_cells(nullptr, cids);
     ASSERT_AND_ASSIGN(auto stream, reader->read_with_plan(plan.read_plan));
     ASSERT_AND_ASSIGN(auto chunked, arrow::ImportChunkedArray(&stream));
     ASSERT_EQ(chunked->length(), static_cast<int64_t>(recordBatchsRows()));

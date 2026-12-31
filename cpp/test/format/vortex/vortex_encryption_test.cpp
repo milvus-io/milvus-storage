@@ -49,7 +49,7 @@
 #include "milvus-storage/format/vortex/vortex_footer_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_planner.h"
-#include "milvus-storage/format/vortex/vortex_translater.h"
+#include "milvus-storage/format/vortex/vortex_translator.h"
 #include "milvus-storage/format/vortex/vortex_types.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/properties.h"
@@ -563,7 +563,7 @@ class TrackingSparseRangeFS final : public arrow::fs::LocalFileSystem, public vo
   mutable std::unordered_map<std::string, std::shared_ptr<TrackingSparseRangeFile>> files_;
 };
 
-TEST_F(VortexEncryptionTest, FooterReaderSparseOpenRefreshAndTranslater) {
+TEST_F(VortexEncryptionTest, FooterReaderSparseOpenRefreshAndTranslator) {
   ASSERT_AND_ASSIGN(auto big_batch, CreateTestData(schema_, 0, true, 16384, 4, 64, {true, true, true, false}));
   const std::string raw_key = MakeBinaryKey(24, 0x22);
   const auto eof_size = vortex::VortexEofSize();
@@ -671,7 +671,7 @@ TEST_F(VortexEncryptionTest, FooterReaderSparseOpenRefreshAndTranslater) {
     EXPECT_EQ(corrupt_calls.load(), 0);
     ASSERT_EQ(corrupt_fs->GetFile("corrupt.sparse")->Writes().size(), 1u);
 
-    // 7. Encrypted V2 LoadZoneMaps refresh + VortexTranslater + read_with_plan end-to-end.
+    // 7. Encrypted V2 LoadZoneMaps refresh + VortexTranslator + read_with_plan end-to-end.
     // Start with a 1-byte hint so LoadFooter expands only to the Footer/Postscript tail without
     // ZoneMaps; LoadZoneMaps then materializes the ZoneMap segments and refreshes the segment
     // cache while reusing the resolved key (still 1 KMS call total).
@@ -710,7 +710,7 @@ TEST_F(VortexEncryptionTest, FooterReaderSparseOpenRefreshAndTranslater) {
     ASSERT_AND_ASSIGN(auto metas, vortex::BuildVortexCellMetas(fr, "id"));
     ASSERT_AND_ASSIGN(auto planner, vortex::VortexPlanner::Make(fr, "id", metas));
     ASSERT_AND_ASSIGN(auto plan, planner->PlanForRowRange(0, big_batch->num_rows()));
-    ASSERT_AND_ASSIGN(auto translater, vortex::VortexTranslater::Make(metas, fs_, path, sparse_fs, "ok.sparse"));
+    ASSERT_AND_ASSIGN(auto translator, vortex::VortexTranslator::Make(metas, fs_, path, sparse_fs, "ok.sparse"));
     auto sparse_props = MakeProps(/*version=*/2, /*stats=*/true);
     sparse_props[PROPERTY_READER_VORTEX_CACHE_INITIAL_READ] = false;
     auto reader =
@@ -720,7 +720,7 @@ TEST_F(VortexEncryptionTest, FooterReaderSparseOpenRefreshAndTranslater) {
     ASSERT_STATUS_OK(reader->open());
     std::vector<milvus::cachinglayer::cid_t> cids(metas->size());
     for (size_t i = 0; i < metas->size(); ++i) cids[i] = static_cast<milvus::cachinglayer::cid_t>(i);
-    auto guards = translater->get_cells(nullptr, cids);
+    auto guards = translator->get_cells(nullptr, cids);
     ASSERT_AND_ASSIGN(auto stream, reader->read_with_plan(plan.read_plan));
     ASSERT_AND_ASSIGN(auto chunked, arrow::ImportChunkedArray(&stream));
     ASSERT_EQ(chunked->length(), big_batch->num_rows());

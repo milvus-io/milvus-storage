@@ -11,6 +11,7 @@ on:
       - 'java/**'
       - '.github/workflows/java-ci.yml'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'cpp/**'
       - 'java/**'
@@ -25,6 +26,7 @@ jobs:
   # edits. Gate the expensive build on the relevant sources instead of running
   # it for every cpp/** change.
   changes:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.filter.outputs.run }}

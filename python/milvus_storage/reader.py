@@ -2,8 +2,8 @@
 Reader classes for milvus-storage.
 """
 
-import base64
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
+import threading
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Union
 
 import numpy as np
 
@@ -21,6 +21,102 @@ from ._ffi import (
 )
 from .exceptions import InvalidArgumentError, ResourceError
 from .properties import Properties
+
+
+class _KeyRetrieverState:
+    """Per-registration state owned by native code via LoonKeyRetriever.ctx."""
+
+    __slots__ = ("callback", "lock", "buffers")
+
+    def __init__(self, callback):
+        self.callback = callback
+        self.lock = threading.Lock()
+        self.buffers: Dict[int, Any] = {}
+
+
+_KEY_RETRIEVER_HANDLES: Dict[int, Any] = {}
+_KEY_RETRIEVER_HANDLES_LOCK = threading.RLock()
+_KEY_RETRIEVER_CALLBACKS_LOCK = threading.Lock()
+_KEY_RETRIEVER_CALLBACKS = None
+
+
+def _create_key_retriever_callbacks():
+    ffi = get_ffi()
+    handles = _KEY_RETRIEVER_HANDLES
+    handles_lock = _KEY_RETRIEVER_HANDLES_LOCK
+
+    @ffi.callback("int(void*, const uint8_t*, size_t, uint8_t**, size_t*)", error=1)
+    def _retrieve_key(ctx, meta_ptr, meta_len, out_key, out_len):
+        out_key[0] = ffi.NULL
+        out_len[0] = 0
+        if ctx == ffi.NULL:
+            return 1
+        state = None
+        buf_addr = None
+        try:
+            state = ffi.from_handle(ctx)
+            metadata = bytes(ffi.buffer(meta_ptr, meta_len)).decode("utf-8") if meta_len > 0 else ""
+            result = state.callback(metadata)
+            if isinstance(result, str):
+                result = result.encode("utf-8")
+            if type(result) is bytes:
+                result_bytes = result
+            elif isinstance(result, (bytes, bytearray, memoryview)):
+                result_bytes = memoryview(result).tobytes()
+            else:
+                return 1
+            if not result_bytes:
+                return 1
+            buf = ffi.new("uint8_t[]", result_bytes)
+            buf_addr = int(ffi.cast("uintptr_t", buf))
+            with state.lock:
+                state.buffers[buf_addr] = buf
+            out_key[0] = buf
+            out_len[0] = len(result_bytes)
+            return 0
+        except Exception:
+            if state is not None and buf_addr is not None:
+                with state.lock:
+                    state.buffers.pop(buf_addr, None)
+            out_key[0] = ffi.NULL
+            out_len[0] = 0
+            return 1
+
+    @ffi.callback("void(void*, uint8_t*, size_t)")
+    def _free_key(ctx, key_ptr, key_len):
+        if ctx == ffi.NULL or key_ptr == ffi.NULL:
+            return
+        popped = None
+        try:
+            state = ffi.from_handle(ctx)
+            with state.lock:
+                popped = state.buffers.pop(int(ffi.cast("uintptr_t", key_ptr)), None)
+        except Exception:
+            pass
+        del popped
+
+    @ffi.callback("void(void*)")
+    def _release_ctx(ctx):
+        if ctx == ffi.NULL:
+            return
+        popped = None
+        try:
+            with handles_lock:
+                popped = handles.pop(int(ffi.cast("uintptr_t", ctx)), None)
+        except Exception:
+            pass
+        del popped
+
+    return _retrieve_key, _free_key, _release_ctx
+
+
+def _get_key_retriever_callbacks():
+    global _KEY_RETRIEVER_CALLBACKS
+    if _KEY_RETRIEVER_CALLBACKS is None:
+        with _KEY_RETRIEVER_CALLBACKS_LOCK:
+            if _KEY_RETRIEVER_CALLBACKS is None:
+                _KEY_RETRIEVER_CALLBACKS = _create_key_retriever_callbacks()
+    return _KEY_RETRIEVER_CALLBACKS
 
 
 class ChunkMetadataType:
@@ -343,9 +439,10 @@ class ChunkReader:
     def close(self) -> None:
         """Close the chunk reader and free resources."""
         if not self._closed and self._handle is not None:
-            self._lib.loon_chunk_reader_destroy(self._handle)
+            native_handle = self._handle
             self._handle = None
             self._closed = True
+            self._lib.loon_chunk_reader_destroy(native_handle)
 
     def __del__(self):
         """Cleanup on destruction."""
@@ -464,6 +561,7 @@ class Reader:
         self._ffi = get_ffi()
         self._handle = None
         self._closed = False
+        self._key_retriever_handle = None
 
         # Import pyarrow lazily
         import pyarrow as pa  # type: ignore
@@ -546,13 +644,17 @@ class Reader:
 
         predicate_bytes = predicate.encode("utf-8") if predicate else self._ffi.NULL
 
-        result = self._lib.loon_get_record_batch_reader(self._handle, predicate_bytes, c_stream)
-        check_result(result)
+        try:
+            result = self._lib.loon_get_record_batch_reader(self._handle, predicate_bytes, c_stream)
+            check_result(result)
 
-        # Import to PyArrow
-        import pyarrow as pa  # type: ignore
+            # Import to PyArrow
+            import pyarrow as pa  # type: ignore
 
-        return pa.RecordBatchReader._import_from_c(int(self._ffi.cast("uintptr_t", c_stream)))
+            return pa.RecordBatchReader._import_from_c(int(self._ffi.cast("uintptr_t", c_stream)))
+        finally:
+            if c_stream.release != self._ffi.NULL:
+                c_stream.release(c_stream)
 
     def take(
         self,
@@ -687,28 +789,18 @@ class Reader:
 
     def set_key_retriever(self, key_retriever) -> None:
         """
-        Set a key retriever callback for dynamic key retrieval.
-
-        This is used for KMS (Key Management System) integration to dynamically
-        retrieve encryption keys based on metadata.
+        Set a thread-safe key retriever callback (setup-only; call before reads).
 
         Args:
-            key_retriever: A callable that takes metadata (str) and returns the
-                          raw AES key as bytes (16, 24 or 32 bytes), or None if
-                          unavailable. For compatibility, str results are
-                          encoded as UTF-8. The binding handles Base64 encoding
-                          for the C interface; do not encode the key yourself.
+            key_retriever: Thread-safe callable taking UTF-8 metadata (str) and
+                returning raw AES key bytes (16, 24, or 32 bytes; str is UTF-8
+                encoded), or None if unavailable. Finalizers on captured objects
+                may run on arbitrary native threads and must not re-enter the
+                handle being released.
 
         Raises:
             ResourceError: If reader is closed
             InvalidArgumentError: If key_retriever is not callable
-
-        Example:
-            >>> def my_key_retriever(metadata: str) -> bytes:
-            ...     # Fetch key from KMS based on metadata
-            ...     return fetch_key_from_kms(metadata)
-            >>>
-            >>> reader.set_key_retriever(my_key_retriever)
         """
         if self._closed or self._handle is None:
             raise ResourceError("Reader is closed")
@@ -716,35 +808,69 @@ class Reader:
         if not callable(key_retriever):
             raise InvalidArgumentError("key_retriever must be callable")
 
-        # Create C callback wrapper
-        @self._ffi.callback("const char* (const char*)")
-        def c_key_retriever(metadata_ptr):
-            try:
-                metadata = self._ffi.string(metadata_ptr).decode("utf-8")
-                result = key_retriever(metadata)
-                if result is None:
-                    return self._ffi.NULL
-                # The C callback carries text; encode raw keys before crossing
-                # it so embedded NUL bytes are preserved.
-                result_bytes = result if isinstance(result, bytes) else result.encode("utf-8")
-                c_str = self._ffi.new("char[]", base64.b64encode(result_bytes))
-                # Store reference to prevent GC
-                self._key_result = c_str
-                return c_str
-            except Exception:
-                return self._ffi.NULL
+        retrieve_cb, free_key_cb, release_ctx_cb = _get_key_retriever_callbacks()
+        state = _KeyRetrieverState(key_retriever)
+        handle = self._ffi.new_handle(state)
+        handle_addr = int(self._ffi.cast("uintptr_t", handle))
+        c_retriever = self._ffi.new(
+            "LoonKeyRetriever*",
+            {
+                "ctx": handle,
+                "retrieve": retrieve_cb,
+                "free_key": free_key_cb,
+                "release_ctx": release_ctx_cb,
+            },
+        )
 
-        # Store callback reference to prevent garbage collection
-        self._key_retriever_callback = c_key_retriever
+        # Promote any previous registration to the global registry before
+        # replacing it in native code so derived streams/chunk readers keep it
+        # alive until native invokes _release_ctx. Keeping the active handle on
+        # self (not in the global registry) avoids rooting Reader<->callback
+        # cycles when callers omit close().
+        prev_handle = self._key_retriever_handle
+        prev_addr = None
+        if prev_handle is not None:
+            prev_addr = int(self._ffi.cast("uintptr_t", prev_handle))
+            with _KEY_RETRIEVER_HANDLES_LOCK:
+                _KEY_RETRIEVER_HANDLES[prev_addr] = prev_handle
+            self._key_retriever_handle = None
 
-        self._lib.loon_reader_set_keyretriever(self._handle, c_key_retriever)
+        result = None
+        try:
+            result = self._lib.loon_reader_set_keyretriever(self._handle, c_retriever)
+            if result.err_code == 0:
+                self._key_retriever_handle = handle
+                prev_handle = None
+            check_result(result)
+        except BaseException:
+            if result is None:
+                # Uncertain whether native code adopted handle; pin it rather
+                # than risking a dangling native ctx pointer.
+                with _KEY_RETRIEVER_HANDLES_LOCK:
+                    _KEY_RETRIEVER_HANDLES[handle_addr] = handle
+            elif result.err_code == 0 and self._key_retriever_handle is None:
+                self._key_retriever_handle = handle
+            elif result.err_code != 0 and prev_handle is not None:
+                with _KEY_RETRIEVER_HANDLES_LOCK:
+                    reclaimed = _KEY_RETRIEVER_HANDLES.pop(prev_addr, None)
+                if reclaimed is not None:
+                    self._key_retriever_handle = reclaimed
+            raise
 
     def close(self) -> None:
         """Close the reader and free resources."""
         if not self._closed and self._handle is not None:
-            self._lib.loon_reader_destroy(self._handle)
+            native_handle = self._handle
             self._handle = None
             self._closed = True
+            kr_handle = self._key_retriever_handle
+            self._key_retriever_handle = None
+            if kr_handle is not None:
+                kr_addr = int(self._ffi.cast("uintptr_t", kr_handle))
+                with _KEY_RETRIEVER_HANDLES_LOCK:
+                    _KEY_RETRIEVER_HANDLES[kr_addr] = kr_handle
+                del kr_handle
+            self._lib.loon_reader_destroy(native_handle)
 
     def __del__(self):
         """Cleanup on destruction."""

@@ -167,10 +167,63 @@ ParquetRustFormatReader::MetaTrait::create_metadata_from_reader(const std::share
   // parquet-rs shares the parsed footer and its decryptor through Arc<ArrowReaderMetadata>.
   // Column keys still use the original retriever. Only reuse metadata within that key registration.
   metadata->payload.rust_metadata = reader->rust_metadata_;
+  metadata->payload.file_size = reader->file_size_;
   metadata->cache_size = reader->rust_metadata_->CacheSize();
 
   MetadataPtr metadata_ptr = std::move(metadata);
   return metadata_ptr;
+}
+
+static arrow::Status load_rust_parquet_statistics(const RustParquetMetadataHandle& metadata,
+                                                  const arrow::Schema& schema,
+                                                  const std::vector<std::string>& needed_columns,
+                                                  const std::shared_ptr<arrow::fs::FileSystem>& fs,
+                                                  const std::string& path,
+                                                  const std::shared_ptr<const api::Properties>& properties,
+                                                  uint64_t file_size,
+                                                  bool has_key_retriever,
+                                                  std::vector<ChunkMetadata>& chunks);
+
+arrow::Result<ParquetRustFormatReader::MetaTrait::MetadataPtr>
+ParquetRustFormatReader::MetaTrait::load_metadata_from_footer(const api::ColumnGroupFile& file,
+                                                              const FooterBytes& footer,
+                                                              const std::shared_ptr<const api::Properties>& properties,
+                                                              const milvus_storage::KeyRetriever& /*key_retriever*/) {
+  auto expected = file.Get<uint64_t>(api::kPropertyFileSize);
+  if (expected && expected != footer.file_size) {
+    return arrow::Status::Invalid("Footer bundle file size differs from manifest");
+  }
+  ARROW_ASSIGN_OR_RAISE(auto rust_metadata, RustParquetMetadataHandle::FromFooterBytes(footer.bytes, footer.file_size));
+  ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(file.path));
+  ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, file.path));
+
+  auto metadata = std::make_shared<Metadata>();
+  metadata->cache_key = cache_key(file, properties);
+  metadata->path = uri.key;
+  try {
+    ARROW_ASSIGN_OR_RAISE(metadata->file_schema, rust_metadata->ExportSchema());
+    if (!metadata->file_schema) {
+      return arrow::Status::Invalid(fmt::format("Parquet file schema is null. [path={}]", uri.key));
+    }
+    ARROW_ASSIGN_OR_RAISE(auto leaf_column_indices,
+                          internal::get_leaf_column_indices(*metadata->file_schema, {}, uri.key));
+    ARROW_ASSIGN_OR_RAISE(metadata->row_group_infos,
+                          create_row_group_infos_from_rust_metadata(rust_metadata, leaf_column_indices, uri.key));
+    ARROW_RETURN_NOT_OK(load_rust_parquet_statistics(*rust_metadata, *metadata->file_schema, {}, fs, uri.key,
+                                                     properties, footer.file_size, /*has_key_retriever=*/false,
+                                                     metadata->row_group_infos));
+  } catch (const std::bad_alloc& e) {
+    return arrow::Status::OutOfMemory("Failed to load Rust Parquet metadata from footer: ", e.what());
+  } catch (const std::exception& e) {
+    return arrow::Status::Invalid("Invalid Parquet schema or row group: ", e.what());
+  }
+  for (auto& info : metadata->row_group_infos) {
+    info.read_size.reset();
+  }
+  metadata->cache_size = rust_metadata->CacheSize();
+  // Footer is verified plaintext; omit key_retriever so create_from_metadata/clone_reader reuse it without tail reads.
+  metadata->payload = {std::move(fs), std::move(rust_metadata), properties, {}, footer.file_size};
+  return metadata;
 }
 
 arrow::Result<ParquetRustFormatReader::MetaTrait::MetadataPtr> ParquetRustFormatReader::MetaTrait::load_metadata(
@@ -220,7 +273,8 @@ arrow::Result<std::shared_ptr<ParquetRustFormatReader>> ParquetRustFormatReader:
         fmt::format("Cannot open parquet reader from metadata without filesystem. [path={}]", metadata->path));
   }
 
-  const auto file_size = file.Get<uint64_t>(api::kPropertyFileSize);
+  const auto manifest_file_size = file.Get<uint64_t>(api::kPropertyFileSize);
+  const auto file_size = manifest_file_size ? manifest_file_size : metadata->payload.file_size;
   const auto footer_size = file.Get<uint64_t>(api::kPropertyFooterSize);
 
   auto reader = std::make_shared<ParquetRustFormatReader>(metadata->payload.fs, metadata->path,
@@ -332,20 +386,26 @@ arrow::Status ParquetRustFormatReader::finish_open(std::shared_ptr<RustReaderBri
 
 arrow::Result<std::vector<ChunkMetadata>> ParquetRustFormatReader::get_chunk_metadatas() { return row_group_infos_; }
 
-arrow::Status ParquetRustFormatReader::load_statistics(const RustParquetMetadataHandle& metadata,
-                                                       const arrow::Schema& schema,
-                                                       std::vector<ChunkMetadata>& chunks) const {
+static arrow::Status load_rust_parquet_statistics(const RustParquetMetadataHandle& metadata,
+                                                  const arrow::Schema& schema,
+                                                  const std::vector<std::string>& needed_columns,
+                                                  const std::shared_ptr<arrow::fs::FileSystem>& fs,
+                                                  const std::string& path,
+                                                  const std::shared_ptr<const api::Properties>& properties,
+                                                  uint64_t file_size,
+                                                  bool has_key_retriever,
+                                                  std::vector<ChunkMetadata>& chunks) {
   ARROW_ASSIGN_OR_RAISE(const auto enable_statistics,
-                        api::GetValue<bool>(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC));
+                        api::GetValue<bool>(properties, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC));
   if (!enable_statistics || chunks.empty()) {
     return arrow::Status::OK();
   }
   ARROW_ASSIGN_OR_RAISE(const auto enable_bloom_filter,
-                        api::GetValue<bool>(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_BLOOMFILTER));
+                        api::GetValue<bool>(properties, PROPERTY_READER_ENABLE_OPEN_WITH_BLOOMFILTER));
   const auto leaf_offsets = internal::get_leaf_column_offsets_by_field(schema);
   std::vector<int> fields;
   std::vector<int> leaf_indices;
-  internal::collect_statistic_fields(schema, leaf_offsets, needed_columns_, &fields, &leaf_indices);
+  internal::collect_statistic_fields(schema, leaf_offsets, needed_columns, &fields, &leaf_indices);
   if (fields.empty()) {
     return arrow::Status::OK();
   }
@@ -353,25 +413,25 @@ arrow::Status ParquetRustFormatReader::load_statistics(const RustParquetMetadata
   ARROW_ASSIGN_OR_RAISE(auto stats_batch, metadata.ExportColumnStatistics(fields, leaf_indices));
   if (!stats_batch || static_cast<size_t>(stats_batch->num_rows()) != chunks.size() ||
       static_cast<size_t>(stats_batch->num_columns()) != fields.size()) {
-    return arrow::Status::Invalid("Unexpected Rust Parquet column statistics batch shape for ", path_);
+    return arrow::Status::Invalid("Unexpected Rust Parquet column statistics batch shape for ", path);
   }
 
   std::shared_ptr<arrow::io::RandomAccessFile> bloom_file;
   int64_t bloom_file_size = 0;
   const auto reader_props = ::parquet::default_reader_properties();
-  const bool should_load_bloom = enable_bloom_filter && !key_retriever_;
+  const bool should_load_bloom = enable_bloom_filter && !has_key_retriever;
 
   auto ensure_bloom_file = [&]() -> arrow::Status {
     if (bloom_file) {
       return arrow::Status::OK();
     }
-    if (file_size_ > 0) {
-      arrow::fs::FileInfo file_info(path_, arrow::fs::FileType::File);
-      file_info.set_size(static_cast<int64_t>(file_size_));
-      ARROW_ASSIGN_OR_RAISE(bloom_file, fs_->OpenInputFile(file_info));
-      bloom_file_size = static_cast<int64_t>(file_size_);
+    if (file_size > 0) {
+      arrow::fs::FileInfo file_info(path, arrow::fs::FileType::File);
+      file_info.set_size(static_cast<int64_t>(file_size));
+      ARROW_ASSIGN_OR_RAISE(bloom_file, fs->OpenInputFile(file_info));
+      bloom_file_size = static_cast<int64_t>(file_size);
     } else {
-      ARROW_ASSIGN_OR_RAISE(bloom_file, fs_->OpenInputFile(path_));
+      ARROW_ASSIGN_OR_RAISE(bloom_file, fs->OpenInputFile(path));
       ARROW_ASSIGN_OR_RAISE(bloom_file_size, bloom_file->GetSize());
     }
     (void)talon::internal::ControlTalonForFile(bloom_file.get(), false);
@@ -397,7 +457,7 @@ arrow::Status ParquetRustFormatReader::load_statistics(const RustParquetMetadata
       if (null_counts && null_counts->IsValid(row_index)) {
         const auto count = null_counts->Value(row_index);
         if (count > num_rows) {
-          return arrow::Status::Invalid("Invalid Parquet null count for column ", field->name(), " in ", path_);
+          return arrow::Status::Invalid("Invalid Parquet null count for column ", field->name(), " in ", path);
         }
         column.null_count = count;
       }
@@ -421,13 +481,13 @@ arrow::Status ParquetRustFormatReader::load_statistics(const RustParquetMetadata
           ARROW_RETURN_NOT_OK(ensure_bloom_file());
           if (loc.offset < 0 || loc.offset >= bloom_file_size) {
             return arrow::Status::Invalid("Invalid Parquet bloom filter offset for column ", field->name(), " in ",
-                                          path_);
+                                          path);
           }
           std::optional<int64_t> bloom_length;
           if (loc.has_length) {
             if (loc.length < 0 || loc.offset > bloom_file_size - loc.length) {
               return arrow::Status::Invalid("Invalid Parquet bloom filter length for column ", field->name(), " in ",
-                                            path_);
+                                            path);
             }
             bloom_length = loc.length;
           }
@@ -443,7 +503,7 @@ arrow::Status ParquetRustFormatReader::load_statistics(const RustParquetMetadata
             }
           } catch (const ::parquet::ParquetException& e) {
             return arrow::Status::Invalid("Failed to read Parquet bloom filter for column ", field->name(), " in ",
-                                          path_, ": ", e.what());
+                                          path, ": ", e.what());
           }
         }
       }
@@ -459,6 +519,13 @@ arrow::Status ParquetRustFormatReader::load_statistics(const RustParquetMetadata
     chunk.column_statistics = std::move(statistics);
   }
   return arrow::Status::OK();
+}
+
+arrow::Status ParquetRustFormatReader::load_statistics(const RustParquetMetadataHandle& metadata,
+                                                       const arrow::Schema& schema,
+                                                       std::vector<ChunkMetadata>& chunks) const {
+  return load_rust_parquet_statistics(metadata, schema, needed_columns_, fs_, path_, properties_, file_size_,
+                                      static_cast<bool>(key_retriever_), chunks);
 }
 
 arrow::Result<std::vector<uint64_t>> ParquetRustFormatReader::get_rg_column_memsz(int64_t row_group_index) const {

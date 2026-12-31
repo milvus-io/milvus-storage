@@ -14,7 +14,6 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from milvus_storage import ColumnGroup, ExternalTable, Reader, Transaction
-from milvus_storage.exceptions import FFIError
 from milvus_storage.manifest import ColumnGroups
 
 
@@ -329,13 +328,9 @@ def test_deltalake_import_stays_pinned_after_source_replacement(
     new_expected = _expected_data(delta_table, new_groups, 1)
     assert new_expected.num_rows == 10
 
-    # Latest is only resolved by Explore. The reader keeps the persisted version for -1.
-    fallback = {**properties, "reader.exttable.snapshot_id": "-1"}
-    _assert_reads(old_target, delta_table.schema, fallback, old_expected)
-    # The replacement removed the old files, so an exact override must reject them.
+    # Reader configuration must not override a persisted descriptor's exact version.
     read_properties = {**properties, "reader.exttable.snapshot_id": "1"}
-    with pytest.raises((FFIError, pa.ArrowException), match="not active"):
-        _assert_reads(old_target, delta_table.schema, read_properties, old_expected)
+    _assert_reads(old_target, delta_table.schema, read_properties, old_expected)
     _assert_reads(new_target, delta_table.schema, read_properties, new_expected)
     pinned_groups = _import_snapshot(delta_table, tmp_path / "explicit_zero", properties, 0)
     assert sorted(_file_descriptors(pinned_groups)) == sorted(_file_descriptors(old_groups))
@@ -394,7 +389,7 @@ assert actual.to_pydict() == expected['data']
         expected = _expected_data(delta_table, groups, version)
         payload = {
             "target": str(target),
-            "properties": {**properties, "reader.exttable.snapshot_id": "-1"},
+            "properties": {**properties, "reader.exttable.snapshot_id": "1"},
             "schema": [
                 (field.name, str(field.type), field.nullable) for field in delta_table.schema
             ],

@@ -71,11 +71,14 @@ LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* segment_pat
                                                          int64_t num_columns,
                                                          const LoonSegmentReaderConfig* config,
                                                          const LoonProperties* properties,
-                                                         const char* (*key_retriever)(const char* metadata),
+                                                         const LoonKeyRetriever* key_retriever,
                                                          LoonSegmentReaderHandle* out_handle) {
   if (!segment_path || !schema_raw || !config || !properties || !out_handle) {
     RETURN_ERROR(LOON_INVALID_ARGS,
                  "Invalid arguments: segment_path, schema_raw, config, properties, and out_handle must not be null");
+  }
+  if (key_retriever && !key_retriever->retrieve) {
+    RETURN_ERROR(LOON_INVALID_ARGS, "Invalid arguments: key_retriever->retrieve must not be null");
   }
 
   try {
@@ -95,7 +98,6 @@ LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* segment_pat
     auto config_result = ConvertReaderConfig(config, props_map);
     RETURN_ARROW_ERROR_IF(config_result.status(), LOON_ARROW_ERROR, config_result.status().ToString());
     auto cpp_config = config_result.ValueOrDie();
-    cpp_config.key_retriever = WrapCKeyRetriever(key_retriever);
 
     // build needed columns
     std::vector<std::string> columns;
@@ -120,11 +122,18 @@ LoonFFIResult loon_segment_reader_open_with_keyretriever(const char* segment_pat
     RETURN_ARROW_ERROR_IF(manifest_result.status(), LOON_ARROW_ERROR, manifest_result.status().ToString());
     auto manifest = std::move(manifest_result).ValueOrDie();
 
+    // Arm ctx ownership only for SegmentReader::Open and disarm on failure.
+    CKeyRetrieverGuard kr_guard;
+    if (key_retriever) {
+      cpp_config.key_retriever = WrapCKeyRetriever(*key_retriever, &kr_guard.holder);
+    }
+
     // open reader from manifest
     auto reader_result = SegmentReader::Open(fs, manifest, schema, columns, cpp_config);
     RETURN_ARROW_ERROR_IF(reader_result.status(), LOON_ARROW_ERROR, reader_result.status().ToString());
 
     auto reader = std::move(reader_result).ValueOrDie();
+    kr_guard.committed = true;
     *out_handle = reinterpret_cast<LoonSegmentReaderHandle>(reader.release());
 
     RETURN_SUCCESS();

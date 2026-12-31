@@ -10,6 +10,7 @@ on:
     - 'cpp/**'
     - '.github/workflows/cpp-ci.yml'
   pull_request:
+   types: [opened, synchronize, reopened, ready_for_review]
    paths:
     - 'cpp/**'
     - '.github/workflows/cpp-ci.yml'
@@ -20,10 +21,14 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+
+      - name: Test nightly benchmark harness
+        run: python3 -m unittest discover -s cpp/benchmark -p 'test_nightly.py'
 
       - name: Install dependencies
         uses: aminya/setup-cpp@v1

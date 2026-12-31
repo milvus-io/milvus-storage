@@ -11,7 +11,11 @@ import pyarrow as pa
 import pytest
 
 from milvus_storage import (
+    ColumnGroup,
+    ColumnGroupFile,
+    ColumnGroups,
     ExternalTable,
+    FooterBundleInfo,
     Manifest,
     ManifestFileType,
     Transaction,
@@ -389,3 +393,52 @@ def test_resolve_strategy_constants():
     assert hasattr(ResolveStrategy, "OVERWRITE")
 
     assert ResolveStrategy.FAIL != ResolveStrategy.OVERWRITE
+
+
+def test_column_groups_footer_bundles_round_trip(temp_dir, properties):
+    """Test FooterBundleInfo round-trip through ColumnGroups and Transaction Manifest."""
+    bundles = [
+        FooterBundleInfo(
+            path=f"{temp_dir}/_metadata/footers-z.vortex",
+            file_size=2048,
+            min_path=f"{temp_dir}/_data/z.parquet",
+            max_path=f"{temp_dir}/_data/zz.parquet",
+            format_version="1",
+            encoding="raw_tail_v1",
+        ),
+        FooterBundleInfo(
+            path=f"{temp_dir}/_metadata/footers-a.vortex",
+            file_size=1024,
+            min_path=f"{temp_dir}/_data/a.parquet",
+            max_path=f"{temp_dir}/_data/m.parquet",
+            format_version="1",
+            encoding="raw_tail_v1",
+        ),
+    ]
+    cgs = ColumnGroups.from_list(
+        [
+            ColumnGroup(
+                columns=["id", "value"],
+                format="parquet",
+                files=[ColumnGroupFile(f"{temp_dir}/_data/a.parquet", 0, 10)],
+                footer_bundles=bundles,
+            )
+        ]
+    )
+
+    try:
+        listed = cgs.to_list()
+        assert len(listed) == 1
+        assert listed[0].footer_bundles == bundles
+
+        with Transaction(temp_dir, properties=properties) as txn:
+            txn.append_files(cgs)
+            version = txn.commit()
+
+        with Transaction(temp_dir, properties=properties, read_version=version) as txn:
+            manifest = txn.get_manifest()
+            assert len(manifest.column_groups) == 1
+            restored = manifest.column_groups[0].footer_bundles
+            assert restored == [bundles[1], bundles[0]]
+    finally:
+        destroy_column_groups(cgs)

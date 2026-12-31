@@ -34,6 +34,7 @@
 #include <arrow/table_builder.h>
 #include <arrow/type.h>
 #include <arrow/util/async_generator.h>
+#include <arrow/util/endian.h>
 #include <arrow/util/key_value_metadata.h>
 #include <arrow/util/ubsan.h>
 #include <fmt/format.h>
@@ -47,6 +48,7 @@
 #include <parquet/statistics.h>
 #include <parquet/type_fwd.h>
 
+#include "format/footer_bundle_internal.h"
 #include "format/parquet/parquet_common.h"
 #include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/constants.h"
@@ -70,7 +72,7 @@ static constexpr int64_t kArrowFooterReadSize = 64 * 1024;
 
 using FooterBuffer = ParquetFormatReader::MetaTrait::FooterBuffer;
 
-static arrow::Result<ChunkColumnStatistics> read_parquet_column_statistics(::parquet::ParquetFileReader& reader,
+static arrow::Result<ChunkColumnStatistics> read_parquet_column_statistics(::parquet::ParquetFileReader* reader,
                                                                            const ::parquet::RowGroupMetaData& row_group,
                                                                            int row_group_index,
                                                                            int leaf_column_index,
@@ -104,9 +106,9 @@ static arrow::Result<ChunkColumnStatistics> read_parquet_column_statistics(::par
       }
     }
     // Arrow 17 also rejects encrypted column filters when there is no file decryptor.
-    if (load_bloom_filter && column->bloom_filter_offset() && !column->crypto_metadata()) {
+    if (load_bloom_filter && reader && column->bloom_filter_offset() && !column->crypto_metadata()) {
       reading_bloom_filter = true;
-      const auto filters = reader.GetBloomFilterReader().RowGroup(row_group_index);
+      const auto filters = reader->GetBloomFilterReader().RowGroup(row_group_index);
       // Will do IO if the bloom filter exists and needs to be read.
       auto filter = filters ? filters->GetColumnBloomFilter(leaf_column_index) : nullptr;
       if (filter) {
@@ -124,6 +126,86 @@ static arrow::Result<ChunkColumnStatistics> read_parquet_column_statistics(::par
   } catch (const ::parquet::ParquetException& e) {
     return arrow::Status::Invalid("Failed to read Parquet statistics for column ", field.name(), " in ", path, ": ",
                                   e.what());
+  }
+}
+
+static arrow::Status load_parquet_statistics(const ::parquet::FileMetaData& metadata,
+                                             ::parquet::ParquetFileReader* bloom_reader,
+                                             const arrow::Schema& schema,
+                                             const std::vector<std::string>& needed_columns,
+                                             const std::shared_ptr<const api::Properties>& properties,
+                                             const std::string& path,
+                                             bool allow_bloom_filter,
+                                             std::vector<ChunkMetadata>& chunks) {
+  ARROW_ASSIGN_OR_RAISE(const auto enable_statistics,
+                        api::GetValue<bool>(properties, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC));
+  if (!enable_statistics) {
+    return arrow::Status::OK();
+  }
+  ARROW_ASSIGN_OR_RAISE(const auto enable_bloom_filter,
+                        api::GetValue<bool>(properties, PROPERTY_READER_ENABLE_OPEN_WITH_BLOOMFILTER));
+  const bool load_bloom = enable_bloom_filter && allow_bloom_filter && bloom_reader != nullptr;
+  const auto leaf_offsets = internal::get_leaf_column_offsets_by_field(schema);
+  std::vector<int> fields;
+  internal::collect_statistic_fields(schema, leaf_offsets, needed_columns, &fields);
+  for (size_t index = 0; index < chunks.size(); ++index) {
+    auto& chunk = chunks[index];
+    if (chunk.start_offset == chunk.end_offset) {
+      continue;
+    }
+    const auto row_group_index = static_cast<int>(index);
+    const auto row_group = metadata.RowGroup(row_group_index);
+    std::shared_ptr<ChunkMetadata::ColumnStatistics> statistics;
+    for (const auto field_index : fields) {
+      const auto& field = schema.field(field_index);
+      ARROW_ASSIGN_OR_RAISE(auto column,
+                            read_parquet_column_statistics(bloom_reader, *row_group, row_group_index,
+                                                           leaf_offsets[field_index], *field, path, load_bloom));
+      if (!column.min && !column.max && !column.null_count && !column.bloom_filter) {
+        continue;
+      }
+      if (!statistics) {
+        statistics = std::make_shared<ChunkMetadata::ColumnStatistics>();
+      }
+      statistics->emplace(field->name(), std::move(column));
+    }
+    chunk.column_statistics = std::move(statistics);
+  }
+  return arrow::Status::OK();
+}
+
+// The caller has already checked that the eight-byte trailer is present.
+static uint32_t parquet_metadata_length(std::string_view tail) {
+  return arrow::bit_util::FromLittleEndian(
+      arrow::util::SafeLoadAs<uint32_t>(reinterpret_cast<const uint8_t*>(tail.data()) + tail.size() - 8));
+}
+
+static arrow::Result<std::shared_ptr<::parquet::FileMetaData>> parse_plaintext_footer(const FooterBytes& footer) {
+  std::string_view tail = footer.bytes;
+  if (tail.size() < 8 || !tail.ends_with("PAR1") || footer.file_size < tail.size() + 4 ||
+      footer.file_size > INT64_MAX) {
+    return arrow::Status::Invalid("Invalid plaintext Parquet footer trailer or file size");
+  }
+  auto len = parquet_metadata_length(tail);
+  if (len == 0 || len != tail.size() - 8) {
+    return arrow::Status::Invalid("Invalid Parquet metadata length");
+  }
+  try {
+    auto metadata = ::parquet::FileMetaData::Make(tail.data(), &len);
+    if (metadata->is_encryption_algorithm_set() || len != tail.size() - 8) {
+      return arrow::Status::Invalid("Encrypted or invalid Parquet file metadata");
+    }
+    for (int i = 0; i < metadata->num_row_groups(); ++i) {
+      auto group = metadata->RowGroup(i);
+      for (int j = 0; j < group->num_columns(); ++j) {
+        if (group->ColumnChunk(j)->crypto_metadata()) {
+          return arrow::Status::Invalid("Encrypted Parquet column chunk");
+        }
+      }
+    }
+    return metadata;
+  } catch (const std::exception& e) {
+    return arrow::Status::Invalid("Invalid Parquet footer: ", e.what());
   }
 }
 
@@ -148,57 +230,15 @@ static arrow::Future<std::shared_ptr<::parquet::FileMetaData>> read_footer_async
     const std::shared_ptr<arrow::internal::Executor>& executor,
     std::shared_ptr<FooterBuffer> raw_footer_out);
 
-template <typename ArrowFuture, typename T = typename ArrowFuture::SyncType>
-static folly::SemiFuture<T> bridge_arrow_future(
-    ArrowFuture arrow_future, std::shared_ptr<arrow::internal::Executor> executor_keep_alive = nullptr) {
-  // Arrow defines SyncType as Status for Future<> and Result<V> for Future<V>.
-  // The optional executor is retained only for callers whose Arrow work uses
-  // a short-lived adapter; it does not affect continuation scheduling here.
-  folly::Promise<T> promise;
-  auto semi_future = promise.getSemiFuture();
-  arrow_future.AddCallback(
-      [promise = std::move(promise), executor_keep_alive = std::move(executor_keep_alive)](const T& result) mutable {
-        (void)executor_keep_alive;
-        promise.setValue(result);
-      });
-  return semi_future;
-}
+using footer_bundle::bridge_arrow_future;
+using footer_bundle::transfer_arrow_future;
 
-// Arrow 17's TransferAlways drops Executor::Spawn failures after a DCHECK.
-// Keep provider callbacks limited to enqueueing and propagate rejection through
-// the transferred Future instead of leaving the open chain without a producer.
-template <typename ArrowFuture, typename T = typename ArrowFuture::SyncType>
-static ArrowFuture transfer_arrow_future(ArrowFuture arrow_future,
-                                         const std::shared_ptr<arrow::internal::Executor>& executor) {
-  auto transferred = ArrowFuture::Make();
-  try {
-    arrow_future.AddCallback([transferred, executor](const T& result) mutable {
-      arrow::Status spawn_status;
-      try {
-        spawn_status =
-            executor->Spawn([transferred, result]() mutable { transferred.MarkFinished(std::move(result)); });
-      } catch (const std::bad_alloc& e) {
-        transferred.MarkFinished(arrow::Status::OutOfMemory("Failed to transfer Arrow future: ", e.what()));
-        return;
-      } catch (const std::exception& e) {
-        transferred.MarkFinished(arrow::Status::UnknownError("Failed to transfer Arrow future: ", e.what()));
-        return;
-      } catch (...) {
-        transferred.MarkFinished(arrow::Status::UnknownError("Unknown exception while transferring Arrow future"));
-        return;
-      }
-      if (!spawn_status.ok()) {
-        transferred.MarkFinished(std::move(spawn_status));
-      }
-    });
-  } catch (const std::bad_alloc& e) {
-    transferred.MarkFinished(arrow::Status::OutOfMemory("Failed to register Arrow future transfer: ", e.what()));
-  } catch (const std::exception& e) {
-    transferred.MarkFinished(arrow::Status::UnknownError("Failed to register Arrow future transfer: ", e.what()));
-  } catch (...) {
-    transferred.MarkFinished(arrow::Status::UnknownError("Unknown exception while registering Arrow future transfer"));
-  }
-  return transferred;
+static arrow::Future<std::shared_ptr<arrow::Buffer>> read_footer_range_async(
+    const std::shared_ptr<arrow::io::RandomAccessFile>& file,
+    int64_t position,
+    int64_t nbytes,
+    const std::shared_ptr<arrow::internal::Executor>& executor) {
+  return footer_bundle::read_range_async(file, position, nbytes, executor);
 }
 
 static arrow::Result<std::vector<ChunkMetadata>> try_build_row_group_infos(
@@ -474,6 +514,145 @@ arrow::Result<ParquetFormatReader::MetaTrait::MetadataPtr> ParquetFormatReader::
   return metadata_ptr;
 }
 
+folly::SemiFuture<arrow::Result<FooterBytes>> ParquetFormatReader::MetaTrait::extract_footer_async(
+    const std::string& path,
+    const std::shared_ptr<const api::Properties>& properties,
+    uint64_t max_bytes,
+    uint64_t known_file_size) {
+  return folly::makeSemiFuture().deferExValue(
+      [path, properties, max_bytes, known_file_size](folly::Executor::KeepAlive<> executor,
+                                                     folly::Unit) -> folly::SemiFuture<arrow::Result<FooterBytes>> {
+        using FooterFuture = arrow::Future<FooterBytes>;
+        FOLLY_ARROW_ASSIGN_OR_RAISE(auto arrow_executor, MakeFollyArrowExecutor(std::move(executor)));
+        FOLLY_ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, path));
+        FOLLY_ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(path));
+
+        std::shared_ptr<arrow::io::RandomAccessFile> file;
+        arrow::Future<int64_t> size_future;
+        if (known_file_size > 0 && known_file_size <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+          arrow::fs::FileInfo info(uri.key, arrow::fs::FileType::File);
+          info.set_size(static_cast<int64_t>(known_file_size));
+          FOLLY_ARROW_ASSIGN_OR_RAISE(file, fs->OpenInputFile(info));
+          size_future = arrow::Future<int64_t>::MakeFinished(static_cast<int64_t>(known_file_size));
+        } else {
+          FOLLY_ARROW_ASSIGN_OR_RAISE(file, fs->OpenInputFile(uri.key));
+          if (auto* async_file = dynamic_cast<milvus_storage::NonBlockingRandomAccessFile*>(file.get())) {
+            size_future = transfer_arrow_future(async_file->GetSizeAsync(), arrow_executor);
+          } else {
+            FOLLY_ARROW_ASSIGN_OR_RAISE(auto submitted,
+                                        file->io_context().executor()->Submit([file] { return file->GetSize(); }));
+            size_future = transfer_arrow_future(std::move(submitted), arrow_executor);
+          }
+        }
+
+        auto footer_future =
+            size_future.Then([file, max_bytes, arrow_executor](const int64_t size) mutable -> FooterFuture {
+              if (size < 12) {
+                return FooterFuture::MakeFinished(arrow::Status::Invalid("File too small for Parquet trailer"));
+              }
+              const auto probe = std::min<int64_t>(size, 64 * 1024);
+              return read_footer_range_async(file, size - probe, probe, arrow_executor)
+                  .Then([file, size, probe, max_bytes,
+                         arrow_executor](const std::shared_ptr<arrow::Buffer>& buffer) mutable -> FooterFuture {
+                    if (!buffer || buffer->size() != probe) {
+                      return FooterFuture::MakeFinished(arrow::Status::Invalid("Missing plaintext PAR1 trailer"));
+                    }
+                    std::string_view tail(*buffer);
+                    if (!tail.ends_with("PAR1")) {
+                      return FooterFuture::MakeFinished(arrow::Status::Invalid("Missing plaintext PAR1 trailer"));
+                    }
+                    const auto len = parquet_metadata_length(tail);
+                    const auto bytes = static_cast<int64_t>(len) + 8;
+                    if (!len || len > size - 12 || static_cast<uint64_t>(bytes) > max_bytes) {
+                      return FooterFuture::MakeFinished(arrow::Status::Invalid("Parquet footer length out of bounds"));
+                    }
+                    if (bytes <= probe) {
+                      return FooterFuture::MakeFinished(
+                          FooterBytes{static_cast<uint64_t>(size), std::string(tail.substr(tail.size() - bytes))});
+                    }
+                    return read_footer_range_async(file, size - bytes, bytes, arrow_executor)
+                        .Then([size, bytes](const std::shared_ptr<arrow::Buffer>& full) -> arrow::Result<FooterBytes> {
+                          if (!full || full->size() != bytes) {
+                            return arrow::Status::IOError("Short Parquet footer read");
+                          }
+                          return FooterBytes{static_cast<uint64_t>(size), std::string(std::string_view(*full))};
+                        });
+                  });
+            });
+
+        return bridge_arrow_future(std::move(footer_future), std::move(arrow_executor))
+            .deferValue([file = std::move(file)](arrow::Result<FooterBytes> footer) -> arrow::Result<FooterBytes> {
+              auto close_status = file->Close();
+              ARROW_RETURN_NOT_OK(footer.status());
+              ARROW_RETURN_NOT_OK(close_status);
+              ARROW_RETURN_NOT_OK(parse_plaintext_footer(*footer).status());
+              return footer;
+            });
+      });
+}
+
+arrow::Result<ParquetFormatReader::MetaTrait::MetadataPtr> ParquetFormatReader::MetaTrait::load_metadata_from_footer(
+    const api::ColumnGroupFile& file,
+    const FooterBytes& footer,
+    const std::shared_ptr<const api::Properties>& properties,
+    const milvus_storage::KeyRetriever& /*key_retriever*/) {
+  auto expected = file.Get<uint64_t>(api::kPropertyFileSize);
+  if (expected && expected != footer.file_size) {
+    return arrow::Status::Invalid("Footer bundle file size differs from manifest");
+  }
+  ARROW_ASSIGN_OR_RAISE(auto parquet_metadata, parse_plaintext_footer(footer));
+  ARROW_ASSIGN_OR_RAISE(auto uri, StorageUri::Parse(file.path));
+  ARROW_ASSIGN_OR_RAISE(auto fs, FilesystemCache::getInstance().get(properties, file.path));
+  ARROW_ASSIGN_OR_RAISE(auto props, make_arrow_reader_properties(properties));
+  auto metadata = std::make_shared<Metadata>();
+  metadata->cache_key = cache_key(file, properties);
+  metadata->path = uri.key;
+  try {
+    ARROW_RETURN_NOT_OK(::parquet::arrow::FromParquetSchema(
+        parquet_metadata->schema(), props, parquet_metadata->key_value_metadata(), &metadata->file_schema));
+    if (!metadata->file_schema) {
+      return arrow::Status::Invalid(fmt::format("Parquet file schema is null. [path={}]", uri.key));
+    }
+    ARROW_ASSIGN_OR_RAISE(metadata->row_group_infos,
+                          create_row_group_infos_from_metadata(parquet_metadata, {}, uri.key, nullptr));
+    if (api::GetValueNoError<bool>(properties, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC)) {
+      std::shared_ptr<::parquet::arrow::FileReader> bloom_file_reader;
+      if (api::GetValueNoError<bool>(properties, PROPERTY_READER_ENABLE_OPEN_WITH_BLOOMFILTER)) {
+        const auto leaf_offsets = internal::get_leaf_column_offsets_by_field(*metadata->file_schema);
+        std::vector<int> fields;
+        internal::collect_statistic_fields(*metadata->file_schema, leaf_offsets, {}, &fields);
+        bool has_bloom_filter = false;
+        for (int rg = 0; rg < parquet_metadata->num_row_groups() && !has_bloom_filter; ++rg) {
+          const auto row_group = parquet_metadata->RowGroup(rg);
+          for (const auto field_index : fields) {
+            if (row_group->ColumnChunk(leaf_offsets[field_index])->bloom_filter_offset()) {
+              has_bloom_filter = true;
+              break;
+            }
+          }
+        }
+        if (has_bloom_filter) {
+          auto file_size = footer.file_size;
+          ARROW_ASSIGN_OR_RAISE(bloom_file_reader, create_parquet_file_reader(fs, uri.key, properties, {},
+                                                                              parquet_metadata, nullptr, file_size, 0));
+        }
+      }
+      ARROW_RETURN_NOT_OK(load_parquet_statistics(
+          *parquet_metadata, bloom_file_reader ? bloom_file_reader->parquet_reader() : nullptr, *metadata->file_schema,
+          {}, properties, uri.key, bloom_file_reader != nullptr, metadata->row_group_infos));
+    }
+  } catch (const std::exception& e) {
+    return arrow::Status::Invalid("Invalid Parquet schema or row group: ", e.what());
+  }
+  for (auto& group : metadata->row_group_infos) {
+    group.read_size.reset();
+  }
+  metadata->cache_size = parquet_metadata->size();
+  // Footer is verified plaintext; omit key_retriever so create_from_metadata/clone_reader reuse it without tail reads.
+  metadata->payload = {std::move(fs), std::move(parquet_metadata), nullptr, properties, {}, footer.file_size, false};
+  return metadata;
+}
+
 arrow::Result<ParquetFormatReader::MetaTrait::MetadataPtr> ParquetFormatReader::MetaTrait::load_metadata(
     const api::ColumnGroupFile& file,
     const std::shared_ptr<const api::Properties>& properties,
@@ -657,43 +836,6 @@ arrow::Status ParquetFormatReader::finish_open(std::shared_ptr<::parquet::arrow:
     return arrow::Status::UnknownError(
         fmt::format("Unknown exception while finalizing parquet reader. [path={}]", path_));
   }
-}
-
-static arrow::Future<std::shared_ptr<arrow::Buffer>> read_footer_range_async(
-    const std::shared_ptr<arrow::io::RandomAccessFile>& file,
-    const int64_t position,
-    const int64_t nbytes,
-    const std::shared_ptr<arrow::internal::Executor>& executor) {
-  if (position < 0 || nbytes < 0) {
-    return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(
-        arrow::Status::Invalid("Invalid async read range: position=", position, ", size=", nbytes));
-  }
-
-  if (auto* async_file = dynamic_cast<milvus_storage::NonBlockingRandomAccessFile*>(file.get())) {
-    ARROW_ASSIGN_OR_RAISE(auto buffer, arrow::AllocateResizableBuffer(nbytes, file->io_context().pool()));
-    auto* talon_file = dynamic_cast<talon::internal::TalonInputFile*>(async_file);
-    auto read_future = talon_file ? talon_file->ReadExactAtAsync(position, nbytes, buffer->mutable_data())
-                                  : async_file->ReadAtAsyncInto(position, nbytes, buffer->mutable_data());
-    auto finish_read = [buffer = std::move(buffer), nbytes](int64_t bytes_read) mutable -> arrow::Result<FooterBuffer> {
-      if (bytes_read < 0 || bytes_read > nbytes) {
-        return arrow::Status::IOError("Invalid async read result: requested ", nbytes, " bytes but received ",
-                                      bytes_read);
-      }
-      ARROW_RETURN_NOT_OK(buffer->Resize(bytes_read));
-      return FooterBuffer(std::move(buffer));
-    };
-    if (!executor) {
-      // Only synchronous open waits here. Keep CPU work off the CRT callback.
-      ARROW_ASSIGN_OR_RAISE(auto bytes_read, read_future.result());
-      return finish_read(bytes_read);
-    }
-    return transfer_arrow_future(std::move(read_future), executor).Then(std::move(finish_read));
-  }
-
-  if (!executor) {
-    return file->ReadAt(position, nbytes);
-  }
-  return transfer_arrow_future(file->ReadAsync(file->io_context(), position, nbytes), executor);
 }
 
 // During native open, serve a prefetched suffix at its original file offsets.
@@ -1148,43 +1290,9 @@ arrow::Result<std::vector<ChunkMetadata>> ParquetFormatReader::get_chunk_metadat
 arrow::Status ParquetFormatReader::load_statistics(::parquet::arrow::FileReader& reader,
                                                    const arrow::Schema& schema,
                                                    std::vector<ChunkMetadata>& chunks) const {
-  ARROW_ASSIGN_OR_RAISE(const auto enable_statistics,
-                        api::GetValue<bool>(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC));
-  if (!enable_statistics) {
-    return arrow::Status::OK();
-  }
-  ARROW_ASSIGN_OR_RAISE(const auto enable_bloom_filter,
-                        api::GetValue<bool>(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_BLOOMFILTER));
-  auto& parquet_reader = *reader.parquet_reader();
-  const auto metadata = parquet_reader.metadata();
-  const auto leaf_offsets = internal::get_leaf_column_offsets_by_field(schema);
-  std::vector<int> fields;
-  internal::collect_statistic_fields(schema, leaf_offsets, needed_columns_, &fields);
-  for (size_t index = 0; index < chunks.size(); ++index) {
-    auto& chunk = chunks[index];
-    if (chunk.start_offset == chunk.end_offset) {
-      continue;
-    }
-    const auto row_group_index = static_cast<int>(index);
-    const auto row_group = metadata->RowGroup(row_group_index);
-    std::shared_ptr<ChunkMetadata::ColumnStatistics> statistics;
-    for (const auto field_index : fields) {
-      const auto& field = schema.field(field_index);
-      // Arrow 17 cannot open a BloomFilterReader for a file with a decryptor.
-      ARROW_ASSIGN_OR_RAISE(auto column, read_parquet_column_statistics(parquet_reader, *row_group, row_group_index,
-                                                                        leaf_offsets[field_index], *field, path_,
-                                                                        enable_bloom_filter && !key_retriever_));
-      if (!column.min && !column.max && !column.null_count && !column.bloom_filter) {
-        continue;
-      }
-      if (!statistics) {
-        statistics = std::make_shared<ChunkMetadata::ColumnStatistics>();
-      }
-      statistics->emplace(field->name(), std::move(column));
-    }
-    chunk.column_statistics = std::move(statistics);
-  }
-  return arrow::Status::OK();
+  auto* parquet_reader = reader.parquet_reader();
+  return load_parquet_statistics(*parquet_reader->metadata(), parquet_reader, schema, needed_columns_, properties_,
+                                 path_, !key_retriever_, chunks);
 }
 
 arrow::Result<std::vector<uint64_t>> ParquetFormatReader::get_rg_column_memsz(int64_t row_group_index) const {

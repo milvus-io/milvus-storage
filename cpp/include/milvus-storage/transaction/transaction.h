@@ -54,6 +54,8 @@ class Updates {
 
   [[nodiscard]] bool hasChanges() const;
   void AddColumnGroup(const std::shared_ptr<ColumnGroup>& cg);
+  void UpdateFileProperties(ColumnGroup group);
+  [[nodiscard]] const std::vector<ColumnGroup>& GetFilePropertyUpdates() const;
   void AppendFiles(const std::vector<std::shared_ptr<ColumnGroup>>& cgs);
   void AddDeltaLog(const DeltaLog& delta_log);
   void UpdateStat(const std::string& key, const Statistics& stat);
@@ -79,6 +81,7 @@ class Updates {
   std::vector<std::string> dropped_columns_;  // Column names to drop
 
   // Column group changes
+  std::vector<ColumnGroup> file_property_updates_;
   ColumnGroups added_column_groups_;          // New column groups to add
   std::vector<ColumnGroups> appended_files_;  // Column groups with files to append
 
@@ -281,6 +284,12 @@ class Transaction {
    * @return Reference to this transaction for method chaining
    */
   Transaction& AddColumnGroup(const std::shared_ptr<ColumnGroup>& cg);
+
+  // Replace all file property maps for one group before applying other mutations.
+  // Columns, format and ordered paths and ranges must match the resolver-selected
+  // manifest. This operation alone preserves indexes and statistics. The caller
+  // must ensure they remain valid and that combined mutations are consistent.
+  Transaction& UpdateFileProperties(ColumnGroup group);
 
   /**
    * @brief Append files to existing column groups

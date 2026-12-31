@@ -38,6 +38,8 @@
 #include <arrow/filesystem/filesystem.h>
 #include <arrow/api.h>
 #include <arrow/memory_pool.h>
+#include <boost/uuid/uuid_generators.hpp>
+#include <boost/uuid/uuid_io.hpp>
 
 #include "milvus-storage/properties.h"
 #include "milvus-storage/filesystem/fs.h"
@@ -56,12 +58,13 @@ namespace benchmark {
 // Benchmark Assertion Macros
 //=============================================================================
 
-#define BENCH_ASSERT_STATUS_OK(status, st)             \
-  do {                                                 \
-    if (!(status).ok()) {                              \
-      (st).SkipWithError((status).ToString().c_str()); \
-      return;                                          \
-    }                                                  \
+#define BENCH_ASSERT_STATUS_OK(status, st)         \
+  do {                                             \
+    const auto bench_status = (status);            \
+    if (!bench_status.ok()) {                      \
+      (st).SkipWithError(bench_status.ToString()); \
+      return;                                      \
+    }                                              \
   } while (false)
 
 #define BENCH_ASSERT_AND_ASSIGN_IMPL(status_name, lhs, rexpr, st) \
@@ -390,6 +393,15 @@ class ThreadTracker {
 template <bool EnableMemoryTracker = true, bool EnableThreadTracker = false>
 class FormatBenchFixtureBase : public ::benchmark::Fixture {
   public:
+  // The default Fixture runs the case even when storage setup failed.
+  void Run(::benchmark::State& st) override {
+    SetUp(st);
+    if (!st.skipped()) {
+      BenchmarkCase(st);
+    }
+    TearDown(st);
+  }
+
   void SetUp(::benchmark::State& st) override {
     // Initialize properties from environment
     api::Properties properties;
@@ -402,9 +414,8 @@ class FormatBenchFixtureBase : public ::benchmark::Fixture {
     // Get filesystem
     BENCH_ASSERT_AND_ASSIGN(fs_, GetFileSystem(properties_), st);
 
-    // Setup base path
-    base_path_ = GetTestBasePath("format_benchmark");
-    BENCH_ASSERT_STATUS_OK(DeleteTestDir(fs_, base_path_), st);
+    // Only remove objects owned by this invocation, even in a shared MinIO bucket.
+    base_path_ = GetTestBasePath("format_benchmark/" + boost::uuids::to_string(boost::uuids::random_generator{}()));
     BENCH_ASSERT_STATUS_OK(CreateTestDir(fs_, base_path_), st);
 
     // Get available formats
@@ -443,10 +454,12 @@ class FormatBenchFixtureBase : public ::benchmark::Fixture {
     // Release data loader to free loaded data
     data_loader_.reset();
 
-    // Clean up test directory
-    auto status = DeleteTestDir(fs_, base_path_);
-    if (!status.ok()) {
-      // Log but don't fail on cleanup errors
+    if (fs_ && !base_path_.empty()) {
+      const auto status = fs_->DeleteDir(base_path_);
+      base_path_.clear();
+      if (!status.ok() && !st.skipped()) {
+        st.SkipWithError("Benchmark cleanup failed: " + status.ToString());
+      }
     }
   }
 

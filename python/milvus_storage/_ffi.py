@@ -197,6 +197,8 @@ _ffi.cdef(
     extern const char* loon_properties_reader_record_batch_max_rows;
     extern const char* loon_properties_reader_record_batch_max_size;
     extern const char* loon_properties_reader_logical_chunk_rows;
+    extern const char* loon_properties_segment_footer_bundle_enable;
+    extern const char* loon_properties_reader_footer_bundle_enable;
     extern const char* loon_properties_reader_metadata_cache_enable;
     extern const char* loon_properties_reader_exttable_snapshot_id;
     extern const char* loon_properties_paimon_scan_mode;
@@ -212,18 +214,32 @@ _ffi.cdef(
         uint32_t num_properties;
     } LoonColumnGroupFile;
 
+    typedef struct LoonFooterBundleInfo {
+        const char* path;
+        int64_t file_size;
+        const char* min_path;
+        const char* max_path;
+        const char* format_version;
+        const char* encoding;
+    } LoonFooterBundleInfo;
+
     typedef struct LoonColumnGroup {
         const char** columns;
         uint32_t num_of_columns;
         const char* format;
         LoonColumnGroupFile* files;
         uint32_t num_of_files;
+        LoonFooterBundleInfo* footer_bundles;
+        uint32_t num_of_footer_bundles;
     } LoonColumnGroup;
 
     typedef struct LoonColumnGroups {
         LoonColumnGroup* column_group_array;
         uint32_t num_of_column_groups;
     } LoonColumnGroups;
+
+    LoonFFIResult loon_exttable_build_footer_bundle(const char* base_path, const LoonColumnGroups* in_cgs,
+                                                    const LoonProperties* properties, LoonColumnGroups** out_cgs);
 
     typedef struct LoonDeltaLogs {
         const char** delta_log_paths;
@@ -362,7 +378,14 @@ _ffi.cdef(
                                   const LoonProperties* properties,
                                   LoonReaderHandle* out_handle);
 
-    void loon_reader_set_keyretriever(LoonReaderHandle reader, const char* (*key_retriever)(const char* metadata));
+    typedef struct LoonKeyRetriever {
+        void* ctx;
+        int (*retrieve)(void* ctx, const uint8_t* meta, size_t meta_len, uint8_t** out_key, size_t* out_len);
+        void (*free_key)(void* ctx, uint8_t* key, size_t len);
+        void (*release_ctx)(void* ctx);
+    } LoonKeyRetriever;
+
+    LoonFFIResult loon_reader_set_keyretriever(LoonReaderHandle reader, const LoonKeyRetriever* retriever);
 
     LoonFFIResult loon_get_record_batch_reader(LoonReaderHandle reader,
                                                const char* predicate,
@@ -457,17 +480,14 @@ _ffi.cdef(
                                                size_t metadata_len);
 
     // ==================== External Table C Interface (ffi_exttable_c.h) ====================
-    typedef struct LoonExploreResult {
-        uint64_t num_of_files;
-        char* column_groups_file_path;
-        int64_t snapshot_id;
-        bool has_snapshot_id;
-    } LoonExploreResult;
-
-    LoonFFIResult loon_exttable_explore(
-        const char** columns, size_t col_lens, const char* format,
-        const char* base_dir, const char* explore_dir,
-        const LoonProperties* properties, LoonExploreResult* out_result);
+    LoonFFIResult loon_exttable_explore(const char** columns,
+                                        size_t col_lens,
+                                        const char* format,
+                                        const char* base_dir,
+                                        const char* explore_dir,
+                                        const LoonProperties* properties,
+                                        uint64_t* out_num_of_files,
+                                        char** out_column_groups_file_path);
 
     LoonFFIResult loon_exttable_get_file_info(const char* format,
                                               const char* file_path,
