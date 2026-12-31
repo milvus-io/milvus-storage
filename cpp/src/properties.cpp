@@ -828,7 +828,8 @@ static std::unordered_map<std::string, PropertyInfo> property_infos = {
     REGISTER_PROPERTY(PROPERTY_READER_VORTEX_BUFFER_REFERENCE,
                       PropertyType::BOOL,
                       "Require a zero-copy input file with immutable, owner-backed buffers. Disables I/O coalescing "
-                      "and caching of data read alongside the footer.",
+                      "and caching of data read alongside the footer. When only selected cells are pinned, "
+                      "also set reader.vortex.split_row_indices=false to avoid reading intervening cells.",
                       false,
                       ValidatePropertyType()),
     REGISTER_PROPERTY(PROPERTY_READER_VORTEX_CACHE_INITIAL_READ,

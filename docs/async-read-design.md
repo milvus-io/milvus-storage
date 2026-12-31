@@ -639,14 +639,29 @@ Tokio task. Setup failures detected before `TOKIO_RT.spawn()` may invoke the C
 callback synchronously on the calling thread, so the callback itself does not
 have an unconditional Tokio-thread guarantee.
 
-The range-read builder uses the same 8 MiB maximum coalescing window as the
-synchronous path. The first range read can synchronously create and cache an
+By default, the range-read builder uses the same 8 MiB maximum coalescing
+window as the synchronous path. The first range read can synchronously create and cache an
 alternate Vortex view because the file was initially opened with the default
 1 MiB window. This reuses the opened filesystem reader handle and the loaded
 footer without issuing footer or data reads while the view is created. Scan
 orchestration and collection then run on Tokio.
 
-Vortex and Rust Parquet select the range-read path at runtime.
+With `reader.vortex.buffer_reference=true`, both Vortex open paths require
+an Arrow file that supports zero-copy reads. The footer uses the normal read
+path, but the reader discards any data segments fetched alongside it. Data
+reads bypass both coalescing windows. Even for an async scan, Tokio's blocking
+pool calls the buffer-returning `ReadAt` for each requested byte range.
+The Arrow buffer owner must keep those bytes immutable and valid through
+the last slice, including after file close and release on another thread.
+Alignment and decoding can still require copies.
+
+Row selection is independent of byte-range coalescing. Sparse callers that
+pin only the cells containing selected rows must set
+`reader.vortex.split_row_indices=false`. Otherwise a merged row range may
+cause the decoder to request an intervening cell.
+
+For ordinary Vortex reads and Rust Parquet, the bridge selects the range-read
+path at runtime.
 `loon_filesystem_reader_supports_async` checks whether the opened file implements
 `NonBlockingRandomAccessFile`. If it does, the Rust bridge calls
 `loon_filesystem_reader_readat_async` and awaits the completion callback.
