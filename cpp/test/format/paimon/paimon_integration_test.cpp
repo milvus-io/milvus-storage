@@ -291,6 +291,16 @@ TEST_F(PaimonIntegrationTest, AutoUsesDirectFileForAppendVortex) {
   const auto descriptor = folly::parseJson(files.front().Get<std::string>(api::kPropertyMetadata));
   EXPECT_EQ(descriptor["data_format"].asString(), "vortex");
 
+  // Direct-file metadata retains the Vortex reader, including its open policy.
+  using Trait = paimon::PaimonFormatReader::MetaTrait;
+  auto props = std::make_shared<api::Properties>(properties_);
+  const auto key = Trait::cache_key(files.front(), props);
+  (*props)[PROPERTY_READER_VORTEX_BUFFER_REFERENCE] = true;
+  EXPECT_NE(key, Trait::cache_key(files.front(), props));
+  (*props)[PROPERTY_READER_VORTEX_BUFFER_REFERENCE] = false;
+  (*props)[PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES] = std::string("false");
+  EXPECT_NE(key, Trait::cache_key(files.front(), props));
+
   ASSERT_AND_ASSIGN(
       auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
                                         std::make_shared<const api::Properties>(properties_), {"id", "name"}, nullptr));

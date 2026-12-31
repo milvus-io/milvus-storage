@@ -58,6 +58,7 @@
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/talon/talon_file_system_producer.h"
+#include "milvus-storage/format/format_reader_cache.h"
 #include "milvus-storage/format/vortex/vortex_footer_reader.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_planner.h"
@@ -89,7 +90,14 @@ class InMemoryVortexRangeFile : public VortexRangeFile, public arrow::io::Random
   // Configured before opening the reader. Reject padding, gaps and neighboring segments.
   std::vector<ByteRange> allowed_segments;
 
-  bool supports_zero_copy() const override { return backing != nullptr; }
+  bool throw_on_capability_check = false;
+
+  bool supports_zero_copy() const override {
+    if (throw_on_capability_check) {
+      throw std::runtime_error("injected capability error");
+    }
+    return backing != nullptr;
+  }
 
   void Resize(uint64_t size) override {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1137,26 +1145,29 @@ TEST_F(VortexLocalFormatTest, TakeHonorsSplitRowIndices) {
   ASSERT_AND_ASSIGN(auto file, WriteVortexFile());
   auto schema = arrow::schema({schema_->field(0)});
 
-  for (const std::string mode : {"false", "true", "auto"}) {
+  MetadataCache cache;
+  for (const std::string mode : {"true", "false", "auto"}) {
     SCOPED_TRACE("split_row_indices=" + mode);
     auto properties = std::make_shared<api::Properties>(properties_);
     ASSERT_EQ(api::SetValue(*properties, PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES, mode.c_str()), std::nullopt);
-    VortexFormatReader reader(file_system_, schema, test_file_name_, properties, {"id"},
-                              file.Get<uint64_t>(api::kPropertyFileSize), file.Get<uint64_t>(api::kPropertyFooterSize));
-    ASSERT_STATUS_OK(reader.open());
-    ASSERT_AND_ASSIGN(auto splits, reader.row_ranges());
+    ASSERT_AND_ASSIGN(auto metadata, cache.load_metadata<VortexFormatReader>({}, file, properties, nullptr));
+    ASSERT_AND_ASSIGN(auto hit, cache.load_metadata_async<VortexFormatReader>({}, file, properties, nullptr).get());
+    ASSERT_EQ(hit, metadata);
+    ASSERT_AND_ASSIGN(auto reader, VortexFormatReader::MetaTrait::create_from_metadata(hit, file, schema, {"id"}, ""));
+    ASSERT_AND_ASSIGN(auto splits, reader->row_ranges());
     ASSERT_GT(splits.size(), 1);
 
     // Nearby indices on either side of the auto threshold distinguish both overrides.
     for (size_t count : {splits.size(), splits.size() + 1}) {
       std::vector<int64_t> indices;
+      indices.reserve(count);
       for (size_t i = 0; i < count; ++i) {
         indices.push_back(2 * i);
       }
       const bool merge = mode == "true" || (mode == "auto" && count > splits.size());
       for (bool async : {false, true}) {
         SCOPED_TRACE(async ? "take_async" : "take");
-        ASSERT_AND_ASSIGN(auto table, async ? reader.take_async(indices).get() : reader.take(indices));
+        ASSERT_AND_ASSIGN(auto table, async ? reader->take_async(indices).get() : reader->take(indices));
         EXPECT_EQ(table->column(0)->num_chunks(), merge ? 1 : count);
         ASSERT_AND_ASSIGN(auto batch, table->CombineChunksToBatch());
         auto ids = std::static_pointer_cast<arrow::Int64Array>(batch->column(0));
@@ -1343,20 +1354,24 @@ TEST_F(VortexLocalFormatTest, ExplicitReferencesRequireCapableInput) {
   const auto size = file.Get<uint64_t>(api::kPropertyFileSize);
   ASSERT_AND_ASSIGN(auto source, file_system_->OpenInputFile(test_file_name_));
   ASSERT_AND_ASSIGN(auto data, source->ReadAt(0, size));
-  auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
-  ASSERT_AND_ASSIGN(auto input, fs->GetInMemoryFile(test_file_name_));
-  ASSERT_STATUS_OK(input->WriteAt(0, data));
   auto props = std::make_shared<api::Properties>(properties_);
   ASSERT_TRUE(api::SetValue(*props, PROPERTY_READER_VORTEX_BUFFER_REFERENCE, "coalesced").has_value());
   ASSERT_EQ(api::SetValue(*props, PROPERTY_READER_VORTEX_BUFFER_REFERENCE, "true"), std::nullopt);
   for (bool async : {false, true}) {
-    auto reader = std::make_shared<VortexFormatReader>(fs, schema_, test_file_name_, props, data_columns(), size,
-                                                       file.Get<uint64_t>(api::kPropertyFooterSize));
-    auto status = async ? reader->open_async().get() : reader->open();
-    EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.ToString().find("zero-copy input file"), std::string::npos) << status;
+    for (bool throws : {false, true}) {
+      auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
+      ASSERT_AND_ASSIGN(auto input, fs->GetInMemoryFile(test_file_name_));
+      ASSERT_STATUS_OK(input->WriteAt(0, data));
+      input->throw_on_capability_check = throws;
+      auto reader = std::make_shared<VortexFormatReader>(fs, schema_, test_file_name_, props, data_columns(), size,
+                                                         file.Get<uint64_t>(api::kPropertyFooterSize));
+      auto status = async ? reader->open_async().get() : reader->open();
+      EXPECT_TRUE(throws ? status.IsIOError() : status.IsNotImplemented()) << status;
+      const char* expected = throws ? "injected capability error" : "zero-copy input file";
+      EXPECT_NE(status.ToString().find(expected), std::string::npos) << status;
+      EXPECT_EQ(input->buffer_reads.load(), 0);
+    }
   }
-  EXPECT_EQ(input->buffer_reads.load(), 0);
 }
 
 TEST_F(VortexLocalFormatTest, TestTranslatorLoadsAndReleasesCellRanges) {

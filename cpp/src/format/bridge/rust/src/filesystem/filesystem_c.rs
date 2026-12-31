@@ -327,7 +327,7 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
-    fn loon_filesystem_reader_supports_buffer_reference(reader: *mut c_void) -> bool;
+    fn loon_filesystem_reader_check_buffer_reference(reader: *mut c_void) -> LoonFFIResult;
     fn loon_filesystem_reader_read_buffer(
         reader: *mut c_void,
         offset: u64,
@@ -1042,11 +1042,9 @@ impl ObjectStoreReadSourceCpp {
     pub(crate) fn start_data_reads(&self, reference: bool) -> VortexResult<()> {
         let reader = self.reader.as_ptr();
         let mode = if reference {
-            if !unsafe { loon_filesystem_reader_supports_buffer_reference(reader) } {
-                return Err(vortex_err!(
-                    "Vortex buffer references require a zero-copy input file"
-                ));
-            }
+            let mut status = unsafe { loon_filesystem_reader_check_buffer_reference(reader) };
+            check_loon_ffi_result(&mut status, "Failed to enable Vortex buffer references")
+                .map_err(into_vortex_error)?;
             DataReadMode::Reference
         } else if unsafe { loon_filesystem_reader_control_talon(reader, false) } {
             DataReadMode::Async

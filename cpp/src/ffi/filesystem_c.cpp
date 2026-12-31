@@ -447,17 +447,29 @@ LoonFFIResult loon_filesystem_reader_readat(FileSystemReaderHandle handle,
 
 // Reference mode requires the file to keep each ReadAt buffer immutable and
 // valid after Close until its last reference is released on any thread.
-extern "C" bool loon_filesystem_reader_supports_buffer_reference(FileSystemReaderHandle reader) noexcept {
-  return reader && reinterpret_cast<RandomAccessFileWrapper*>(reader)->get()->supports_zero_copy();
+extern "C" LoonFFIResult loon_filesystem_reader_check_buffer_reference(void* reader) {
+  try {
+    if (!reader) {
+      RETURN_ERROR(LOON_INVALID_ARGS, "Null reader for buffer references");
+    }
+    if (!static_cast<RandomAccessFileWrapper*>(reader)->get()->supports_zero_copy()) {
+      RETURN_ERROR(LOON_NOT_SUPPORT, "Vortex buffer references require a zero-copy input file");
+    }
+    RETURN_SUCCESS();
+  } catch (const std::exception& e) {
+    RETURN_EXCEPTION(e.what());
+  } catch (...) {
+    RETURN_EXCEPTION("Unknown exception checking buffer reference support");
+  }
 }
 
 extern "C" LoonFFIResult loon_filesystem_reader_read_buffer(
-    FileSystemReaderHandle reader, uint64_t offset, uint64_t nbytes, const uint8_t** data, void** owner) {
+    void* reader, uint64_t offset, uint64_t nbytes, const uint8_t** data, void** owner) {
   try {
     if (!reader || !data || !owner || nbytes == 0 || offset > INT64_MAX || nbytes > INT64_MAX - offset) {
       RETURN_ERROR(LOON_INVALID_ARGS, "Invalid buffer read arguments");
     }
-    const auto file = reinterpret_cast<RandomAccessFileWrapper*>(reader)->get();
+    const auto file = static_cast<RandomAccessFileWrapper*>(reader)->get();
     auto result = file->ReadAt(offset, nbytes);
     RETURN_ARROW_ERROR_IF(result.status(), LOON_ARROW_ERROR, "Failed to read buffer at ", offset, " length ", nbytes,
                           ": ", result.status().ToString());
@@ -471,8 +483,9 @@ extern "C" LoonFFIResult loon_filesystem_reader_read_buffer(
     RETURN_SUCCESS();
   } catch (const std::exception& e) {
     RETURN_EXCEPTION(e.what());
+  } catch (...) {
+    RETURN_EXCEPTION("Unknown exception reading an Arrow buffer");
   }
-  RETURN_UNREACHABLE();
 }
 
 extern "C" void loon_filesystem_release_buffer(void* owner) noexcept {

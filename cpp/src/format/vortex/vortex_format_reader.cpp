@@ -432,20 +432,31 @@ static void vortex_open_async_callback(void* ctx_raw, uintptr_t handle, const ch
 
 }  // namespace
 
+std::string VortexFormatReader::MetaTrait::read_policy_suffix(
+    const std::shared_ptr<const api::Properties>& properties) {
+  if (!properties) {
+    return {};
+  }
+  // Cache hits reuse the open file and restore the Take policy from its original properties.
+  const auto reference = api::GetValue<bool>(properties, PROPERTY_READER_VORTEX_BUFFER_REFERENCE);
+  const auto split = api::GetValue<std::string>(properties, PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES)
+                         .Map(VortexFormatReader::parse_split_row_indices_override);
+  if (!reference.ok() || !split.ok()) {
+    return ";vortex=invalid";
+  }
+  std::string suffix = *reference ? ";reference=true" : "";
+  if (split->has_value()) {
+    suffix += **split ? ";split=true" : ";split=false";
+  }
+  return suffix;
+}
+
 std::string VortexFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file,
                                                      const std::shared_ptr<const api::Properties>& properties) {
   std::string key =
       fmt::format("vortex:path={};file_size={};footer_size={}", file.path, file.Get<uint64_t>(api::kPropertyFileSize),
                   file.Get<uint64_t>(api::kPropertyFooterSize));
-  // Cached metadata owns the open file and its read policy.
-  if (properties) {
-    const auto reference = api::GetValue<bool>(properties, PROPERTY_READER_VORTEX_BUFFER_REFERENCE);
-    if (!reference.ok()) {
-      key += ";reference=invalid";
-    } else if (*reference) {
-      key += ";reference=true";
-    }
-  }
+  key += read_policy_suffix(properties);
   auto metadata = file.properties.find(api::kPropertyMetadata);
   if (metadata != file.properties.end()) {
     key += fmt::format(";metadata_size={};metadata={}", metadata->second.size(), metadata->second);
