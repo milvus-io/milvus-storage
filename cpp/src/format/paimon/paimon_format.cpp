@@ -60,6 +60,7 @@ arrow::Result<std::vector<api::ColumnGroupFile>> PaimonFormat::explore(
     }
     api::ColumnGroupFile file{paimon::ToMilvusUri(info.path, fs_config.address), 0, record_count, {}};
     file.Set(api::kPropertyMetadata, info.metadata_json);
+    // Splits share the table path. Their individual data file sizes live in the descriptor.
     if (read_path == paimon::kDirectFileReadPath && info.file_size > 0) {
       file.Set(api::kPropertyFileSize, info.file_size);
     }

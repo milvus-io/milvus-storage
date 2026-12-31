@@ -48,6 +48,9 @@ arrow::Result<std::vector<api::ColumnGroupFile>> IcebergFormat::explore(
 
     api::ColumnGroupFile cgf{
         std::move(milvus_path), 0, static_cast<int64_t>(info.record_count - info.num_deleted_rows), {}};
+    if (info.file_size > 0) {
+      cgf.Set(api::kPropertyFileSize, info.file_size);
+    }
     if (!info.delete_metadata_json.empty()) {
       cgf.Set(api::kPropertyMetadata,
               iceberg::ConvertDeleteMetadataPaths(info.delete_metadata_json, fs_config.address));

@@ -158,6 +158,9 @@ TEST_F(IcebergIntegrationTest, ExploreThroughFormatUsesFilesystemPlanner) {
 
   ASSERT_EQ(files.size(), 1);
   EXPECT_EQ(files.front().end_index, static_cast<int64_t>(num_rows));
+  ASSERT_AND_ASSIGN(auto data_file, fs_->GetFileInfo(table_info.data_file_uri));
+  ASSERT_GT(data_file.size(), 0);
+  EXPECT_EQ(files.front().Get<int64_t>(kPropertyFileSize), data_file.size());
 }
 
 TEST_F(IcebergIntegrationTest, PlanningUpdatesBoundFilesystemMetrics) {

@@ -94,7 +94,7 @@ LoonFFIResult loon_exttable_explore(const char** columns,
 
     auto files_result = fmt_res.ValueOrDie()->explore(explore_dir, properties_map);
     RETURN_ARROW_ERROR_IF(files_result.status(), LOON_ARROW_ERROR, files_result.status().ToString());
-    auto files = files_result.ValueOrDie();
+    const auto num_files = files_result->size();
 
     std::vector<std::string> columns_cpp;
     for (size_t i = 0; i < col_lens; i++) {
@@ -103,8 +103,8 @@ LoonFFIResult loon_exttable_explore(const char** columns,
 
     // construct the column groups
     ColumnGroups cgs;
-    cgs.push_back(
-        std::make_shared<ColumnGroup>(ColumnGroup{.columns = columns_cpp, .format = format_str, .files = files}));
+    cgs.push_back(std::make_shared<ColumnGroup>(ColumnGroup{
+        .columns = std::move(columns_cpp), .format = format_str, .files = std::move(files_result).ValueOrDie()}));
 
     // commit the column groups
     auto fs_result = milvus_storage::FilesystemCache::getInstance().get(properties_map);
@@ -121,7 +121,7 @@ LoonFFIResult loon_exttable_explore(const char** columns,
 
     auto committed_version = commit_result.ValueOrDie();
 
-    *out_num_of_files = files.size();
+    *out_num_of_files = num_files;
     *out_column_groups_file_path = strdup(milvus_storage::get_manifest_filepath(base_path, committed_version).c_str());
 
     RETURN_SUCCESS();

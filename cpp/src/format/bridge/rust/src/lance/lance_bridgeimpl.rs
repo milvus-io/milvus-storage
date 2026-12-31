@@ -455,9 +455,18 @@ impl BlockingDataset {
                     ))
                 })? as u64;
                 let fingerprint = fingerprints.calculate(fragment, row_count)?;
+                // Older manifests can omit file sizes. Never publish a partial fragment total.
+                let file_size = fragment
+                    .files
+                    .iter()
+                    .try_fold(0_u64, |total, file| {
+                        total.checked_add(file.file_size_bytes.get()?.get())
+                    })
+                    .unwrap_or(0);
                 Ok(crate::lance_ffi::LanceFragmentInfo {
                     id: fragment.id,
                     row_count,
+                    file_size,
                     fingerprint,
                 })
             })

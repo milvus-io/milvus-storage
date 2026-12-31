@@ -318,6 +318,8 @@ pub mod lance_ffi {
     struct LanceFragmentInfo {
         id: u64,
         row_count: u64,
+        /// Total data file bytes, or zero if any file size is unknown.
+        file_size: u64,
         fingerprint: String,
     }
 
@@ -675,8 +677,18 @@ pub mod paimon_ffi {
         metadata_json: String,
     }
 
+    struct PaimonDataFile {
+        path: String,
+        file_size: i64,
+    }
+
     extern "Rust" {
         type BlockingPaimonDataSplitReader;
+
+        fn paimon_split_data_files(
+            metadata_json: &str,
+            expected_table_location: &str,
+        ) -> Result<Vec<PaimonDataFile>>;
 
         fn paimon_plan_files(
             filesystem: SharedPtr<PaimonFileSystemWrapper>,
@@ -962,6 +974,8 @@ pub mod iceberg_ffi {
         data_file_path: String,
         /// Physical row count (before deletes)
         record_count: u64,
+        /// Data file bytes from the snapshot manifest.
+        file_size: u64,
         /// Number of rows deleted from this data file
         num_deleted_rows: u64,
         /// JSON-serialized delete file references.

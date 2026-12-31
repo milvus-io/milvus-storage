@@ -411,6 +411,52 @@ TEST_F(PaimonIntegrationTest, ExplicitDataSplitReadsAppendTable) {
                    .has_value());
 }
 
+TEST_F(PaimonIntegrationTest, SummaryCountsEachPhysicalFileOnceAcrossSplitsAndDirectReads) {
+  ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 10, "append").status());
+  ASSERT_AND_ASSIGN(auto first_snapshot, Explore("data-split"));
+  ASSERT_EQ(first_snapshot.size(), 1);
+  ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 100, "append").status());
+  ASSERT_AND_ASSIGN(auto direct, Explore("direct-file"));
+  ASSERT_EQ(direct.size(), 2);
+  const auto total_size = std::filesystem::file_size(LocalFilePath(direct[0].path)) +
+                          std::filesystem::file_size(LocalFilePath(direct[1].path));
+
+  ASSERT_AND_ASSIGN(auto splits, Explore("data-split"));
+  ASSERT_EQ(splits.size(), 2);
+  ASSERT_EQ(splits[0].path, splits[1].path);
+  // Older writers merge file_size by path, so the shared table path must carry no split total.
+  for (const auto& split : splits) {
+    EXPECT_FALSE(split.properties.contains(api::kPropertyFileSize));
+  }
+  // Multiple row ranges can share one descriptor. A reformatted copy still names the same files.
+  auto tail = splits.front();
+  tail.start_index = splits.front().end_index / 2;
+  splits.front().end_index = tail.start_index;
+  splits.push_back(tail);
+  tail.Set(api::kPropertyMetadata, folly::toPrettyJson(folly::parseJson(tail.properties.at(api::kPropertyMetadata))));
+  splits.push_back(std::move(tail));
+  auto group = std::make_shared<api::ColumnGroup>(
+      api::ColumnGroup{.columns = {"id"}, .format = LOON_FORMAT_PAIMON_TABLE, .files = std::move(splits)});
+  ASSERT_AND_ASSIGN(auto summary, api::Manifest({group}).ComputeSummary());
+  EXPECT_EQ(summary.file_size, total_size);
+  EXPECT_EQ(summary.file_size_missing_mask, 0);
+  EXPECT_EQ(summary.memory_size_missing_mask, api::COLUMN_GROUP);
+
+  // The first file is unchanged even though its serialized split now pins a different snapshot.
+  auto previous = std::make_shared<api::ColumnGroup>(
+      api::ColumnGroup{.columns = {"name"}, .format = LOON_FORMAT_PAIMON_TABLE, .files = std::move(first_snapshot)});
+  ASSERT_AND_ASSIGN(auto snapshots, api::Manifest({group, previous}).ComputeSummary());
+  EXPECT_EQ(snapshots.file_size, total_size);
+
+  auto physical = std::make_shared<api::ColumnGroup>(
+      api::ColumnGroup{.columns = {"value"}, .format = LOON_FORMAT_PAIMON_TABLE, .files = std::move(direct)});
+  ASSERT_AND_ASSIGN(auto mixed, api::Manifest({physical, group}).ComputeSummary());
+  EXPECT_EQ(mixed.file_size, total_size);
+  EXPECT_EQ(mixed.file_size_missing_mask, 0);
+  physical->files.front().Set(api::kPropertyFileSize, total_size + 1);
+  EXPECT_TRUE(api::Manifest({group, physical}).ComputeSummary().status().IsInvalid());
+}
+
 TEST_F(PaimonIntegrationTest, ExplicitDataSplitAppliesDeletionVector) {
   ASSERT_EQ(api::SetValue(properties_, PROPERTY_READER_ENABLE_OPEN_WITH_STATISTIC, "true"), std::nullopt);
   ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 10, "deletion-vector", {1, 5, 9}).status());
@@ -687,6 +733,19 @@ TEST_F(PaimonIntegrationTest, AutoUsesDataSplitForMergeOnRead) {
   ASSERT_AND_ASSIGN(auto files, Explore("auto"));
   ASSERT_EQ(files.size(), 1);
   ASSERT_EQ(ReadPath(files.front()), "data-split");
+  uint64_t total_size = 0;
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(table_dir_)) {
+    if (entry.path().extension() == ".parquet") {
+      total_size += entry.file_size();
+    }
+  }
+  ASSERT_GT(total_size, 0);
+  EXPECT_FALSE(files.front().properties.contains(api::kPropertyFileSize));
+  auto group = std::make_shared<api::ColumnGroup>(
+      api::ColumnGroup{.columns = {"id"}, .format = LOON_FORMAT_PAIMON_TABLE, .files = files});
+  ASSERT_AND_ASSIGN(auto summary, api::Manifest({group}).ComputeSummary());
+  EXPECT_EQ(summary.file_size, total_size);
+  EXPECT_EQ(summary.file_size_missing_mask, 0);
 
   ASSERT_AND_ASSIGN(
       auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
@@ -935,6 +994,9 @@ TEST_F(PaimonIntegrationTest, MalformedDataSplitDescriptorFailsAsInvalid) {
   auto descriptor = folly::parseJson(files.front().Get<std::string>(api::kPropertyMetadata));
   descriptor["read_path"] = "data-split";
   files.front().Set(api::kPropertyMetadata, folly::toJson(descriptor));
+  auto group = std::make_shared<api::ColumnGroup>(
+      api::ColumnGroup{.columns = {"id"}, .format = LOON_FORMAT_PAIMON_TABLE, .files = files});
+  EXPECT_TRUE(api::Manifest({group}).ComputeSummary().status().IsInvalid());
   auto reader = FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),
                                      std::make_shared<const api::Properties>(properties_), {"id"}, nullptr);
   ASSERT_FALSE(reader.ok());
@@ -1091,12 +1153,18 @@ TEST_F(PaimonIntegrationTest, EscapedPathsSurviveFormatExploreAndReads) {
     ASSERT_STATUS_OK(paimon::CreateTestTable(path, 12, "deletion-vector", {1, 5, 9}, data_format).status());
     ASSERT_AND_ASSIGN(auto uri, arrow::util::UriFromAbsolutePath(path));
     for (const auto& location : {path, uri}) {
+      auto group = std::make_shared<api::ColumnGroup>();
+      group->format = LOON_FORMAT_PAIMON_TABLE;
+      group->columns = {"id"};
       for (const auto& mode : {"direct-file", "data-split"}) {
         SCOPED_TRACE(location + ": " + mode);
         ASSERT_EQ(api::SetValue(properties_, PROPERTY_PAIMON_SCAN_MODE, mode), std::nullopt);
         ASSERT_AND_ASSIGN(auto files, format->explore(location, std::make_shared<const api::Properties>(properties_)));
         ASSERT_EQ(files.size(), 1);
         EXPECT_EQ(ReadPath(files.front()), mode);
+        group->files.push_back(files.front());
+        ASSERT_AND_ASSIGN(auto summary, api::Manifest({group}).ComputeSummary());
+        EXPECT_EQ(summary.file_size, std::filesystem::file_size(LocalFilePath(group->files.front().path)));
         ASSERT_AND_ASSIGN(auto reader,
                           format->create_reader(nullptr, files.front(),
                                                 std::make_shared<const api::Properties>(properties_), {"id"}, nullptr));

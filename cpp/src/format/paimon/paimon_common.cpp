@@ -17,6 +17,9 @@
 #include <arrow/util/base64.h>
 #include <arrow/util/uri.h>
 
+#include "paimon/paimon_bridge.h"
+#include "runtime/bridge_util.h"
+
 namespace milvus_storage::paimon {
 
 // Native test-writer options only. Production reads use the supplied C++
@@ -172,6 +175,23 @@ std::string ToMilvusUri(const std::string& standard_uri, const std::string& addr
   converted.key = escaped->substr(8);  // file:///key -> key
   auto result = StorageUri::Make(converted);
   return result.ok() ? result.ValueOrDie() : standard_uri;
+}
+
+arrow::Result<std::vector<std::pair<std::string, int64_t>>> SplitFileSizes(const std::string& path,
+                                                                           const std::string& metadata) {
+  ARROW_ASSIGN_OR_RAISE(auto files, CatchRustResult<rust::Vec<ffi::PaimonDataFile>>(MakePaimonBridgeErrorStatus, [&]() {
+                          return ffi::paimon_split_data_files(rust::Str(metadata), rust::Str(ToStandardUri(path)));
+                        }));
+  std::vector<std::pair<std::string, int64_t>> sizes;
+  if (!files.empty()) {
+    // Use the same endpoint and path escaping as direct-file exploration.
+    ARROW_ASSIGN_OR_RAISE(const auto uri, StorageUri::Parse(path));
+    sizes.reserve(files.size());
+    for (const auto& file : files) {
+      sizes.emplace_back(ToMilvusUri(std::string(file.path), uri.address), file.file_size);
+    }
+  }
+  return sizes;
 }
 
 }  // namespace milvus_storage::paimon

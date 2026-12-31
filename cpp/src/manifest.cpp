@@ -19,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <unordered_set>
 
 #include <arrow/status.h>
 #include <arrow/result.h>
@@ -28,14 +29,17 @@
 #include <avro/Encoder.hh>
 #include <avro/Specific.hh>
 #include <avro/Stream.hh>
+#include <boost/container_hash/hash.hpp>
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
+#include "milvus-storage/common/config.h"
 #include "milvus-storage/common/path_util.h"
 #include "milvus-storage/common/layout.h"
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/filesystem/upload_conditional.h"
+#include "milvus-storage/format/paimon/paimon_common.h"
 
 // Specialize codec_traits for custom types in the avro namespace
 namespace avro {
@@ -508,7 +512,7 @@ arrow::Status Statistics::ValidateSizes(std::string_view key) const {
 }
 
 arrow::Result<ManifestSummary> Manifest::ComputeSummary() const {
-  // Column group and LOB files are deduplicated by exact path. When reusing
+  // Physical files are deduplicated by exact path. When reusing
   // files across transactions, pass the full paths returned by ReadFrom().
   // WriteTo() converts paths to relative form only after we compute the summary.
   ManifestSummary total;
@@ -550,16 +554,66 @@ arrow::Result<ManifestSummary> Manifest::ComputeSummary() const {
     const ColumnGroup& group;
     const ColumnGroupFile& file;
   };
-  std::unordered_map<std::string_view, std::vector<ColumnReference>> data_files;
+  struct DataFile {
+    int64_t file_size = 0;
+    std::vector<ColumnReference> refs;
+  };
+  // Direct paths live in the manifest. Keep decoded paths here so the string
+  // views in data_files remain valid after the decoder's result is destroyed.
+  std::unordered_set<std::string> split_paths;
+  std::unordered_map<std::string_view, DataFile> data_files;
+
+  // Paimon DataSplits share the table path. Key by that path and the exact
+  // metadata bytes so repeated row ranges can reuse a single decode.
+  using SplitKey = std::pair<std::string_view, std::string_view>;
+  std::unordered_set<SplitKey, boost::hash<SplitKey>> seen_splits;
+
+  // Return true for both new and previously seen splits so the caller never
+  // counts the table path itself as a data file.
+  const auto try_merge_split = [&](const ColumnGroup& group, const ColumnGroupFile& file) -> arrow::Result<bool> {
+    if (group.format != LOON_FORMAT_PAIMON_TABLE) {
+      return false;
+    }
+    const auto metadata = file.properties.find(kPropertyMetadata);
+    if (metadata == file.properties.end()) {
+      return false;
+    }
+    const SplitKey key{file.path, metadata->second};
+    if (seen_splits.contains(key)) {
+      return true;
+    }
+    ARROW_ASSIGN_OR_RAISE(auto files, paimon::SplitFileSizes(file.path, metadata->second));
+    if (files.empty()) {
+      return false;  // Direct file.
+    }
+    seen_splits.insert(key);
+    // Different snapshots and direct reads can reference the same physical
+    // file. Merge by path here and count its bytes once in the final pass.
+    for (auto& [path, size] : files) {
+      const auto& physical_path = *split_paths.emplace(std::move(path)).first;
+      ARROW_RETURN_NOT_OK(merge_size(data_files[physical_path].file_size, size, physical_path, kPropertyFileSize));
+    }
+    return true;
+  };
+
   for (const auto& group : column_groups_) {
-    if (group) {
-      for (const auto& file : group->files) {
-        data_files[file.path].push_back({*group, file});
+    if (!group) {
+      continue;
+    }
+    for (const auto& file : group->files) {
+      ARROW_ASSIGN_OR_RAISE(const bool is_split, try_merge_split(*group, file));
+      if (!is_split) {
+        data_files[file.path].refs.push_back({*group, file});
+      } else if (!group->columns.empty()) {
+        // Split metadata supplies stored bytes only. Check each group's active
+        // columns even when another group already decoded this split.
+        total.memory_size_missing_mask |= COLUMN_GROUP;
       }
     }
   }
-  for (const auto& [path, refs] : data_files) {
-    int64_t file_size = 0;
+
+  for (auto& [path, data_file] : data_files) {
+    auto& [file_size, refs] = data_file;
     bool has_active_columns = false;
     bool has_column_sizes = false;
     std::unordered_map<std::string_view, std::optional<int64_t>> columns;

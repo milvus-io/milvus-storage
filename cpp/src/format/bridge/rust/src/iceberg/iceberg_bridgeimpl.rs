@@ -245,6 +245,7 @@ pub fn iceberg_plan_files(
             result.push(IcebergFileInfo {
                 data_file_path: denormalize_uri(&task.data_file_path),
                 record_count,
+                file_size: task.file_size_in_bytes,
                 num_deleted_rows,
                 delete_metadata_json,
             });

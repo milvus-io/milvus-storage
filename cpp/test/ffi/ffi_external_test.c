@@ -204,22 +204,21 @@ static void test_exttable_get_file_info_single_file(const char* format) {
   loon_properties_free(&rp);
 }
 
-static void test_exttable_explore_and_read(void) {
+static void test_exttable_explore_and_read(const char* format) {
   LoonFFIResult rc;
   LoonProperties rp;
   char data_path[512], base_dir[512];
 
-  rc = create_test_external_pp(&rp, "parquet");
+  rc = create_test_external_pp(&rp, format);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
 
   FileSystemHandle fs = get_fs(&rp);
 
-  snprintf(base_dir, sizeof(base_dir), "%s-base-dir", TEST_BASE_PATH);
+  snprintf(base_dir, sizeof(base_dir), "%s-%s-base-dir", TEST_BASE_PATH, format);
   snprintf(data_path, sizeof(data_path), "%s-data-dir", TEST_BASE_PATH);
   clean_test_dir(fs, base_dir);
   clean_test_dir(fs, data_path);
 
-  // Create some test parquet file
   for (int i = 0; i < 10; i++) {
     rc = create_testfile(data_path, 50, &rp);
     ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
@@ -231,7 +230,7 @@ static void test_exttable_explore_and_read(void) {
   char data_path_with_prefix[1024];
   snprintf(data_path_with_prefix, sizeof(data_path_with_prefix), "%s/_data/", data_path);
 
-  rc = loon_exttable_explore((const char**)(columns_cstrs), 3, "parquet", base_dir, data_path_with_prefix, &rp,
+  rc = loon_exttable_explore((const char**)(columns_cstrs), 3, format, base_dir, data_path_with_prefix, &rp,
                              &num_of_files, &out_column_groups_file_path);
   ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
   ck_assert_int_eq(num_of_files, 10);
@@ -251,16 +250,30 @@ static void test_exttable_explore_and_read(void) {
   ck_assert_str_eq(ccg0->columns[0], columns_cstrs[0]);
   ck_assert_str_eq(ccg0->columns[1], columns_cstrs[1]);
   ck_assert_str_eq(ccg0->columns[2], columns_cstrs[2]);
-  ck_assert_str_eq(ccg0->format, "parquet");
+  ck_assert_str_eq(ccg0->format, format);
 
   ck_assert(ccg0->files != NULL);
   ck_assert_int_eq(ccg0->num_of_files, 10);
+  uint64_t total_size = 0;
   for (int i = 0; i < 10; i++) {
-    ck_assert(ccg0->files[i].path != NULL);
-    ck_assert_int_eq(ccg0->files[i].start_index, -1);
-    ck_assert_int_eq(ccg0->files[i].end_index, -1);
-    ck_assert_int_eq(ccg0->files[i].num_properties, 0);
+    const LoonColumnGroupFile* file = &ccg0->files[i];
+    ck_assert(file->path != NULL);
+    ck_assert_int_eq(file->start_index, -1);
+    ck_assert_int_eq(file->end_index, -1);
+    ck_assert_int_eq(file->num_properties, 1);
+    ck_assert_str_eq(file->property_keys[0], "file_size");
+    const char* path = strstr(file->path, data_path_with_prefix);
+    ck_assert(path != NULL);
+    uint64_t size = 0;
+    rc = loon_filesystem_get_file_info(fs, path, strlen(path), &size);
+    ck_assert_msg(loon_ffi_is_success(&rc), "%s", loon_ffi_get_errmsg(&rc));
+    ck_assert_int_gt(size, 0);
+    ck_assert_int_eq(strtoull(file->property_values[0], NULL, 10), size);
+    total_size += size;
   }
+  ck_assert_int_eq(out_cmanifest->summary.file_size, total_size);
+  ck_assert_int_eq(out_cmanifest->summary.file_size_missing_mask, 0);
+  ck_assert_int_eq(out_cmanifest->summary.memory_size_missing_mask, LOON_MANIFEST_FILE_COLUMN_GROUP);
 
   loon_free_cstr(out_column_groups_file_path);
   loon_manifest_destroy(out_cmanifest);
@@ -269,6 +282,10 @@ static void test_exttable_explore_and_read(void) {
   loon_filesystem_destroy(fs);
   loon_properties_free(&rp);
 }
+
+static void test_exttable_explore_and_read_parquet(void) { test_exttable_explore_and_read("parquet"); }
+
+static void test_exttable_explore_and_read_vortex(void) { test_exttable_explore_and_read("vortex"); }
 
 static void test_exttable_get_file_info_single_file_parquet(void) {
   test_exttable_get_file_info_single_file("parquet");
@@ -844,7 +861,8 @@ static void test_exttable_build_footer_bundle(void) {
 void run_external_suite(void) {
   RUN_TEST(test_explore_delta_zero);
   RUN_TEST(test_exttable_build_footer_bundle);
-  RUN_TEST(test_exttable_explore_and_read);
+  RUN_TEST(test_exttable_explore_and_read_parquet);
+  RUN_TEST(test_exttable_explore_and_read_vortex);
   RUN_TEST(test_exttable_explore_file_paths_valid);
   RUN_TEST(test_exttable_get_file_info_single_file_parquet);
   RUN_TEST(test_exttable_get_file_info_single_file_vortex);
