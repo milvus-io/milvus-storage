@@ -71,7 +71,8 @@ class LobColumnReaderImpl : public LobColumnReader {
   using BatchResult = arrow::Result<std::vector<std::string>>;
   using TableResult = arrow::Result<std::shared_ptr<arrow::Table>>;
 
-  using FileGroups = std::map<std::string, std::vector<std::pair<size_t, int32_t>>>;
+  using RowRequests = std::vector<std::pair<size_t, int32_t>>;  // (output position, file row)
+  using FileGroups = std::map<std::string, RowRequests>;
   using ReaderCache =
       folly::Synchronized<std::unordered_map<std::string, std::shared_ptr<vortex::VortexFormatReader>>, std::mutex>;
 
@@ -132,7 +133,7 @@ class LobColumnReaderImpl : public LobColumnReader {
 
     // group LOB references by file_id for efficient batch reading
     // key: file_id (as string), value: vector of (original_index, row_offset)
-    std::map<std::string, std::vector<std::pair<size_t, int32_t>>> file_groups;
+    FileGroups file_groups;
 
     for (size_t i = 0; i < encoded_refs.size(); i++) {
       const auto& ref = encoded_refs[i];
@@ -163,40 +164,9 @@ class LobColumnReaderImpl : public LobColumnReader {
     for (auto& [file_id_str, idx_offsets] : file_groups) {
       ARROW_ASSIGN_OR_RAISE(auto reader, GetOrOpenReader(fs_, config_, cache, file_id_str));
 
-      // collect row indices and sort for efficient access
-      std::vector<std::pair<int32_t, size_t>> sorted_offsets;  // (row_offset, original_group_index)
-      sorted_offsets.reserve(idx_offsets.size());
-      for (size_t j = 0; j < idx_offsets.size(); j++) {
-        sorted_offsets.emplace_back(idx_offsets[j].second, j);
-      }
-      std::sort(sorted_offsets.begin(), sorted_offsets.end());
-
-      // build row indices array for take
-      std::vector<int64_t> row_indices;
-      row_indices.reserve(sorted_offsets.size());
-      for (const auto& [offset, _] : sorted_offsets) {
-        row_indices.push_back(static_cast<int64_t>(offset));
-      }
-
-      // batch read using take API
-      ARROW_ASSIGN_OR_RAISE(auto table, reader->take(row_indices));
-
-      // extract data and map back to original order
-      auto lob_column = table->column(0);
-      size_t data_idx = 0;
-
-      for (int chunk_idx = 0; chunk_idx < lob_column->num_chunks(); chunk_idx++) {
-        const auto& chunk = *lob_column->chunk(chunk_idx);
-        for (int64_t k = 0; k < chunk.length(); k++) {
-          if (data_idx < sorted_offsets.size()) {
-            size_t group_idx = sorted_offsets[data_idx].second;
-            size_t original_idx = idx_offsets[group_idx].first;
-            ARROW_ASSIGN_OR_RAISE(auto view, GetChunkView(chunk, k));
-            results[original_idx] = CopyToBytes(view);
-            data_idx++;
-          }
-        }
-      }
+      ARROW_RETURN_NOT_OK(TakeRows(*reader, idx_offsets, [&](size_t position, std::string_view value) {
+        results[position] = CopyToBytes(value);
+      }));
     }
 
     return results;
@@ -222,7 +192,7 @@ class LobColumnReaderImpl : public LobColumnReader {
     std::vector<std::shared_ptr<arrow::Table>> keep_alive;
 
     // group LOB references by file_id for batch reading
-    std::map<std::string, std::vector<std::pair<int64_t, int32_t>>> file_groups;
+    FileGroups file_groups;
 
     size_t total_bytes = 0;
     for (int64_t i = 0; i < n; i++) {
@@ -248,41 +218,15 @@ class LobColumnReaderImpl : public LobColumnReader {
       }
     }
 
-    // batch read each file's LOB entries via vortex take()
+    keep_alive.reserve(file_groups.size());
     for (auto& [file_id_str, idx_offsets] : file_groups) {
       ARROW_ASSIGN_OR_RAISE(auto reader, GetOrOpenReader(fs_, config_, cache, file_id_str));
 
-      // sort by row_offset for sequential I/O
-      std::vector<std::pair<int32_t, size_t>> sorted;
-      sorted.reserve(idx_offsets.size());
-      for (size_t j = 0; j < idx_offsets.size(); j++) {
-        sorted.emplace_back(idx_offsets[j].second, j);
-      }
-      std::sort(sorted.begin(), sorted.end());
-
-      std::vector<int64_t> row_indices;
-      row_indices.reserve(sorted.size());
-      for (const auto& [offset, _] : sorted) {
-        row_indices.push_back(static_cast<int64_t>(offset));
-      }
-
-      ARROW_ASSIGN_OR_RAISE(auto table, reader->take(row_indices));
-      keep_alive.push_back(table);
-
-      // populate views with zero-copy pointers into the table's chunks
-      auto lob_col = table->column(0);
-      size_t data_idx = 0;
-      for (int c = 0; c < lob_col->num_chunks(); c++) {
-        const auto& chunk = *lob_col->chunk(c);
-        for (int64_t k = 0; k < chunk.length() && data_idx < sorted.size(); k++, data_idx++) {
-          size_t group_idx = sorted[data_idx].second;
-          int64_t original_idx = idx_offsets[group_idx].first;
-
-          ARROW_ASSIGN_OR_RAISE(auto view, GetChunkView(chunk, k));
-          views[original_idx] = {reinterpret_cast<const uint8_t*>(view.data()), view.size()};
-          total_bytes += view.size();
-        }
-      }
+      ARROW_ASSIGN_OR_RAISE(auto table, TakeRows(*reader, idx_offsets, [&](size_t position, std::string_view value) {
+                              views[position] = {reinterpret_cast<const uint8_t*>(value.data()), value.size()};
+                              total_bytes += value.size();
+                            }));
+      keep_alive.push_back(std::move(table));
     }
 
     // single copy: views → BinaryBuilder
@@ -309,27 +253,14 @@ class LobColumnReaderImpl : public LobColumnReader {
 
     ARROW_ASSIGN_OR_RAISE(auto reader, GetOrOpenReader(fs_, config_, cache, file_id_str));
 
-    // convert to int64_t for take API
-    std::vector<int64_t> indices;
-    indices.reserve(row_offsets.size());
-    for (auto offset : row_offsets) {
-      indices.push_back(static_cast<int64_t>(offset));
+    RowRequests requests;
+    requests.reserve(row_offsets.size());
+    for (size_t i = 0; i < row_offsets.size(); ++i) {
+      requests.emplace_back(i, row_offsets[i]);
     }
-
-    ARROW_ASSIGN_OR_RAISE(auto table, reader->take(indices));
-
-    std::vector<std::vector<uint8_t>> results;
-    results.reserve(row_offsets.size());
-
-    auto lob_column = table->column(0);
-    for (int chunk_idx = 0; chunk_idx < lob_column->num_chunks(); chunk_idx++) {
-      const auto& chunk = *lob_column->chunk(chunk_idx);
-      for (int64_t k = 0; k < chunk.length(); k++) {
-        ARROW_ASSIGN_OR_RAISE(auto view, GetChunkView(chunk, k));
-        results.push_back(CopyToBytes(view));
-      }
-    }
-
+    std::vector<std::vector<uint8_t>> results(row_offsets.size());
+    ARROW_RETURN_NOT_OK(TakeRows(
+        *reader, requests, [&](size_t position, std::string_view value) { results[position] = CopyToBytes(value); }));
     return results;
   }
 
@@ -360,6 +291,42 @@ class LobColumnReaderImpl : public LobColumnReader {
   }
 
   private:
+  // Vortex Take requires sorted unique rows. A single returned row can supply
+  // several output positions. Keep the table alive for callers retaining views.
+  static TableResult TakeRows(vortex::VortexFormatReader& reader, RowRequests& requests, auto&& assign) {
+    const auto by_row = [](const auto& a, const auto& b) { return a.second < b.second; };
+    if (!std::is_sorted(requests.begin(), requests.end(), by_row)) {
+      std::sort(requests.begin(), requests.end(), by_row);
+    }
+    std::vector<int64_t> rows;
+    rows.reserve(requests.size());
+    for (const auto& [position, row] : requests) {
+      if (rows.empty() || rows.back() != row) {
+        rows.push_back(row);
+      }
+    }
+
+    ARROW_ASSIGN_OR_RAISE(auto table, reader.take(rows));
+    if (!table || table->num_columns() != 1 || table->num_rows() != static_cast<int64_t>(rows.size())) {
+      return MakeExtendError(ExtendStatusCode::PackedUnexpected, "LOB take returned an unexpected shape");
+    }
+    auto next = requests.begin();
+    size_t row = 0;
+    for (const auto& chunk : table->column(0)->chunks()) {
+      for (int64_t i = 0; i < chunk->length(); ++i, ++row) {
+        if (chunk->IsNull(i)) {
+          return MakeExtendError(ExtendStatusCode::PackedUnexpected, "LOB take returned an unexpected null");
+        }
+        ARROW_ASSIGN_OR_RAISE(auto value, GetChunkView(*chunk, i));
+        while (next != requests.end() && next->second == rows[row]) {
+          assign(next->first, value);
+          ++next;
+        }
+      }
+    }
+    return table;
+  }
+
   template <typename Batch>
   folly::SemiFuture<arrow::Result<Batch>> ReadBatchAsyncImpl(const std::vector<EncodedRef>& encoded_refs) {
     FOLLY_ARROW_ASSIGN_OR_RAISE(auto cache, GetReadCache());

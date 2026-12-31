@@ -432,11 +432,31 @@ static void vortex_open_async_callback(void* ctx_raw, uintptr_t handle, const ch
 
 }  // namespace
 
+std::string VortexFormatReader::MetaTrait::read_policy_suffix(
+    const std::shared_ptr<const api::Properties>& properties) {
+  if (!properties) {
+    return {};
+  }
+  // Cache hits reuse the open file and restore the Take policy from its original properties.
+  const auto reference = api::GetValue<bool>(properties, PROPERTY_READER_VORTEX_BUFFER_REFERENCE);
+  const auto split = api::GetValue<std::string>(properties, PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES)
+                         .Map(VortexFormatReader::parse_split_row_indices_override);
+  if (!reference.ok() || !split.ok()) {
+    return ";vortex=invalid";
+  }
+  std::string suffix = *reference ? ";reference=true" : "";
+  if (split->has_value()) {
+    suffix += **split ? ";split=true" : ";split=false";
+  }
+  return suffix;
+}
+
 std::string VortexFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file,
-                                                     const std::shared_ptr<const api::Properties>& /*properties*/) {
+                                                     const std::shared_ptr<const api::Properties>& properties) {
   std::string key =
       fmt::format("vortex:path={};file_size={};footer_size={}", file.path, file.Get<uint64_t>(api::kPropertyFileSize),
                   file.Get<uint64_t>(api::kPropertyFooterSize));
+  key += read_policy_suffix(properties);
   auto metadata = file.properties.find(api::kPropertyMetadata);
   if (metadata != file.properties.end()) {
     key += fmt::format(";metadata_size={};metadata={}", metadata->second.size(), metadata->second);
@@ -606,8 +626,10 @@ arrow::Status VortexFormatReader::open() {
   }
   ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
                         api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
+  ARROW_ASSIGN_OR_RAISE(const bool reference,
+                        api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_BUFFER_REFERENCE));
   auto vxfile = VortexFile::OpenUnique(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_, file_size_, footer_size_,
-                                       cache_initial_read, key_retriever_);
+                                       cache_initial_read, key_retriever_, reference);
   if (!vxfile.ok()) {
     return MakeBridgeErrorStatus("Failed to open vortex file", vxfile.status());
   }
@@ -662,6 +684,8 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
 
   FOLLY_ARROW_ASSIGN_OR_RAISE(const bool cache_initial_read,
                               api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_CACHE_INITIAL_READ));
+  FOLLY_ARROW_ASSIGN_OR_RAISE(const bool reference,
+                              api::GetValue<bool>(properties_, PROPERTY_READER_VORTEX_BUFFER_REFERENCE));
   auto ctx = std::make_unique<VortexOpenAsyncContext>();
   auto semi_future = ctx->promise.getSemiFuture();
   // The callback imports the owned Rust handle and publishes reader state only
@@ -697,8 +721,8 @@ folly::SemiFuture<arrow::Status> VortexFormatReader::open_async() {
   }
   auto keys = ReleaseKeyRetriever(std::move(key_ctx));
   vortex_open_file_async(reinterpret_cast<uint8_t*>(fs_holder_.get()), path_.data(), path_.size(), file_size_,
-                         footer_size_, cache_initial_read, keys.ctx, keys.retrieve_fn, keys.free_fn, keys.drop_ctx_fn,
-                         vortex_open_async_callback, ctx.release());
+                         footer_size_, cache_initial_read, reference, keys.ctx, keys.retrieve_fn, keys.free_fn,
+                         keys.drop_ctx_fn, vortex_open_async_callback, ctx.release());
   if (!enable_statistics) {
     return semi_future;
   }
@@ -954,6 +978,9 @@ arrow::Result<std::shared_ptr<arrow::ChunkedArray>> VortexFormatReader::blocking
 arrow::Result<std::shared_ptr<arrow::Table>> VortexFormatReader::take(const std::vector<int64_t>& row_indices) {
   assert(vxfile_);
   ARROW_ASSIGN_OR_RAISE(auto scan_builder, vxfile_->CreateScanBuilder(kSmallCoalescingWindow));
+  if (split_row_indices_.has_value()) {
+    scan_builder.WithSplitRowIndices(*split_row_indices_);
+  }
   if (!proj_cols_.empty()) {
     scan_builder.WithProjection(build_projection(proj_cols_));
   }
@@ -1147,6 +1174,9 @@ folly::SemiFuture<arrow::Result<std::shared_ptr<arrow::Table>>> VortexFormatRead
   // Configure one native scan from the already-open Vortex file. Actual scan
   // execution is handed to the shared Rust Tokio runtime below.
   FOLLY_ARROW_ASSIGN_OR_RAISE(auto scan_builder, vxfile_->CreateScanBuilder(kSmallCoalescingWindow));
+  if (split_row_indices_.has_value()) {
+    scan_builder.WithSplitRowIndices(*split_row_indices_);
+  }
   // Projection is pushed into Vortex so unneeded columns are not materialized.
   if (!proj_cols_.empty()) {
     scan_builder.WithProjection(build_projection(proj_cols_));

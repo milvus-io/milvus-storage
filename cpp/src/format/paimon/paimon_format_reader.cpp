@@ -426,7 +426,8 @@ class DataSplitRangeReader final : public arrow::RecordBatchReader {
 std::string PaimonFormatReader::MetaTrait::cache_key(const api::ColumnGroupFile& file,
                                                      const std::shared_ptr<const api::Properties>& properties) {
   auto metadata = file.Get<std::string>(api::kPropertyMetadata);
-  return fmt::format("paimon|path:{}|metadata:{}{}", file.path, metadata, parquet::BackendCacheKeySuffix(properties));
+  return fmt::format("paimon|path:{}|metadata:{}{}{}", file.path, metadata, parquet::BackendCacheKeySuffix(properties),
+                     vortex::VortexFormatReader::MetaTrait::read_policy_suffix(properties));
 }
 
 arrow::Result<PaimonFormatReader::MetaTrait::MetadataPtr> PaimonFormatReader::MetaTrait::load_metadata(

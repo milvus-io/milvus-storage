@@ -53,6 +53,8 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
     using Metadata = FormatReaderMetadata<Payload>;
     using MetadataPtr = std::shared_ptr<const Metadata>;
 
+    static std::string read_policy_suffix(const std::shared_ptr<const api::Properties>& properties);
+
     static std::string cache_key(const api::ColumnGroupFile& file,
                                  const std::shared_ptr<const api::Properties>& properties = nullptr);
 
@@ -86,6 +88,11 @@ class VortexFormatReader final : public FormatReader, public std::enable_shared_
                                                                   const api::ColumnGroupFile& file);
   };
 
+  // Enabling reader.vortex.buffer_reference disables I/O coalescing. The file
+  // must support zero-copy reads and keep each requested range immutable
+  // through the last slice, even after Close or release on another thread.
+  // Callers that pin only selected cells must also set reader.vortex.split_row_indices=false
+  // so a merged row range cannot request a segment from an unpinned cell.
   VortexFormatReader(const std::shared_ptr<arrow::fs::FileSystem>& fs,
                      const std::shared_ptr<arrow::Schema>& schema,
                      const std::string& path,

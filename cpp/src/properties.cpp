@@ -825,6 +825,13 @@ static std::unordered_map<std::string, PropertyInfo> property_infos = {
                       "call when the call starts, so the ranges are fetched concurrently on the Arrow IO pool.",
                       true,
                       ValidatePropertyType()),
+    REGISTER_PROPERTY(PROPERTY_READER_VORTEX_BUFFER_REFERENCE,
+                      PropertyType::BOOL,
+                      "Require a zero-copy input file with immutable, owner-backed buffers. Disables I/O coalescing "
+                      "and caching of data read alongside the footer. When only selected cells are pinned, "
+                      "also set reader.vortex.split_row_indices=false to avoid reading intervening cells.",
+                      false,
+                      ValidatePropertyType()),
     REGISTER_PROPERTY(PROPERTY_READER_VORTEX_CACHE_INITIAL_READ,
                       PropertyType::BOOL,
                       "Cache data segments read alongside the Vortex footer. Disable for sparse files "
@@ -833,8 +840,8 @@ static std::unordered_map<std::string, PropertyInfo> property_infos = {
                       ValidatePropertyType()),
     REGISTER_PROPERTY(PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES,
                       PropertyType::STRING,
-                      "Whether Vortex scan should split projected row indices by natural scan batches. "
-                      "Options: auto, true, false. auto keeps Vortex's density-based strategy.",
+                      "For indexed reads, true allows nearby indices to share a row range, false reads one range "
+                      "per index. auto allows merging when the index count exceeds the file's natural split count.",
                       "auto",
                       ValidatePropertyType() + ValidatePropertyEnum<std::string>("auto", "true", "false")),
     REGISTER_PROPERTY(

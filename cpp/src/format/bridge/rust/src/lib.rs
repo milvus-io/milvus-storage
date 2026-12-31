@@ -894,6 +894,7 @@ pub mod vortex_ffi {
             file_size: u64,
             footer_size: u64,
             cache_initial_read: bool,
+            reference: bool,
             key_retriever_ctx: usize,
             key_retrieve_fn: usize,
             key_free_fn: usize,
