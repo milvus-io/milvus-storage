@@ -318,6 +318,13 @@ class Manifest final {
   arrow::Status deserialize(std::istream& input_stream);
 
   private:
+  [[nodiscard]] arrow::Status AccumulateColumnGroups(ManifestSummary& total) const;
+  [[nodiscard]] arrow::Status AccumulateDeltaLogs(ManifestSummary& total) const;
+  [[nodiscard]] arrow::Status AccumulateStatistics(ManifestSummary& total) const;
+  [[nodiscard]] arrow::Status AccumulateIndexes(ManifestSummary& total) const;
+  [[nodiscard]] arrow::Status AccumulateLobFiles(ManifestSummary& total) const;
+  [[nodiscard]] arrow::Status AccumulateVoeGroups(ManifestSummary& total) const;
+
   void deserializeLegacy(std::istream& input_stream);
 
   [[nodiscard]] Manifest toRelativePaths(const std::string& base_path) const;

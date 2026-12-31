@@ -57,6 +57,9 @@ arrow::Result<std::vector<api::ColumnGroupFile>> LanceFormat::explore(
     };
     file.Set(lance::kDatasetVersionProperty, dataset_version);
     file.Set(api::kPropertyFingerprint, std::string(fragment.fingerprint));
+    if (fragment.file_size > 0) {
+      file.Set(api::kPropertyFileSize, fragment.file_size);
+    }
     files.emplace_back(std::move(file));
   }
 

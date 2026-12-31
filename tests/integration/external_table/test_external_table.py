@@ -510,6 +510,19 @@ class TestExternalTable:
 
         assert num_files == 0
 
+    @pytest.mark.parametrize("fmt", ["parquet", "vortex"])
+    def test_explore_omits_zero_file_size(self, tmp_path, fmt):
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / "_SUCCESS").touch()
+        props = {"fs.storage_type": "local", "fs.root_path": str(tmp_path)}
+        count, path = ExternalTable.explore(["id"], fmt, "output", "source", props)
+        assert count == 1
+        manifest = ExternalTable.read_manifest(path, props)
+        assert "file_size" not in manifest.column_groups[0].files[0].properties
+        assert manifest.summary.file_size == 0
+        assert manifest.summary.file_size_missing_mask
+
     @staticmethod
     def _verify_import(base_rel, schema, expected_rows, properties):
         """Verify imported data by reading with 3 methods: scan, get_chunk, take.
@@ -841,6 +854,30 @@ class TestExternalTable:
         self._verify_import(
             base_rel, simple_schema, num_batches * rows_per_batch, props
         )
+
+    @pytest.mark.parametrize("total", [2**63 - 1, 2**63, 2**64])
+    def test_lance_fragment_size_limit(self, tmp_path, total):
+        lance = pytest.importorskip("lance")
+        dataset = lance.write_dataset(pa.table({"v": [1, 2]}), str(tmp_path / "source"))
+        dataset.add_columns({"w": "v + 1"})
+        fragment = dataset.get_fragments()[0].metadata
+        # Exercise the sum of two files using only their recorded sizes.
+        fragment.files[0].file_size_bytes = total - 1
+        fragment.files[1].file_size_bytes = 1
+        operation = lance.LanceOperation.Merge([fragment], dataset.lance_schema)
+        lance.LanceDataset.commit(dataset.uri, operation, read_version=dataset.version)
+
+        props = {"fs.storage_type": "local", "fs.root_path": str(tmp_path)}
+        count, path = ExternalTable.explore(
+            ["v", "w"], "lance-table", "output", "source", props
+        )
+        assert count == 1
+        manifest = ExternalTable.read_manifest(path, props)
+        size = manifest.column_groups[0].files[0].properties.get("file_size")
+        fits = total < 2**63
+        assert size == (str(total) if fits else None)
+        assert manifest.summary.file_size == (total if fits else 0)
+        assert bool(manifest.summary.file_size_missing_mask) == (not fits)
 
     def test_duplicate_lance_fragment_id_rejects_explore(self, tmp_path):
         lance = pytest.importorskip("lance")

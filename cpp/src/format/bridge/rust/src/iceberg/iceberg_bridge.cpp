@@ -46,6 +46,7 @@ arrow::Result<std::vector<IcebergFileInfo>> PlanFiles(
       result.push_back(IcebergFileInfo{
           std::string(item.data_file_path.data(), item.data_file_path.size()),
           item.record_count,
+          item.file_size,
           item.num_deleted_rows,
           std::vector<uint8_t>(item.delete_metadata_json.begin(), item.delete_metadata_json.end()),
       });

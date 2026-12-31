@@ -32,6 +32,7 @@ namespace milvus_storage::iceberg {
 struct IcebergFileInfo {
   std::string data_file_path;                 ///< Absolute data file URI
   uint64_t record_count;                      ///< Physical row count (pre-delete)
+  uint64_t file_size;                         ///< Data file bytes excluding delete files
   uint64_t num_deleted_rows;                  ///< Number of rows deleted from this data file
   std::vector<uint8_t> delete_metadata_json;  ///< JSON delete file refs (empty if no deletes)
 };

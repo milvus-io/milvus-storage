@@ -455,9 +455,19 @@ impl BlockingDataset {
                     ))
                 })? as u64;
                 let fingerprint = fingerprints.calculate(fragment, row_count)?;
+                // Only publish complete fragment totals that fit the manifest's signed byte count.
+                let file_size = fragment
+                    .files
+                    .iter()
+                    .try_fold(0_u64, |total, file| {
+                        total.checked_add(file.file_size_bytes.get()?.get())
+                    })
+                    .filter(|&size| size <= i64::MAX as u64)
+                    .unwrap_or(0);
                 Ok(crate::lance_ffi::LanceFragmentInfo {
                     id: fragment.id,
                     row_count,
+                    file_size,
                     fingerprint,
                 })
             })

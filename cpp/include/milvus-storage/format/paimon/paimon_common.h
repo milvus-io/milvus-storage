@@ -12,8 +12,11 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <arrow/result.h>
 #include <arrow/status.h>
@@ -36,5 +39,10 @@ std::string ToStandardUri(const std::string& milvus_uri);
 // Paimon paths contain literal partition escapes, not URI-encoded keys.
 // Encode remote keys once; an empty address produces scheme:///bucket/key.
 std::string ToMilvusUri(const std::string& standard_uri, const std::string& address);
+
+// Resolve the physical files of a persisted DataSplit without opening the table.
+// Direct-file descriptors return an empty list.
+arrow::Result<std::vector<std::pair<std::string, int64_t>>> SplitFileSizes(const std::string& path,
+                                                                           const std::string& metadata);
 
 }  // namespace milvus_storage::paimon

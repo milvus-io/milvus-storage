@@ -99,12 +99,10 @@ arrow::Result<std::vector<api::ColumnGroupFile>> PlainFormat::explore(
 
     uri_base.key = file_info.path();
     ARROW_ASSIGN_OR_RAISE(auto file_uri, StorageUri::Make(uri_base));
-    files.emplace_back(api::ColumnGroupFile{
-        std::move(file_uri),
-        -1, /*start_index */
-        -1, /*end_index */
-        {}, /*properties */
-    });
+    auto& file = files.emplace_back(api::ColumnGroupFile{std::move(file_uri), -1, -1, {}});
+    if (file_info.size() > 0) {
+      file.Set(api::kPropertyFileSize, file_info.size());
+    }
   }
 
   return files;

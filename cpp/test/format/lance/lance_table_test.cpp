@@ -1546,6 +1546,12 @@ TEST_F(LanceBasicTest, ExploreCarriesDatasetSnapshotVersion) {
   ASSERT_AND_ASSIGN(auto first_snapshot_files,
                     format.explore(base_path_, std::make_shared<const api::Properties>(properties_)));
   ASSERT_EQ(first_snapshot_files.size(), 1);
+  arrow::fs::FileSelector selector;
+  selector.base_dir = base_path_ + "/data";
+  ASSERT_AND_ASSIGN(auto data_files, fs_->GetFileInfo(selector));
+  ASSERT_EQ(data_files.size(), 1);
+  ASSERT_GT(data_files.front().size(), 0);
+  EXPECT_EQ(first_snapshot_files.front().Get<int64_t>(api::kPropertyFileSize), data_files.front().size());
   const auto fingerprint = first_snapshot_files[0].Get<std::string>(api::kPropertyFingerprint);
   ASSERT_EQ(fingerprint.size(), 67);
   EXPECT_EQ(fingerprint.substr(0, 3), "v1:");
@@ -1556,6 +1562,9 @@ TEST_F(LanceBasicTest, ExploreCarriesDatasetSnapshotVersion) {
   ASSERT_AND_ASSIGN(auto revision, txn->Commit());
   ASSERT_AND_ASSIGN(auto manifest, api::Manifest::ReadFrom(fs_, get_manifest_filepath(base, revision)));
   EXPECT_EQ(manifest->columnGroups().at(0)->files.at(0).Get<std::string>(api::kPropertyFingerprint), fingerprint);
+  EXPECT_EQ(manifest->summary().file_size, data_files.front().size());
+  EXPECT_EQ(manifest->summary().file_size_missing_mask, 0);
+  EXPECT_EQ(manifest->summary().memory_size_missing_mask, api::COLUMN_GROUP);
   auto first_version = first_snapshot_files[0].properties.find(kDatasetVersionProperty);
   ASSERT_NE(first_version, first_snapshot_files[0].properties.end());
   EXPECT_EQ(first_version->second, "1");

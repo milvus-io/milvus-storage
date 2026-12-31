@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::TOKIO_RT;
-use crate::paimon_ffi::{PaimonFileInfo, PaimonFileSystemWrapper};
+use crate::paimon_ffi::{PaimonDataFile, PaimonFileInfo, PaimonFileSystemWrapper};
 
 const METADATA_VERSION: u32 = 1;
 const ERROR_INVALID_PREFIX: &str = "[paimon:error=invalid]";
@@ -597,7 +597,7 @@ fn encode_split_metadata(
     .map_err(Into::into)
 }
 
-fn decode_split_metadata(metadata_json: &str) -> Result<(PaimonMetadata, DataSplit)> {
+fn parse_metadata(metadata_json: &str) -> Result<PaimonMetadata> {
     ensure!(
         metadata_json.len() <= MAX_DATA_SPLIT_METADATA_BYTES,
         invalid_message(format_args!(
@@ -606,8 +606,10 @@ fn decode_split_metadata(metadata_json: &str) -> Result<(PaimonMetadata, DataSpl
             MAX_DATA_SPLIT_METADATA_BYTES
         ))
     );
-    let metadata: PaimonMetadata =
-        serde_json::from_str(metadata_json).context("cannot parse Paimon metadata descriptor")?;
+    serde_json::from_str(metadata_json).context("cannot parse Paimon metadata descriptor")
+}
+
+fn decode_split(metadata: &PaimonMetadata) -> Result<DataSplit> {
     ensure!(
         metadata.version == METADATA_VERSION,
         "unsupported Paimon metadata version {}; expected {}",
@@ -635,8 +637,35 @@ fn decode_split_metadata(metadata_json: &str) -> Result<(PaimonMetadata, DataSpl
     let payload = BASE64_STANDARD
         .decode(encoded)
         .context("cannot decode Paimon split payload as base64")?;
-    let split = crate::paimon_split_serde::deserialize(codec, &payload)?;
+    Ok(crate::paimon_split_serde::deserialize(codec, &payload)?)
+}
+
+fn decode_split_metadata(metadata_json: &str) -> Result<(PaimonMetadata, DataSplit)> {
+    let metadata = parse_metadata(metadata_json)?;
+    let split = decode_split(&metadata)?;
     Ok((metadata, split))
+}
+
+/// Inspect only the persisted descriptor. Direct files use their own manifest path.
+pub fn paimon_split_data_files(
+    metadata_json: &str,
+    expected_table_location: &str,
+) -> Result<Vec<PaimonDataFile>> {
+    let metadata = parse_metadata(metadata_json).map_err(|e| anyhow!(invalid_message(e)))?;
+    if metadata.read_path == ReadPath::DirectFile.as_str() {
+        return Ok(Vec::new());
+    }
+    let split = decode_split(&metadata).map_err(|e| anyhow!(invalid_message(e)))?;
+    validate_data_split_binding(&metadata, &split, expected_table_location)
+        .map_err(|e| anyhow!(invalid_message(e)))?;
+    Ok(split
+        .data_files()
+        .iter()
+        .map(|file| PaimonDataFile {
+            path: split.data_file_path(file),
+            file_size: file.file_size,
+        })
+        .collect())
 }
 
 fn validate_data_split_binding(
