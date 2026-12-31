@@ -15,7 +15,6 @@
 #include "milvus-storage/format/vortex/vortex_translator.h"
 
 #include <algorithm>
-#include <deque>
 #include <exception>
 #include <limits>
 #include <mutex>
@@ -252,10 +251,7 @@ folly::coro::Task<VortexTranslator::CellResults> VortexTranslator::LoadCells(
     std::call_once(first, [&] { failure = std::current_exception(); });
     stop.requestCancellation();
   };
-  // Appending windows keeps references stable. Each worker marks only its own slot.
-  std::deque<ByteRange> attempted_writes;
-  auto read_window = [&](int64_t offset, int64_t length, cache::LoadAdmissionLease lease,
-                         ByteRange& attempted) -> folly::coro::Task<void> {
+  auto read_window = [&](int64_t offset, int64_t length, cache::LoadAdmissionLease lease) -> folly::coro::Task<void> {
     // The lease must cover the remote buffer until the local write completes.
     (void)lease;
     try {
@@ -302,8 +298,6 @@ folly::coro::Task<VortexTranslator::CellResults> VortexTranslator::LoadCells(
         if (token.isCancellationRequested()) {
           return;
         }
-        // A failed WriteAt may already have modified part of this window.
-        attempted = {static_cast<uint64_t>(offset), static_cast<uint64_t>(length)};
         check_status(range_file_->WriteAt(offset, data));
       };
       if (async_load_->use_local_io_pool) {
@@ -317,6 +311,8 @@ folly::coro::Task<VortexTranslator::CellResults> VortexTranslator::LoadCells(
   };
 
   folly::coro::AsyncScope scope;
+  // Windows are submitted in file order, even when reads and writes finish out of order.
+  uint64_t submitted_end = 0;
   try {
     for (const auto& range : ranges) {
       if (range.offset > INT64_MAX || range.length > INT64_MAX - range.offset) {
@@ -330,10 +326,9 @@ folly::coro::Task<VortexTranslator::CellResults> VortexTranslator::LoadCells(
         if (token.isCancellationRequested()) {
           break;
         }
-        auto& attempted = attempted_writes.emplace_back();
-        scope.add(
-            folly::coro::co_withExecutor(executor.copy(), read_window(offset, length, std::move(lease), attempted)));
+        scope.add(folly::coro::co_withExecutor(executor.copy(), read_window(offset, length, std::move(lease))));
         offset += length;
+        submitted_end = static_cast<uint64_t>(offset);
       }
       if (token.isCancellationRequested()) {
         break;
@@ -345,10 +340,12 @@ folly::coro::Task<VortexTranslator::CellResults> VortexTranslator::LoadCells(
   // Never punch partially written ranges while another window can still fill them.
   co_await scope.joinAsync();
   if (failure || caller.isCancellationRequested()) {
-    for (const auto& range : attempted_writes) {
-      if (range.length != 0) {
-        range_file_->Punch(range.offset, range.length);
+    // Punch each submitted range once, including unwritten windows but never the gaps between ranges.
+    for (const auto& range : ranges) {
+      if (range.offset >= submitted_end) {
+        break;
       }
+      range_file_->Punch(range.offset, std::min(range.length, submitted_end - range.offset));
     }
   } else {
     for (auto& [_, guard] : cells) {

@@ -364,6 +364,7 @@ TEST(VortexTranslatorResourceTest, AsyncWindowsHoldAdmissionUntilReadDrains) {
   }
   stop.requestCancellation();
   EXPECT_EQ(pending.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  EXPECT_EQ(sparse->punch_count.load(), 0);
   const milvus::cachinglayer::LoadAdmissionRequest spare{1, 1};
   if (admission.TryAcquire(spare, milvus::LoadSchedulingPriority::High)) {
     admission.Release(spare);
@@ -380,7 +381,8 @@ TEST(VortexTranslatorResourceTest, AsyncWindowsHoldAdmissionUntilReadDrains) {
   }
   EXPECT_EQ(attempts.load(), 2);
   EXPECT_TRUE(sparse->WriteRanges().empty());
-  EXPECT_EQ(sparse->punch_count.load(), 0);
+  // Both adjacent windows were submitted, even though neither reached WriteAt.
+  EXPECT_EQ(sparse->punch_count.load(), 1);
   const milvus::cachinglayer::LoadAdmissionRequest request{8, 2};
   ASSERT_TRUE(admission.TryAcquire(request, milvus::LoadSchedulingPriority::High));
   admission.Release(request);
@@ -468,13 +470,13 @@ TEST(VortexTranslatorResourceTest, CancelledBlockingReadSkipsSourceIO) {
   }
 }
 
-TEST(VortexTranslatorResourceTest, AsyncRollbackOnlyPunchesAttemptedWrites) {
+TEST(VortexTranslatorResourceTest, AsyncRollbackPunchesSubmittedRanges) {
   auto fs = std::make_shared<InMemoryVortexRangeFileSystem>();
   ASSERT_AND_ASSIGN(auto source, fs->GetInMemoryFile("source"));
-  ASSERT_STATUS_OK(source->WriteAt(0, arrow::Buffer::FromString("abcdefghijkl")));
+  ASSERT_STATUS_OK(source->WriteAt(0, arrow::Buffer::FromString("abcdefghijklmnopqrst")));
   ASSERT_AND_ASSIGN(auto sparse, fs->GetInMemoryFile("sparse"));
   auto cells = std::make_shared<VortexCellMetas>(1);
-  cells->front().flat_segment_ranges = {{0, 12}};
+  cells->front().flat_segment_ranges = {{0, 4}, {8, 12}};
   ASSERT_AND_ASSIGN(auto loader, VortexTranslator::Make(cells, fs, "source", fs, "sparse",
                                                         CacheWarmupPolicy::CacheWarmupPolicy_Disable,
                                                         VortexTranslator::AsyncLoadOptions{.read_window_bytes = 4}));
@@ -496,12 +498,13 @@ TEST(VortexTranslatorResourceTest, AsyncRollbackOnlyPunchesAttemptedWrites) {
   EXPECT_TRUE(sparse->WriteRanges().empty());
   EXPECT_EQ(sparse->punch_count.load(), 0);
 
-  // One slot makes the second window fail mid-write before the third can start.
-  ASSERT_STATUS_OK(sparse->WriteAt(0, arrow::Buffer::FromString("xxxxxxxxkeep")));
-  sparse->FailWriteAt(4, true);
+  // With one slot, the failure at 12 prevents submission of [16, 20).
+  ASSERT_STATUS_OK(sparse->WriteAt(0, arrow::Buffer::FromString("xxxxgap!xxxxxxxxkeep")));
+  sparse->FailWriteAt(12, true);
   EXPECT_THROW((void)loader->get_cells(nullptr, ids), std::runtime_error);
-  ASSERT_AND_ASSIGN(auto data, sparse->ReadAt(0, 12));
-  EXPECT_EQ(data->ToString(), std::string(8, '\0') + "keep");
+  EXPECT_EQ(sparse->punch_count.load(), 2);
+  ASSERT_AND_ASSIGN(auto data, sparse->ReadAt(0, 20));
+  EXPECT_EQ(data->ToString(), std::string(4, '\0') + "gap!" + std::string(8, '\0') + "keep");
 }
 
 TEST(VortexTranslatorResourceTest, AsyncLoadCleansUpBeforeRetry) {
