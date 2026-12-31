@@ -1138,6 +1138,43 @@ TEST_F(LobColumnReaderTest, ReadBatchReverseOrder) {
 
 // ==================== Take API Tests ====================
 
+TEST_F(LobColumnReaderTest, SyncReadsPreserveRepeatedReferencesAcrossSplitModes) {
+  auto props = *config_.properties;
+  ASSERT_FALSE(api::SetValue(props, PROPERTY_WRITER_VORTEX_FORMAT_VERSION, "2").has_value());
+  ASSERT_FALSE(api::SetValue(props, PROPERTY_WRITER_VORTEX_V2_ROW_GROUP_MAX_SIZE, "131072").has_value());
+  config_.properties = std::make_shared<const api::Properties>(props);
+  // Keep multiple natural splits so auto and explicit merging differ for a short selection.
+  const std::string a(140000, 'a');
+  const std::string b(140000, 'b');
+  const auto encoded = WriteTestData({a, b, a, b});
+  const auto first = DecodeLOBReference(encoded[0].data());
+  ASSERT_EQ(first.file_id, DecodeLOBReference(encoded[1].data()).file_id);
+  std::vector<EncodedRef> refs;
+  arrow::BinaryBuilder builder;
+  for (auto row : {1, 0, 0}) {
+    refs.push_back({encoded[row].data(), encoded[row].size()});
+    ASSERT_STATUS_OK(builder.Append(encoded[row].data(), encoded[row].size()));
+  }
+  std::shared_ptr<arrow::BinaryArray> input;
+  ASSERT_STATUS_OK(builder.Finish(&input));
+
+  for (const char* mode : {"auto", "false", "true"}) {
+    SCOPED_TRACE(mode);
+    ASSERT_FALSE(api::SetValue(props, PROPERTY_READER_VORTEX_SPLIT_ROW_INDICES, mode).has_value());
+    config_.properties = std::make_shared<const api::Properties>(props);
+    ASSERT_AND_ASSIGN(auto reader, CreateLobColumnReader(fs_, config_));
+    ASSERT_AND_ASSIGN(auto batch, reader->ReadBatch(refs));
+    EXPECT_TRUE((batch == std::vector<std::string>{b, a, a}));
+    ASSERT_AND_ASSIGN(auto array, reader->ReadArrowArray(input));
+    ASSERT_EQ(array->length(), 3);
+    EXPECT_TRUE(array->GetView(0) == b && array->GetView(1) == a && array->GetView(2) == a);
+    ASSERT_AND_ASSIGN(auto sorted, reader->Take(first.file_id, {0, 0, 1}));
+    EXPECT_TRUE((sorted == std::vector<std::string>{a, a, b}));
+    ASSERT_AND_ASSIGN(auto taken, reader->Take(first.file_id, {1, 0, 0}));
+    EXPECT_TRUE((taken == std::vector<std::string>{b, a, a}));
+  }
+}
+
 // test Take with valid indices
 TEST_F(LobColumnReaderTest, TakeValidIndices) {
   std::vector<std::string> texts;
