@@ -86,6 +86,7 @@
 #include <aws/s3-crt/model/HeadObjectRequest.h>
 #include <aws/core/http/standard/StandardHttpResponse.h>
 #include <aws/crt/http/HttpRequestResponse.h>
+#include <aws/common/string.h>
 #include <aws/common/uri.h>
 #include <aws/io/future.h>
 #include <aws/http/request_response.h>
@@ -1376,11 +1377,15 @@ class CustomOutputStream final : public arrow::io::OutputStream, public AsyncOut
                            "CreateMultipartUpload", outcome.GetError());
     }
     multipart_upload_id_ = outcome.GetResult().GetUploadId();
+    // SetObjectMetadata forwards only write conditions as additional headers.
+    // UploadPart itself doesn't carry the conditions on the final object.
+    upload_state_->conditional = !req.GetAdditionalCustomHeaders().empty();
 
     return arrow::Status::OK();
   }
 
   arrow::Status Init() {
+    upload_state_ = std::make_shared<UploadState>();
     // If we are allowed to do delayed I/O, we can use a single request to upload the
     // data. If not, we use a multi-part upload and initiate it here to
     // sanitize that writing to the bucket is possible.
@@ -1388,7 +1393,6 @@ class CustomOutputStream final : public arrow::io::OutputStream, public AsyncOut
       ARROW_RETURN_NOT_OK(CreateMultipartUpload());
     }
 
-    upload_state_ = std::make_shared<UploadState>();
     closed_ = false;
     return arrow::Status::OK();
   }
@@ -1742,7 +1746,7 @@ class CustomOutputStream final : public arrow::io::OutputStream, public AsyncOut
                                                      const Aws::S3::Model::PutObjectOutcome& outcome) {
     return ErrorToStatus(std::forward_as_tuple("When uploading object with key '", request.GetKey(), "' in bucket '",
                                                request.GetBucket(), "': "),
-                         "PutObject", outcome.GetError());
+                         "PutObject", outcome.GetError(), !request.GetAdditionalCustomHeaders().empty());
   }
 
   arrow::Status UploadUsingSingleRequest(const std::shared_ptr<Buffer>& buffer) {
@@ -1781,10 +1785,11 @@ class CustomOutputStream final : public arrow::io::OutputStream, public AsyncOut
   }
 
   static arrow::Status UploadPartError(const Aws::S3::Model::UploadPartRequest& request,
-                                       const Aws::S3::Model::UploadPartOutcome& outcome) {
+                                       const Aws::S3::Model::UploadPartOutcome& outcome,
+                                       const bool conditional) {
     return ErrorToStatus(std::forward_as_tuple("When uploading part for key '", request.GetKey(), "' in bucket '",
                                                request.GetBucket(), "': "),
-                         "UploadPart", outcome.GetError());
+                         "UploadPart", outcome.GetError(), conditional);
   }
 
   arrow::Status UploadPart(const void* data, int64_t nbytes, std::shared_ptr<Buffer> owned_buffer = nullptr) {
@@ -1800,7 +1805,7 @@ class CustomOutputStream final : public arrow::io::OutputStream, public AsyncOut
                                    const std::shared_ptr<UploadState>& state, int32_t part_number,
                                    Aws::S3::Model::UploadPartOutcome outcome) {
       if (!outcome.IsSuccess()) {
-        return UploadPartError(request, outcome);
+        return UploadPartError(request, outcome, state->conditional);
       } else {
         AddCompletedPart(state, part_number, outcome.GetResult());
       }
@@ -1844,7 +1849,7 @@ class CustomOutputStream final : public arrow::io::OutputStream, public AsyncOut
                                       const S3Model::UploadPartOutcome& outcome) {
     std::unique_lock<std::mutex> lock(state->mutex);
     if (!outcome.IsSuccess()) {
-      state->status &= UploadPartError(req, outcome);
+      state->status &= UploadPartError(req, outcome, state->conditional);
     } else {
       AddCompletedPart(state, part_number, outcome.GetResult());
     }
@@ -1912,6 +1917,7 @@ class CustomOutputStream final : public arrow::io::OutputStream, public AsyncOut
     std::mutex mutex;
     // Only populated for multi-part uploads.
     Aws::Vector<S3Model::CompletedPart> completed_parts;
+    bool conditional = false;
     int64_t uploads_in_progress = 0;
     arrow::Status status;
     arrow::Future<> pending_uploads_completed = arrow::Future<>::MakeFinished(arrow::Status::OK());
@@ -1951,6 +1957,7 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
     request.SetBucket(ToAwsString(path.bucket));
     request.SetKey(ToAwsString(path.key));
     ARROW_RETURN_NOT_OK(SetUploadMetadata(&request, metadata, options.default_metadata));
+    upload_->conditional = !request.GetAdditionalCustomHeaders().empty();
     // CRT streams always use multipart; GCS ignores generation preconditions there.
     // Do not return NotImplemented: manifest writers would fall back to a
     // non-atomic existence check followed by an unconditional upload.
@@ -2130,6 +2137,11 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
         if (result->error_code) {
           upload.status = upload.token.Poll();
           if (upload.status.ok()) {
+            // A CRT PutObject may fail during create, upload, or completion.
+            // Without the failing operation we cannot assume a replayable part.
+            const auto* operation = result->error_response_operation_name
+                                        ? aws_string_c_str(result->error_response_operation_name)
+                                        : "S3Upload";
             if (result->error_code == AWS_ERROR_S3_CANCELED) {
               upload.status = arrow::Status::Cancelled("S3 upload aborted");
             } else if (result->error_response_body) {
@@ -2150,15 +2162,20 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
               auto error = Aws::Client::S3CrtErrorMarshaller().Marshall(*response);
               error.SetResponseCode(response->GetResponseCode());
               error.SetResponseHeaders(response->GetHeaders());
-              upload.status = ErrorToStatus("PutObject", error);
+              upload.status = ErrorToStatus("", operation, error, std::nullopt, upload.conditional);
             } else {
               const auto message = fmt::format("CRT S3 upload failed: {} (HTTP {})", aws_error_str(result->error_code),
                                                result->response_status);
               // As in the SDK CRT client, no response status means the transport
               // failed before a complete service response was available.
-              upload.status = result->response_status == 0
-                                  ? MakeExtendError(ExtendStatusCode::StorageTransientNetwork, message, message)
-                                  : arrow::Status::IOError(message);
+              if (result->response_status == 0) {
+                upload.status = MakeExtendError(ExtendStatusCode::StorageTransientNetwork, message, message);
+              } else if ((result->response_status == 408 || result->response_status == 429) &&
+                         fs::internal::IsReplayableUpload(operation, upload.conditional)) {
+                upload.status = {arrow::StatusCode::IOError, message, kSegcoreTransientDetail};
+              } else {
+                upload.status = arrow::Status::IOError(message);
+              }
             }
           }
           upload.metrics->IncrementFailedCount();
@@ -2238,6 +2255,7 @@ class S3CrtOutputStream final : public arrow::io::OutputStream, public AsyncOutp
     std::mutex mutex;
     aws_s3_meta_request* meta = nullptr;
     bool canceled = false;
+    bool conditional = false;
     S3CrtClientLease lease;
     std::shared_ptr<Aws::Http::HttpRequest> http;
     std::shared_ptr<Aws::Crt::Http::HttpRequest> message;

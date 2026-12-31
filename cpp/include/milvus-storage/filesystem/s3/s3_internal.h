@@ -277,13 +277,18 @@ arrow::Status WithS3RequestId(arrow::Status status, const Aws::Client::AWSError<
                             "]");
 }
 
+inline bool IsReplayableUpload(const std::string_view operation, const bool conditional) {
+  return !conditional && (operation == "PutObject" || operation == "UploadPart");
+}
+
 // TODO qualify error messages with a prefix indicating context
 // (e.g. "When completing multipart upload to bucket 'xxx', key 'xxx': ...")
 template <typename ErrorType>
 arrow::Status ErrorToStatus(const std::string& prefix,
                             const std::string& operation,
                             const Aws::Client::AWSError<ErrorType>& error,
-                            const std::optional<std::string>& region = std::nullopt) {
+                            const std::optional<std::string>& region = std::nullopt,
+                            const bool conditional = false) {
   // XXX Handle fine-grained error types
   // See
   // https://sdk.amazonaws.com/cpp/api/LATEST/namespace_aws_1_1_s3.html#ae3f82f8132b619b6e91c88a9f1bde371
@@ -336,6 +341,20 @@ arrow::Status ErrorToStatus(const std::string& prefix,
     return MakeExtendError(ExtendStatusCode::AwsErrorNonRetryable, message, message /* extra_info */);
   }
 
+  // Some SDK versions leave these HTTP 400 errors unmodeled. Match only
+  // the service code, keeping the SDK's retry policy and FFI fallback intact.
+  if (error.GetResponseCode() == Aws::Http::HttpResponseCode::BAD_REQUEST) {
+    const auto& name = error.GetExceptionName();
+    const bool upload = IsReplayableUpload(operation, conditional);
+    const bool read = operation == "GetObject" || operation == "HeadObject" || operation == "HeadBucket" ||
+                      operation == "ListObjectsV2" || operation == "ListBuckets";
+    const bool throttled =
+        name == "RequestLimitExceeded" || name == "BandwidthLimitExceeded" || name == "TooManyRequestsException";
+    if ((upload && name == "IncompleteBody") || ((read || upload) && throttled)) {
+      return arrow::Status::FromDetailAndArgs(arrow::StatusCode::IOError, kSegcoreTransientDetail, prefix, message);
+    }
+  }
+
   // Backend-specific UNKNOWN errors without a recognizable permanent or
   // transient signal remain plain IOError.
   return arrow::Status::IOError(prefix, message);
@@ -344,10 +363,11 @@ arrow::Status ErrorToStatus(const std::string& prefix,
 template <typename ErrorType, typename... Args>
 arrow::Status ErrorToStatus(const std::tuple<Args&...>& prefix,
                             const std::string& operation,
-                            const Aws::Client::AWSError<ErrorType>& error) {
+                            const Aws::Client::AWSError<ErrorType>& error,
+                            const bool conditional = false) {
   std::stringstream ss;
   ::arrow::internal::PrintTuple(&ss, prefix);
-  return ErrorToStatus(ss.str(), operation, error);
+  return ErrorToStatus(ss.str(), operation, error, std::nullopt, conditional);
 }
 
 template <typename ErrorType>

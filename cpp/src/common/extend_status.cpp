@@ -33,8 +33,7 @@ namespace {
 
 const char* kErrorDetailTypeId = "milvus_storage::ExtendStatusDetail";
 
-// A callback can report a Segcore code that has no storage equivalent.
-// Keep that code separate from the ExtendStatusCode / FFI number space.
+// A Segcore classification can be independent of the ExtendStatusCode / FFI number space.
 class SegcoreErrorDetail final : public arrow::StatusDetail {
   public:
   explicit SegcoreErrorDetail(milvus::ErrorCode code) : code(code) {}
@@ -42,6 +41,12 @@ class SegcoreErrorDetail final : public arrow::StatusDetail {
   std::string ToString() const override { return std::to_string(static_cast<int>(code)); }
 
   const milvus::ErrorCode code;
+};
+
+// A packed wrapper still needs its original FFI code when the underlying
+// IOError carries a Segcore-only retry hint.
+struct WrappedTransientDetail final : ExtendStatusDetail {
+  using ExtendStatusDetail::ExtendStatusDetail;
 };
 
 struct ExtendStatusCodeMetadata {
@@ -90,6 +95,9 @@ const ExtendStatusCodeMetadata* FindExtendStatusCodeMetadata(int code) {
 }
 
 }  // namespace
+
+const std::shared_ptr<arrow::StatusDetail> kSegcoreTransientDetail =
+    std::make_shared<SegcoreErrorDetail>(milvus::StorageTransientError);
 
 ExtendStatusDetail::ExtendStatusDetail(ExtendStatusCode code)
     : code_{code}, retryable_{DefaultRetryableForExtendStatusCode(code)} {}
@@ -147,6 +155,10 @@ arrow::Status MakeExtendError(ExtendStatusCode code, std::string message, std::s
 arrow::Status WrapExtendError(ExtendStatusCode code, std::string message, const arrow::Status& cause) {
   auto cause_message = cause.ToString();
   auto wrapped_message = fmt::format("{}: {}", message, cause_message);
+  if (cause.detail() == kSegcoreTransientDetail) {
+    return {cause.code(), std::move(wrapped_message),
+            std::make_shared<WrappedTransientDetail>(code, std::move(cause_message))};
+  }
   if (cause.detail()) {
     return {cause.code(), std::move(wrapped_message), cause.detail()};
   }
@@ -294,6 +306,9 @@ milvus::SegcoreError ToSegcoreError(const arrow::Status& status) {
 
   auto detail = ExtendStatusDetail::UnwrapStatus(status);
   if (detail) {
+    if (dynamic_cast<const WrappedTransientDetail*>(detail.get())) {
+      return {milvus::StorageTransientError, status.ToString()};
+    }
     return {ToSegcoreErrorCode(detail->code()), status.ToString()};
   }
   if (auto original = std::dynamic_pointer_cast<SegcoreErrorDetail>(status.detail())) {

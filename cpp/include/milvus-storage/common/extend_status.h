@@ -103,6 +103,9 @@ bool DefaultRetryableForExtendStatusCode(ExtendStatusCode code);
 
 arrow::Status MakeExtendError(ExtendStatusCode code, std::string message, std::string extra_info = "");
 
+// A Segcore retry hint for IOErrors that retain their existing FFI classification.
+extern const std::shared_ptr<arrow::StatusDetail> kSegcoreTransientDetail;
+
 arrow::Status WrapExtendError(ExtendStatusCode code, std::string message, const arrow::Status& cause);
 
 // Convert a caught exception or an exceptional Folly completion to an Arrow error.
