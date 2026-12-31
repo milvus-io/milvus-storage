@@ -455,6 +455,41 @@ TEST_F(PaimonIntegrationTest, SummaryCountsEachPhysicalFileOnceAcrossSplitsAndDi
   EXPECT_EQ(mixed.file_size_missing_mask, 0);
   physical->files.front().Set(api::kPropertyFileSize, total_size + 1);
   EXPECT_TRUE(api::Manifest({group, physical}).ComputeSummary().status().IsInvalid());
+
+  // Ranges of one split share column sizes even if the JSON envelope was reformatted.
+  group->files[0].Set(api::kPropertyColumnUncompressedSizes, R"({"id":80})");
+  group->files[1].Set(api::kPropertyColumnUncompressedSizes, R"({"id":160})");
+  group->files.back().Set(api::kPropertyColumnUncompressedSizes, R"({"id":80})");
+  ASSERT_AND_ASSIGN(auto sized, api::Manifest({group}).ComputeSummary());
+  EXPECT_EQ(sized.file_size, total_size);
+  EXPECT_EQ(sized.memory_size, 240);
+  EXPECT_EQ(sized.memory_size_missing_mask, 0);
+  group->files.back().Set(api::kPropertyColumnUncompressedSizes, R"({"id":81})");
+  EXPECT_TRUE(api::Manifest({group}).ComputeSummary().status().IsInvalid());
+}
+
+TEST_F(PaimonIntegrationTest, SummaryValidatesEveryDataSplitReference) {
+  ASSERT_STATUS_OK(paimon::CreateTestTable(table_dir_, 10, "append").status());
+  ASSERT_AND_ASSIGN(auto files, Explore("data-split"));
+  ASSERT_EQ(files.size(), 1);
+  auto group = std::make_shared<api::ColumnGroup>(
+      api::ColumnGroup{.columns = {"id"}, .format = LOON_FORMAT_PAIMON_TABLE, .files = {files[0], files[0]}});
+  auto& duplicate = group->files.back();
+  for (const auto* size : {"bad", "-1", "9223372036854775808"}) {
+    duplicate.Set(api::kPropertyFileSize, size);
+    EXPECT_TRUE(api::Manifest({group}).ComputeSummary().status().IsInvalid()) << size;
+  }
+  duplicate.Set(api::kPropertyFileSize, 0);
+  for (const auto* sizes : {"bad-json", R"({"id":-1})", R"({"id":9223372036854775808})"}) {
+    duplicate.Set(api::kPropertyColumnUncompressedSizes, sizes);
+    EXPECT_TRUE(api::Manifest({group}).ComputeSummary().status().IsInvalid()) << sizes;
+  }
+  duplicate.Set(api::kPropertyColumnUncompressedSizes, R"({"id":80,"name":20})");
+  auto names = std::make_shared<api::ColumnGroup>(
+      api::ColumnGroup{.columns = {"name"}, .format = LOON_FORMAT_PAIMON_TABLE, .files = files});
+  ASSERT_AND_ASSIGN(auto summary, api::Manifest({names, group}).ComputeSummary());
+  EXPECT_EQ(summary.memory_size, 100);
+  EXPECT_EQ(summary.memory_size_missing_mask, 0);
 }
 
 TEST_F(PaimonIntegrationTest, ExplicitDataSplitAppliesDeletionVector) {
@@ -746,6 +781,19 @@ TEST_F(PaimonIntegrationTest, AutoUsesDataSplitForMergeOnRead) {
   ASSERT_AND_ASSIGN(auto summary, api::Manifest({group}).ComputeSummary());
   EXPECT_EQ(summary.file_size, total_size);
   EXPECT_EQ(summary.file_size_missing_mask, 0);
+
+  // A split's memory belongs to its logical columns, once across all physical files.
+  group->columns.push_back("name");
+  group->files.front().Set(api::kPropertyFileSize, total_size);
+  group->files.front().Set(api::kPropertyColumnUncompressedSizes, R"({"id":136})");
+  ASSERT_AND_ASSIGN(auto partial, api::Manifest({group}).ComputeSummary());
+  EXPECT_EQ(partial.file_size, total_size);
+  EXPECT_EQ(partial.memory_size, 136);
+  EXPECT_EQ(partial.memory_size_missing_mask, api::COLUMN_GROUP);
+  group->files.front().Set(api::kPropertyColumnUncompressedSizes, R"({"id":136,"name":0})");
+  ASSERT_AND_ASSIGN(auto complete, api::Manifest({group}).ComputeSummary());
+  EXPECT_EQ(complete.memory_size, 136);
+  EXPECT_EQ(complete.memory_size_missing_mask, 0);
 
   ASSERT_AND_ASSIGN(
       auto reader, FormatReader::create(nullptr, LOON_FORMAT_PAIMON_TABLE, files.front(),

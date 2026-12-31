@@ -516,57 +516,123 @@ arrow::Result<ManifestSummary> Manifest::ComputeSummary() const {
   // files across transactions, pass the full paths returned by ReadFrom().
   // WriteTo() converts paths to relative form only after we compute the summary.
   ManifestSummary total;
-  // Typed sizes use zero for unknown. Column properties track presence separately.
-  const auto add = [&total](int64_t file_size, int64_t memory_size, uint32_t missing_on_zero = 0) -> arrow::Status {
-    if (file_size < 0 || memory_size < 0) {
-      return arrow::Status::Invalid("Negative size in manifest: file_size=", file_size, ", memory_size=", memory_size);
-    }
-    constexpr auto max = std::numeric_limits<int64_t>::max();
-    if (file_size > max - total.file_size || memory_size > max - total.memory_size) {
-      return arrow::Status::Invalid("Manifest summary size overflow");
-    }
-    total.file_size += file_size;
-    total.memory_size += memory_size;
-    if (file_size == 0) {
-      total.file_size_missing_mask |= missing_on_zero;
-    }
-    if (memory_size == 0) {
-      total.memory_size_missing_mask |= missing_on_zero;
-    }
-    return arrow::Status::OK();
-  };
+  ARROW_RETURN_NOT_OK(AccumulateColumnGroups(total));
+  ARROW_RETURN_NOT_OK(AccumulateDeltaLogs(total));
+  ARROW_RETURN_NOT_OK(AccumulateStatistics(total));
+  ARROW_RETURN_NOT_OK(AccumulateIndexes(total));
+  ARROW_RETURN_NOT_OK(AccumulateLobFiles(total));
+  ARROW_RETURN_NOT_OK(AccumulateVoeGroups(total));
+  return total;
+}
 
-  const auto merge_size = [](int64_t& known, int64_t size, std::string_view path, const char* metric) -> arrow::Status {
-    if (size < 0) {
-      return arrow::Status::Invalid("Negative ", metric, " for ", path, ": ", size);
+// Typed sizes use zero for unknown. Column properties track presence separately.
+static arrow::Status AddSizes(ManifestSummary& total,
+                              int64_t file_size,
+                              int64_t memory_size,
+                              uint32_t missing_on_zero = 0) {
+  if (file_size < 0 || memory_size < 0) {
+    return arrow::Status::Invalid("Negative size in manifest: file_size=", file_size, ", memory_size=", memory_size);
+  }
+  constexpr auto max = std::numeric_limits<int64_t>::max();
+  if (file_size > max - total.file_size || memory_size > max - total.memory_size) {
+    return arrow::Status::Invalid("Manifest summary size overflow");
+  }
+  total.file_size += file_size;
+  total.memory_size += memory_size;
+  if (file_size == 0) {
+    total.file_size_missing_mask |= missing_on_zero;
+  }
+  if (memory_size == 0) {
+    total.memory_size_missing_mask |= missing_on_zero;
+  }
+  return arrow::Status::OK();
+}
+
+static arrow::Status MergeSize(int64_t& known, int64_t size, std::string_view path, const char* metric) {
+  if (size < 0) {
+    return arrow::Status::Invalid("Negative ", metric, " for ", path, ": ", size);
+  }
+  if (size != 0) {
+    if (known != 0 && known != size) {
+      return arrow::Status::Invalid("Conflicting ", metric, " for ", path, ": ", known, " and ", size);
     }
-    if (size != 0) {
-      if (known != 0 && known != size) {
-        return arrow::Status::Invalid("Conflicting ", metric, " for ", path, ": ", known, " and ", size);
+    known = size;
+  }
+  return arrow::Status::OK();
+}
+
+struct ColumnReference {
+  const ColumnGroup& group;
+  const ColumnGroupFile& file;
+};
+
+static arrow::Status AddColumnSizes(ManifestSummary& total, const std::vector<ColumnReference>& refs) {
+  bool has_active_columns = false;
+  bool has_column_sizes = false;
+  std::unordered_map<std::string_view, std::optional<int64_t>> columns;
+  for (const auto& ref : refs) {
+    const auto& file = ref.file;
+    has_active_columns |= !ref.group.columns.empty();
+    const auto it = file.properties.find(kPropertyColumnUncompressedSizes);
+    if (it == file.properties.end()) {
+      continue;
+    }
+    const auto sizes = nlohmann::json::parse(it->second, nullptr, false);
+    if (!sizes.is_object()) {
+      return arrow::Status::Invalid("Invalid column_uncompressed_sizes for ", file.path);
+    }
+    // Only build the active column set when some reference supplies sizes for this file.
+    if (!has_column_sizes) {
+      for (const auto& source : refs) {
+        for (const auto& column : source.group.columns) {
+          columns.try_emplace(column);
+        }
       }
-      known = size;
+      has_column_sizes = true;
     }
-    return arrow::Status::OK();
-  };
+    // A file's metadata can describe columns owned by other groups, or already dropped.
+    for (const auto& [column, size] : sizes.items()) {
+      const auto active = columns.find(column);
+      if (active == columns.end()) {
+        continue;
+      }
+      if (!size.is_number_unsigned() || size.get<uint64_t>() > std::numeric_limits<int64_t>::max()) {
+        return arrow::Status::Invalid("Invalid uncompressed size for column ", column, " in ", file.path);
+      }
+      const auto bytes = size.get<int64_t>();
+      if (active->second && *active->second != bytes) {
+        return arrow::Status::Invalid("Conflicting uncompressed sizes for column ", column, " in ", file.path);
+      }
+      active->second = bytes;
+    }
+  }
+  if (!has_column_sizes && has_active_columns) {
+    total.memory_size_missing_mask |= COLUMN_GROUP;
+  }
+  for (const auto& [column, size] : columns) {
+    if (!size) {
+      total.memory_size_missing_mask |= COLUMN_GROUP;
+    } else {
+      ARROW_RETURN_NOT_OK(AddSizes(total, 0, *size));
+    }
+  }
+  return arrow::Status::OK();
+}
 
+arrow::Status Manifest::AccumulateColumnGroups(ManifestSummary& total) const {
   // Group references first so only one file's active column sizes are held at a time.
-  struct ColumnReference {
-    const ColumnGroup& group;
-    const ColumnGroupFile& file;
-  };
   struct DataFile {
     int64_t file_size = 0;
     std::vector<ColumnReference> refs;
   };
-  // Direct paths live in the manifest. Keep decoded paths here so the string
-  // views in data_files remain valid after the decoder's result is destroyed.
-  std::unordered_set<std::string> split_paths;
+  // Own decoded paths and any unescaped payloads that cannot borrow manifest storage.
+  std::unordered_set<std::string> split_strings;
   std::unordered_map<std::string_view, DataFile> data_files;
 
   // Paimon DataSplits share the table path. Key by that path and the exact
   // metadata bytes so repeated row ranges can reuse a single decode.
   using SplitKey = std::pair<std::string_view, std::string_view>;
-  std::unordered_set<SplitKey, boost::hash<SplitKey>> seen_splits;
+  std::unordered_map<SplitKey, std::vector<ColumnReference>, boost::hash<SplitKey>> splits;
 
   // Return true for both new and previously seen splits so the caller never
   // counts the table path itself as a data file.
@@ -579,137 +645,138 @@ arrow::Result<ManifestSummary> Manifest::ComputeSummary() const {
       return false;
     }
     const SplitKey key{file.path, metadata->second};
-    if (seen_splits.contains(key)) {
+    if (auto it = splits.find(key); it != splits.end()) {
+      it->second.push_back({group, file});
       return true;
     }
     ARROW_ASSIGN_OR_RAISE(auto files, paimon::SplitFileSizes(file.path, metadata->second));
     if (files.empty()) {
       return false;  // Direct file.
     }
-    seen_splits.insert(key);
+    splits[key].push_back({group, file});
     // Different snapshots and direct reads can reference the same physical
     // file. Merge by path here and count its bytes once in the final pass.
     for (auto& [path, size] : files) {
-      const auto& physical_path = *split_paths.emplace(std::move(path)).first;
-      ARROW_RETURN_NOT_OK(merge_size(data_files[physical_path].file_size, size, physical_path, kPropertyFileSize));
+      const auto& physical_path = *split_strings.emplace(std::move(path)).first;
+      ARROW_RETURN_NOT_OK(MergeSize(data_files[physical_path].file_size, size, physical_path, kPropertyFileSize));
     }
     return true;
   };
 
+  bool has_split_column_sizes = false;
   for (const auto& group : column_groups_) {
     if (!group) {
       continue;
     }
     for (const auto& file : group->files) {
-      ARROW_ASSIGN_OR_RAISE(const bool is_split, try_merge_split(*group, file));
-      if (!is_split) {
-        data_files[file.path].refs.push_back({*group, file});
-      } else if (!group->columns.empty()) {
-        // Split metadata supplies stored bytes only. Check each group's active
-        // columns even when another group already decoded this split.
-        total.memory_size_missing_mask |= COLUMN_GROUP;
-      }
-    }
-  }
-
-  for (auto& [path, data_file] : data_files) {
-    auto& [file_size, refs] = data_file;
-    bool has_active_columns = false;
-    bool has_column_sizes = false;
-    std::unordered_map<std::string_view, std::optional<int64_t>> columns;
-    for (const auto& ref : refs) {
-      const auto& file = ref.file;
-      has_active_columns |= !ref.group.columns.empty();
+      int64_t size = 0;
       if (const auto it = file.properties.find(kPropertyFileSize); it != file.properties.end()) {
-        const auto [ok, size] = convert::convertFunc<int64_t>(it->second);
-        if (!ok) {
+        const auto [ok, bytes] = convert::convertFunc<int64_t>(it->second);
+        if (!ok || bytes < 0) {
           return arrow::Status::Invalid("Invalid file_size for ", file.path, ": ", it->second);
         }
-        ARROW_RETURN_NOT_OK(merge_size(file_size, size, path, kPropertyFileSize));
+        size = bytes;
       }
-      const auto it = file.properties.find(kPropertyColumnUncompressedSizes);
-      if (it == file.properties.end()) {
+      ARROW_ASSIGN_OR_RAISE(const bool is_split, try_merge_split(*group, file));
+      if (is_split) {
+        // Validate every reference, but only the descriptor supplies physical bytes.
+        has_split_column_sizes |= file.properties.contains(kPropertyColumnUncompressedSizes);
         continue;
       }
-      const auto sizes = nlohmann::json::parse(it->second, nullptr, false);
-      if (!sizes.is_object()) {
-        return arrow::Status::Invalid("Invalid column_uncompressed_sizes for ", file.path);
-      }
-      // Only build the active column set when some reference supplies sizes for this file.
-      if (!has_column_sizes) {
-        for (const auto& source : refs) {
-          for (const auto& column : source.group.columns) {
-            columns.try_emplace(column);
-          }
-        }
-        has_column_sizes = true;
-      }
-      // A file's metadata can describe columns owned by other groups, or already dropped.
-      for (const auto& [column, size] : sizes.items()) {
-        const auto active = columns.find(column);
-        if (active == columns.end()) {
-          continue;
-        }
-        if (!size.is_number_unsigned() || size.get<uint64_t>() > std::numeric_limits<int64_t>::max()) {
-          return arrow::Status::Invalid("Invalid uncompressed size for column ", column, " in ", file.path);
-        }
-        const auto bytes = size.get<int64_t>();
-        if (active->second && *active->second != bytes) {
-          return arrow::Status::Invalid("Conflicting uncompressed sizes for column ", column, " in ", path);
-        }
-        active->second = bytes;
-      }
-    }
-    if (file_size == 0) {
-      total.file_size_missing_mask |= COLUMN_GROUP;
-    }
-    ARROW_RETURN_NOT_OK(add(file_size, 0));
-    if (!has_column_sizes && has_active_columns) {
-      total.memory_size_missing_mask |= COLUMN_GROUP;
-      continue;
-    }
-    for (const auto& [column, size] : columns) {
-      if (!size) {
-        total.memory_size_missing_mask |= COLUMN_GROUP;
-      } else {
-        ARROW_RETURN_NOT_OK(add(0, *size));
-      }
+      auto& data_file = data_files[file.path];
+      ARROW_RETURN_NOT_OK(MergeSize(data_file.file_size, size, file.path, kPropertyFileSize));
+      data_file.refs.push_back({*group, file});
     }
   }
 
+  for (const auto& [path, data_file] : data_files) {
+    if (data_file.file_size == 0) {
+      total.file_size_missing_mask |= COLUMN_GROUP;
+    }
+    ARROW_RETURN_NOT_OK(AddSizes(total, data_file.file_size, 0));
+    ARROW_RETURN_NOT_OK(AddColumnSizes(total, data_file.refs));
+  }
+
+  // Column sizes describe a logical split, not each of its physical files.
+  // Only normalize JSON envelopes if the caller supplied column sizes.
+  if (has_split_column_sizes && splits.size() > 1) {
+    decltype(splits) split_columns;
+    for (auto& [key, refs] : splits) {
+      auto metadata = nlohmann::json::parse(key.second, nullptr, false);
+      const auto payload = metadata.find("payload");
+      if (payload == metadata.end() || !payload->is_string()) {
+        return arrow::Status::Invalid("Invalid Paimon split payload for ", key.first);
+      }
+      // The base64 payload normally occurs verbatim in the original descriptor.
+      auto& encoded = payload->get_ref<std::string&>();
+      const auto pos = key.second.find(encoded);
+      const std::string_view id = pos != std::string_view::npos ? key.second.substr(pos, encoded.size())
+                                                                : *split_strings.emplace(std::move(encoded)).first;
+      const auto [it, inserted] = split_columns.try_emplace(SplitKey{key.first, id}, std::move(refs));
+      if (!inserted) {
+        for (const auto& ref : refs) {
+          it->second.push_back(ref);
+        }
+      }
+    }
+    splits.swap(split_columns);
+  }
+  for (const auto& [key, refs] : splits) {
+    ARROW_RETURN_NOT_OK(AddColumnSizes(total, refs));
+  }
+  return arrow::Status::OK();
+}
+
+arrow::Status Manifest::AccumulateDeltaLogs(ManifestSummary& total) const {
   for (const auto& delta : delta_logs_) {
     ARROW_RETURN_NOT_OK(delta.ValidateSizes());
     if (delta.num_entries == 0 && delta.file_size == 0 && delta.memory_size == 0) {
       continue;  // Zero-entry marker.
     }
-    ARROW_RETURN_NOT_OK(add(delta.file_size, delta.memory_size, DELTA_LOG));
+    ARROW_RETURN_NOT_OK(AddSizes(total, delta.file_size, delta.memory_size, DELTA_LOG));
   }
+  return arrow::Status::OK();
+}
+
+arrow::Status Manifest::AccumulateStatistics(ManifestSummary& total) const {
   for (const auto& [key, stat] : stats_) {
     ARROW_RETURN_NOT_OK(stat.ValidateSizes(key));
-    ARROW_RETURN_NOT_OK(add(stat.file_size, stat.memory_size, stat.paths.empty() ? 0U : STATS));
+    ARROW_RETURN_NOT_OK(AddSizes(total, stat.file_size, stat.memory_size, stat.paths.empty() ? 0U : STATS));
   }
+  return arrow::Status::OK();
+}
+
+arrow::Status Manifest::AccumulateIndexes(ManifestSummary& total) const {
   for (const auto& index : indexes_) {
-    ARROW_RETURN_NOT_OK(add(index.serialized_size, index.mem_size, INDEX));
+    ARROW_RETURN_NOT_OK(AddSizes(total, index.serialized_size, index.mem_size, INDEX));
   }
+  return arrow::Status::OK();
+}
+
+arrow::Status Manifest::AccumulateLobFiles(ManifestSummary& total) const {
   std::unordered_map<std::string_view, std::pair<int64_t, int64_t>> lob_sizes;
   for (const auto& lob : lob_files_) {
     auto& [file_size, memory_size] = lob_sizes[lob.path];
-    ARROW_RETURN_NOT_OK(merge_size(file_size, lob.file_size_bytes, lob.path, "LOB file_size_bytes"));
-    ARROW_RETURN_NOT_OK(merge_size(memory_size, lob.total_bytes, lob.path, "LOB total_bytes"));
+    ARROW_RETURN_NOT_OK(MergeSize(file_size, lob.file_size_bytes, lob.path, "LOB file_size_bytes"));
+    ARROW_RETURN_NOT_OK(MergeSize(memory_size, lob.total_bytes, lob.path, "LOB total_bytes"));
   }
   for (const auto& [path, sizes] : lob_sizes) {
-    ARROW_RETURN_NOT_OK(add(sizes.first, sizes.second, LOB));
+    ARROW_RETURN_NOT_OK(AddSizes(total, sizes.first, sizes.second, LOB));
   }
+  return arrow::Status::OK();
+}
+
+arrow::Status Manifest::AccumulateVoeGroups(ManifestSummary& total) const {
   for (const auto& group : voe_groups_) {
     if (!group.fields.empty()) {
       // VOE groups contribute only to stored bytes and the file size mask.
       if (group.file_size == 0) {
         total.file_size_missing_mask |= VOE;
       }
-      ARROW_RETURN_NOT_OK(add(group.file_size, 0));
+      ARROW_RETURN_NOT_OK(AddSizes(total, group.file_size, 0));
     }
   }
-  return total;
+  return arrow::Status::OK();
 }
 
 static arrow::Status CheckManifestMetadata(const Manifest& manifest) {
