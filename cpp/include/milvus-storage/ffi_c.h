@@ -336,7 +336,8 @@ typedef struct LoonVoeGroup {
   size_t num_fields;
   const char* const* files;
   size_t num_files;
-  int64_t file_size;  ///< Total file bytes for the group, or 0 if unknown
+  int64_t file_size;          ///< Total file bytes for the group, or 0 if unknown
+  LoonProperties properties;  ///< Optional metadata, owned by the manifest on output
 } LoonVoeGroup;
 
 #define LOON_MANIFEST_FILE_COLUMN_GROUP (1U << 0)

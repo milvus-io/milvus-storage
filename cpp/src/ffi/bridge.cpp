@@ -211,23 +211,47 @@ arrow::Status column_groups_import(const LoonColumnGroups* ccgs, ColumnGroups* o
   return arrow::Status::OK();
 }
 
-arrow::Status delta_log_properties_import(const LoonProperties* properties, DeltaLog& delta_log) {
+static bool has_embedded_nul(const auto& properties) {
+  return std::any_of(properties.begin(), properties.end(), [](const auto& property) {
+    return property.first.find('\0') != std::string::npos || property.second.find('\0') != std::string::npos;
+  });
+}
+
+static void export_properties(const auto& properties, LoonProperties& out) {
+  if (properties.empty()) {
+    return;
+  }
+  out.properties = new LoonProperty[properties.size()]{};
+  out.count = properties.size();
+  size_t i = 0;
+  for (const auto& [key, value] : properties) {
+    out.properties[i].key = copy_string(key);
+    out.properties[i].value = copy_string(value);
+    ++i;
+  }
+}
+
+static arrow::Status import_properties(const LoonProperties* properties, auto& out, const char* owner) {
   if (!properties || properties->count == 0) {
     return arrow::Status::OK();
   }
   if (!properties->properties) {
-    return arrow::Status::Invalid("Delta log properties are null");
+    return arrow::Status::Invalid(owner, " properties are null");
   }
   for (size_t i = 0; i < properties->count; ++i) {
     const auto& property = properties->properties[i];
     if (!property.key || !property.value) {
-      return arrow::Status::Invalid("Delta log property key or value is null");
+      return arrow::Status::Invalid(owner, " property key or value is null");
     }
-    if (!delta_log.properties.emplace(property.key, property.value).second) {
-      return arrow::Status::Invalid("Duplicate delta log property: ", property.key);
+    if (!out.emplace(property.key, property.value).second) {
+      return arrow::Status::Invalid("Duplicate ", owner, " property: ", property.key);
     }
   }
   return arrow::Status::OK();
+}
+
+arrow::Status delta_log_properties_import(const LoonProperties* properties, DeltaLog& delta_log) {
+  return import_properties(properties, delta_log.properties, "Delta log");
 }
 
 arrow::Status lob_file_import(const LoonLobFileInfo& in_file, LobFileInfo* out_file) {
@@ -310,19 +334,22 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
 
   *out_cmanifest = nullptr;
   try {
-    // All FFI readers expose PRIMARY_KEY logs through NUL-terminated C strings.
+    // The C API exposes manifest properties through NUL-terminated strings.
     // Reject unrepresentable properties before allocating the output manifest.
     std::vector<const DeltaLog*> pk_delta_logs;
     for (const auto& delta : manifest->deltaLogs()) {
       if (delta.type != DeltaLogType::PRIMARY_KEY) {
         continue;
       }
-      for (const auto& [key, value] : delta.properties) {
-        if (key.find('\0') != std::string::npos || value.find('\0') != std::string::npos) {
-          return arrow::Status::NotImplemented("Delta log property contains an embedded NUL for ", delta.path);
-        }
+      if (has_embedded_nul(delta.properties)) {
+        return arrow::Status::NotImplemented("Delta log property contains an embedded NUL for ", delta.path);
       }
       pk_delta_logs.push_back(&delta);
+    }
+    for (const auto& group : manifest->voeGroups()) {
+      if (has_embedded_nul(group.properties)) {
+        return arrow::Status::NotImplemented("VOE group property contains an embedded NUL for ", group.group_id);
+      }
     }
 
     // Value-initialize to ensure all pointers are nullptr
@@ -374,15 +401,7 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
           properties = new LoonProperties[pk_delta_logs.size()]{};
           logs.properties = properties;
         }
-        auto& out = properties[i];
-        out.properties = new LoonProperty[delta_log.properties.size()]{};
-        out.count = delta_log.properties.size();
-        size_t j = 0;
-        for (const auto& [key, value] : delta_log.properties) {
-          out.properties[j].key = copy_string(key);
-          out.properties[j].value = copy_string(value);
-          ++j;
-        }
+        export_properties(delta_log.properties, properties[i]);
       }
     }
 
@@ -440,6 +459,7 @@ arrow::Status manifest_export(const std::shared_ptr<milvus_storage::api::Manifes
         auto& out = (*out_cmanifest)->voe_groups[i];
         out.group_id = group.group_id;
         out.file_size = group.file_size;
+        export_properties(group.properties, out.properties);
         if (group.fields.empty() && group.files.empty()) {
           continue;
         }
@@ -547,6 +567,7 @@ arrow::Status voe_group_import(const LoonVoeGroup& in_group, api::VoeGroup* out_
     }
     group.files.emplace_back(in_group.files[i]);
   }
+  ARROW_RETURN_NOT_OK(import_properties(&in_group.properties, group.properties, "VOE group"));
   *out_group = std::move(group);
   return arrow::Status::OK();
 }
@@ -683,6 +704,7 @@ arrow::Status manifest_import(const LoonManifest* cmanifest,
     } else {
       // Preserve the supplied size so serialization can reject nonzero sizes for retired groups.
       group.file_size = source.file_size;
+      ARROW_RETURN_NOT_OK(import_properties(&source.properties, group.properties, "VOE group"));
     }
     group.group_id = source.group_id;
   }

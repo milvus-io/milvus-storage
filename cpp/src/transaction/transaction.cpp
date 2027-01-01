@@ -654,8 +654,8 @@ Transaction& Transaction::DropVoeField(int64_t field_id) {
   return *this;
 }
 
-Transaction& Transaction::AddVoeGroup(std::vector<int64_t> fields, std::vector<std::string> files, int64_t file_size) {
-  updates_.AddVoeGroup({0, std::move(fields), std::move(files), {}, file_size});
+Transaction& Transaction::AddVoeGroup(VoeGroup group) {
+  updates_.AddVoeGroup(std::move(group));
   return *this;
 }
 

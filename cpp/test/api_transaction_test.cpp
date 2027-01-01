@@ -1636,10 +1636,11 @@ TEST_F(TransactionTest, SummaryMissingMasksTrackOnlyLiveFiles) {
 
 TEST_F(TransactionTest, VoeGroupPublication) {
   ASSERT_AND_ASSIGN(auto initial, Transaction::Open(fs_, base_path_));
-  ASSERT_AND_ASSIGN(auto v1, initial->AddVoeGroup({101, 102}, {"a", "b"}, 123).Commit());
+  const VoeGroup original{0, {101, 102}, {"a", "b"}, {{"key", "value"}}, 123};
+  ASSERT_AND_ASSIGN(auto v1, initial->AddVoeGroup(original).Commit());
   ASSERT_AND_ASSIGN(auto move, Transaction::Open(fs_, base_path_, v1));
   ASSERT_AND_ASSIGN(auto old, move->GetManifest());
-  move->DropVoeField(101).AddVoeGroup({101}, {"json"}).UpdateStat("json", Statistics{{}, 0, 0});
+  move->DropVoeField(101).AddVoeGroup({0, {101}, {"json"}}).UpdateStat("json", Statistics{{}, 0, 0});
   ASSERT_AND_ASSIGN(auto v2, move->Commit());
   EXPECT_EQ(old->voeGroups().at(0).fields, (std::vector<int64_t>{101, 102}));
 
@@ -1654,6 +1655,7 @@ TEST_F(TransactionTest, VoeGroupPublication) {
   ASSERT_EQ(groups.size(), 2);
   EXPECT_EQ(groups[0].fields, std::vector<int64_t>{102});
   EXPECT_EQ(groups[0].files, old->voeGroups()[0].files);
+  EXPECT_EQ(groups[0].properties, original.properties);
   EXPECT_EQ(groups[1].group_id, 1);
   EXPECT_EQ(groups[1].fields, std::vector<int64_t>{101});
   EXPECT_TRUE(groups[1].properties.empty());
@@ -1662,7 +1664,7 @@ TEST_F(TransactionTest, VoeGroupPublication) {
   // Conflicting coverage fails atomically, including conflicts with another staged group.
   for (int64_t field : {101, 103, 104}) {
     ASSERT_AND_ASSIGN(auto txn, Transaction::Open(fs_, base_path_, v2));
-    txn->AddVoeGroup({103}, {"c"}).AddVoeGroup({104, field}, {"d"});
+    txn->AddVoeGroup({0, {103}, {"c"}}).AddVoeGroup({0, {104, field}, {"d"}});
     EXPECT_TRUE(txn->Commit().status().IsInvalid());
   }
   ASSERT_AND_ASSIGN(auto v3, next->DropVoeField(101).Commit());
@@ -1683,7 +1685,7 @@ TEST_F(TransactionTest, DataUpdatesPreserveVoeUnlessExplicitlyDropped) {
   ASSERT_AND_ASSIGN(auto original, CreateSampleManifest("/original.parquet", {"100", "101"}));
   original->columnGroups()[0]->files[0].end_index = 5;
   ASSERT_AND_ASSIGN(auto first, Transaction::Open(fs_, base_path_));
-  first->AppendFiles(original->columnGroups()).AddVoeGroup({100, 101, 200}, {"shared"});
+  first->AppendFiles(original->columnGroups()).AddVoeGroup({0, {100, 101, 200}, {"shared"}});
   ASSERT_AND_ASSIGN(auto version, first->Commit());
   ASSERT_AND_ASSIGN(auto before, Manifest::ReadFrom(fs_, get_manifest_filepath(base_path_, version)));
   const auto& group = before->voeGroups().at(0);
